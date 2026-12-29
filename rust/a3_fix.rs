@@ -1,0 +1,1420 @@
+//! Module A3: the Fix Engine.
+//!
+//! Takes the problems A2 found and repairs the ones this computer can repair
+//! itself. A2 puts each problem in one of three classes, and A3 keeps to them:
+//!
+//!   auto-fix     harmless, so it's done without asking
+//!   guided-fix   A3 asks first, or shows the steps if only a person can do it
+//!   not-fixable  A3 says so and changes nothing
+//!
+//! What happens on every fix, in this order:
+//!   1. Circuit breaker: a fix that keeps being repeated is stopped.
+//!   2. The problem is checked again now. If it's gone, nothing is changed.
+//!   3. The settings as they are now are saved in A6. If that fails, stop.
+//!   4. A4 makes the change and reads it back.
+//!   5. If the connection got worse, everything is put back by itself.
+//!   6. The problem is checked again. If the fix didn't help, it's put back.
+//!
+//! Every fix can be undone later. This computer only: router settings need the
+//! Credential Manager first.
+//!
+//! VERSION: 0.1.0
+//!
+//! CHANGELOG
+//! 0.1.0 -- First version.
+
+#[path = "a4_rollback.rs"]
+mod a4_rollback;
+// A2 loads A6 for its own program; A3 only uses its rules.
+#[allow(clippy::duplicate_mod)]
+#[path = "a2_rules.rs"]
+mod a2_rules;
+
+use a2_rules::{FIX_AUTO, FIX_NONE, INFO, SEVERITIES};
+use a4_rollback::a1_discovery::a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix};
+use a4_rollback::a1_discovery::util::Os;
+use a4_rollback::diff::Difference;
+use a4_rollback::{Outcome, actions, same};
+use clap::{CommandFactory, Parser};
+use serde_json::{Value, json};
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+pub const VERSION: &str = "0.1.0";
+
+/// The same fix for the same problem is stopped after this many tries...
+const MAX_TRIES: usize = 3;
+/// ...within this time.
+const WINDOW_HOURS: i64 = 24;
+
+// ---- What A3 needs from the computer ----
+
+/// How far this computer gets. A fix that lowers this is undone.
+#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+pub enum Connection {
+    Nothing,
+    Router,
+    Internet,
+}
+
+/// Whether a problem A2 reported is there right now.
+#[derive(Debug, Clone)]
+pub enum Check {
+    Gone,
+    /// The findings A2 gives now, with fresh evidence.
+    Still(Vec<Value>),
+    /// Why it can't be told. Never treated as "gone".
+    Unknown(String),
+}
+
+/// Repairs that change no setting, so there's nothing to undo.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OneOff {
+    FlushDns,
+    SyncClock,
+    RenewAddress(String),
+}
+
+/// Everything A3 reads from or does to the computer. Separate from the engine,
+/// so that the tests can use a pretend computer that breaks on purpose.
+pub trait Computer {
+    fn os(&self) -> Os;
+    fn check(&self, finding: &Value) -> Check;
+    fn connection(&self) -> Connection;
+    /// `local_ip`, `gateway`, `interfaces` and `interface_network_config`, as in an A1 scan.
+    fn network(&self) -> Value;
+    /// Those of the servers that answer a real question.
+    fn working_dns(&self, servers: &[String]) -> Vec<String>;
+    fn current(&self, d: &Difference) -> Result<Value, String>;
+    fn change(&self, d: &Difference) -> Outcome;
+    fn one_off(&self, cache: &Cache, action: &OneOff) -> Outcome;
+    fn is_admin(&self) -> bool;
+    fn wait(&self, seconds: u64);
+}
+
+/// The real one: A1 reads, A2 judges, A4 changes.
+pub mod this_computer {
+    use super::a4_rollback::a1_discovery::{firewall, interfaces, local, probes, system, wifi};
+    use super::a4_rollback::{change, current};
+    use super::*;
+
+    pub struct ThisComputer(pub Os);
+
+    /// The parts of an A1 scan each A2 rule reads. A rule that isn't here can
+    /// only be checked with a whole new scan.
+    fn parts(rule: &str) -> &'static [&'static str] {
+        match rule {
+            "wifi_radio_software_off" | "wifi_radio_hardware_off" => &["radio", "internet"],
+            "interface_disabled" | "interface_not_connected" => &["interfaces", "internet"],
+            "interface_dns_missing" => &["interfaces", "network"],
+            "gateway_not_found" => &["gateway"],
+            "gateway_unreachable" | "gateway_packet_loss" => &["gateway", "latency"],
+            "internet_unreachable" => &["gateway", "latency", "internet"],
+            "dns_not_configured" => &["dns"],
+            "dns_not_resolving" => &["internet", "dns", "resolving"],
+            "firewall_blocking_connectivity" => &["gateway", "latency", "internet", "dns", "resolving", "firewall"],
+            "hosts_file_hijack" => &["hosts"],
+            "proxy_configured" => &["proxy", "internet"],
+            "captive_portal" => &["proxy", "portal"],
+            "pmtu_blackhole" => &["pmtu"],
+            "wifi_power_saving_enabled" => &["gateway", "latency", "power_save"],
+            "clock_not_synced" => &["clock"],
+            _ => &[],
+        }
+    }
+
+    /// Reads only those parts. Fails rather than leave one out: a rule with a
+    /// part missing finds nothing, which would look like "fixed".
+    fn small_scan(os: Os, parts: &[&str]) -> Result<Value, String> {
+        let mut scan = json!({});
+        let problem = |what: &str, errors: Vec<String>| match errors.join("; ") {
+            e if e.is_empty() => format!("{what} can't be read"),
+            e => format!("{what} can't be read: {e}"),
+        };
+        for part in parts {
+            match *part {
+                "interfaces" => {
+                    let (list, errors) = interfaces::interface_status(os);
+                    if list.is_empty() {
+                        return Err(problem("the network adapters", errors));
+                    }
+                    scan["interfaces"] = json!(list);
+                }
+                "network" => {
+                    let (config, errors) = local::interface_network_config(os);
+                    if config.as_object().is_none_or(|c| c.is_empty()) {
+                        return Err(problem("the adapter settings", errors));
+                    }
+                    scan["interface_network_config"] = config;
+                }
+                "radio" => {
+                    let (radio, errors) = wifi::radio_state(os);
+                    if radio["software"].is_null() && radio["hardware"].is_null() {
+                        return Err(problem("the Wi-Fi switch", errors));
+                    }
+                    scan["wifi_radio_state"] = radio;
+                }
+                "gateway" => {
+                    let (ip, _) = local::local_ip_and_subnet(os);
+                    scan["local_ip"] = json!(ip);
+                    scan["gateway"] = json!(local::default_gateway(os, ip));
+                }
+                "latency" => scan["gateway_latency"] = probes::gateway_latency(os, scan["gateway"].as_str()),
+                "internet" => scan["internet"] = probes::internet_reachability(),
+                "dns" => scan["dns_servers"] = json!(local::dns_servers(os).0),
+                "resolving" => {
+                    let servers = strings(&scan["dns_servers"]);
+                    if !servers.is_empty() {
+                        scan["dns_resolution"] = probes::dns_resolution(&servers);
+                    }
+                }
+                "firewall" => {
+                    let (rules, errors) = firewall::blocking_rules(os);
+                    if rules.is_empty() && !errors.is_empty() {
+                        return Err(problem("the firewall rules", errors));
+                    }
+                    scan["firewall_rules"] = json!(rules);
+                }
+                "hosts" => {
+                    let (entries, errors) = system::hosts_file(os);
+                    if entries.is_empty() && std::fs::read(system::hosts_path(os)).is_err() {
+                        return Err(problem("the hosts file", errors));
+                    }
+                    scan["hosts_file"] = json!(entries);
+                }
+                "proxy" => {
+                    let (proxy, errors) = system::proxy_config(os);
+                    if proxy.as_object().is_none_or(|p| p.is_empty()) {
+                        return Err(problem("the proxy settings", errors));
+                    }
+                    scan["system_proxy_config"] = proxy;
+                }
+                "portal" => scan["captive_portal"] = probes::captive_portal(&scan["system_proxy_config"]),
+                "pmtu" => scan["pmtu_check"] = probes::pmtu_blackhole(os),
+                "power_save" => scan["wifi_power_save"] = json!(wifi::power_save().0),
+                "clock" => scan["clock_drift"] = system::clock_sync(os).0,
+                other => return Err(format!("nothing reads {other}")),
+            }
+        }
+        Ok(scan)
+    }
+
+    /// Cases where A2 finds nothing because it couldn't tell, not because the
+    /// problem is gone.
+    pub fn undecided(rule: &str, scan: &Value) -> Option<&'static str> {
+        let small_packets_pass = || {
+            let sizes = scan["pmtu_check"]["sizes_tested"].as_array().into_iter().flatten();
+            sizes.into_iter().any(|s| s["success"] == true)
+        };
+        match rule {
+            "dns_not_resolving" if scan["internet"]["reachable"] != true => {
+                Some("the internet can't be reached at all right now")
+            }
+            "dns_not_resolving" if scan["dns_resolution"]["any_working"].is_null() => {
+                Some("no DNS server is set right now")
+            }
+            "gateway_unreachable" | "gateway_packet_loss" if scan["gateway"].is_null() => {
+                Some("no router can be found right now")
+            }
+            "captive_portal" if scan["captive_portal"]["error"].is_string() => {
+                Some("the test page for login screens didn't answer")
+            }
+            // With a lower MTU the large test packets are refused right here,
+            // which A1 can't rate. That's the point of lowering it.
+            "pmtu_blackhole" if !small_packets_pass() => Some("the test packets didn't get through"),
+            "clock_not_synced" if scan["clock_drift"]["synchronized"].is_null() => {
+                Some("this computer doesn't say whether its clock is right")
+            }
+            "wifi_power_saving_enabled" if scan["wifi_power_save"].is_null() => {
+                Some("the Wi-Fi power saving setting can't be read")
+            }
+            _ => None,
+        }
+    }
+
+    impl Computer for ThisComputer {
+        fn os(&self) -> Os {
+            self.0
+        }
+
+        fn check(&self, finding: &Value) -> Check {
+            let rule = text(finding, "rule_id");
+            let parts = parts(rule);
+            if parts.is_empty() {
+                return Check::Unknown("only a new scan can check this one".into());
+            }
+            let scan = match small_scan(self.0, parts) {
+                Ok(scan) => scan,
+                Err(e) => return Check::Unknown(e),
+            };
+            let (findings, errors) = a2_rules::evaluate(&scan);
+            let id = &finding["finding_id"];
+            let still: Vec<Value> = findings.into_iter().filter(|f| f["finding_id"] == *id).collect();
+            if !still.is_empty() {
+                Check::Still(still)
+            } else if let Some(why) = undecided(rule, &scan) {
+                Check::Unknown(why.into())
+            } else if !errors.is_empty() {
+                Check::Unknown(errors.join("; "))
+            } else {
+                Check::Gone
+            }
+        }
+
+        fn connection(&self) -> Connection {
+            // A real connection, not a ping: many routers ignore ping.
+            if probes::internet_reachability()["reachable"] == true {
+                return Connection::Internet;
+            }
+            let (ip, _) = local::local_ip_and_subnet(self.0);
+            let gateway = local::default_gateway(self.0, ip);
+            let answers = probes::gateway_latency(self.0, gateway.as_deref())["received"].as_u64();
+            if answers > Some(0) { Connection::Router } else { Connection::Nothing }
+        }
+
+        fn network(&self) -> Value {
+            let (ip, _) = local::local_ip_and_subnet(self.0);
+            json!({
+                "local_ip": ip,
+                "gateway": local::default_gateway(self.0, ip),
+                "interfaces": interfaces::interface_status(self.0).0,
+                "interface_network_config": local::interface_network_config(self.0).0,
+            })
+        }
+
+        fn working_dns(&self, servers: &[String]) -> Vec<String> {
+            let tested = probes::dns_resolution(servers);
+            let tested = tested["servers_tested"].as_array().into_iter().flatten();
+            tested.filter(|t| t["working"] == true).filter_map(|t| t["server"].as_str().map(str::to_string)).collect()
+        }
+
+        fn current(&self, d: &Difference) -> Result<Value, String> {
+            current(self.0, d)
+        }
+
+        fn change(&self, d: &Difference) -> Outcome {
+            change(self.0, d)
+        }
+
+        fn one_off(&self, cache: &Cache, action: &OneOff) -> Outcome {
+            match action {
+                OneOff::FlushDns => actions::flush_dns_cache(self.0, cache),
+                OneOff::SyncClock => actions::sync_clock(self.0, cache),
+                OneOff::RenewAddress(adapter) => actions::renew_address(self.0, cache, adapter),
+            }
+        }
+
+        #[cfg(windows)]
+        fn is_admin(&self) -> bool {
+            // SAFETY: takes nothing and only answers yes or no.
+            unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+        }
+
+        #[cfg(not(windows))]
+        fn is_admin(&self) -> bool {
+            a4_rollback::a1_discovery::util::run_quiet(&["id", "-u"], 5.0).is_some_and(|id| id.trim() == "0")
+        }
+
+        fn wait(&self, seconds: u64) {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+        }
+    }
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect()
+}
+
+// ---- Which fix goes with which problem ----
+
+/// One thing A3 can do about a problem.
+#[derive(Clone, Debug)]
+pub struct Step {
+    /// A short name, stored with the fix. The circuit breaker counts by it.
+    pub action: &'static str,
+    /// What will be done, in plain words.
+    pub what: String,
+    pub work: Work,
+}
+
+#[derive(Clone, Debug)]
+pub enum Work {
+    /// Each one's `baseline` is the new value, `current` the one to go back to.
+    Settings(Vec<Difference>),
+    OneOff(OneOff),
+}
+
+impl Step {
+    fn one_off(action: &'static str, what: &str, work: OneOff) -> Step {
+        Step { action, what: what.into(), work: Work::OneOff(work) }
+    }
+
+    /// Only what A2 calls auto-fix may run without a yes, and even then never a
+    /// change of settings.
+    fn needs_yes(&self, finding: &Value) -> bool {
+        matches!(self.work, Work::Settings(_)) || finding["fix_classification"] != FIX_AUTO
+    }
+
+    fn changes(&self) -> &[Difference] {
+        match &self.work {
+            Work::Settings(changes) => changes,
+            Work::OneOff(_) => &[],
+        }
+    }
+}
+
+/// The adapter carrying this computer's connection, and its settings.
+fn active_adapter(network: &Value) -> Option<(&str, &Value)> {
+    let configs = network["interface_network_config"].as_object()?;
+    let ip = network["local_ip"].as_str()?;
+    configs.iter().find(|(_, c)| c["ip_address"] == ip).map(|(name, c)| (name.as_str(), c))
+}
+
+/// What A3 can do about a problem, best first. `findings` are A2's fresh ones.
+/// An error is the reason why only a person can do it.
+pub fn plan(pc: &dyn Computer, findings: &[Value]) -> Result<Vec<Step>, String> {
+    let Some(finding) = findings.first() else { return Ok(vec![]) };
+    let target = text(finding, "target");
+    let evidence = &finding["evidence"];
+    // A change to `wanted`, unless it's already so.
+    let setting = |mut d: Difference| -> Result<Vec<Difference>, String> {
+        d.current = pc.current(&d)?;
+        Ok(if same(pc.os(), d.category, &d.current, &d.baseline) { vec![] } else { vec![d] })
+    };
+    let step = |action, what: String, changes: Vec<Difference>| {
+        let work = Work::Settings(changes);
+        Ok(vec![Step { action, what, work }].into_iter().filter(|s| !s.changes().is_empty()).collect())
+    };
+    let new = |category, target: &str, wanted: Value| Difference::new(category, target, wanted, Value::Null);
+
+    match text(finding, "rule_id") {
+        "dns_not_resolving" => {
+            let flush = Step::one_off("flush_dns_cache", "Clear the remembered website addresses", OneOff::FlushDns);
+            let network = pc.network();
+            let mut steps = vec![flush];
+            if let Some((adapter, _)) = active_adapter(&network) {
+                let failed = &evidence["dns_resolution"]["servers_tested"];
+                let failed: Vec<&Value> = failed.as_array().into_iter().flatten().map(|s| &s["server"]).collect();
+                steps.extend(switch_dns(pc, &network, adapter, &failed).unwrap_or_default());
+            }
+            Ok(steps)
+        }
+        "dns_not_configured" => {
+            let network = pc.network();
+            let (adapter, _) = active_adapter(&network).ok_or("No connected network adapter was found.")?;
+            switch_dns(pc, &network, adapter, &[])
+        }
+        "interface_dns_missing" => switch_dns(pc, &pc.network(), target, &[]),
+        "clock_not_synced" => {
+            Ok(vec![Step::one_off("sync_clock", "Set this computer's clock from the internet", OneOff::SyncClock)])
+        }
+        "gateway_not_found" => {
+            let network = pc.network();
+            let adapter = needs_address(&network).ok_or("No connected adapter gets its address from a router.")?;
+            let what = format!("Ask the router for a new address for '{adapter}'");
+            Ok(vec![Step::one_off("renew_address", &what, OneOff::RenewAddress(adapter.into()))])
+        }
+        "wifi_radio_software_off" => {
+            step("wifi_on", "Turn Wi-Fi on".into(), setting(new("wifi_radio", "wifi", json!("on")))?)
+        }
+        "interface_disabled" => {
+            let on = setting(new("interface_admin_state", target, json!(true)))?;
+            step("enable_adapter", format!("Turn on the network adapter '{target}'"), on)
+        }
+        "hosts_file_hijack" => {
+            let entries: Vec<&Value> = findings.iter().map(|f| &f["evidence"]["hosts_file_entry"]).collect();
+            let mut changes = vec![];
+            for entry in &entries {
+                let remove = Difference::new("hosts_file_entries", target, Value::Null, (*entry).clone());
+                changes.extend(setting(remove)?);
+            }
+            let lines = entries.iter().map(|e| format!("\"{}\"", text(e, "line_raw"))).collect::<Vec<_>>().join(", ");
+            step("remove_hosts_line", format!("Remove {lines} from this computer's hosts file"), changes)
+        }
+        "firewall_blocking_connectivity" => {
+            let mut changes = vec![];
+            for f in findings {
+                let rule = &f["evidence"]["firewall_rule"];
+                actions::rule_commands(pc.os(), rule, false)?;
+                changes.extend(setting(actions::rule_off(rule))?);
+            }
+            step("firewall_rule_off", format!("Switch off (not delete) the firewall rule '{target}'"), changes)
+        }
+        "proxy_configured" => {
+            let mut d = new("system_proxy_config", "system_proxy", Value::Null);
+            match pc.os() {
+                Os::Linux => {
+                    return Err("On Linux the proxy is set in each program's environment, which no other program can \
+                                change."
+                        .into());
+                }
+                Os::Windows => {
+                    d.baseline = pc.current(&d)?;
+                    d.baseline["proxy_enabled"] = json!(false);
+                }
+                Os::MacOs => {
+                    let network = pc.network();
+                    let service = active_adapter(&network).and_then(|(_, c)| c["connection_name"].as_str());
+                    d.connection_name = Some(service.ok_or("No connected network service was found.")?.into());
+                    d.baseline = pc.current(&d)?;
+                    d.baseline["HTTPEnable"] = json!("0");
+                    d.baseline["HTTPSEnable"] = json!("0");
+                }
+            }
+            step("proxy_off", "Turn off the proxy (its address stays saved)".into(), setting(d)?)
+        }
+        "pmtu_blackhole" => {
+            let network = pc.network();
+            let (adapter, _) = active_adapter(&network).ok_or("No connected network adapter was found.")?;
+            let sizes = evidence["pmtu_check"]["sizes_tested"].as_array().into_iter().flatten();
+            let passed = sizes.filter(|s| s["success"] == true).filter_map(|s| s["size"].as_u64()).max();
+            // 28 bytes of headers go around the test data.
+            let mtu = passed.ok_or("None of the test packets got through, so there's no size to choose.")? + 28;
+            let mut changes = setting(new("interface_mtu", adapter, json!(mtu)))?;
+            changes.retain(|d| d.current.as_u64() > Some(mtu));
+            step("lower_mtu", format!("Send smaller packets on '{adapter}' (MTU {mtu})"), changes)
+        }
+        "wifi_power_saving_enabled" => {
+            let off = setting(new("wifi_power_management", "wifi", json!("off")))?;
+            step("wifi_power_saving_off", "Turn off Wi-Fi power saving".into(), off)
+        }
+        _ => Ok(vec![]),
+    }
+}
+
+/// Servers to use instead: the router itself, then Cloudflare and Google. Only
+/// ones that answered just now, because switching to a dead one helps nobody.
+fn switch_dns(pc: &dyn Computer, network: &Value, adapter: &str, failed: &[&Value]) -> Result<Vec<Step>, String> {
+    let candidates = [network["gateway"].as_str(), Some("1.1.1.1"), Some("8.8.8.8")];
+    let candidates: Vec<String> =
+        candidates.into_iter().flatten().filter(|c| !failed.contains(&&json!(c))).map(str::to_string).collect();
+    let mut servers = pc.working_dns(&candidates);
+    servers.truncate(2);
+    if servers.is_empty() {
+        return Err("No other DNS server answers either, so switching wouldn't help. The router or the internet \
+                    provider is probably blocking them."
+            .into());
+    }
+    let mut d = Difference::new("interface_dns", adapter, json!(servers), Value::Null);
+    let config = &network["interface_network_config"][adapter];
+    d.connection_name = config["connection_name"].as_str().map(str::to_string);
+    d.current = pc.current(&d)?;
+    if d.current == d.baseline {
+        return Ok(vec![]);
+    }
+    let what = format!("Use other DNS servers on '{adapter}': {}", servers.join(", "));
+    Ok(vec![Step { action: "switch_dns", what, work: Work::Settings(vec![d]) }])
+}
+
+/// An adapter that is on and plugged in, and should have got an address.
+fn needs_address(network: &Value) -> Option<&str> {
+    let real = |i: &&Value| {
+        let name = text(i, "name").to_lowercase();
+        let virtual_one = ["vethernet", "virtualbox", "vmware", "loopback"].iter().any(|v| name.contains(v));
+        i["admin_enabled"] == true && i["connected"] == true && i["type"] != "other" && !virtual_one
+    };
+    let by_hand = |i: &&Value| network["interface_network_config"][text(i, "name")]["ip_assignment_mode"] == "static";
+    let adapters = network["interfaces"].as_array().into_iter().flatten();
+    adapters.filter(real).find(|i| !by_hand(i)).and_then(|i| i["name"].as_str())
+}
+
+/// Steps for a person, for what A3 can't do or what didn't help.
+pub fn guide(rule: &str) -> &'static [&'static str] {
+    match rule {
+        "wifi_radio_software_off" => &[
+            "Turn off Airplane mode.",
+            "Press the Wi-Fi key on the keyboard (often Fn with a key that shows an antenna).",
+        ],
+        "wifi_radio_hardware_off" => {
+            &["Look for a small Wi-Fi switch on the side or front of the computer, and turn it on."]
+        }
+        "interface_disabled" => &["Open the system's network settings and turn the adapter on."],
+        "interface_not_connected" => &[
+            "If it's a cable: push both ends in until they click, and try another cable or another port on the router.",
+            "If it's Wi-Fi: choose your network from the list and connect.",
+        ],
+        "gateway_not_found" | "gateway_unreachable" => &[
+            "Check that the router has power and its lights are on.",
+            "Check the cable, or that you're connected to your own Wi-Fi.",
+            "Unplug the router for 30 seconds, plug it in, and wait 2 minutes.",
+        ],
+        "gateway_packet_loss" => &[
+            "On Wi-Fi: move closer to the router, away from microwaves and thick walls.",
+            "On a cable: try another cable or another port on the router.",
+        ],
+        "internet_unreachable" => &[
+            "Look at the router or fibre box: a red light, or a dark PON/Internet light, means the line is down.",
+            "Unplug the router for 30 seconds, plug it in, and wait 2 minutes.",
+            "If it's still down, call your internet provider and say the router works but has no internet.",
+        ],
+        "dns_not_resolving" | "dns_not_configured" | "interface_dns_missing" => &[
+            "Restart the router and wait 2 minutes.",
+            "If it's still broken, tell your internet provider that DNS isn't working.",
+        ],
+        "ip_pool_near_exhaustion" => &[
+            "Disconnect devices that aren't used.",
+            "In the router's page, make the DHCP range larger or the lease time shorter.",
+        ],
+        "telnet_open" => {
+            &["In that device's own settings page, turn Telnet off. Use SSH or HTTPS instead if it has them."]
+        }
+        "wifi_channel_recommendation" => &["In the router's Wi-Fi settings, set the channel to the one suggested."],
+        "firewall_blocking_connectivity" => &["Open the firewall's settings and look for the rule named above."],
+        "rogue_dhcp_servers" => &[
+            "Look for a second router or access point that was added to the network.",
+            "Unplug it, or turn off DHCP in its settings page. Only the main router should have it on.",
+        ],
+        "duplicate_ip" => &["Restart both devices. If one has a fixed address, set it to automatic (DHCP)."],
+        "hosts_file_hijack" => &["Scan the computer for viruses, because something changed its hosts file."],
+        "proxy_configured" => &["Turn the proxy off in the system's network settings, unless your work needs it."],
+        "captive_portal" => &["Open a web browser, go to http://neverssl.com and sign in on the page that appears."],
+        "pmtu_blackhole" => &["In the router's internet (WAN) settings, set the MTU to 1452 or 1400."],
+        "wifi_power_saving_enabled" => &["Turn Wi-Fi power saving off in the system's power settings."],
+        "clock_not_synced" => &["Open the date and time settings and turn on setting the time automatically."],
+        _ => &[],
+    }
+}
+
+// ---- The engine ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Status {
+    Fixed,
+    /// The problem had gone by itself, so nothing was changed.
+    AlreadyGone,
+    /// A3 can do something, but only after a yes.
+    NeedsYes,
+    /// Only a person can do it.
+    Manual,
+    NotFixable,
+    /// The circuit breaker stopped it.
+    Stopped,
+    /// Done and in place, but there's no way to check that it helped.
+    Unconfirmed,
+    /// It worked but didn't solve the problem, so it was put back.
+    NoHelp,
+    /// The connection got worse, so it was put back.
+    RolledBack,
+    Failed,
+    /// Something went wrong and a setting could not be put back.
+    UndoFailed,
+}
+
+impl Status {
+    /// As stored in A6.
+    pub fn name(self) -> &'static str {
+        match self {
+            Status::Fixed => "fixed",
+            Status::AlreadyGone => "already-gone",
+            Status::NeedsYes => "needs-yes",
+            Status::Manual => "manual",
+            Status::NotFixable => "not-fixable",
+            Status::Stopped => "stopped",
+            Status::Unconfirmed => "unconfirmed",
+            Status::NoHelp => "no-help",
+            Status::RolledBack => "rolled-back",
+            Status::Failed => "failed",
+            Status::UndoFailed => "undo-failed",
+        }
+    }
+
+    fn is_bad(self) -> bool {
+        use Status::*;
+        matches!(self, Stopped | NoHelp | RolledBack | Failed | UndoFailed)
+    }
+}
+
+/// Written before a change starts. Still there afterwards if A3 was cut off.
+const STARTED: &str = "started";
+const UNDONE: &str = "undone";
+const RESET: &str = "reset";
+/// Fixes whose changes may still be in place.
+const IN_PLACE: [&str; 4] = ["fixed", "unconfirmed", "undo-failed", STARTED];
+
+pub struct Report {
+    pub status: Status,
+    pub message: String,
+    /// For the person to do.
+    pub steps: &'static [&'static str],
+}
+
+pub struct Engine<'a> {
+    pub pc: &'a dyn Computer,
+    pub cache: &'a Cache,
+    /// Asks a yes/no question. Always "no" when there's nobody to ask.
+    pub ask: &'a dyn Fn(&str) -> bool,
+    /// Shows progress.
+    pub say: &'a dyn Fn(&str),
+}
+
+impl Engine<'_> {
+    /// Tries to solve one of A2's findings.
+    pub fn fix(&self, finding: &Value) -> Result<Report, String> {
+        let steps_for_person = guide(text(finding, "rule_id"));
+        let report = |status, message: String, steps| Ok(Report { status, message, steps });
+        if finding["fix_classification"] == FIX_NONE {
+            let message = "This can't be fixed from this computer, so nothing was changed.";
+            return report(Status::NotFixable, message.into(), steps_for_person);
+        }
+        (self.say)("Checking whether the problem is still there...");
+        let findings = match self.pc.check(finding) {
+            Check::Gone => {
+                return report(
+                    Status::AlreadyGone,
+                    "This problem isn't there any more, so nothing was changed.".into(),
+                    &[],
+                );
+            }
+            Check::Unknown(why) => {
+                let message = format!("Nothing was changed, because the problem can't be confirmed: {why}.");
+                return report(Status::Manual, message, steps_for_person);
+            }
+            Check::Still(findings) => findings,
+        };
+        let plan = match plan(self.pc, &findings) {
+            Ok(plan) if plan.is_empty() => {
+                return report(
+                    Status::Manual,
+                    "This one needs a person. Nothing was changed.".into(),
+                    steps_for_person,
+                );
+            }
+            Ok(plan) => plan,
+            Err(why) => return report(Status::Manual, why, steps_for_person),
+        };
+
+        let mut messages = Vec::new();
+        let mut last = Status::Manual;
+        for step in &plan {
+            if let Some(why) = self.stopped(finding, step.action)? {
+                messages.push(format!("{}: {why}", step.what));
+                last = Status::Stopped;
+                continue;
+            }
+            // The Windows proxy belongs to the user, not to the computer.
+            let own_setting = self.pc.os() == Os::Windows && step.action == "proxy_off";
+            if !own_setting && !self.pc.is_admin() {
+                let how = if self.pc.os() == Os::Windows { "Run it as Administrator" } else { "Run it with sudo" };
+                messages.push(format!("{} needs more rights. {how} and try again. Nothing was changed.", step.what));
+                return report(Status::Failed, messages.join("\n"), &[]);
+            }
+            if step.needs_yes(finding) && !(self.ask)(&format!("{}?", step.what)) {
+                messages.push(format!("{}: only with your yes.", step.what));
+                return report(Status::NeedsYes, messages.join("\n"), &[]);
+            }
+            let (status, message) = self.run(finding, step)?;
+            messages.push(message);
+            last = status;
+            // A repair that failed without touching a setting doesn't stand in
+            // the way of the next one.
+            if status != Status::NoHelp && !(status == Status::Failed && step.changes().is_empty()) {
+                break;
+            }
+        }
+        report(last, messages.join("\n"), if last.is_bad() { steps_for_person } else { &[] })
+    }
+
+    /// The circuit breaker: why this fix may not run again, if so.
+    fn stopped(&self, finding: &Value, action: &str) -> Result<Option<String>, String> {
+        let id = text(finding, "finding_id");
+        let past = self.cache.fixes(Some(id), 200)?;
+        let since_reset = past.iter().take_while(|f| f.status != RESET).filter(|f| f.action == action);
+        let start = chrono::Utc::now() - chrono::Duration::hours(WINDOW_HOURS);
+        let start = start.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let again = format!("To allow it again: --try-again {id}");
+        let mut tries = 0;
+        for f in since_reset {
+            if f.status == Status::RolledBack.name() {
+                return Ok(Some(format!("stopped, because last time it made the connection worse. {again}")));
+            }
+            // One that a person undid isn't a loop.
+            tries += usize::from(f.status != UNDONE && f.started_at > start);
+        }
+        Ok((tries >= MAX_TRIES).then(|| {
+            format!(
+                "stopped, because it was already done {tries} times in {WINDOW_HOURS} hours and the problem keeps \
+                 coming back. Something else is causing it. {again}"
+            )
+        }))
+    }
+
+    /// Lets a stopped fix run again.
+    pub fn try_again(&self, finding_id: &str) -> Result<(), String> {
+        let id = self.cache.start_fix(finding_id, "-", RESET, RESET, &json!({}))?;
+        self.cache.finish_fix(id, RESET, &json!({}))
+    }
+
+    /// Does one step, and puts it back if it does harm or no good.
+    fn run(&self, finding: &Value, step: &Step) -> Result<(Status, String), String> {
+        let pc = self.pc;
+        let mut details = json!({
+            "problem": finding["summary"], "target": finding["target"], "what": step.what, "changes": step.changes(),
+        });
+        // Neither of these can touch the connection.
+        let harmless = matches!(step.work, Work::OneOff(OneOff::FlushDns | OneOff::SyncClock));
+        let before = if harmless { Connection::Nothing } else { pc.connection() };
+        let id = self
+            .cache
+            .start_fix(text(finding, "finding_id"), text(finding, "rule_id"), step.action, STARTED, &details)
+            .map_err(|e| format!("Nothing was changed, because the way back couldn't be saved first: {e}"))?;
+        (self.say)(&format!("{}...", step.what));
+
+        let done = match &step.work {
+            Work::OneOff(action) => pc.one_off(self.cache, action),
+            Work::Settings(changes) => {
+                changes.iter().map(|d| pc.change(d)).collect::<Result<Vec<_>, _>>().map(|ran| ran.join("; "))
+            }
+        };
+        let what = &step.what;
+        let undo = |status, message: String| match self.put_back(step.changes()) {
+            Ok(()) if step.changes().is_empty() => (status, message),
+            Ok(()) => (status, format!("{message} Everything was put back as it was.")),
+            Err(e) => {
+                (Status::UndoFailed, format!("{message} PUTTING IT BACK FAILED: {e}. Try again with: --undo {id}"))
+            }
+        };
+        let (status, message) = match &done {
+            Err(e) => undo(Status::Failed, format!("{what}: this didn't work: {e}.")),
+            Ok(_) => {
+                let after = if harmless { before } else { self.settle(before) };
+                if after < before {
+                    undo(Status::RolledBack, format!("{what}: this made the connection worse."))
+                } else {
+                    match self.recheck(finding, harmless && step.action == "flush_dns_cache") {
+                        Check::Still(_) => undo(Status::NoHelp, format!("{what}: done, but it didn't help.")),
+                        Check::Gone => {
+                            let mut message = format!("{what}: done, and the problem is gone.");
+                            if !harmless && after != Connection::Internet {
+                                message += " The internet still can't be reached, so there's another problem too. Run a \
+                                            new scan.";
+                            }
+                            (Status::Fixed, message)
+                        }
+                        Check::Unknown(why) => {
+                            (Status::Unconfirmed, format!("{what}: done, but it can't be checked: {why}."))
+                        }
+                    }
+                }
+            }
+        };
+        let in_place = IN_PLACE.contains(&status.name()) && !step.changes().is_empty();
+        let message = if in_place && status != Status::UndoFailed {
+            format!("{message} To undo it: --undo {id}")
+        } else {
+            message
+        };
+        details["ran"] = json!(done.unwrap_or_else(|e| e));
+        details["message"] = json!(message);
+        if let Err(e) = self.cache.finish_fix(id, status.name(), &details) {
+            (self.say)(&format!("! The result couldn't be saved: {e}"));
+        }
+        Ok((status, message))
+    }
+
+    /// The connection after a change. A new link needs some seconds, so it isn't
+    /// called worse, or still down, too early.
+    fn settle(&self, before: Connection) -> Connection {
+        let mut now = Connection::Nothing;
+        for wait in [0, 3, 5, 8] {
+            self.pc.wait(wait);
+            now = self.pc.connection();
+            if now == Connection::Internet {
+                break;
+            }
+            if wait == 0 {
+                let what = if before == Connection::Internet { "come back" } else { "come up" };
+                (self.say)(&format!("Waiting for the connection to {what}..."));
+            }
+        }
+        now
+    }
+
+    fn recheck(&self, finding: &Value, at_once: bool) -> Check {
+        let mut check = self.pc.check(finding);
+        for wait in if at_once { &[][..] } else { &[2, 4, 8][..] } {
+            if matches!(check, Check::Gone) {
+                break;
+            }
+            self.pc.wait(*wait);
+            check = self.pc.check(finding);
+        }
+        check
+    }
+
+    /// Reverses changes, last one first. Tries all of them even if one fails.
+    fn put_back(&self, changes: &[Difference]) -> Result<(), String> {
+        let mut failed = Vec::new();
+        for d in changes.iter().rev().map(Difference::reversed) {
+            let as_before = self.pc.current(&d).is_ok_and(|now| same(self.pc.os(), d.category, &now, &d.baseline));
+            if as_before {
+                continue;
+            }
+            if let Err(e) = self.pc.change(&d) {
+                failed.push(format!("{} of {}: {e}", d.category.replace('_', " "), d.target));
+            }
+        }
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
+
+    /// Undoes an earlier fix, or without an id the latest one that can be.
+    pub fn undo(&self, id: Option<i64>) -> Result<String, String> {
+        let past = self.cache.fixes(None, 1000)?;
+        let can_undo = |f: &&Fix| IN_PLACE.contains(&f.status.as_str()) && !changes_of(f).is_empty();
+        let fix = match id {
+            Some(id) => past.iter().find(|f| f.id == id).ok_or_else(|| format!("There is no fix number {id}."))?,
+            None => past.iter().find(can_undo).ok_or("There is no fix to undo.")?,
+        };
+        if !can_undo(&fix) {
+            return Err(format!(
+                "Fix {} left no changed settings behind ({}), so there's nothing to undo.",
+                fix.id, fix.status
+            ));
+        }
+        let changes = changes_of(fix);
+        // If someone has changed the setting again since, that newer choice wins.
+        for d in &changes {
+            let now = self.pc.current(d)?;
+            let is = |v: &Value| same(self.pc.os(), d.category, &now, v);
+            if !is(&d.baseline) && !is(&d.current) {
+                return Err(format!(
+                    "The {} of {} was changed again after this fix, so it was left alone.",
+                    d.category.replace('_', " "),
+                    d.target
+                ));
+            }
+        }
+        let result = self.put_back(&changes);
+        let status = if result.is_ok() { UNDONE } else { Status::UndoFailed.name() };
+        self.cache.finish_fix(fix.id, status, &fix.details)?;
+        result.map_err(|e| format!("Fix {} couldn't be undone: {e}", fix.id))?;
+        Ok(format!("Undone: {}.", text(&fix.details, "what")))
+    }
+}
+
+fn changes_of(fix: &Fix) -> Vec<Difference> {
+    fix.details["changes"].as_array().into_iter().flatten().filter_map(Difference::from_json).collect()
+}
+
+/// What has to work first comes first: no use testing DNS with Wi-Fi off.
+const ORDER: [&str; 7] = [
+    "wifi_radio_software_off",
+    "interface_disabled",
+    "firewall_blocking_connectivity",
+    "gateway_not_found",
+    "proxy_configured",
+    "hosts_file_hijack",
+    "pmtu_blackhole",
+];
+
+/// The latest scan's findings, each once, most urgent first.
+fn findings(cache: &Cache) -> Result<Vec<Value>, String> {
+    let scan = cache.scans(1)?.pop().ok_or("There is no saved scan yet. Run A1 and then A2 with --cache first.")?;
+    let mut found = cache.findings(&FindingFilter { scan_id: Some(scan.id), ..Default::default() })?;
+    found.reverse(); // Oldest first, which is A2's order.
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|f| seen.insert(text(f, "finding_id").to_string()));
+    found.sort_by_key(|f| SEVERITIES.iter().position(|s| f["severity"] == *s));
+    Ok(found)
+}
+
+// ---- The program: options and printing ----
+
+/// Offline Fix Engine (Module A3): repairs the problems A2 found, asks before changing settings, and can undo it
+#[derive(Parser)]
+#[command(name = "a3_fix", version = VERSION)]
+struct Args {
+    /// List the latest scan's problems and what can be done about each. Changes nothing
+    #[arg(long)]
+    list: bool,
+    /// Fix one problem: its number in --list, or its id
+    #[arg(long, value_name = "PROBLEM")]
+    fix: Option<String>,
+    /// Go through all problems, asking before each change
+    #[arg(long)]
+    fix_all: bool,
+    /// Do only the harmless fixes that need no question
+    #[arg(long, conflicts_with = "fix_all")]
+    auto: bool,
+    /// Answer yes to every question
+    #[arg(long)]
+    yes: bool,
+    /// Undo a fix: its number in --history, or the latest
+    #[arg(long, value_name = "FIX", num_args = 0..=1, default_missing_value = "0")]
+    undo: Option<i64>,
+    /// List what was done before
+    #[arg(long)]
+    history: bool,
+    /// Allow a fix again that was stopped for repeating
+    #[arg(long, value_name = "PROBLEM")]
+    try_again: Option<String>,
+    /// Cache database path
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_DB)]
+    cache_db: PathBuf,
+    /// Cache key file path
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_KEY)]
+    cache_key: PathBuf,
+}
+
+/// By number in the list, or by id. An older scan's id works too.
+fn pick(cache: &Cache, which: &str) -> Result<Value, String> {
+    let list = findings(cache)?;
+    if let Some(f) = list.iter().find(|f| f["finding_id"] == which) {
+        return Ok(f.clone());
+    }
+    if let Some(f) = which.parse::<usize>().ok().and_then(|n| list.get(n.checked_sub(1)?)) {
+        return Ok(f.clone());
+    }
+    let filter = FindingFilter { finding_id: Some(which), ..Default::default() };
+    cache.findings(&filter)?.into_iter().next().ok_or_else(|| format!("There is no problem {which}. See --list."))
+}
+
+fn ask_person(question: &str) -> bool {
+    if !std::io::stdin().is_terminal() {
+        return false; // Nobody there to answer.
+    }
+    print!("  {question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+fn print_steps(steps: &[&str]) {
+    if !steps.is_empty() {
+        println!("  What you can do:");
+        for (i, step) in steps.iter().enumerate() {
+            println!("    {}. {step}", i + 1);
+        }
+    }
+}
+
+/// Only one A3 at a time: a double click must not run a fix twice.
+fn lock(db: &std::path::Path) -> Result<std::fs::File, String> {
+    let path = db.with_extension("lock");
+    let fail = |e: &dyn std::fmt::Display| format!("could not use {}: {e}", path.display());
+    let file = std::fs::File::create(&path).map_err(|e| fail(&e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err("Another fix is running. Wait until it has finished.".into()),
+        Err(std::fs::TryLockError::Error(e)) => Err(fail(&e)),
+    }
+}
+
+/// Returns whether nothing went wrong.
+fn run(args: &Args) -> Result<bool, String> {
+    let fixing = args.fix.is_some() || args.fix_all || args.auto;
+    if !(fixing || args.list || args.history || args.undo.is_some() || args.try_again.is_some()) {
+        let _ = Args::command().print_help();
+        return Ok(true);
+    }
+    let cache = Cache::open(&args.cache_db, &args.cache_key)?;
+    let _lock = if fixing || args.undo.is_some() { Some(lock(&args.cache_db)?) } else { None };
+    let pc = this_computer::ThisComputer(Os::current());
+    let ask = |question: &str| !args.auto && (args.yes || ask_person(question));
+    let engine = Engine { pc: &pc, cache: &cache, ask: &ask, say: &|line| println!("  {line}") };
+
+    let cut_off = cache.fixes(None, 50)?.into_iter().find(|f| f.status == STARTED);
+    if let Some(f) = cut_off.filter(|_| args.undo.is_none()) {
+        println!("! Fix {} was cut off before it finished. To put things back: --undo {}\n", f.id, f.id);
+    }
+    let mut ok = true;
+    if let Some(which) = &args.try_again {
+        let finding = pick(&cache, which)?;
+        engine.try_again(text(&finding, "finding_id"))?;
+        println!("Allowed again: {}", text(&finding, "summary"));
+    }
+    if args.list {
+        list(&cache)?;
+    }
+    if let Some(which) = &args.fix {
+        ok &= fix_one(&engine, &pick(&cache, which)?)?;
+    }
+    if args.fix_all || args.auto {
+        ok &= fix_many(&engine, args.auto)?;
+    }
+    if let Some(id) = args.undo {
+        println!("{}", engine.undo((id != 0).then_some(id))?);
+    }
+    if args.history {
+        history(&cache)?;
+    }
+    Ok(ok)
+}
+
+fn fix_one(engine: &Engine, finding: &Value) -> Result<bool, String> {
+    println!("[{}] {}", text(finding, "severity").to_uppercase(), text(finding, "summary"));
+    let report = engine.fix(finding)?;
+    for line in report.message.lines() {
+        println!("  [{}] {line}", report.status.name());
+    }
+    print_steps(report.steps);
+    println!();
+    Ok(!report.status.is_bad())
+}
+
+fn fix_many(engine: &Engine, only_auto: bool) -> Result<bool, String> {
+    let mut list = findings(engine.cache)?;
+    // Info means the connection works anyway, so it's left to --fix.
+    list.retain(|f| if only_auto { f["fix_classification"] == FIX_AUTO } else { f["severity"] != INFO });
+    list.sort_by_key(|f| ORDER.iter().position(|r| f["rule_id"] == *r).unwrap_or(ORDER.len()));
+    if list.is_empty() {
+        println!("Nothing to fix{}.", if only_auto { " without asking" } else { "" });
+    }
+    let mut ok = true;
+    for finding in &list {
+        ok &= fix_one(engine, finding)?;
+    }
+    Ok(ok)
+}
+
+fn list(cache: &Cache) -> Result<(), String> {
+    let list = findings(cache)?;
+    if list.is_empty() {
+        println!("The latest scan has no saved problems. If A2 hasn't judged it yet, run A2 with --cache.");
+    }
+    for (i, f) in list.iter().enumerate() {
+        println!(
+            "{:>2}. [{}] [{}] {}  (id {})",
+            i + 1,
+            text(f, "severity").to_uppercase(),
+            text(f, "fix_classification"),
+            text(f, "summary"),
+            text(f, "finding_id")
+        );
+    }
+    Ok(())
+}
+
+fn history(cache: &Cache) -> Result<(), String> {
+    let fixes = cache.fixes(None, 50)?;
+    if fixes.is_empty() {
+        println!("Nothing has been fixed yet.");
+    }
+    for f in fixes {
+        let status = if f.status == STARTED { "cut off" } else { &f.status };
+        let what = if f.status == RESET { "Allowed again" } else { text(&f.details, "what") };
+        println!(
+            "[{}] {}  {status:<12} {what}",
+            f.id,
+            f.started_at.get(..16).unwrap_or(&f.started_at).replace('T', " ")
+        );
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run(&Args::parse()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    /// A pretend Windows computer whose settings are a list in memory.
+    struct Fake {
+        settings: RefCell<HashMap<(String, String), Value>>,
+        /// The problem is there while this says so.
+        broken: Box<dyn Fn(&Fake) -> bool>,
+        connection: Box<dyn Fn(&Fake) -> Connection>,
+        refuse: Cell<bool>,
+        admin: bool,
+        log: RefCell<Vec<String>>,
+        evidence: Value,
+    }
+
+    fn key(d: &Difference) -> (String, String) {
+        (d.category.to_string(), d.target.clone())
+    }
+
+    impl Fake {
+        fn new(settings: &[(&str, &str, Value)], evidence: Value) -> Fake {
+            let settings = settings.iter().map(|(c, t, v)| ((c.to_string(), t.to_string()), v.clone())).collect();
+            Fake {
+                settings: RefCell::new(settings),
+                broken: Box::new(|_| false),
+                connection: Box::new(|_| Connection::Internet),
+                refuse: Cell::new(false),
+                admin: true,
+                log: RefCell::new(vec![]),
+                evidence,
+            }
+        }
+        fn get(&self, category: &str, target: &str) -> Value {
+            self.settings.borrow()[&(category.to_string(), target.to_string())].clone()
+        }
+    }
+
+    impl Computer for Fake {
+        fn os(&self) -> Os {
+            Os::Windows
+        }
+        fn check(&self, finding: &Value) -> Check {
+            let mut f = finding.clone();
+            f["evidence"] = self.evidence.clone();
+            if (self.broken)(self) { Check::Still(vec![f]) } else { Check::Gone }
+        }
+        fn connection(&self) -> Connection {
+            (self.connection)(self)
+        }
+        fn network(&self) -> Value {
+            json!({
+                "local_ip": "192.168.1.5", "gateway": "192.168.1.1",
+                "interfaces": [
+                    {"name": "vEthernet (WSL)", "type": "ethernet", "admin_enabled": true, "connected": true},
+                    {"name": "Wi-Fi", "type": "wifi", "admin_enabled": true, "connected": true}],
+                "interface_network_config": {"Wi-Fi": {"ip_address": "192.168.1.5", "ip_assignment_mode": "dhcp"}},
+            })
+        }
+        fn working_dns(&self, servers: &[String]) -> Vec<String> {
+            servers.iter().filter(|s| *s != "192.168.1.1").cloned().collect()
+        }
+        fn current(&self, d: &Difference) -> Result<Value, String> {
+            self.settings.borrow().get(&key(d)).cloned().ok_or("no such setting".into())
+        }
+        fn change(&self, d: &Difference) -> Outcome {
+            if self.refuse.get() {
+                return Err("access denied".into());
+            }
+            self.log.borrow_mut().push(format!("{}={}", d.category, d.baseline));
+            self.settings.borrow_mut().insert(key(d), d.baseline.clone());
+            Ok("done".into())
+        }
+        fn one_off(&self, _: &Cache, action: &OneOff) -> Outcome {
+            self.log.borrow_mut().push(format!("{action:?}"));
+            Ok("done".into())
+        }
+        fn is_admin(&self) -> bool {
+            self.admin
+        }
+        fn wait(&self, _: u64) {}
+    }
+
+    fn finding(rule: &str, target: &str, class: &str) -> Value {
+        json!({"finding_id": format!("{rule}-id"), "rule_id": rule, "target": target, "summary": "s",
+               "severity": "critical", "fix_classification": class, "evidence": {}})
+    }
+
+    /// Runs `test` with a fresh cache and removes it afterwards.
+    fn with_cache(name: &str, test: impl FnOnce(&Cache)) {
+        let dir = std::env::temp_dir().join(format!("a3-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Cache::open(&dir.join("c.db"), &dir.join("c.key")).unwrap();
+        test(&cache);
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn engine<'a>(pc: &'a Fake, cache: &'a Cache, yes: bool) -> Engine<'a> {
+        Engine { pc, cache, ask: if yes { &|_| true } else { &|_| false }, say: &|_| {} }
+    }
+
+    const ADAPTER: (&'static str, &str) = ("interface_admin_state", "Wi-Fi");
+
+    fn adapter_off() -> Fake {
+        let mut pc = Fake::new(&[(ADAPTER.0, ADAPTER.1, json!(false))], json!({}));
+        pc.broken = Box::new(|pc| pc.get(ADAPTER.0, ADAPTER.1) == false);
+        pc
+    }
+
+    fn statuses(cache: &Cache) -> Vec<String> {
+        cache.fixes(None, 50).unwrap().into_iter().map(|f| f.status).collect()
+    }
+
+    #[test]
+    fn fixes_once_then_undoes() {
+        with_cache("once", |cache| {
+            let pc = adapter_off();
+            let f = finding("interface_disabled", "Wi-Fi", "guided-fix");
+            let e = engine(&pc, cache, true);
+            assert_eq!(e.fix(&f).unwrap().status, Status::Fixed);
+            assert_eq!(e.fix(&f).unwrap().status, Status::AlreadyGone, "a second time changes nothing");
+            assert_eq!(pc.log.borrow().len(), 1);
+            e.undo(None).unwrap();
+            assert_eq!(pc.get(ADAPTER.0, ADAPTER.1), false);
+            assert_eq!(statuses(cache), ["undone"]);
+            assert!(e.undo(None).is_err() && e.undo(Some(1)).is_err());
+        });
+    }
+
+    #[test]
+    fn asks_first_and_respects_no() {
+        with_cache("no", |cache| {
+            let pc = adapter_off();
+            let f = finding("interface_disabled", "Wi-Fi", "guided-fix");
+            assert_eq!(engine(&pc, cache, false).fix(&f).unwrap().status, Status::NeedsYes);
+            // Even if A2 were to call it auto-fix, a setting is never changed unasked.
+            let f = finding("interface_disabled", "Wi-Fi", "auto-fix");
+            assert_eq!(engine(&pc, cache, false).fix(&f).unwrap().status, Status::NeedsYes);
+            let f = finding("interface_disabled", "Wi-Fi", "not-fixable");
+            assert_eq!(engine(&pc, cache, true).fix(&f).unwrap().status, Status::NotFixable);
+            assert!(pc.log.borrow().is_empty() && statuses(cache).is_empty());
+        });
+    }
+
+    #[test]
+    fn puts_back_what_cuts_the_connection_and_stops() {
+        with_cache("worse", |cache| {
+            let mut pc = adapter_off();
+            pc.connection = Box::new(|pc| match pc.get(ADAPTER.0, ADAPTER.1) == true {
+                true => Connection::Router,
+                false => Connection::Internet,
+            });
+            let f = finding("interface_disabled", "Wi-Fi", "guided-fix");
+            let e = engine(&pc, cache, true);
+            assert_eq!(e.fix(&f).unwrap().status, Status::RolledBack);
+            assert_eq!(pc.get(ADAPTER.0, ADAPTER.1), false, "it must be back as it was");
+            assert_eq!(e.fix(&f).unwrap().status, Status::Stopped, "not a second time");
+            assert_eq!(pc.log.borrow().len(), 2);
+            e.try_again("interface_disabled-id").unwrap();
+            assert_eq!(e.fix(&f).unwrap().status, Status::RolledBack);
+        });
+    }
+
+    #[test]
+    fn a_fix_that_keeps_repeating_is_stopped() {
+        with_cache("loop", |cache| {
+            let pc = adapter_off();
+            let f = finding("interface_disabled", "Wi-Fi", "guided-fix");
+            let e = engine(&pc, cache, true);
+            for _ in 0..MAX_TRIES {
+                assert_eq!(e.fix(&f).unwrap().status, Status::Fixed);
+                pc.settings.borrow_mut().insert((ADAPTER.0.into(), ADAPTER.1.into()), json!(false));
+            }
+            let report = e.fix(&f).unwrap();
+            assert_eq!(report.status, Status::Stopped);
+            assert!(report.message.contains("--try-again interface_disabled-id") && !report.steps.is_empty());
+            e.try_again("interface_disabled-id").unwrap();
+            assert_eq!(e.fix(&f).unwrap().status, Status::Fixed);
+        });
+    }
+
+    #[test]
+    fn dns_clears_the_cache_unasked_then_asks_to_switch() {
+        with_cache("dns", |cache| {
+            let evidence = json!({"dns_resolution": {"servers_tested": [{"server": "1.1.1.1"}]}});
+            let mut pc = Fake::new(&[("interface_dns", "Wi-Fi", json!([]))], evidence);
+            pc.broken = Box::new(|pc| pc.get("interface_dns", "Wi-Fi") == json!([]));
+            let f = finding("dns_not_resolving", "dns", "auto-fix");
+            assert_eq!(engine(&pc, cache, false).fix(&f).unwrap().status, Status::NeedsYes);
+            assert_eq!(*pc.log.borrow(), ["FlushDns"]);
+            assert_eq!(engine(&pc, cache, true).fix(&f).unwrap().status, Status::Fixed);
+            // Neither the server that failed nor the router, which doesn't answer.
+            assert_eq!(pc.get("interface_dns", "Wi-Fi"), json!(["8.8.8.8"]));
+            engine(&pc, cache, true).undo(None).unwrap();
+            assert_eq!(pc.get("interface_dns", "Wi-Fi"), json!([]), "back to the router's servers");
+        });
+    }
+
+    #[test]
+    fn a_change_that_does_not_help_is_put_back() {
+        with_cache("nohelp", |cache| {
+            let mut pc = Fake::new(&[("interface_dns", "Wi-Fi", json!(["9.9.9.9"]))], json!({}));
+            pc.broken = Box::new(|_| true);
+            let report = engine(&pc, cache, true).fix(&finding("dns_not_configured", "network", "guided-fix")).unwrap();
+            assert_eq!(report.status, Status::NoHelp);
+            assert_eq!(pc.get("interface_dns", "Wi-Fi"), json!(["9.9.9.9"]));
+        });
+    }
+
+    #[test]
+    fn failures_and_missing_rights_change_nothing() {
+        with_cache("fail", |cache| {
+            let mut pc = adapter_off();
+            let f = finding("interface_disabled", "Wi-Fi", "guided-fix");
+            pc.admin = false;
+            assert_eq!(engine(&pc, cache, true).fix(&f).unwrap().status, Status::Failed);
+            assert!(statuses(cache).is_empty(), "missing rights don't count as a try");
+            pc.admin = true;
+            pc.refuse.set(true);
+            assert_eq!(engine(&pc, cache, true).fix(&f).unwrap().status, Status::Failed);
+            assert_eq!(statuses(cache), ["failed"]);
+        });
+    }
+
+    #[test]
+    fn undo_after_being_cut_off_and_after_a_newer_change() {
+        with_cache("cut", |cache| {
+            let pc = adapter_off();
+            let d = Difference::new(ADAPTER.0, ADAPTER.1, json!(true), json!(false));
+            pc.change(&d).unwrap();
+            cache.start_fix("x", "interface_disabled", "enable_adapter", STARTED, &json!({"changes": [d]})).unwrap();
+            engine(&pc, cache, true).undo(None).unwrap();
+            assert_eq!(pc.get(ADAPTER.0, ADAPTER.1), false);
+
+            let d = Difference::new("interface_mtu", "Wi-Fi", json!(1400), json!(1500));
+            let id = cache.start_fix("y", "pmtu_blackhole", "lower_mtu", "fixed", &json!({"changes": [d]})).unwrap();
+            pc.settings.borrow_mut().insert(key(&d), json!(1300));
+            assert!(engine(&pc, cache, true).undo(Some(id)).unwrap_err().contains("changed again"));
+            assert_eq!(pc.get("interface_mtu", "Wi-Fi"), 1300);
+        });
+    }
+
+    #[test]
+    fn plans() {
+        let sizes = json!([{"size": 1400, "success": true}, {"size": 1450, "success": true},
+                           {"size": 1472, "success": false}]);
+        let evidence = json!({"pmtu_check": {"sizes_tested": sizes}});
+        let with = |rule: &str, evidence: Value| {
+            let mut f = finding(rule, "Wi-Fi", "guided-fix");
+            f["evidence"] = evidence;
+            f
+        };
+        let pc = Fake::new(&[("interface_mtu", "Wi-Fi", json!(1500))], json!({}));
+        let steps = plan(&pc, &[with("pmtu_blackhole", evidence.clone())]).unwrap();
+        assert_eq!(steps[0].changes()[0].baseline, 1478);
+        let pc = Fake::new(&[("interface_mtu", "Wi-Fi", json!(1400))], json!({}));
+        assert!(plan(&pc, &[with("pmtu_blackhole", evidence)]).unwrap().is_empty(), "never raises the MTU");
+        let steps = plan(&pc, &[with("gateway_not_found", json!({}))]).unwrap();
+        assert!(matches!(&steps[0].work, Work::OneOff(OneOff::RenewAddress(a)) if a == "Wi-Fi"));
+        let default_rule = json!({"firewall_rule": {"name": "Windows Firewall profile default (Outbound)"}});
+        assert!(plan(&pc, &[with("firewall_blocking_connectivity", default_rule)]).is_err());
+        assert!(plan(&pc, &[with("captive_portal", json!({}))]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_problem_that_cannot_be_checked_is_not_called_fixed() {
+        use this_computer::undecided;
+        let offline = json!({"internet": {"reachable": false}, "dns_resolution": {"any_working": false}});
+        assert!(undecided("dns_not_resolving", &offline).is_some());
+        let fine = json!({"internet": {"reachable": true}, "dns_resolution": {"any_working": true}});
+        assert!(undecided("dns_not_resolving", &fine).is_none());
+        assert!(undecided("clock_not_synced", &json!({"clock_drift": {"synchronized": null}})).is_some());
+        assert!(undecided("pmtu_blackhole", &json!({"pmtu_check": {"sizes_tested": []}})).is_some());
+    }
+
+    /// Every guided problem either gets a fix or tells the person what to do.
+    #[test]
+    fn every_guided_rule_has_steps() {
+        let source = include_str!("a2_rules.rs");
+        for rule in [
+            "interface_not_connected",
+            "telnet_open",
+            "rogue_dhcp_servers",
+            "captive_portal",
+            "duplicate_ip",
+            "ip_pool_near_exhaustion",
+            "wifi_channel_recommendation",
+            "internet_unreachable",
+        ] {
+            assert!(source.contains(&format!("\"{rule}\"")), "{rule} isn't one of A2's rules");
+            assert!(!guide(rule).is_empty(), "{rule} has no steps");
+        }
+        for rule in ORDER {
+            assert!(source.contains(&format!("\"{rule}\"")) || rule.starts_with("wifi_radio_"), "{rule}");
+        }
+    }
+}

@@ -10,9 +10,14 @@
 //! saving on Linux. Everything else A1 finds is an observation, not a setting.
 //! This computer only: router settings need the Credential Manager first.
 //!
-//! VERSION: 0.5.0
+//! VERSION: 0.6.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- What the Fix Engine (A3) needs: `current` reads one setting,
+//!          `change` sets one and checks it, and every change can be reversed
+//!          (put a hosts line back, switch a firewall rule or a Mac's proxy
+//!          back on). DNS servers that came from the router are recognised as
+//!          such. New --renew-address.
 //! 0.5.0 -- First Rust version. After changing something it reads the setting
 //!          again and reports failure if it didn't change. A changed fixed
 //!          address is now noticed too. See rust/README.md for the rest.
@@ -33,7 +38,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 
 /// The outcome of one change: what was done, or why it failed.
 pub type Outcome = Result<String, String>;
@@ -122,6 +127,82 @@ fn check_applied(os: Os, baseline: &Value, tried: &mut [Difference]) {
     }
 }
 
+/// Reads one setting now, in the form `d.baseline` has. `d` says which one.
+pub fn current(os: Os, d: &Difference) -> Result<Value, String> {
+    use a1_discovery::{firewall, interfaces, system, wifi};
+    let or_errors = |value: Option<Value>, errors: Vec<String>| {
+        value.filter(|v| !v.is_null()).ok_or_else(|| match errors.join("; ") {
+            e if e.is_empty() => format!("could not read {} of {}", d.category.replace('_', " "), d.target),
+            e => e,
+        })
+    };
+    match d.category {
+        "interface_admin_state" | "interface_mtu" => {
+            let (list, errors) = interfaces::interface_status(os);
+            let adapter = list.iter().find(|i| i.name == d.target);
+            let value = if d.category == "interface_mtu" {
+                adapter.and_then(|i| i.mtu).map(|m| json!(m))
+            } else {
+                adapter.map(|i| json!(i.admin_enabled))
+            };
+            or_errors(value, errors)
+        }
+        "interface_dns" => settings::manual_dns(os, &d.target, d.connection_name.as_deref()).map(|s| json!(s)),
+        "wifi_radio" => {
+            let (state, errors) = wifi::radio_state(os);
+            or_errors(Some(state["software"].clone()), errors)
+        }
+        "wifi_power_management" => {
+            let (state, errors) = wifi::power_save();
+            or_errors(state.map(|s| json!(s)), errors)
+        }
+        "system_proxy_config" => {
+            let (proxy, errors) = system::proxy_config(os);
+            // An empty answer with a reason means it couldn't be read.
+            or_errors(proxy.as_object().is_some_and(|p| !p.is_empty()).then_some(proxy), errors)
+        }
+        "hosts_file_entries" => {
+            let (entries, errors) = system::hosts_file(os);
+            if entries.is_empty() && !std::path::Path::new(&system::hosts_path(os)).exists() {
+                return Err(errors.join("; "));
+            }
+            let entry = if d.current.is_null() { &d.baseline } else { &d.current };
+            let present = json!(entries).as_array().into_iter().flatten().any(|e| e["line_raw"] == entry["line_raw"]);
+            Ok(if present { entry.clone() } else { Value::Null })
+        }
+        "firewall_rule" => {
+            let (rules, errors) = firewall::blocking_rules(os);
+            if rules.is_empty() && !errors.is_empty() {
+                return Err(format!("could not read the firewall rules: {}", errors.join("; ")));
+            }
+            let rule = &d.baseline["rule"];
+            Ok(json!({"rule": rule, "enabled": rules.iter().any(|r| json!(r) == *rule)}))
+        }
+        other => Err(format!("There is no way to read {other}.")),
+    }
+}
+
+/// Whether two values of a setting mean the same.
+pub fn same(os: Os, category: &str, a: &Value, b: &Value) -> bool {
+    if category == "system_proxy_config" { diff::same_proxy(os, a, b) } else { a == b }
+}
+
+/// Sets one setting to `d.baseline`, then reads it again until it shows. Some
+/// changes take a few seconds.
+pub fn change(os: Os, d: &Difference) -> Outcome {
+    let ran = settings::revert(os, d)?;
+    let mut problem = String::new();
+    for wait in [0, 1, 2, 4] {
+        std::thread::sleep(Duration::from_secs(wait));
+        match current(os, d) {
+            Ok(now) if same(os, d.category, &now, &d.baseline) => return Ok(ran),
+            Ok(_) => problem = "but the setting didn't change".into(),
+            Err(e) => problem = format!("but the setting can't be read to check it: {e}"),
+        }
+    }
+    Err(format!("{ran}, {problem}"))
+}
+
 pub struct Verdict {
     pub message: String,
     /// Present only if a rollback was done.
@@ -181,7 +262,8 @@ pub mod diff {
     }
 
     impl Difference {
-        fn new(category: &'static str, target: &str, baseline: Value, current: Value) -> Difference {
+        /// `baseline` is the value to set, `current` the one it has now.
+        pub fn new(category: &'static str, target: &str, baseline: Value, current: Value) -> Difference {
             Difference {
                 category,
                 target: target.into(),
@@ -193,6 +275,31 @@ pub mod diff {
                 action: None,
                 message: None,
             }
+        }
+
+        /// The change that undoes this one.
+        pub fn reversed(&self) -> Difference {
+            let mut d = Difference::new(self.category, &self.target, self.current.clone(), self.baseline.clone());
+            d.connection_name = self.connection_name.clone();
+            d
+        }
+
+        /// Reads back one that was stored in A6.
+        pub fn from_json(v: &Value) -> Option<Difference> {
+            const CATEGORIES: [&str; 8] = [
+                "interface_admin_state",
+                "interface_mtu",
+                "interface_dns",
+                "wifi_radio",
+                "hosts_file_entries",
+                "system_proxy_config",
+                "wifi_power_management",
+                "firewall_rule",
+            ];
+            let category = CATEGORIES.into_iter().find(|c| v["category"] == *c)?;
+            let mut d = Difference::new(category, v["target"].as_str()?, v["baseline"].clone(), v["current"].clone());
+            d.connection_name = v["connection_name"].as_str().map(str::to_string);
+            Some(d)
         }
 
         fn not_revertible(mut self, why: impl Into<String>) -> Difference {
@@ -394,13 +501,8 @@ pub mod diff {
         }
     }
 
-    fn proxy(os: Os, baseline: &Value, live: &Live, out: &mut Vec<Difference>) {
-        let was = &baseline["system_proxy_config"];
-        let now = &live.proxy;
-        if !was.is_object() || live.problem("system proxy").is_some() {
-            return;
-        }
-        let same = match os {
+    pub fn same_proxy(os: Os, was: &Value, now: &Value) -> bool {
+        match os {
             Os::Windows => ["proxy_enabled", "proxy_server"].iter().all(|k| was[*k] == now[*k]),
             Os::Linux => ["http_proxy", "https_proxy"].iter().all(|k| was[*k] == now[*k]),
             // macOS leaves settings out when they're off.
@@ -409,8 +511,16 @@ pub mod diff {
                 let on = |v| field(v, "Enable") == "1";
                 on(was) == on(now) && (!on(was) || ["Proxy", "Port"].iter().all(|f| field(was, f) == field(now, f)))
             }),
-        };
-        if same {
+        }
+    }
+
+    fn proxy(os: Os, baseline: &Value, live: &Live, out: &mut Vec<Difference>) {
+        let was = &baseline["system_proxy_config"];
+        let now = &live.proxy;
+        if !was.is_object() || live.problem("system proxy").is_some() {
+            return;
+        }
+        if same_proxy(os, was, now) {
             return;
         }
         let d = Difference::new("system_proxy_config", "system_proxy", was.clone(), now.clone());
@@ -558,8 +668,12 @@ pub mod settings {
             }
             "interface_ip_mode" => address(os, name, d.connection_name.as_deref(), &d.baseline)?,
             "wifi_radio" => return wifi_radio(os, was_on),
-            "hosts_file_entries" => return remove_hosts_line(&system::hosts_path(os), &d.current),
-            "system_proxy_config" => return proxy(os, &d.baseline),
+            "hosts_file_entries" if d.baseline.is_null() => {
+                return remove_hosts_line(&system::hosts_path(os), &d.current);
+            }
+            "hosts_file_entries" => return add_hosts_line(&system::hosts_path(os), &d.baseline),
+            "system_proxy_config" => return proxy(os, d.connection_name.as_deref(), &d.baseline),
+            "firewall_rule" => super::actions::rule_commands(os, &d.baseline["rule"], d.baseline["enabled"] == true)?,
             "wifi_power_management" => {
                 let mut errors = vec![];
                 let iface = wifi::iw_interface(&mut errors).ok_or_else(|| errors.join("; "))?;
@@ -614,10 +728,23 @@ pub mod settings {
                 let Some((first, rest)) = servers.split_first() else {
                     return Ok(vec![command!["netsh", "interface", "ip", "set", "dns", name, "dhcp"]]);
                 };
-                let mut commands = vec![command!["netsh", "interface", "ip", "set", "dns", name, "static", first]];
+                // Without validate=no, Windows refuses a server that doesn't answer
+                // just now, and the old setting must come back even then.
+                let mut commands =
+                    vec![command!["netsh", "interface", "ip", "set", "dns", name, "static", first, "validate=no"]];
                 for (i, server) in rest.iter().enumerate() {
                     let index = format!("index={}", i + 2);
-                    commands.push(command!["netsh", "interface", "ip", "add", "dns", name, server, index]);
+                    commands.push(command![
+                        "netsh",
+                        "interface",
+                        "ip",
+                        "add",
+                        "dns",
+                        name,
+                        server,
+                        index,
+                        "validate=no"
+                    ]);
                 }
                 commands
             }
@@ -644,6 +771,32 @@ pub mod settings {
                 vec![command]
             }
         })
+    }
+
+    /// The DNS servers set by hand on one adapter. Empty means they come from the
+    /// router, which `dns` also takes an empty list to mean.
+    pub fn manual_dns(os: Os, name: &str, connection: Option<&str>) -> Result<Vec<String>, String> {
+        let split = |text: &str| {
+            let parts = text.split([',', ' ', '\n']).map(str::trim);
+            // IPv4 only, like everything else here that handles DNS.
+            parts.filter(|p| p.parse::<std::net::Ipv4Addr>().is_ok()).map(str::to_string).collect()
+        };
+        let ask = |argv: &[&str]| match run(argv, 10.0) {
+            Ok(out) if out.ok => Ok(out.stdout),
+            Ok(out) => Err(format!("{} failed: {}", argv.join(" "), out.message())),
+            Err(e) => Err(e.describe(&argv.join(" "))),
+        };
+        match os {
+            #[cfg(windows)]
+            Os::Windows => super::windows::manual_dns(name).map(|text| split(&text)),
+            #[cfg(not(windows))]
+            Os::Windows => Err("the Windows registry can only be read on Windows".into()),
+            Os::Linux => {
+                let connection = connection.ok_or_else(|| format!("no nmcli connection name known for {name}"))?;
+                ask(&["nmcli", "-g", "ipv4.dns", "con", "show", connection]).map(|text| split(&text))
+            }
+            Os::MacOs => ask(&["networksetup", "-getdnsservers", &mac_service(name, connection)?]).map(|t| split(&t)),
+        }
     }
 
     /// Back to DHCP, or to the fixed address in the baseline.
@@ -729,7 +882,27 @@ pub mod settings {
         Ok(format!("Removed \"{target}\" from the hosts file"))
     }
 
-    fn proxy(os: Os, baseline: &Value) -> Outcome {
+    /// Adds a line at the end. The hosts file's order only matters for names that
+    /// are listed twice.
+    fn add_hosts_line(path: &str, entry: &Value) -> Outcome {
+        let line = entry["line_raw"].as_str().ok_or("this hosts entry has no line to put back")?;
+        let mut bytes = std::fs::read(path).map_err(|e| format!("could not read {path}: {e}"))?;
+        let present = |l: &[u8]| String::from_utf8_lossy(l.strip_suffix(b"\r").unwrap_or(l)) == line;
+        if bytes.split(|b| *b == b'\n').any(present) {
+            return Ok("The line was already in the hosts file".into());
+        }
+        let end: &[u8] = if bytes.windows(2).any(|w| w == b"\r\n") { b"\r\n" } else { b"\n" };
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.extend(end);
+        }
+        bytes.extend(line.as_bytes());
+        bytes.extend(end);
+        std::fs::write(path, bytes).map_err(|e| format!("could not write {path}: {e} -- this needs admin"))?;
+        Ok(format!("Put \"{line}\" back in the hosts file"))
+    }
+
+    /// `service` limits it to one macOS network service.
+    fn proxy(os: Os, service: Option<&str>, baseline: &Value) -> Outcome {
         match os {
             #[cfg(windows)]
             Os::Windows => {
@@ -738,6 +911,16 @@ pub mod settings {
             #[cfg(not(windows))]
             Os::Windows => Err(format!("the Windows proxy ({baseline}) can only be set on Windows")),
             Os::Linux => Err("a Linux proxy can't be changed for programs that are already running".into()),
+            Os::MacOs if service.is_some() => {
+                // macOS remembers the address of a proxy that's off.
+                let service = service.unwrap_or_default();
+                let commands = [("-setwebproxystate", "HTTPEnable"), ("-setsecurewebproxystate", "HTTPSEnable")].map(
+                    |(flag, key)| {
+                        command!["networksetup", flag, service, if baseline[key] == "1" { "on" } else { "off" }]
+                    },
+                );
+                run_all(os, &commands)
+            }
             Os::MacOs => {
                 // There's no system-wide switch on macOS, only one per service.
                 let listing = run(&["networksetup", "-listallnetworkservices"], 10.0)
@@ -783,6 +966,13 @@ pub mod settings {
             let after = std::fs::read(path).unwrap();
             assert_eq!(after, b"# caf\xe9\r\n127.0.0.1 localhost\r\n\n1.2.3.4 bad.example\n::1 x");
             assert!(remove_hosts_line(path, &entry).unwrap().contains("already gone"));
+            add_hosts_line(path, &entry).unwrap();
+            assert!(add_hosts_line(path, &entry).unwrap().contains("already in"));
+            let restored = std::fs::read(path).unwrap();
+            assert_eq!(
+                restored,
+                b"# caf\xe9\r\n127.0.0.1 localhost\r\n\n1.2.3.4 bad.example\n::1 x\r\n1.2.3.4  bad.example\r\n"
+            );
             std::fs::remove_file(path).unwrap();
         }
     }
@@ -791,11 +981,11 @@ pub mod settings {
 /// One-off repairs that aren't a rollback. Each is recorded in the cache,
 /// whether it worked or not.
 pub mod actions {
-    use super::Outcome;
-    use super::a1_discovery::firewall;
     use super::a1_discovery::util::{CmdError, Os, run, run_quiet};
     use super::a6_cache::{Cache, FindingFilter};
+    use super::diff::Difference;
     use super::settings::{command, run_all};
+    use super::{Outcome, change, current};
     use serde_json::{Value, json};
 
     fn record(cache: &Cache, target: &str, action: &str, reason: &str, outcome: Outcome) -> Outcome {
@@ -867,32 +1057,42 @@ pub mod actions {
         record(cache, target, "fix_firewall_rule", &format!("fix for finding {finding_id}"), disable_rule(os, rule))
     }
 
+    /// The change that switches off a rule A1 found.
+    pub fn rule_off(rule: &Value) -> Difference {
+        let name = rule["name"].as_str().unwrap_or("firewall");
+        let state = |enabled: bool| json!({"rule": rule, "enabled": enabled});
+        Difference::new("firewall_rule", name, state(false), state(true))
+    }
+
     fn disable_rule(os: Os, rule: &Value) -> Outcome {
+        let off = rule_off(rule);
+        rule_commands(os, rule, false)?;
+        if current(os, &off)?["enabled"] == false {
+            return Ok("That rule isn't blocking anything any more, so nothing was changed.".into());
+        }
+        let done = change(os, &off)?;
+        let undo = done.trim_start_matches("Ran: ").replace("enable=no", "enable=yes");
+        Ok(format!("{done} (switched off, not deleted). To switch it back on: {undo}"))
+    }
+
+    /// Asks the router for an address again. The old one is kept if the router
+    /// doesn't answer.
+    pub fn renew_address(os: Os, cache: &Cache, adapter: &str) -> Outcome {
+        let outcome = match os {
+            Os::Windows => run_all(os, &[command!["ipconfig", "/renew", adapter]]),
+            Os::Linux => run_all(os, &[command!["nmcli", "device", "connect", adapter]]),
+            Os::MacOs => run_all(os, &[command!["ipconfig", "set", adapter, "DHCP"]]),
+        };
+        record(cache, adapter, "renew_address", "New address requested", outcome)
+    }
+
+    /// Switches a rule off or on. Never deletes one.
+    pub fn rule_commands(os: Os, rule: &Value, enable: bool) -> Result<Vec<Vec<String>>, String> {
         if os != Os::Windows {
             return Err("Firewall rules can only be switched off on Windows so far. Linux and macOS have no way to \
                     switch one rule off, only to delete it."
                 .into());
         }
-        let commands = disable_commands(rule)?;
-        let still_there = || {
-            let (rules, errors) = firewall::blocking_rules(os);
-            if rules.is_empty() && !errors.is_empty() {
-                return Err(format!("could not read the firewall rules: {}", errors.join("; ")));
-            }
-            Ok(rules.iter().any(|r| json!(r) == *rule))
-        };
-        if !still_there()? {
-            return Ok("That rule isn't blocking anything any more, so nothing was changed.".into());
-        }
-        let done = run_all(os, &commands)?;
-        if still_there()? {
-            return Err(format!("{done}, but the rule is still blocking"));
-        }
-        let undo = done.trim_start_matches("Ran: ").replace("enable=no", "enable=yes");
-        Ok(format!("{done} (switched off, not deleted). To switch it back on: {undo}"))
-    }
-
-    fn disable_commands(rule: &Value) -> Result<Vec<Vec<String>>, String> {
         let name = rule["name"].as_str().filter(|n| !n.is_empty() && *n != "unnamed rule");
         let name = name.ok_or("This finding doesn't name a firewall rule to switch off.")?;
         if name.starts_with("Windows Firewall profile default") {
@@ -910,7 +1110,7 @@ pub mod actions {
         if let Some(protocol @ ("tcp" | "udp")) = rule["protocol"].as_str() {
             command.push(format!("protocol={protocol}"));
         }
-        command.extend(command!["new", "enable=no"]);
+        command.extend(command!["new", if enable { "enable=yes" } else { "enable=no" }]);
         Ok(vec![command])
     }
 
@@ -922,13 +1122,13 @@ pub mod actions {
         fn firewall_command_names_one_rule() {
             let rule = json!({"name": "Block DNS", "direction": "out", "protocol": "udp"});
             assert_eq!(
-                disable_commands(&rule).unwrap()[0][5..],
+                rule_commands(Os::Windows, &rule, false).unwrap()[0][5..],
                 ["name=Block DNS", "dir=out", "protocol=udp", "new", "enable=no"]
             );
             for name in ["Windows Firewall profile default (Outbound connections: Block)", "unnamed rule", ""] {
-                assert!(disable_commands(&json!({"name": name})).is_err());
+                assert!(rule_commands(Os::Windows, &json!({"name": name}), false).is_err());
             }
-            assert!(disable_commands(&Value::Null).is_err());
+            assert!(rule_commands(Os::Windows, &Value::Null, false).is_err());
         }
     }
 }
@@ -943,7 +1143,32 @@ pub mod windows {
     use windows_sys::Win32::Networking::WinInet::{
         INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
     };
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE};
+
+    /// The DNS servers typed in for an adapter, as Windows stores them: empty if
+    /// they come from DHCP. netsh says it too, but in the display language.
+    pub fn manual_dns(adapter: &str) -> Result<String, String> {
+        let read = || -> std::io::Result<Option<String>> {
+            let machine = winreg::RegKey::predef(HKEY_LOCAL_MACHINE);
+            let names = machine
+                .open_subkey(r"SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}")?;
+            for id in names.enum_keys().flatten() {
+                let Ok(connection) = names.open_subkey(format!(r"{id}\Connection")) else { continue };
+                if connection.get_value::<String, _>("Name").is_ok_and(|n| n == adapter) {
+                    let path = format!(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{id}");
+                    let servers = machine.open_subkey(path)?.get_value::<String, _>("NameServer");
+                    return match servers {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                        other => Ok(Some(other.unwrap_or_default())),
+                    };
+                }
+            }
+            Ok(None)
+        };
+        read()
+            .map_err(|e| format!("could not read the DNS settings of {adapter}: {e}"))?
+            .ok_or_else(|| format!("Windows lists no network adapter called {adapter}"))
+    }
 
     /// Turns the proxy on or off, and tells running programs to notice.
     pub fn set_proxy(on: bool, server: Option<&str>) -> Outcome {
@@ -1051,6 +1276,9 @@ struct Args {
     /// Set the clock from the internet now
     #[arg(long)]
     sync_clock: bool,
+    /// Ask the router for a new address for this adapter
+    #[arg(long, value_name = "ADAPTER")]
+    renew_address: Option<String>,
     /// List past rollbacks
     #[arg(long)]
     list_events: bool,
@@ -1092,7 +1320,8 @@ fn print_differences(differences: &[Difference], not_compared: &[String]) {
 /// Returns whether everything asked for worked.
 fn run(args: &Args) -> Result<bool, String> {
     let os = Os::current();
-    let one_off = args.flush_dns_cache || args.sync_clock || args.fix_firewall_finding.is_some();
+    let one_off =
+        args.flush_dns_cache || args.sync_clock || args.renew_address.is_some() || args.fix_firewall_finding.is_some();
     if !(args.diff || args.rollback || args.verify_and_rollback || args.list_events || one_off) {
         let _ = Args::command().print_help();
         return Ok(true);
@@ -1133,6 +1362,9 @@ fn run(args: &Args) -> Result<bool, String> {
     }
     if args.sync_clock {
         report(actions::sync_clock(os, &cache));
+    }
+    if let Some(adapter) = &args.renew_address {
+        report(actions::renew_address(os, &cache, adapter));
     }
     if args.list_events {
         let events = cache.snapshots(None, Some("rollback_event"), 50)?;

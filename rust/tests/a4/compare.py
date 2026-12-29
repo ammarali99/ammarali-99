@@ -150,6 +150,9 @@ def expected_commands(commands):
         # NetworkManager keeps both.
         if c[:3] == ["nmcli", "con", "mod"] and c[4:] == ["ipv4.method", "auto"]:
             c = c + ["ipv4.addresses", "", "ipv4.gateway", ""]
+        # So that a server which doesn't answer right now can still be put back.
+        if c[:3] == ["netsh", "interface", "ip"] and c[4] == "dns" and c[-1] != "dhcp":
+            c = c + ["validate=no"]
         # The Mac proxy is compared differently, see python_case().
         if "webproxystate" in c[1]:
             continue

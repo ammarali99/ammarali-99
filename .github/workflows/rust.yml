@@ -52,6 +52,13 @@ jobs:
           sudo=; [ "$RUNNER_OS" = Windows ] || sudo=sudo
           $sudo "$(command -v python)" -u tests/a4/real_change.py target/release --change-this-computer 2>&1 |
             tee real_change.txt
+      - name: Break real settings and let A3 repair them
+        if: success() || failure()
+        timeout-minutes: 10
+        run: |
+          sudo=; [ "$RUNNER_OS" = Windows ] || sudo=sudo
+          $sudo "$(command -v python)" -u tests/a3/real_change.py target/release --change-this-computer 2>&1 |
+            tee a3_real.txt
       - name: Compare A1 with the Python version on this machine
         if: success() || failure()
         run: |
@@ -62,7 +69,7 @@ jobs:
       - name: Show the results
         if: always()
         run: |
-          for f in a1 a2 a4 a6 real_change live; do
+          for f in a1 a2 a4 a6 real_change a3_real live; do
             [ -f $f.txt ] || continue
             # A notice holds one line, with these characters escaped.
             text=$(tail -c 6000 $f.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
@@ -74,6 +81,7 @@ jobs:
           path: |
             rust/target/release/a1_discovery*
             rust/target/release/a2_rules*
+            rust/target/release/a3_fix*
             rust/target/release/a4_rollback*
             rust/target/release/a6_cache*
             !rust/target/release/*.d

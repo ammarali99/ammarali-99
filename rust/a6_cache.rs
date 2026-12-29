@@ -11,9 +11,11 @@
 //! copied database, not a computer someone else controls. The Credential
 //! Manager needs the operating system's key store; A6 should move with it.
 //!
-//! VERSION: 0.4.0
+//! VERSION: 0.5.0
 //!
 //! CHANGELOG
+//! 0.5.0 -- Stores what the Fix Engine (A3) did, in a new `fixes` table.
+//!          Databases from older versions get the table when they're opened.
 //! 0.4.0 -- First Rust version. Also opens databases made by v0.2.0, and
 //!          refuses to make a new key for a database whose key is missing.
 
@@ -29,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 
 pub const DEFAULT_DB: &str = "network_cache.db";
 pub const DEFAULT_KEY: &str = "network_cache.key";
@@ -65,6 +67,16 @@ CREATE TABLE IF NOT EXISTS snapshots (
     source_scan_id INTEGER REFERENCES scans(id),
     payload BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS fixes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    finding_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload BLOB NOT NULL
+);
 ";
 
 const INDEXES: &str = "
@@ -75,6 +87,7 @@ CREATE INDEX IF NOT EXISTS idx_findings_finding_id ON findings(finding_id);
 CREATE INDEX IF NOT EXISTS idx_snapshots_target ON snapshots(target);
 CREATE INDEX IF NOT EXISTS idx_snapshots_type ON snapshots(snapshot_type);
 CREATE INDEX IF NOT EXISTS idx_snapshots_source_scan_id ON snapshots(source_scan_id);
+CREATE INDEX IF NOT EXISTS idx_fixes_finding_id ON fixes(finding_id);
 ";
 
 const SCAN_COLUMNS: &str = "SELECT id, scanned_at, source_version, payload FROM scans";
@@ -152,6 +165,20 @@ pub struct Snapshot {
     pub source_scan_id: Option<i64>,
     pub state: Value,
     pub reason: Option<String>,
+}
+
+/// One thing A3 did, or was doing when it was interrupted.
+pub struct Fix {
+    pub id: i64,
+    pub started_at: String,
+    /// Empty while it's running, or if it was cut off.
+    pub finished_at: Option<String>,
+    pub finding_id: String,
+    pub rule_id: String,
+    pub action: String,
+    pub status: String,
+    /// The settings before and after, and what happened. Encrypted.
+    pub details: Value,
 }
 
 /// Which findings to return. Leave a field empty to not filter on it.
@@ -376,6 +403,59 @@ impl Cache {
             .map(drop)
             .map_err(|e| self.fail(e))
     }
+
+    /// Records a fix that is about to start, and returns the row's id.
+    pub fn start_fix(
+        &self,
+        finding_id: &str,
+        rule_id: &str,
+        action: &str,
+        status: &str,
+        details: &Value,
+    ) -> Result<i64, String> {
+        self.conn
+            .execute(
+                "INSERT INTO fixes (started_at, finding_id, rule_id, action, status, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![now_utc(), finding_id, rule_id, action, status, self.encrypt(details)],
+            )
+            .map_err(|e| self.fail(e))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Records how a fix ended, or that it was undone.
+    pub fn finish_fix(&self, id: i64, status: &str, details: &Value) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE fixes SET finished_at = ?1, status = ?2, payload = ?3 WHERE id = ?4",
+                params![now_utc(), status, self.encrypt(details), id],
+            )
+            .map(drop)
+            .map_err(|e| self.fail(e))
+    }
+
+    /// Newest first.
+    pub fn fixes(&self, finding_id: Option<&str>, limit: u32) -> Result<Vec<Fix>, String> {
+        let rows = self.query(
+            "SELECT id, started_at, finished_at, finding_id, rule_id, action, status, payload FROM fixes
+             WHERE ?1 IS NULL OR finding_id = ?1 ORDER BY id DESC LIMIT ?2",
+            params![finding_id, limit],
+            |r| {
+                let fix = Fix {
+                    id: r.get(0)?,
+                    started_at: r.get(1)?,
+                    finished_at: r.get(2)?,
+                    finding_id: r.get(3)?,
+                    rule_id: r.get(4)?,
+                    action: r.get(5)?,
+                    status: r.get(6)?,
+                    details: Value::Null,
+                };
+                Ok((fix, r.get::<_, Vec<u8>>(7)?))
+            },
+        )?;
+        rows.into_iter().map(|(fix, payload)| Ok(Fix { details: self.decrypt(&payload)?, ..fix })).collect()
+    }
 }
 
 /// Writes one row of each kind to a new database, reads them back, and checks
@@ -406,10 +486,13 @@ fn selftest_in(db: &Path, key: &Path) -> Result<(), String> {
     cache.write_findings(std::slice::from_ref(&finding), Some(scan_id))?;
     let state = json!({"admin_enabled": true, "marker": SECRET});
     let snapshot_id = cache.write_snapshot("selftest", "selftest", &state, Some(SECRET), Some(scan_id))?;
+    let fix_id = cache.start_fix("selftest_finding", "selftest_rule", "selftest", "started", &json!({}))?;
+    cache.finish_fix(fix_id, "fixed", &state)?;
 
     let scan = cache.scan(scan_id)?.ok_or("the scan wasn't found again")?;
     let found = cache.findings(&FindingFilter { scan_id: Some(scan_id), ..Default::default() })?;
     let snapshot = cache.snapshot(snapshot_id)?.ok_or("the snapshot wasn't found again")?;
+    let fix = cache.fixes(Some("selftest_finding"), 1)?.pop().ok_or("the fix wasn't found again")?;
     drop(cache);
     if scan.discovery["canary"] != SECRET {
         return Err("the scan came back different".into());
@@ -423,6 +506,9 @@ fn selftest_in(db: &Path, key: &Path) -> Result<(), String> {
         || snapshot.target != "selftest"
     {
         return Err("the snapshot came back different".into());
+    }
+    if fix.id != fix_id || fix.status != "fixed" || fix.finished_at.is_none() || fix.details != state {
+        return Err("the fix came back different".into());
     }
     let raw = std::fs::read(db).map_err(|e| format!("could not read {}: {e}", db.display()))?;
     if raw.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()) {
@@ -495,7 +581,7 @@ fn run(args: &Args) -> Result<bool, String> {
     if args.selftest {
         selftest(&args.db, &args.key)?;
         println!(
-            "PASS: a scan, a finding and a snapshot came back unchanged, and the database file doesn't show them."
+            "PASS: a scan, a finding, a snapshot and a fix came back unchanged, and the database file doesn't show them."
         );
         return Ok(true);
     }
@@ -598,7 +684,9 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new(name: &str) -> Temp {
-            let dir = std::env::temp_dir().join(format!("a6-{}-{name}", std::process::id()));
+            // A3 loads this file twice, so the tests run twice at the same time.
+            let copy = module_path!().replace("::", "-");
+            let dir = std::env::temp_dir().join(format!("a6-{}-{copy}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             Temp(dir)
         }

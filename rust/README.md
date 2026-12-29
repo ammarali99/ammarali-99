@@ -1,7 +1,7 @@
 # Rust version
 
 The app moved from Python to Rust one module at a time, so customers get programs with nothing to install. Everything
-that existed in Python is done. The Python files in the folder above are kept as the reference the tests compare with.
+that existed in Python is done, and new modules are written here directly. The Python files in the folder above are kept as the reference the tests compare with.
 
 Each engine is one file, and that file is a complete program:
 
@@ -9,15 +9,15 @@ Each engine is one file, and that file is a complete program:
 |---|---|---|
 | A1 Discovery | `a1_discovery.rs` v0.17.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
 | A2 Rule Engine | `a2_rules.rs` v0.10.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py` |
-| A4 Snapshot/Rollback | `a4_rollback.rs` v0.5.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does |
-| A6 Encrypted Cache | `a6_cache.rs` v0.4.0 | Same file format as `a6_encrypted_cache_v0.3.0.py` |
+| A3 Fix Engine | `a3_fix.rs` v0.1.0 | New, no Python version. See below |
+| A4 Snapshot/Rollback | `a4_rollback.rs` v0.6.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
+| A6 Encrypted Cache | `a6_cache.rs` v0.5.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus a table for fixes |
 
 Three things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `Cargo.toml`, which lists the libraries; and the tests. Engines that need another one load its file instead of copying
-it: A1 and A2 use A6 to save, and A4 uses A1 and A6. So keep the four files together.
+it: A1 and A2 use A6 to save, A4 uses A1 and A6, and A3 uses them all. So keep the five files together.
 
-A3, A5, A7, the Credential Manager, the app screen,
-the cloud backend and AI1 were never started in Python and aren't here either.
+A5, A7, the Credential Manager, the app screen, the cloud backend and AI1 aren't started.
 
 ## Use
 
@@ -26,10 +26,46 @@ the cloud backend and AI1 were never started in Python and aren't here either.
     target/release/a2_rules --cache           # judge the latest saved scan
     target/release/a4_rollback --diff         # what changed since the latest saved scan
     target/release/a4_rollback --rollback     # put it back (add --dry-run to only look)
+    target/release/a3_fix --list              # the problems, and how each can be fixed
+    target/release/a3_fix --fix 1             # fix number 1 in that list (or --fix-all, or --auto)
+    target/release/a3_fix --undo              # take back the latest fix (--history lists them)
     target/release/a6_cache --list-findings   # what's saved
 
 The options are the same as the Python versions'; `--help` lists them. On Windows, put the four `.exe` files next to
 `run_scan_rust.bat` and double-click that. Some checks, and nearly every change A4 makes, need Administrator or root.
+
+## How A3 fixes things
+
+A2 classes every problem, and A3 keeps to it: **auto-fix** runs without asking, **guided-fix** asks first or shows the
+steps for a person, **not-fixable** changes nothing. Only two repairs ever run unasked, clearing the DNS cache and
+setting the clock. A change of settings always needs a yes.
+
+| Problem | What A3 does |
+|---|---|
+| DNS isn't resolving | Clears the DNS cache. If that doesn't help, asks to switch to servers that answered just now |
+| No DNS server set | Sets servers that answered just now: the router, 1.1.1.1 or 8.8.8.8 |
+| Clock not in sync | Sets it from the internet |
+| Adapter or Wi-Fi switched off | Turns it on |
+| No router found | Asks the router for a new address |
+| Hosts file redirects a test site | Removes that line |
+| A firewall rule blocks the connection (Windows) | Switches that rule off, never deletes it |
+| Proxy on (Windows, macOS) | Turns it off, keeping its address |
+| Large packets vanish | Lowers the MTU to the largest size that got through |
+| Wi-Fi power saving causes drops (Linux) | Turns it off |
+| Anything else | Shows the steps a person can take |
+
+Every fix follows the same order: check the problem is still there, save the present settings in A6, let A4 make the
+change and read it back, then check the connection and the problem again. If the connection got worse, or the fix didn't
+help, the settings are put back without being asked. If saving fails, nothing is changed.
+
+**Circuit breaker.** The same fix for the same problem stops after 3 times in 24 hours. One that made the connection
+worse stops at once. `--try-again` allows it again. Fixes that a person undid don't count.
+
+**Undo** goes back to the settings from just before that fix, and touches nothing else. If someone changed the setting
+again since, it's left alone. A fix that was cut off (power, crash) can be undone too.
+
+**Internet use.** A3 makes no checks of its own. It runs A1's again to see if a fix worked, and asks 1.1.1.1 and 8.8.8.8
+one DNS question before suggesting them. None of it is needed for a fix to run.
 
 ## What changed from the Python version
 
@@ -86,6 +122,7 @@ the npm package `oui-data` 2.1.89.
 - Switching off a firewall rule switched off every rule with the same name. It's now narrowed by direction and
   protocol, checked afterwards, recorded in the cache, and the message says how to undo it.
 - Removing a line from the hosts file could change the file's other line endings or characters.
+- A DNS server that doesn't answer right now can be put back. Windows refused it.
 - The Windows proxy is put back to "none" if there was none, and open programs are told about it.
 
 ### A6
@@ -107,7 +144,8 @@ Each `compare.py` gives the Python and Rust versions the same input and fails on
 with a reason. `compare_live.py` runs both versions of A1 on the machine you're on.
 
 `tests/a4/real_change.py` changes real settings and has A4 put them back. It's for throwaway machines: GitHub
-runs it on Windows, Linux and macOS for every pull request.
+runs it on Windows, Linux and macOS for every pull request. `tests/a3/real_change.py` does the same for A3: it breaks
+something for real, then checks the fix, a second run, and the undo.
 
 ## Known gaps
 
@@ -118,6 +156,9 @@ runs it on Windows, Linux and macOS for every pull request.
 - SNMP isn't built.
 - A4 puts DNS servers back as fixed ones, even if DHCP had supplied them: a scan doesn't record which it was. The
   servers are the same.
+- A3 doesn't have that problem: before a fix it asks the system whether the servers were typed in.
+- A3's automatic put-back after a lost connection is tested with a pretend computer only, not by really losing one.
+- If Administrator rights come from another person's account, the Windows proxy A3 sees is that person's.
 - A4 can switch firewall rules off on Windows only, and can turn a Mac's proxy off but not on.
 - A4 covers this computer only. Router settings need the Credential Manager first.
 - The Wi-Fi radio switch hasn't been tried on a real Windows computer with Wi-Fi yet. Test it carefully.

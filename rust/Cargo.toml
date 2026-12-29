@@ -17,6 +17,10 @@ name = "a2_rules"
 path = "a2_rules.rs"
 
 [[bin]]
+name = "a3_fix"
+path = "a3_fix.rs"
+
+[[bin]]
 name = "a4_rollback"
 path = "a4_rollback.rs"
 
@@ -48,6 +52,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinInet",
     "Win32_System_Console",
+    "Win32_UI_Shell",
 ] }
 
 [profile.release]
