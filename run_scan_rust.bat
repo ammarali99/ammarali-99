@@ -2,11 +2,11 @@
 setlocal
 cd /d "%~dp0"
 
-:: Same as run_scan.bat, but A1 is the Rust program. Put a1_discovery.exe
-:: next to this file first. A2 and A4 are still Python, and A4 still uses
-:: the Python A1 to read this PC's live settings, so keep that file too.
-if not exist a1_discovery.exe (
-    echo a1_discovery.exe was not found next to this file.
+:: Runs the Rust modules one after the other: what changed since the last
+:: scan (A4), a new scan (A1), and what's wrong (A2). Changes no settings.
+:: Put the four .exe files next to this file first.
+for %%F in (a1_discovery a2_rules a4_rollback a6_cache) do if not exist %%F.exe (
+    echo %%F.exe was not found next to this file.
     pause
     exit /b 1
 )
@@ -26,16 +26,19 @@ if %errorlevel% neq 0 (
 set SKIP_FLAGS=
 if /i "%~1"=="fast" set SKIP_FLAGS=--no-traceroute --no-pmtu --no-throughput --no-nat-type --no-captive-portal --no-mdns --no-dhcp-probe
 
-echo === Running A1 (Discovery, Rust) ===
+:: This has to come before the new scan, which becomes the one to compare with.
+if exist network_cache.db (
+    echo === A4: what changed since the last scan ===
+    a4_rollback.exe --diff
+    echo.
+)
+
+echo === A1: scanning ===
 a1_discovery.exe --cache %SKIP_FLAGS%
 echo.
 
-echo === Running A2 (Rule Engine) ===
-python a2_rule_engine_v0.9.0.py --cache
-echo.
-
-echo === Running A4 (Diff against last scan) ===
-python a4_snapshot_rollback_v0.4.0.py --diff
+echo === A2: what's wrong ===
+a2_rules.exe --cache
 echo.
 
 pause

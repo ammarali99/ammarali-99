@@ -15,7 +15,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -26,23 +26,50 @@ jobs:
         with:
           python-version: "3.13"
       - run: rustup update stable && rustup default stable
+      - run: pip install cryptography
       - run: cargo test --locked
-      - run: cargo build --release --locked
-      # Same recorded tool output through both versions, for all systems.
-      - if: runner.os != 'Windows'
-        run: cargo build --locked --example parity && python3 a1_discovery/tests/parity/compare.py
-      # Both versions for real, on this system.
-      - name: Compare with the Python version on this machine
+      - run: cargo build --release --locked && cargo build --locked --examples --bins
+      # The same input through both versions, for all systems.
+      - name: Compare A2 and A6 with the Python versions
+        run: |
+          python a2_rules/tests/parity/compare.py | tee a2.txt
+          python a6_cache/tests/parity/compare.py | tee a6.txt
+      - name: Compare A1 and A4 with the Python versions, on recorded tool output
+        if: runner.os != 'Windows'
+        run: |
+          python a1_discovery/tests/parity/compare.py | tee a1.txt
+          python a4_rollback/tests/parity/compare.py | tee a4.txt
+      # For real, on this system.
+      - name: Change real settings and let A4 put them back
+        if: success() || failure()
+        timeout-minutes: 10
+        run: |
+          sudo=; [ "$RUNNER_OS" = Windows ] || sudo="sudo -E"
+          $sudo "$(command -v python)" -u a4_rollback/tests/real_change.py target/release --change-this-computer 2>&1 |
+            tee real_change.txt
+      - name: Compare A1 with the Python version on this machine
+        if: success() || failure()
         run: |
           exe=target/release/a1_discovery
           [ "$RUNNER_OS" != Windows ] || exe=$exe.exe
-          python a1_discovery/tests/parity/compare_live.py "$exe" | tee live.txt
-          # Annotations hold one line, with these characters escaped.
-          text=$(head -c 3500 live.txt | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-          echo "::notice title=$RUNNER_OS live comparison::$text"
+          python -u a1_discovery/tests/parity/compare_live.py "$exe" 2>&1 | tee live.txt
+      # Results are also shown as notices on the run's summary page.
+      - name: Show the results
+        if: always()
+        run: |
+          for f in a1 a2 a4 a6 real_change live; do
+            [ -f $f.txt ] || continue
+            # A notice holds one line, with these characters escaped.
+            text=$(tail -c 6000 $f.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::notice title=$RUNNER_OS $f::$text"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: a1_discovery-${{ runner.os }}
+          name: network-app-${{ runner.os }}
           path: |
-            rust/target/release/a1_discovery
-            rust/target/release/a1_discovery.exe
+            rust/target/release/a1_discovery*
+            rust/target/release/a2_rules*
+            rust/target/release/a4_rollback*
+            rust/target/release/a6_cache*
+            !rust/target/release/*.d
+            !rust/target/release/*.pdb

@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// IP -> MAC from the OS's ARP table. Finds devices that ignore ping, since
@@ -39,17 +40,33 @@ fn parse_arp_a(text: &str) -> BTreeMap<Ipv4Addr, String> {
         .collect()
 }
 
-/// Known gap: a small seed table, not a full vendor database.
+/// The IEEE's list of who makes which MAC addresses, sorted by prefix, from
+/// the `oui-data` package (see data/oui-data-LICENSE.txt).
+static VENDORS: LazyLock<Vec<(&str, &str)>> =
+    LazyLock::new(|| include_str!("../data/oui.txt").lines().filter_map(|l| l.split_once('\t')).collect());
+
+/// Brands this app's customers know by a shorter name than the registered one.
+const BRANDS: [(&str, &str); 6] = [
+    ("tp-link", "TP-Link"),
+    ("tenda", "Tenda"),
+    ("routerboard", "MikroTik"),
+    ("mikrotik", "MikroTik"),
+    ("cisco", "Cisco"),
+    ("vmware", "VMware (virtual)"),
+];
+
+/// Who made the device, from its MAC address. Phones that use a random
+/// "private" address have no maker to look up.
 pub fn vendor(mac: Option<&str>) -> &'static str {
-    match mac.and_then(|m| m.get(..8)).unwrap_or("") {
-        "C8:3A:35" | "50:2B:73" => "Tenda",
-        "A8:57:4E" | "50:C7:BF" | "F4:F2:6D" | "B0:47:BF" | "6C:3B:6B" => "TP-Link",
-        "48:8F:5A" | "4C:5E:0C" | "D4:CA:6D" => "MikroTik",
-        "00:0C:29" => "VMware (virtual)",
-        "00:1A:2B" | "00:1B:D4" | "58:AC:78" | "F8:0F:6F" => "Cisco",
-        "DC:A6:32" | "B8:27:EB" => "Raspberry Pi Foundation",
-        _ => "Unknown",
-    }
+    let digits: String = mac.unwrap_or("").chars().filter(char::is_ascii_hexdigit).collect();
+    // Small makers share a 6-digit block, so try the longer prefixes first.
+    let name = [9, 7, 6].into_iter().filter_map(|n| digits.get(..n)).find_map(|prefix| {
+        let i = VENDORS.binary_search_by_key(&prefix, |(p, _)| p).ok()?;
+        Some(VENDORS[i].1)
+    });
+    let Some(name) = name else { return "Unknown" };
+    let lower = name.to_lowercase();
+    BRANDS.iter().find(|(start, _)| lower.starts_with(start)).map_or(name, |(_, brand)| brand)
 }
 
 /// The device's name according to the OS resolver.
@@ -674,5 +691,16 @@ mod tests {
         packet.extend([0, 54, 4, 10, 0, 0, 1, 255]);
         assert_eq!(dhcp_offer_server(&packet, 7, sender), Some(IpAddr::from([10, 0, 0, 1])));
         assert_eq!(dhcp_offer_server(&packet, 8, sender), None);
+    }
+
+    #[test]
+    fn vendors() {
+        assert!(VENDORS.is_sorted(), "binary search needs a sorted table");
+        assert_eq!(vendor(Some("C8:3A:35:01:02:03")), "Tenda");
+        assert_eq!(vendor(Some("50:C7:BF:01:02:03")), "TP-Link");
+        assert_eq!(vendor(Some("6C:3B:6B:01:02:03")), "MikroTik");
+        assert_eq!(vendor(Some("B0:47:BF:01:02:03")), "Samsung Electronics Co.,Ltd");
+        assert_eq!(vendor(Some("DA:A1:19:01:02:03")), "Unknown");
+        assert_eq!(vendor(None), "Unknown");
     }
 }

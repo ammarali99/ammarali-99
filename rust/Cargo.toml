@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["a1_discovery"]
+members = ["a1_discovery", "a2_rules", "a4_rollback", "a6_cache"]
 
 [profile.release]
 lto = "thin"

@@ -211,19 +211,18 @@ pub fn dns_servers(os: Os) -> (Vec<String>, Errors) {
 }
 
 /// Handles one trimmed ipconfig line while collecting DNS servers. Returns
-/// whether we're still inside a "DNS Servers" list. Must keep matching the
-/// Python version exactly: A4 compares these lists and would "revert" any
-/// difference between the two parsers as if it were a real change.
+/// whether we're still inside a "DNS Servers" list. IPv6 servers are skipped,
+/// since A1's DNS test and A4's DNS fix are both IPv4.
 fn windows_dns_line(line: &str, in_block: bool, servers: &mut Vec<String>) -> bool {
     if line.starts_with("DNS Servers") {
         servers.extend(cap(re!(r":\s*([\d.]+)\s*$"), line));
         return true;
     }
-    if in_block && re!(r"^\d{1,3}(\.\d{1,3}){3}$").is_match(line) {
+    let address = line.split('%').next().unwrap_or("").parse::<IpAddr>();
+    if in_block && matches!(address, Ok(IpAddr::V4(_))) {
         servers.push(line.to_string());
-        return true;
     }
-    false
+    in_block && address.is_ok()
 }
 
 fn ipconfig_all(errors: &mut Errors) -> Option<String> {
@@ -522,5 +521,12 @@ mod tests {
         let cfg = parse_windows_network_config(block);
         assert_eq!(cfg["Wi-Fi"]["gateway"], "192.168.1.1");
         assert_eq!(windows_gateway("X:\n   Default Gateway . . . . . : \n"), None);
+    }
+
+    #[test]
+    fn windows_dns_list_with_ipv6() {
+        let out = "Ethernet adapter Ethernet:\n   DNS Servers . . . . . . . . . . . : fe80::1%4\n        fe80::2%4\n        \
+                   192.168.1.1\n        8.8.8.8\n   NetBIOS over Tcpip. . . . . . . . : Enabled\n";
+        assert_eq!(parse_windows_network_config(out)["Ethernet"]["dns_servers"], json!(["192.168.1.1", "8.8.8.8"]));
     }
 }

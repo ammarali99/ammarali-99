@@ -1,4 +1,5 @@
-use a1_discovery::{Skip, cache, run_discovery, to_ascii_json, util::Os};
+use a1_discovery::{Skip, run_discovery, to_ascii_json, util::Os};
+use a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY};
 use clap::Parser;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -50,10 +51,10 @@ struct Args {
     #[arg(long)]
     cache: bool,
     /// Cache database path
-    #[arg(long, value_name = "PATH", default_value = "network_cache.db")]
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_DB)]
     cache_db: PathBuf,
     /// Cache key file path
-    #[arg(long, value_name = "PATH", default_value = "network_cache.key")]
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_KEY)]
     cache_key: PathBuf,
 }
 
@@ -92,7 +93,7 @@ fn main() -> ExitCode {
     }
     if args.cache {
         let source = concat!("a1_discovery v", env!("CARGO_PKG_VERSION"), " (Rust)");
-        match cache::write_scan(&text, source, &args.cache_db, &args.cache_key) {
+        match Cache::open(&args.cache_db, &args.cache_key).and_then(|c| c.write_scan(&results, Some(source))) {
             Ok(id) => println!("\nCached scan as A6 scan id {id} ({})", args.cache_db.display()),
             Err(e) => {
                 eprintln!("\n! --cache: {e} -- scan not cached (the scan itself still ran fine).");

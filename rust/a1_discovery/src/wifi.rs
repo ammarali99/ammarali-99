@@ -149,7 +149,7 @@ fn scan_nmcli(errors: &mut Errors) -> Vec<Value> {
 }
 
 /// The first Wi-Fi interface `iw` knows about.
-fn iw_interface(errors: &mut Errors) -> Option<String> {
+pub fn iw_interface(errors: &mut Errors) -> Option<String> {
     let out = run_or_report(&["iw", "dev"], 10.0, "iw dev", "iw not installed", errors)?;
     let name = cap(re!(r"Interface (\S+)"), &out);
     if name.is_none() {

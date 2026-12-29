@@ -265,14 +265,18 @@ pub struct HostsEntry {
     line_raw: String,
 }
 
-/// The hosts file. Always read, since A4 needs it as a baseline.
-pub fn hosts_file(os: Os) -> (Vec<HostsEntry>, Errors) {
-    let path = if os == Os::Windows {
+pub fn hosts_path(os: Os) -> String {
+    if os == Os::Windows {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         format!(r"{root}\System32\drivers\etc\hosts")
     } else {
         "/etc/hosts".into()
-    };
+    }
+}
+
+/// The hosts file. Always read, since A4 needs it as a baseline.
+pub fn hosts_file(os: Os) -> (Vec<HostsEntry>, Errors) {
+    let path = hosts_path(os);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) => {

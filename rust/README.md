@@ -1,27 +1,36 @@
 # Rust version
 
-The app is being moved from Python to Rust one module at a time, so customers get a single program with nothing to
-install. A1 (Discovery) is done. A2, A4 and A6 are still the Python files in the folder above, and they work with
-the Rust A1 unchanged.
+The app moved from Python to Rust one module at a time, so customers get programs with nothing to install. Everything
+that existed in Python is done. The Python files in the folder above are kept as the reference the tests compare with.
 
 | Module | Rust | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery` v0.16.0 | Everything `network_discovery_v0.15.0.py` does |
-| A2, A4, A6 | not yet | Use the Python versions |
+| A1 Discovery | `a1_discovery` v0.17.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
+| A2 Rule Engine | `a2_rules` v0.10.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py` |
+| A4 Snapshot/Rollback | `a4_rollback` v0.5.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does |
+| A6 Encrypted Cache | `a6_cache` v0.4.0 | Same file format as `a6_encrypted_cache_v0.3.0.py` |
+
+Each module is a library and a small program for testing it alone. A3, A5, A7, the Credential Manager, the app screen,
+the cloud backend and AI1 were never started in Python and aren't here either.
 
 ## Use
 
     cargo build --release
-    target/release/a1_discovery --json scan.json     # then: python a2_rule_engine_v0.9.0.py --input scan.json
-    target/release/a1_discovery --cache              # then: python a2_rule_engine_v0.9.0.py --cache
+    target/release/a1_discovery --cache       # scan and save
+    target/release/a2_rules --cache           # judge the latest saved scan
+    target/release/a4_rollback --diff         # what changed since the latest saved scan
+    target/release/a4_rollback --rollback     # put it back (add --dry-run to only look)
+    target/release/a6_cache --list-findings   # what's saved
 
-The options are the same as the Python version's; `--help` lists them. On Windows, put `a1_discovery.exe` next to
-`run_scan_rust.bat` and double-click that. Some checks need Administrator or root, as before.
+The options are the same as the Python versions'; `--help` lists them. On Windows, put the four `.exe` files next to
+`run_scan_rust.bat` and double-click that. Some checks, and nearly every change A4 makes, need Administrator or root.
 
 ## What changed from the Python version
 
 The JSON has the same keys in the same order. These are problems found in the Python version while porting it, fixed
-only in Rust:
+only in Rust.
+
+### A1
 
 **Windows**
 - The subnet mask and DHCP/static mode came from the first adapter listed, even if it was unplugged or virtual.
@@ -30,6 +39,7 @@ only in Rust:
 - Outbound firewall rules were checked by local port, so a rule blocking DNS (remote port 53) went unnoticed.
 - A rule blocking one address was reported as blocking everything.
 - The profile's default outbound setting wasn't found in the "Firewall Policy" line current Windows prints.
+- IPv4 DNS servers listed below two or more IPv6 ones were missed.
 - "Destination host unreachable" could count as a ping reply, and the broadcast address as a device.
 
 **macOS**
@@ -48,18 +58,47 @@ only in Rust:
 
 Devices are also checked for names and open ports at the same time instead of one by one.
 
-`interface_network_config` DNS lists are deliberately read exactly as the Python version reads them, even where that
-could be better: A4 compares the two and would treat any difference as a change to roll back. Improve both when A4 is
-ported.
+The device maker table had 17 entries, 3 of them wrong. It's now the full IEEE list (about 55,000 prefixes), taken from
+the npm package `oui-data` 2.1.89.
+
+### A2
+
+- A firewall rule for incoming or forwarded traffic was blamed for DNS or internet failures, which only a rule for
+  outgoing traffic can cause. So was a rule that blocks only HTTP/3 (UDP 443).
+- A proxy set on a Mac was never recognised.
+
+### A4
+
+- The Windows Wi-Fi radio switch asked Windows for the wrong setting (number 6 instead of 4), so it could never work.
+- "Reverted" meant only that a command ran. Now the setting is read again, and it's a failure if it didn't change.
+- Settings that couldn't be read looked like "no differences", or like every adapter had gone. Now it says so.
+- A fixed address changed to another fixed address wasn't noticed.
+- On Linux, going back to DHCP left the fixed address in place next to the new one.
+- Switching off a firewall rule switched off every rule with the same name. It's now narrowed by direction and
+  protocol, checked afterwards, recorded in the cache, and the message says how to undo it.
+- Removing a line from the hosts file could change the file's other line endings or characters.
+- The Windows proxy is put back to "none" if there was none, and open programs are told about it.
+
+### A6
+
+- Databases made by v0.2.0 can be opened.
+- If the key file is missing but the database isn't, it stops instead of making a new key that can't read anything.
 
 ## Tests
 
     cargo test
-    cargo build --example parity && python3 a1_discovery/tests/parity/compare.py     # Linux or macOS
-    python a1_discovery/tests/parity/compare_live.py target/release/a1_discovery     # any system
+    cargo build --examples --bins
+    python3 a1_discovery/tests/parity/compare.py     # Linux or macOS
+    python3 a2_rules/tests/parity/compare.py
+    python3 a4_rollback/tests/parity/compare.py      # Linux or macOS
+    python3 a6_cache/tests/parity/compare.py         # needs: pip install cryptography
+    python a1_discovery/tests/parity/compare_live.py target/release/a1_discovery
 
-`compare.py` gives both versions the same recorded tool output for all three systems and fails on any difference not
-listed in it. `compare_live.py` runs both on the machine you're on.
+Each `compare.py` gives the Python and Rust versions the same input and fails on any difference that isn't listed in it
+with a reason. `compare_live.py` runs both versions of A1 on the machine you're on.
+
+`a4_rollback/tests/real_change.py` changes real settings and has A4 put them back. It's for throwaway machines: GitHub
+runs it on Windows, Linux and macOS for every pull request.
 
 ## Known gaps
 
@@ -68,11 +107,18 @@ listed in it. `compare_live.py` runs both on the machine you're on.
 - `wmic` (link speed, drivers) is missing from newer Windows 11 versions; those two checks then say so.
 - A firewall rule that blocks a single program can still be reported as blocking everything.
 - Large networks (a /16) take a very long time to sweep.
-- The vendor table is still the small one, and SNMP isn't built.
+- SNMP isn't built.
+- A4 puts DNS servers back as fixed ones, even if DHCP had supplied them: a scan doesn't record which it was. The
+  servers are the same.
+- A4 can switch firewall rules off on Windows only, and can turn a Mac's proxy off but not on.
+- A4 covers this computer only. Router settings need the Credential Manager first.
+- The Wi-Fi radio switch hasn't been tried on a real Windows computer with Wi-Fi yet. Test it carefully.
+- The cache key sits in a file next to the database.
 
 ## Dependencies
 
-Python's standard library covered most of this; Rust's is smaller, so A1 uses a few common libraries. All are compiled
+Python's standard library covered most of this; Rust's is smaller, so the modules use a few common libraries. All are compiled
 into the program, so there is still nothing to install: `clap` (options), `serde`/`serde_json` (JSON), `regex`,
 `roxmltree` (UPnP replies), `ureq` (HTTP), `socket2` and `dns-lookup` (network sockets and names), `mac_address`,
-`getrandom`, and `rusqlite` with `fernet` (the encrypted cache, same format as A6).
+`getrandom`, `sha2` (finding ids), `chrono` (times), `rusqlite` with `fernet` (the encrypted cache), and on Windows
+`winreg` and `windows-sys` (settings that have no command).

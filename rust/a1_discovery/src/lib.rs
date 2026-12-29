@@ -4,15 +4,18 @@
 //! the same keys in the same order, so A2 reads either version's export.
 //! It finds and reports; deciding what's wrong is A2's job.
 //!
-//! VERSION: 0.16.0
+//! VERSION: 0.17.0
 //!
 //! CHANGELOG
+//! 0.17.0 -- The vendor table is now the full IEEE list instead of 17 entries
+//!           (3 of which were wrong). DNS servers listed below two or more IPv6
+//!           ones on Windows are no longer missed. Saving to the cache goes
+//!           through the Rust A6.
 //! 0.16.0 -- First Rust version. Everything v0.15.0 did, plus fixes for
 //!           problems found while porting. They're listed in rust/README.md.
 
 #![recursion_limit = "512"]
 
-pub mod cache;
 pub mod firewall;
 pub mod interfaces;
 pub mod lan;
@@ -22,6 +25,7 @@ pub mod system;
 pub mod util;
 pub mod wifi;
 
+pub use a6_cache::to_ascii_json;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use util::{Errors, Os};
@@ -463,36 +467,5 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
 fn print_errors(result: &Value) {
     for e in result["errors"].as_array().into_iter().flatten() {
         println!("  ! {}", show(e));
-    }
-}
-
-/// Indented JSON using only ASCII characters, as Python writes it. Python
-/// on Windows doesn't assume files are UTF-8, so a raw Arabic Wi-Fi name
-/// would reach A2 garbled; an escaped one can't.
-pub fn to_ascii_json(value: &Value) -> String {
-    let text = serde_json::to_string_pretty(value).expect("a JSON value always serializes");
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_ascii() {
-            out.push(c);
-        } else {
-            for unit in c.encode_utf16(&mut [0; 2]) {
-                out.push_str(&format!("\\u{unit:04x}"));
-            }
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn json_is_ascii_and_round_trips() {
-        let value = json!({"ssid": "شبكة 📶", "x": 1.0});
-        let text = to_ascii_json(&value);
-        assert!(text.is_ascii());
-        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
     }
 }

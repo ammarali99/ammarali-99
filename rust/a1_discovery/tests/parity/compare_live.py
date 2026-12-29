@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
@@ -32,7 +33,14 @@ def newest(pattern):
 
 def run(command, output):
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
-    done = subprocess.run([*map(str, command), "--json", str(output)], capture_output=True, env=env)
+    start = time.monotonic()
+    try:
+        done = subprocess.run([*map(str, command), "--json", str(output)], capture_output=True, env=env, timeout=480)
+    except subprocess.TimeoutExpired as e:
+        last = (e.stdout or b"").decode(errors="replace").strip().splitlines()[-5:]
+        print(f"{Path(command[-len(SKIP) - 1]).name} was stopped after 8 minutes. Its last lines:", *last, sep="\n  ")
+        return None
+    print(f"{Path(command[0]).name} finished in {time.monotonic() - start:.0f} s")
     if done.returncode != 0:
         sys.exit(f"{command[0]} failed:\n{done.stderr.decode(errors='replace')}")
     return json.loads(output.read_text())
@@ -45,9 +53,14 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         folder = Path(folder)
         scans = {
-            "python": run([sys.executable, newest("network_discovery_v*.py"), *SKIP], folder / "python.json"),
             "rust": run([sys.argv[1], *SKIP], folder / "rust.json"),
+            "python": run([sys.executable, newest("network_discovery_v*.py"), *SKIP], folder / "python.json"),
         }
+        if scans["rust"] is None:
+            sys.exit("FAILED: the Rust version took too long")
+        if scans["python"] is None:
+            print("Nothing to compare: the Python version is too slow on this network")
+            return
         verdicts = {}
         for name in scans:
             result = run([sys.executable, a2, "--input", folder / f"{name}.json"], folder / f"{name}_a2.json")
