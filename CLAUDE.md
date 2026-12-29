@@ -660,9 +660,9 @@ changes needed in A2. Current version does:
   assigned. Both are judged safe/reversible with no real user tradeoff
   (an NTP resync, a DNS cache flush), unlike every `FIX_GUIDED` rule, which
   touches interface/firewall/Wi-Fi config with a real tradeoff attached.
-  A3 (Fix Engine) doesn't exist yet, so today this only labels data --
-  nothing auto-executes until A3 is built to read `fix_classification` and
-  act on it.
+  A2 itself only labels data. A3 (`rust/a3_fix.rs`) reads
+  `fix_classification` and acts on it: these two are the only fixes it runs
+  without asking.
 - **`check_dns_not_resolving()` upgraded from `FIX_GUIDED` to `FIX_AUTO`**
   (v0.9.0) -- a deliberate change to existing behavior, not a new rule,
   now that A4 v0.4.0 has a real, safe `flush_dns_cache()` one-shot action
@@ -682,7 +682,8 @@ changes needed in A2. Current version does:
 (`a6_encrypted_cache_v0.3.0.py`). Handles what actually exists so far --
 A1 scans, A2 findings, and (new in v0.2.0) A4 snapshots -- rather than
 pre-building tables for fix_outcomes/AI suggestions/reports before
-A3/AI1/A5 exist to write them. Current version does:
+A3/AI1/A5 exist to write them (the Rust version, v0.5.0, adds a `fixes`
+table for A3). Current version does:
 
 - SQLite for storage, `cryptography` (Fernet/AES-128-CBC+HMAC) for
   encryption at rest -- Python's standard library has no safe symmetric
@@ -810,8 +811,9 @@ that already depended on the JSON files broke. New:
 **A4 (Snapshot/Rollback Manager) is started (v0.4.0).** Own file
 (`a4_snapshot_rollback_v0.4.0.py`). Built before A3 on purpose --
 CLAUDE.md already called this order out ("rollback has to exist before
-anything is allowed to touch a device's config"), and A3 doesn't exist
-yet, so this version is built to be fully testable standalone.
+anything is allowed to touch a device's config"), so it is fully testable
+standalone. A3 was built after it and makes its changes through A4 (Rust
+v0.6.0).
 
 **v0.3.0 is a real redesign, at Ammar's explicit follow-up request.**
 v0.1.0/v0.2.0 required manually snapshotting one named interface ahead
@@ -1133,6 +1135,12 @@ started yet.
 
 ## On the horizon
 
+These notes were written about the Python versions. Since then the Rust
+versions have changed and restored the hosts file, MTU, DNS servers and proxy
+on GitHub's real Windows machines, and A3 has switched off a blocking Windows
+firewall rule there. Ammar's own PC and the Windows Wi-Fi switch are still
+untested.
+
 - **`--cache` wiring confirmed on Ammar's real hardware.** Ran
   `run_scan.bat` (A1 `--cache` then A2 `--cache`) on his actual Windows
   machine: A1 wrote a real scan into A6 as scan id 1, A2 read it back out
@@ -1179,16 +1187,14 @@ started yet.
       on this sandbox's Linux `iptables` path (which the function
       correctly refuses to touch, since it's Windows-only by design), and
       via mocking for the actual Windows command.
-- Now that A4 has a real fix-and-rollback path (not just rollback), **A3
-  (Fix Engine) is next** — it can wrap A4's `diff_against_scan()` /
-  `rollback()` / `_set_*` / `fix_firewall_rule()` functions with the
-  auto-fix / guided-fix / not-fixable classification, idempotency, and
-  circuit-breaker behavior CLAUDE.md's architecture section calls for,
-  instead of Ammar driving A4's CLI by hand. Both A3 and A4 are still
-  PC-side only by explicit choice — router/device-side fix and rollback
-  (consumer web-UI scraping *and* managed MikroTik/Cisco API access) is
-  flagged above under "Router/device-side fix and rollback," not
-  forgotten, just correctly sequenced behind the Credential Manager.
+- **A3 (Fix Engine) is built** (`rust/a3_fix.rs` v0.1.1). It makes its
+  changes through A4, with the classes, idempotency and circuit breaker the
+  architecture section calls for. Still open: a run on Ammar's own PC, and
+  repeating the macOS `--auto` check, which failed on v0.1.0 because of a
+  message that v0.1.1 rewrote (GitHub had no free Mac to repeat it). Both A3
+  and A4 are PC-side only by explicit choice — router/device-side fix and
+  rollback is flagged above under "Router/device-side fix and rollback," and
+  waits for the Credential Manager.
 - **Extend the firewall fix beyond Windows** — `fix_firewall_rule()` is
   Windows-only for now (matching A2's `check_firewall_blocking()` finding
   shape, which already fires on all three platforms). Linux
