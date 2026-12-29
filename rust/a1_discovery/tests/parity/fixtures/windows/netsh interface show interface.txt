@@ -1,0 +1,7 @@
+Admin State    State          Type             Interface Name
+-------------------------------------------------------------------------
+Enabled        Disconnected   Dedicated        Ethernet
+Enabled        Connected      Dedicated        vEthernet (WSL)
+Enabled        Connected      Dedicated        Wi-Fi
+Disabled       Disconnected   Dedicated        My VPN Tunnel
+

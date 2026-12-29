@@ -1,0 +1,11 @@
+Windows IP Configuration
+
+    www.example.com
+    ----------------------------------------
+    Record Name . . . . . : www.example.com
+    Record Type . . . . . : 1
+    Time To Live  . . . . : 86
+    Data Length . . . . . : 4
+    Section . . . . . . . : Answer
+    A (Host) Record . . . : 93.184.216.34
+

@@ -1,0 +1,14 @@
+Chain INPUT (policy DROP)
+target     prot opt source               destination
+DROP       17   --  0.0.0.0/0            0.0.0.0/0            udp dpt:53
+REJECT     tcp  --  0.0.0.0/0            0.0.0.0/0            tcp dpt:443 reject-with icmp-port-unreachable
+DROP       tcp  --  0.0.0.0/0            0.0.0.0/0            tcp dpt:8080
+ACCEPT     all  --  0.0.0.0/0            0.0.0.0/0
+
+Chain FORWARD (policy ACCEPT)
+target     prot opt source               destination
+
+Chain OUTPUT (policy ACCEPT)
+target     prot opt source               destination
+DROP       1    --  0.0.0.0/0            0.0.0.0/0
+DROP       0    --  0.0.0.0/0            0.0.0.0/0

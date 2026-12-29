@@ -1,0 +1,6 @@
+   MTU  MediaSenseState   Bytes In  Bytes Out  Interface
+------  ---------------  ---------  ---------  -------------
+4294967295                1          0      21000  Loopback Pseudo-Interface 1
+  1500                1  123456789   98765432  Wi-Fi
+  1500                5          0          0  Ethernet
+  1500                1          0      50000  vEthernet (WSL)

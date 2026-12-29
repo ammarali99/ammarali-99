@@ -1,0 +1,6 @@
+Network:
+
+    Wi-Fi:
+
+      Type: AirPort
+      BSD Device Name: en0

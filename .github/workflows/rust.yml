@@ -1,0 +1,48 @@
+name: Rust
+
+on:
+  pull_request:
+    paths: ["rust/**", ".github/workflows/rust.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      # Same recorded tool output through both versions, for all systems.
+      - if: runner.os != 'Windows'
+        run: cargo build --locked --example parity && python3 a1_discovery/tests/parity/compare.py
+      # Both versions for real, on this system.
+      - name: Compare with the Python version on this machine
+        run: |
+          exe=target/release/a1_discovery
+          [ "$RUNNER_OS" != Windows ] || exe=$exe.exe
+          python a1_discovery/tests/parity/compare_live.py "$exe" | tee live.txt
+          # Annotations hold one line, with these characters escaped.
+          text=$(head -c 3500 live.txt | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::notice title=$RUNNER_OS live comparison::$text"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a1_discovery-${{ runner.os }}
+          path: |
+            rust/target/release/a1_discovery
+            rust/target/release/a1_discovery.exe

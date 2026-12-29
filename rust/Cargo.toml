@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["a1_discovery"]
+
+[profile.release]
+lto = "thin"
+strip = true

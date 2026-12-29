@@ -1,0 +1,2 @@
+DHCP4.OPTION[1]:dhcp_lease_time = 86400
+DHCP4.OPTION[2]:dhcp_server_identifier = 192.168.1.1

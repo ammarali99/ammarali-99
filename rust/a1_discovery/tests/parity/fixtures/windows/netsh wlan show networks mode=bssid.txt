@@ -1,0 +1,34 @@
+Interface name : Wi-Fi
+There are 3 networks currently visible.
+
+SSID 1 : Shop WiFi
+    Network type            : Infrastructure
+    Authentication          : WPA2-Personal
+    Encryption              : CCMP
+    BSSID 1                 : c8:3a:35:11:22:33
+         Signal             : 88%
+         Radio type         : 802.11ax
+         Band               : 2.4 GHz
+         Channel            : 6
+         Bss Load:
+             Connected Stations:         4
+             Channel Utilization:        94 (36 %)
+             Medium Available Capacity:  0 (0 us/s)
+
+SSID 2 : Neighbour
+    Network type            : Infrastructure
+    Authentication          : WPA2-Personal
+    Encryption              : CCMP
+    BSSID 1                 : 50:c7:bf:00:00:01
+         Signal             : 40%
+         Radio type         : 802.11n
+         Channel            : 1
+
+SSID 3 :
+    Network type            : Infrastructure
+    Authentication          : Open
+    Encryption              : None
+    BSSID 1                 : 50:c7:bf:00:00:02
+         Signal             : 20%
+         Radio type         : 802.11ac
+         Channel            : 36

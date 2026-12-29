@@ -1,0 +1,3 @@
+Node,DeviceName,DriverDate,DriverVersion
+SHOP-PC,Realtek Network Adapter,20230101000000.000000-000,10.1.2.3
+SHOP-PC,Empty Network Thing,,

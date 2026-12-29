@@ -127,6 +127,14 @@ ever sees what A7 chooses to push, on its own schedule.
 
 ## Current state
 
+**The app is moving from Python to Rust, module by module (started
+2026-12-29, Ammar's decision).** A1 is ported: `rust/a1_discovery`
+v0.16.0, tested against v0.15.0, exporting the same JSON and writing the
+same A6 format. `rust/README.md` lists what changed, the Python bugs found
+on the way, and the known gaps. A2, A4 and A6 are still the Python files
+below. Keep `network_discovery_v0.15.0.py`: A4 imports it. The Rust version
+has not been run on Ammar's own PC or router yet.
+
 **A1 (Discovery module) is built and being iterated on.** Standard-library-
 only Python (no pip installs — deliberate, keeps setup friction at zero for
 a non-technical install target later; the one opt-in exception is `--cache`,

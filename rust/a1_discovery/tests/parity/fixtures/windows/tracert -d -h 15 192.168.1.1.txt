@@ -1,0 +1,5 @@
+Tracing route to 192.168.1.1 over a maximum of 15 hops
+
+  1    <1 ms     1 ms     2 ms  192.168.1.1
+
+Trace complete.
