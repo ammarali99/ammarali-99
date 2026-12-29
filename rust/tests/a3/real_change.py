@@ -204,6 +204,9 @@ def windows(adapter, _):
         sh("reg", "add", PROXY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f")
         sh("reg", "delete", PROXY, "/v", "ProxyServer", "/f")
     # Last, because this machine needs DNS to report its results.
+    # The A4 test leaves the servers typed in; at a customer's they're automatic.
+    sh(*netsh, "set", "dns", adapter, "dhcp")
+    time.sleep(5)
     print(dns())
     automatic = "configured through DHCP" in dns()
     servers = re.findall(r"\d+\.\d+\.\d+\.\d+", dns())
