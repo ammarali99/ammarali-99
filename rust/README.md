@@ -9,7 +9,7 @@ Each engine is one file, and that file is a complete program:
 |---|---|---|
 | A1 Discovery | `a1_discovery.rs` v0.17.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
 | A2 Rule Engine | `a2_rules.rs` v0.10.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py` |
-| A3 Fix Engine | `a3_fix.rs` v0.1.0 | New, no Python version. See below |
+| A3 Fix Engine | `a3_fix.rs` v0.1.1 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.6.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
 | A6 Encrypted Cache | `a6_cache.rs` v0.5.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus a table for fixes |
 

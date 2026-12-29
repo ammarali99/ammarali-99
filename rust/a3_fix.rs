@@ -18,9 +18,11 @@
 //! Every fix can be undone later. This computer only: router settings need the
 //! Credential Manager first.
 //!
-//! VERSION: 0.1.0
+//! VERSION: 0.1.1
 //!
 //! CHANGELOG
+//! 0.1.1 -- Clearer results: a step that didn't help is no longer marked "fixed"
+//!          when the next one did, and a long error stays on one line.
 //! 0.1.0 -- First version.
 
 #[path = "a4_rollback.rs"]
@@ -41,7 +43,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.1.1";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;
@@ -779,7 +781,12 @@ impl Engine<'_> {
             }
         };
         let (status, message) = match &done {
-            Err(e) => undo(Status::Failed, format!("{what}: this didn't work: {e}.")),
+            Err(e) => {
+                // Some tools repeat the same line several times.
+                let mut lines: Vec<&str> = e.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                lines.dedup();
+                undo(Status::Failed, format!("{what}: this didn't work: {}.", lines.join("; ")))
+            }
             Ok(_) => {
                 let after = if harmless { before } else { self.settle(before) };
                 if after < before {
@@ -1049,9 +1056,12 @@ fn run(args: &Args) -> Result<bool, String> {
 fn fix_one(engine: &Engine, finding: &Value) -> Result<bool, String> {
     println!("[{}] {}", text(finding, "severity").to_uppercase(), text(finding, "summary"));
     let report = engine.fix(finding)?;
-    for line in report.message.lines() {
-        println!("  [{}] {line}", report.status.name());
+    // One line for each step that was tried. The status is about the last.
+    let (tried, last) = report.message.rsplit_once('\n').unwrap_or(("", &report.message));
+    for line in tried.lines() {
+        println!("  {line}");
     }
+    println!("  [{}] {last}", report.status.name());
     print_steps(report.steps);
     println!();
     Ok(!report.status.is_bad())

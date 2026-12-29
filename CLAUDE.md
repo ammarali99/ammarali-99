@@ -130,7 +130,7 @@ ever sees what A7 chooses to push, on its own schedule.
 **The app moved from Python to Rust (2026-12-29, Ammar's decision).** Every
 module that existed in Python is ported, in `rust/`, one file per engine:
 `a1_discovery.rs` v0.17.0, `a2_rules.rs` v0.10.0, `a4_rollback.rs` v0.6.0,
-`a6_cache.rs` v0.5.0. **A3 (Fix Engine) is new, `a3_fix.rs` v0.1.0:** it
+`a6_cache.rs` v0.5.0. **A3 (Fix Engine) is new, `a3_fix.rs` v0.1.1:** it
 repairs what A2 found on this computer, asks before changing a setting,
 checks the result, puts it back if it did harm or no good, stops fixes that
 repeat, and can undo each one. `rust/README.md` says which problem gets which
