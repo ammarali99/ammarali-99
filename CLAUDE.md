@@ -129,13 +129,17 @@ ever sees what A7 chooses to push, on its own schedule.
 
 **The app moved from Python to Rust (2026-12-29, Ammar's decision).** Every
 module that existed in Python is ported, in `rust/`, one file per engine:
-`a1_discovery.rs` v0.17.0, `a2_rules.rs` v0.10.0, `a4_rollback.rs` v0.5.0,
-`a6_cache.rs` v0.4.0. Make changes there, not in the Python files, which stay
+`a1_discovery.rs` v0.17.0, `a2_rules.rs` v0.10.0, `a4_rollback.rs` v0.6.0,
+`a6_cache.rs` v0.5.0. **A3 (Fix Engine) is new, `a3_fix.rs` v0.1.1:** it
+repairs what A2 found on this computer, asks before changing a setting,
+checks the result, puts it back if it did harm or no good, stops fixes that
+repeat, and can undo each one. `rust/README.md` says which problem gets which
+fix. Make changes there, not in the Python files, which stay
 only as the reference the parity tests compare with. `rust/README.md` lists
 how to run and test them, what differs from Python and why, and the known
 gaps. GitHub tests every pull request on Windows, Linux and macOS, including
 real setting changes that A4 has to put back. Not yet run on Ammar's own PC
-and router. Next after this would be A3.
+and router. Next after this would be A5.
 
 The rest of this section describes the Python versions. The behaviour is the
 same in Rust except where `rust/README.md` says otherwise.
@@ -1015,7 +1019,7 @@ applied here):
   `eth0` and the real `/etc/hosts` confirmed byte-identical before and
   after all testing.
 
-Everything else (A3, A5, A7, the Credential Manager, AI1) is not
+Everything else (A5, A7, the Credential Manager, AI1) is not
 started yet.
 
 ## Flagged / open decisions
