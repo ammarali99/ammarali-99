@@ -44,11 +44,14 @@ only in Rust.
 - On Windows 11, a "Channel Utilization" line wiped out each network's Wi-Fi channel, so the channel advice was wrong.
 - Outbound firewall rules were checked by local port, so a rule blocking DNS (remote port 53) went unnoticed.
 - A rule blocking one address was reported as blocking everything.
+- A rule that blocks one program, or port 443 to certain websites, was blamed for the whole computer being offline, and
+  A4 could then switch it off. Found on GitHub's Windows machine, where a rule for Google's updater was picked.
 - The profile's default outbound setting wasn't found in the "Firewall Policy" line current Windows prints.
 - IPv4 DNS servers listed below two or more IPv6 ones were missed.
 - "Destination host unreachable" could count as a ping reply, and the broadcast address as a device.
 
 **macOS**
+- Reading the ARP table looked up a name for every device, which could take minutes on a large network.
 - No network adapters were found at all, and ping waited 1 millisecond instead of 1 second.
 - Some MAC addresses in the ARP table were skipped, and manual IP settings weren't recognised.
 
@@ -111,7 +114,6 @@ runs it on Windows, Linux and macOS for every pull request.
 - **English Windows only.** The Windows checks read tool output such as "Subnet Mask", which other languages
   translate. Same as the Python version.
 - `wmic` (link speed, drivers) is missing from newer Windows 11 versions; those two checks then say so.
-- A firewall rule that blocks a single program can still be reported as blocking everything.
 - Large networks (a /16) take a very long time to sweep.
 - SNMP isn't built.
 - A4 puts DNS servers back as fixed ones, even if DHCP had supplied them: a scan doesn't record which it was. The

@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A newer push replaces the test run of the older one.
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:

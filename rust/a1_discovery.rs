@@ -2068,7 +2068,10 @@ pub mod lan {
                 })
                 .collect();
         }
-        parse_arp_a(&run_quiet(&["arp", "-a"], 30.0).unwrap_or_default())
+        // Without -n, macOS looks up a name for every entry, which can take
+        // minutes after sweeping a large network. Windows never does.
+        let flag = if os == Os::MacOs { "-an" } else { "-a" };
+        parse_arp_a(&run_quiet(&["arp", flag], 30.0).unwrap_or_default())
     }
 
     fn parse_arp_a(text: &str) -> BTreeMap<Ipv4Addr, String> {
@@ -2112,9 +2115,12 @@ pub mod lan {
         BRANDS.iter().find(|(start, _)| lower.starts_with(start)).map_or(name, |(_, brand)| brand)
     }
 
-    /// The device's name according to the OS resolver.
+    /// The device's name according to the OS resolver, which has no time limit
+    /// of its own: with DNS down it can take half a minute per device.
     pub fn hostname(ip: Ipv4Addr) -> Option<String> {
-        let name = dns_lookup::lookup_addr(&IpAddr::V4(ip)).ok()?;
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(dns_lookup::lookup_addr(&IpAddr::V4(ip))));
+        let name = receive.recv_timeout(Duration::from_secs(5)).ok()?.ok()?;
         // With no name on record the resolver just echoes the address.
         (name != ip.to_string()).then_some(name)
     }
@@ -3998,7 +4004,7 @@ pub mod firewall {
     }
 
     fn windows_rules(errors: &mut Errors) -> Vec<Rule> {
-        let argv = ["netsh", "advfirewall", "firewall", "show", "rule", "name=all"];
+        let argv = ["netsh", "advfirewall", "firewall", "show", "rule", "name=all", "verbose"];
         let label = "netsh advfirewall firewall show rule";
         let missing = "netsh not found (unexpected on Windows)";
         let Some(out) = run_or_report(&argv, 20.0, label, missing, errors) else { return vec![] };
@@ -4029,8 +4035,9 @@ pub mod firewall {
         let direction = get("Direction");
         let outbound = direction == "out";
         let icmp = protocol.starts_with("icmp");
+        let any = |k: &str| matches!(get(k).as_str(), "" | "any");
         // A rule limited to certain remote addresses doesn't block everything.
-        let every_address = matches!(get("RemoteIP").as_str(), "" | "any");
+        let every_address = any("RemoteIP");
         let blanket = outbound && every_address && (protocol == "any" || get("RemotePort") == "any");
         let (port, service) = if icmp {
             (None, "ICMP")
@@ -4042,6 +4049,15 @@ pub mod firewall {
             let (port, service) = remote.or_else(|| service_for(&get("LocalPort"), &protocol))?;
             (Some(port), service)
         };
+        // A rule for one program or Windows service ("Program" and "Service" are
+        // only in the verbose list) doesn't cut off the whole computer. Nor does
+        // one that blocks certain websites. Reporting them would have A4 switch
+        // off a rule somebody wants. DHCP is itself a Windows service, though.
+        let one_program = !(any("Program") && any("Service")) && service != "DHCP";
+        let some_sites = !every_address && matches!(service, "HTTP" | "HTTPS");
+        if one_program || some_sites {
+            return None;
+        }
         Some(Rule {
             name: rule.get("Rule Name").copied().filter(|n| !n.is_empty()).unwrap_or("unnamed rule").into(),
             direction: Some(direction).filter(|d| !d.is_empty()),

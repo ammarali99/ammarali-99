@@ -136,18 +136,22 @@ def main():
 
 def firewall(app, scan):
     """A rule that blocks DNS, found by A1, blamed by A2, switched off by A4.
-    A second rule with the same name must be left alone."""
+    A second rule with the same name must be left alone,
+    and so must a rule that blocks everything for one program only."""
     rule = ["netsh", "advfirewall", "firewall", "add", "rule", "name=A4 test"]
     sh("netsh", "advfirewall", "set", "allprofiles", "state", "on")
     sh(*rule, "dir=in", "action=block", "protocol=udp", "localport=5999")
     sh(*rule, "dir=out", "action=block", "protocol=udp", "remoteport=53")
+    sh("netsh", "advfirewall", "firewall", "add", "rule", "name=A4 one program", "dir=out", "action=block",
+       "program=C:\\a4-test\\app.exe")
     try:
         scan()
         code, out = app("a2_rules", "--cache")
         code, listing = app("a6_cache", "--list-findings")
         found = re.search(r"^.*firewall.*$", listing, re.M)
         finding_id = found and re.search(r"\b[0-9a-f]{12}\b", found[0])
-        check("A2 blames the firewall rule", finding_id, out + listing)
+        check("A2 blames the firewall rule", finding_id and "A4 test" in found[0], out + listing)
+        check("a rule for one program isn't blamed", "A4 one program" not in out + listing, out + listing)
         if not finding_id:
             return
         code, out = app("a4_rollback", "--fix-firewall-finding", finding_id[0])
@@ -160,6 +164,7 @@ def firewall(app, scan):
         check("the other rule is still on", len(re.findall(r"Enabled:\s+Yes", shown)) == 1, shown)
     finally:
         sh("netsh", "advfirewall", "firewall", "delete", "rule", "name=A4 test")
+        sh("netsh", "advfirewall", "firewall", "delete", "rule", "name=A4 one program")
 
 
 if __name__ == "__main__":
