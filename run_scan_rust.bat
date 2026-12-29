@@ -3,9 +3,9 @@ setlocal
 cd /d "%~dp0"
 
 :: Runs the Rust modules one after the other: what changed since the last
-:: scan (A4), a new scan (A1), and what's wrong (A2). Changes no settings.
-:: Put the four .exe files next to this file first.
-for %%F in (a1_discovery a2_rules a4_rollback a6_cache) do if not exist %%F.exe (
+:: scan (A4), a new scan (A1), what's wrong (A2), and what can be fixed (A3).
+:: Changes no settings. Put the five .exe files next to this file first.
+for %%F in (a1_discovery a2_rules a3_fix a4_rollback a6_cache) do if not exist %%F.exe (
     echo %%F.exe was not found next to this file.
     pause
     exit /b 1
@@ -39,6 +39,10 @@ echo.
 
 echo === A2: what's wrong ===
 a2_rules.exe --cache
+echo.
+
+echo === A3: what can be fixed ===
+a3_fix.exe --list
 echo.
 
 pause

@@ -31,7 +31,7 @@ A5, A7, the Credential Manager, the app screen, the cloud backend and AI1 aren't
     target/release/a3_fix --undo              # take back the latest fix (--history lists them)
     target/release/a6_cache --list-findings   # what's saved
 
-The options are the same as the Python versions'; `--help` lists them. On Windows, put the four `.exe` files next to
+The options are the same as the Python versions'; `--help` lists them. On Windows, put the five `.exe` files next to
 `run_scan_rust.bat` and double-click that. Some checks, and nearly every change A4 makes, need Administrator or root.
 
 ## How A3 fixes things
