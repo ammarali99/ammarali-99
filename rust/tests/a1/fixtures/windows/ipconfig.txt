@@ -1,0 +1,43 @@
+Windows IP Configuration
+
+   Host Name . . . . . . . . . . . . : SHOP-PC
+   Primary Dns Suffix  . . . . . . . :
+   Node Type . . . . . . . . . . . . : Hybrid
+   IP Routing Enabled. . . . . . . . : No
+   DNS Suffix Search List. . . . . . : office.local
+                                       branch.local
+
+Ethernet adapter Ethernet:
+
+   Media State . . . . . . . . . . . : Media disconnected
+   Description . . . . . . . . . . . : Realtek PCIe GbE Family Controller
+   Physical Address. . . . . . . . . : 00-11-22-33-44-55
+   DHCP Enabled. . . . . . . . . . . : No
+
+Ethernet adapter vEthernet (WSL):
+
+   Description . . . . . . . . . . . : Hyper-V Virtual Ethernet Adapter
+   DHCP Enabled. . . . . . . . . . . : No
+   Link-local IPv6 Address . . . . . : fe80::aaaa:1%40(Preferred)
+   IPv4 Address. . . . . . . . . . . : 172.29.0.1(Preferred)
+   Subnet Mask . . . . . . . . . . . : 255.255.240.0
+   Default Gateway . . . . . . . . . :
+
+Wireless LAN adapter Wi-Fi:
+
+   Connection-specific DNS Suffix  . : lan
+   Description . . . . . . . . . . . : Intel(R) Wi-Fi 6 AX201 160MHz
+   Physical Address. . . . . . . . . : 00-11-22-33-44-66
+   DHCP Enabled. . . . . . . . . . . : Yes
+   IPv6 Address. . . . . . . . . . . : 2001:db8::5(Preferred)
+   Link-local IPv6 Address . . . . . : fe80::1234:5678%12(Preferred)
+   IPv4 Address. . . . . . . . . . . : 192.168.1.5(Preferred)
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+   Lease Obtained. . . . . . . . . . : Tuesday, December 29, 2026 9:01:02 AM
+   Lease Expires . . . . . . . . . . : Wednesday, December 30, 2026 9:01:02 AM
+   Default Gateway . . . . . . . . . : fe80::1%12
+                                       192.168.1.1
+   DHCP Server . . . . . . . . . . . : 192.168.1.1
+   DNS Servers . . . . . . . . . . . : 192.168.1.1
+                                       8.8.8.8
+   NetBIOS over Tcpip. . . . . . . . : Enabled

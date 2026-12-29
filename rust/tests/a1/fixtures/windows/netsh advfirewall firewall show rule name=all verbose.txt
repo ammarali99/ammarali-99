@@ -1,0 +1,188 @@
+Rule Name:                            Allow web
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            Out
+Profiles:                             Domain,Private,Public
+Grouping:
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             TCP
+LocalPort:                            Any
+RemotePort:                           443
+Edge traversal:                       No
+Program:                              Any
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Allow
+
+Rule Name:                            Old block
+----------------------------------------------------------------------
+Enabled:                              No
+Direction:                            Out
+Profiles:                             Domain,Private,Public
+Grouping:
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             Any
+Edge traversal:                       No
+Program:                              Any
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Block
+
+Rule Name:                            Block DNS out
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            Out
+Profiles:                             Domain,Private,Public
+Grouping:
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             UDP
+LocalPort:                            Any
+RemotePort:                           53
+Edge traversal:                       No
+Program:                              Any
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Block
+
+Rule Name:                            Block DHCP in
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Domain,Private,Public
+Grouping:
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             UDP
+LocalPort:                            60-70
+RemotePort:                           Any
+Edge traversal:                       No
+Program:                              Any
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Block
+
+Rule Name:                            Block everything
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            Out
+Profiles:                             Domain,Private,Public
+Grouping:
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             Any
+Edge traversal:                       No
+Program:                              Any
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Block
+
+Rule Name:                            Block one server
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            Out
+Profiles:                             Domain,Private,Public
+Grouping:
+LocalIP:                              Any
+RemoteIP:                             203.0.113.9/32
+Protocol:                             Any
+Edge traversal:                       No
+Program:                              Any
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Block
+
+Rule Name:                            No ping
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Domain,Private,Public
+Grouping:
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             ICMPv4
+Edge traversal:                       No
+Program:                              Any
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Block
+
+Rule Name:                            Game
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Domain,Private,Public
+Grouping:
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             TCP
+LocalPort:                            25565
+RemotePort:                           Any
+Edge traversal:                       No
+Program:                              Any
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Block
+
+Rule Name:                            BlockGoogleUpdate
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            Out
+Profiles:                             Domain,Private,Public
+Grouping:                             
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             Any
+Edge traversal:                       No
+Program:                              C:\Program Files (x86)\Google\Update\GoogleUpdate.exe
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Block
+
+Rule Name:                            Browser off
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            Out
+Profiles:                             Domain,Private,Public
+Grouping:                             
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             TCP
+LocalPort:                            Any
+RemotePort:                           443
+Edge traversal:                       No
+Program:                              C:\Apps\browser.exe
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Block
+
+Rule Name:                            One website
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            Out
+Profiles:                             Domain,Private,Public
+Grouping:                             
+LocalIP:                              Any
+RemoteIP:                             203.0.113.9/32
+Protocol:                             TCP
+LocalPort:                            Any
+RemotePort:                           443
+Edge traversal:                       No
+Program:                              Any
+Service:                              Any
+InterfaceTypes:                       Any
+Security:                             NotRequired
+Action:                               Block
+

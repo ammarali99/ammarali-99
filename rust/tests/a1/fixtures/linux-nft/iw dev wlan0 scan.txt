@@ -1,0 +1,10 @@
+BSS c8:3a:35:11:22:33(on wlan0) -- associated
+	freq: 2437
+	signal: -42.00 dBm
+	SSID: Shop WiFi
+	RSN:	 * Version: 1
+	WPS:	 * Version: 1.0
+BSS 50:c7:bf:00:00:01(on wlan0)
+	freq: 5180
+	signal: -80.00 dBm
+	SSID: 

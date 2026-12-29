@@ -1,0 +1,4 @@
+phy#0
+	Interface wlp2s0
+		ifindex 3
+		type managed

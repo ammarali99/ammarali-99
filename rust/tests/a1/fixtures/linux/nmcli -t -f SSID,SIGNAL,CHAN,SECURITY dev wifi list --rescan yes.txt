@@ -1,0 +1,5 @@
+Shop WiFi:88:6:WPA2
+Cafe\: upstairs:40:1:
+:30:11:WPA2
+Fast:70:44:WPA2 WPA3
+Radar:10:100:WPA2

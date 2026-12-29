@@ -1,0 +1,2 @@
+phy#0
+	Interface wlan0

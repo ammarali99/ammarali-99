@@ -1,0 +1,4 @@
+Leap Indicator: 0(no warning)
+Stratum: 4
+Source: time.windows.com,0x9
+Poll Interval: 10

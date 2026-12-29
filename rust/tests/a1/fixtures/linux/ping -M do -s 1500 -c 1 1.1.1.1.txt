@@ -1,0 +1,4 @@
+PING 1.1.1.1
+
+--- 1.1.1.1 ping statistics ---
+1 packets transmitted, 0 received, 100% packet loss, time 0ms

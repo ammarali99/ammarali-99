@@ -1,0 +1,3 @@
+Timezone=Asia/Baghdad
+NTP=yes
+NTPSynchronized=yes

@@ -1,0 +1,2 @@
+Node,Name,Speed
+SHOP-PC,Intel(R) Wi-Fi 6 AX201 160MHz,286800000

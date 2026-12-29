@@ -1,0 +1,6 @@
+Private Profile Settings:
+----------------------------------------------------------------------
+State                                 ON
+Firewall Policy                       BlockInbound,BlockOutbound
+LocalFirewallRules                    N/A (GPO-store only)
+Ok.

@@ -1,0 +1,7 @@
+Connected to c8:3a:35:11:22:33 (on wlp2s0)
+	SSID: Shop WiFi
+	freq: 2437
+	RX: 100 bytes (1 packets)
+	signal: -52 dBm
+	rx bitrate: 144.4 MBit/s MCS 15
+	tx bitrate: 130.0 MBit/s MCS 15

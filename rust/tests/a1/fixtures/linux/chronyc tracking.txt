@@ -1,0 +1,2 @@
+Reference ID    : A29FC801
+System time     : 0.000123 seconds slow of NTP time

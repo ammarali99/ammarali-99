@@ -1,0 +1,3 @@
+wlp2s0:connected
+enp3s0:unavailable
+lo:connected (externally)

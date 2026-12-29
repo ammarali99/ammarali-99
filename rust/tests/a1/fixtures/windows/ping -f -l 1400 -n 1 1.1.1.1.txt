@@ -1,0 +1,2 @@
+Pinging 1.1.1.1 with 1400 bytes of data:
+Reply from 1.1.1.1: bytes=1400 time=52ms TTL=57

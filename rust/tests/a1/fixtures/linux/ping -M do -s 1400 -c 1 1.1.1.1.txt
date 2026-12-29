@@ -1,0 +1,4 @@
+PING 1.1.1.1
+1408 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=50 ms
+
+1 packets transmitted, 1 received, 0% packet loss

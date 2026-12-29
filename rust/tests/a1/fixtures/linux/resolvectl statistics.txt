@@ -1,0 +1,5 @@
+Transactions
+Cache
+  Current Cache Size: 12
+          Cache Hits: 340
+        Cache Misses: 56

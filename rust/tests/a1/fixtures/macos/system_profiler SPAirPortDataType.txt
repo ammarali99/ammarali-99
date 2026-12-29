@@ -1,0 +1,10 @@
+Wi-Fi:
+
+      Interfaces:
+        en0:
+          Current Network Information:
+            Shop WiFi:
+              PHY Mode: 802.11ax
+              Channel: 6 (2GHz, 20MHz)
+              Signal / Noise: -52 dBm / -95 dBm
+              Transmit Rate: 144

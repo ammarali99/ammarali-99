@@ -1,0 +1,3 @@
+Settings for wlp2s0:
+	Speed: 1000Mb/s
+	Duplex: Full

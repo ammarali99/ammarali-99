@@ -1,0 +1,5 @@
+Manual Configuration
+IP address: 10.0.0.5
+Subnet mask: 255.255.255.0
+Router: 10.0.0.1
+IPv6: Off

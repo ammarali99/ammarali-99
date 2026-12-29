@@ -1,0 +1,2 @@
+Pinging 1.1.1.1 with 1500 bytes of data:
+Packet needs to be fragmented but DF set.
