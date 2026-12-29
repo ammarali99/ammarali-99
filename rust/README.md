@@ -3,14 +3,20 @@
 The app moved from Python to Rust one module at a time, so customers get programs with nothing to install. Everything
 that existed in Python is done. The Python files in the folder above are kept as the reference the tests compare with.
 
-| Module | Rust | Notes |
-|---|---|---|
-| A1 Discovery | `a1_discovery` v0.17.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
-| A2 Rule Engine | `a2_rules` v0.10.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py` |
-| A4 Snapshot/Rollback | `a4_rollback` v0.5.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does |
-| A6 Encrypted Cache | `a6_cache` v0.4.0 | Same file format as `a6_encrypted_cache_v0.3.0.py` |
+Each engine is one file, and that file is a complete program:
 
-Each module is a library and a small program for testing it alone. A3, A5, A7, the Credential Manager, the app screen,
+| Engine | File | Notes |
+|---|---|---|
+| A1 Discovery | `a1_discovery.rs` v0.17.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
+| A2 Rule Engine | `a2_rules.rs` v0.10.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py` |
+| A4 Snapshot/Rollback | `a4_rollback.rs` v0.5.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does |
+| A6 Encrypted Cache | `a6_cache.rs` v0.4.0 | Same file format as `a6_encrypted_cache_v0.3.0.py` |
+
+Three things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
+`Cargo.toml`, which lists the libraries; and the tests. Engines that need another one load its file instead of copying
+it: A1 and A2 use A6 to save, and A4 uses A1 and A6. So keep the four files together.
+
+A3, A5, A7, the Credential Manager, the app screen,
 the cloud backend and AI1 were never started in Python and aren't here either.
 
 ## Use
@@ -87,17 +93,17 @@ the npm package `oui-data` 2.1.89.
 ## Tests
 
     cargo test
-    cargo build --examples --bins
-    python3 a1_discovery/tests/parity/compare.py     # Linux or macOS
-    python3 a2_rules/tests/parity/compare.py
-    python3 a4_rollback/tests/parity/compare.py      # Linux or macOS
-    python3 a6_cache/tests/parity/compare.py         # needs: pip install cryptography
-    python a1_discovery/tests/parity/compare_live.py target/release/a1_discovery
+    cargo build --bins --examples
+    python3 tests/a1/compare.py     # Linux or macOS
+    python3 tests/a2/compare.py
+    python3 tests/a4/compare.py     # Linux or macOS
+    python3 tests/a6/compare.py     # needs: pip install cryptography
+    python tests/a1/compare_live.py target/release/a1_discovery
 
 Each `compare.py` gives the Python and Rust versions the same input and fails on any difference that isn't listed in it
 with a reason. `compare_live.py` runs both versions of A1 on the machine you're on.
 
-`a4_rollback/tests/real_change.py` changes real settings and has A4 put them back. It's for throwaway machines: GitHub
+`tests/a4/real_change.py` changes real settings and has A4 put them back. It's for throwaway machines: GitHub
 runs it on Windows, Linux and macOS for every pull request.
 
 ## Known gaps

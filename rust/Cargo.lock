@@ -3,59 +3,6 @@
 version = 4
 
 [[package]]
-name = "a1_discovery"
-version = "0.17.0"
-dependencies = [
- "a6_cache",
- "clap",
- "dns-lookup",
- "getrandom 0.3.4",
- "mac_address",
- "regex",
- "roxmltree",
- "serde",
- "serde_json",
- "socket2",
- "ureq",
- "windows-sys 0.61.2",
- "winreg",
-]
-
-[[package]]
-name = "a2_rules"
-version = "0.10.0"
-dependencies = [
- "a6_cache",
- "clap",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "a4_rollback"
-version = "0.5.0"
-dependencies = [
- "a1_discovery",
- "a6_cache",
- "clap",
- "serde",
- "serde_json",
- "windows-sys 0.61.2",
- "winreg",
-]
-
-[[package]]
-name = "a6_cache"
-version = "0.4.0"
-dependencies = [
- "chrono",
- "clap",
- "fernet",
- "rusqlite",
- "serde_json",
-]
-
-[[package]]
 name = "aes"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -658,6 +605,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "network-app"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "dns-lookup",
+ "fernet",
+ "getrandom 0.3.4",
+ "mac_address",
+ "regex",
+ "roxmltree",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "ureq",
+ "windows-sys 0.61.2",
+ "winreg",
 ]
 
 [[package]]

@@ -28,31 +28,31 @@ jobs:
       - run: rustup update stable && rustup default stable
       - run: pip install cryptography
       - run: cargo test --locked
-      - run: cargo build --release --locked && cargo build --locked --examples --bins
+      - run: cargo build --release --locked && cargo build --locked --bins --examples
       # The same input through both versions, for all systems.
       - name: Compare A2 and A6 with the Python versions
         run: |
-          python a2_rules/tests/parity/compare.py | tee a2.txt
-          python a6_cache/tests/parity/compare.py | tee a6.txt
+          python tests/a2/compare.py | tee a2.txt
+          python tests/a6/compare.py | tee a6.txt
       - name: Compare A1 and A4 with the Python versions, on recorded tool output
         if: runner.os != 'Windows'
         run: |
-          python a1_discovery/tests/parity/compare.py | tee a1.txt
-          python a4_rollback/tests/parity/compare.py | tee a4.txt
+          python tests/a1/compare.py | tee a1.txt
+          python tests/a4/compare.py | tee a4.txt
       # For real, on this system.
       - name: Change real settings and let A4 put them back
         if: success() || failure()
         timeout-minutes: 10
         run: |
-          sudo=; [ "$RUNNER_OS" = Windows ] || sudo="sudo -E"
-          $sudo "$(command -v python)" -u a4_rollback/tests/real_change.py target/release --change-this-computer 2>&1 |
+          sudo=; [ "$RUNNER_OS" = Windows ] || sudo=sudo
+          $sudo "$(command -v python)" -u tests/a4/real_change.py target/release --change-this-computer 2>&1 |
             tee real_change.txt
       - name: Compare A1 with the Python version on this machine
         if: success() || failure()
         run: |
           exe=target/release/a1_discovery
           [ "$RUNNER_OS" != Windows ] || exe=$exe.exe
-          python -u a1_discovery/tests/parity/compare_live.py "$exe" 2>&1 | tee live.txt
+          python -u tests/a1/compare_live.py "$exe" 2>&1 | tee live.txt
       # Results are also shown as notices on the run's summary page.
       - name: Show the results
         if: always()

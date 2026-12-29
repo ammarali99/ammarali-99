@@ -128,8 +128,9 @@ ever sees what A7 chooses to push, on its own schedule.
 ## Current state
 
 **The app moved from Python to Rust (2026-12-29, Ammar's decision).** Every
-module that existed in Python is ported, in `rust/`: A1 v0.17.0, A2 v0.10.0,
-A4 v0.5.0, A6 v0.4.0. Make changes there, not in the Python files, which stay
+module that existed in Python is ported, in `rust/`, one file per engine:
+`a1_discovery.rs` v0.17.0, `a2_rules.rs` v0.10.0, `a4_rollback.rs` v0.5.0,
+`a6_cache.rs` v0.4.0. Make changes there, not in the Python files, which stay
 only as the reference the parity tests compare with. `rust/README.md` lists
 how to run and test them, what differs from Python and why, and the known
 gaps. GitHub tests every pull request on Windows, Linux and macOS, including
@@ -1098,6 +1099,10 @@ started yet.
   read/write A4 v1 does for this machine's own interfaces.
 
 ## Working conventions
+
+- **One engine, one file, on the main branch** (Ammar, 2026-12-29). Each engine,
+  including later ones, is a single Rust file in `rust/`. The main branch is
+  `master`, which also holds an older website: leave those files alone.
 
 - **Module-by-module, tested against real hardware before moving on.**
   Ammar (the person you're working with) tests each module on his actual

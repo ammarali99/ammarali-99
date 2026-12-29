@@ -1,0 +1,3 @@
+# The website in this repository is only the .html, .css and image files.
+# This keeps the network app's files from being published with it.
+exclude: [CLAUDE.md, rust, "*.py", "*.bat"]

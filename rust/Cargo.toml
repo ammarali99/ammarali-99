@@ -1,6 +1,54 @@
-[workspace]
-resolver = "3"
-members = ["a1_discovery", "a2_rules", "a4_rollback", "a6_cache"]
+[package]
+name = "network-app"
+version = "0.1.0"
+edition = "2024"
+description = "Offline network diagnostic and self-healing app"
+publish = false
+autobins = false
+
+# One engine, one file. Each file is a program of its own, and the engines
+# that need another one load its file.
+[[bin]]
+name = "a1_discovery"
+path = "a1_discovery.rs"
+
+[[bin]]
+name = "a2_rules"
+path = "a2_rules.rs"
+
+[[bin]]
+name = "a4_rollback"
+path = "a4_rollback.rs"
+
+[[bin]]
+name = "a6_cache"
+path = "a6_cache.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["now"] }
+clap = { version = "4.6", features = ["derive"] }
+dns-lookup = "4.0"
+fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto"] }
+getrandom = "0.3"
+mac_address = "1.2"
+regex = "1.13"
+roxmltree = "0.21"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+socket2 = { version = "0.6", features = ["all"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinInet",
+    "Win32_System_Console",
+] }
 
 [profile.release]
 lto = "thin"

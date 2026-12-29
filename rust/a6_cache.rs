@@ -1,0 +1,659 @@
+//! Module A6: the encrypted local cache every other module writes to.
+//!
+//! A Rust port of `a6_encrypted_cache_v0.3.0.py`. The database and key files
+//! are the same format, so a cache made by either version opens in the other.
+//!
+//! What is and isn't encrypted: columns A3 and AI1 will filter on (severity,
+//! category, ids, times) are readable. Everything that describes the
+//! customer's network goes into one encrypted blob per row.
+//!
+//! Known gap: the key sits in a file next to the database, so this protects a
+//! copied database, not a computer someone else controls. The Credential
+//! Manager needs the operating system's key store; A6 should move with it.
+//!
+//! VERSION: 0.4.0
+//!
+//! CHANGELOG
+//! 0.4.0 -- First Rust version. Also opens databases made by v0.2.0, and
+//!          refuses to make a new key for a database whose key is missing.
+
+// Other engines load this file too, and none of them uses all of it.
+#![allow(dead_code)]
+
+use clap::{CommandFactory, Parser};
+use fernet::Fernet;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+pub const VERSION: &str = "0.4.0";
+
+pub const DEFAULT_DB: &str = "network_cache.db";
+pub const DEFAULT_KEY: &str = "network_cache.key";
+
+/// Finding fields stored readable, and those stored encrypted.
+const PLAIN: [&str; 6] = ["finding_id", "rule_id", "category", "severity", "fix_classification", "detected_at"];
+const SENSITIVE: [&str; 4] = ["target", "summary", "detail", "evidence"];
+
+const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS scans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scanned_at TEXT NOT NULL,
+    source_version TEXT,
+    payload BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scan_id INTEGER REFERENCES scans(id),
+    finding_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    fix_classification TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    payload BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    target TEXT NOT NULL,
+    snapshot_type TEXT NOT NULL,
+    restored_at TEXT,
+    source_scan_id INTEGER REFERENCES scans(id),
+    payload BLOB NOT NULL
+);
+";
+
+const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS idx_findings_scan_id ON findings(scan_id);
+CREATE INDEX IF NOT EXISTS idx_findings_severity ON findings(severity);
+CREATE INDEX IF NOT EXISTS idx_findings_category ON findings(category);
+CREATE INDEX IF NOT EXISTS idx_findings_finding_id ON findings(finding_id);
+CREATE INDEX IF NOT EXISTS idx_snapshots_target ON snapshots(target);
+CREATE INDEX IF NOT EXISTS idx_snapshots_type ON snapshots(snapshot_type);
+CREATE INDEX IF NOT EXISTS idx_snapshots_source_scan_id ON snapshots(source_scan_id);
+";
+
+const SCAN_COLUMNS: &str = "SELECT id, scanned_at, source_version, payload FROM scans";
+const SNAPSHOT_COLUMNS: &str =
+    "SELECT id, created_at, target, snapshot_type, restored_at, source_scan_id, payload FROM snapshots";
+
+/// The time now, written the way Python's `datetime.now(utc).isoformat()` does.
+pub fn now_utc() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string()
+}
+
+/// Indented JSON using only ASCII characters, as Python writes it. Python on
+/// Windows doesn't assume files are UTF-8, so a raw Arabic Wi-Fi name could be
+/// read back garbled; an escaped one can't.
+pub fn to_ascii_json(value: &Value) -> String {
+    escape_non_ascii(&serde_json::to_string_pretty(value).expect("a JSON value always serializes"))
+}
+
+fn escape_non_ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
+/// Reads the key, or creates one that only its owner can read (Windows has no
+/// such file permission).
+fn load_or_create_key(path: &Path, db: &Path) -> Result<String, String> {
+    let fail = |e: std::io::Error| format!("key file {}: {e}", path.display());
+    if !path.exists() && std::fs::metadata(db).is_ok_and(|m| m.len() > 0) {
+        return Err(format!(
+            "{} exists but its key file {} is missing, so it can't be read. Put the key back, or delete the database \
+             to start a new one.",
+            db.display(),
+            path.display()
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Ok(mut file) => {
+            let key = Fernet::generate_key();
+            file.write_all(key.as_bytes()).map_err(fail)?;
+            Ok(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::read_to_string(path).map(|k| k.trim().to_string()).map_err(fail)
+        }
+        Err(e) => Err(fail(e)),
+    }
+}
+
+pub struct Scan {
+    pub id: i64,
+    pub scanned_at: String,
+    pub source_version: Option<String>,
+    pub discovery: Value,
+}
+
+pub struct Snapshot {
+    pub id: i64,
+    pub created_at: String,
+    pub target: String,
+    pub snapshot_type: String,
+    pub restored_at: Option<String>,
+    pub source_scan_id: Option<i64>,
+    pub state: Value,
+    pub reason: Option<String>,
+}
+
+/// Which findings to return. Leave a field empty to not filter on it.
+#[derive(Default)]
+pub struct FindingFilter<'a> {
+    pub scan_id: Option<i64>,
+    pub severity: Option<&'a str>,
+    pub category: Option<&'a str>,
+    pub fix_classification: Option<&'a str>,
+    pub finding_id: Option<&'a str>,
+}
+
+pub struct Cache {
+    conn: Connection,
+    fernet: Fernet,
+    db: PathBuf,
+    key: PathBuf,
+}
+
+impl Cache {
+    pub fn open(db: &Path, key: &Path) -> Result<Cache, String> {
+        let fernet = Fernet::new(&load_or_create_key(key, db)?)
+            .ok_or_else(|| format!("{} doesn't hold a valid key", key.display()))?;
+        let connect = || -> rusqlite::Result<Connection> {
+            let conn = Connection::open(db)?;
+            conn.busy_timeout(Duration::from_secs(5))?;
+            conn.pragma_update(None, "foreign_keys", true)?;
+            conn.execute_batch(TABLES)?;
+            // Added in v0.3.0; a database from v0.2.0 doesn't have it yet.
+            let has_source = conn
+                .prepare("SELECT 1 FROM pragma_table_info('snapshots') WHERE name = 'source_scan_id'")?
+                .exists([])?;
+            if !has_source {
+                conn.execute_batch("ALTER TABLE snapshots ADD COLUMN source_scan_id INTEGER REFERENCES scans(id)")?;
+            }
+            conn.execute_batch(INDEXES)?;
+            Ok(conn)
+        };
+        let conn = connect().map_err(|e| format!("database {}: {e}", db.display()))?;
+        Ok(Cache { conn, fernet, db: db.into(), key: key.into() })
+    }
+
+    fn fail(&self, e: rusqlite::Error) -> String {
+        format!("database {}: {e}", self.db.display())
+    }
+
+    fn encrypt(&self, value: &Value) -> Vec<u8> {
+        self.fernet.encrypt(escape_non_ascii(&value.to_string()).as_bytes()).into_bytes()
+    }
+
+    fn decrypt(&self, blob: &[u8]) -> Result<Value, String> {
+        let text = std::str::from_utf8(blob).ok().and_then(|token| self.fernet.decrypt(token).ok());
+        text.and_then(|t| serde_json::from_slice(&t).ok()).ok_or_else(|| {
+            format!(
+                "Could not decrypt a row in {} with the key at {} -- wrong key file, or the database was tampered with.",
+                self.db.display(),
+                self.key.display()
+            )
+        })
+    }
+
+    /// Stores one A1 scan and returns its id.
+    pub fn write_scan(&self, discovery: &Value, source_version: Option<&str>) -> Result<i64, String> {
+        self.conn
+            .execute(
+                "INSERT INTO scans (scanned_at, source_version, payload) VALUES (?1, ?2, ?3)",
+                params![now_utc(), source_version, self.encrypt(discovery)],
+            )
+            .map_err(|e| self.fail(e))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn read_scan(&self, row: (i64, String, Option<String>, Vec<u8>)) -> Result<Scan, String> {
+        let (id, scanned_at, source_version, payload) = row;
+        Ok(Scan { id, scanned_at, source_version, discovery: self.decrypt(&payload)? })
+    }
+
+    pub fn scan(&self, id: i64) -> Result<Option<Scan>, String> {
+        let row = self
+            .conn
+            .query_row(&format!("{SCAN_COLUMNS} WHERE id = ?1"), [id], |r| r.try_into())
+            .optional()
+            .map_err(|e| self.fail(e))?;
+        row.map(|r| self.read_scan(r)).transpose()
+    }
+
+    /// Newest first.
+    pub fn scans(&self, limit: u32) -> Result<Vec<Scan>, String> {
+        let rows =
+            self.query(&format!("{SCAN_COLUMNS} ORDER BY id DESC LIMIT ?1"), params![limit], |r| r.try_into())?;
+        rows.into_iter().map(|r| self.read_scan(r)).collect()
+    }
+
+    fn query<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        read: impl FnMut(&Row) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, String> {
+        let run = || -> rusqlite::Result<Vec<T>> { self.conn.prepare(sql)?.query_map(params, read)?.collect() };
+        run().map_err(|e| self.fail(e))
+    }
+
+    /// Stores A2 findings, all or none, and returns how many.
+    pub fn write_findings(&mut self, findings: &[Value], scan_id: Option<i64>) -> Result<usize, String> {
+        let mut rows = Vec::new();
+        for f in findings {
+            let missing: Vec<&str> = PLAIN.into_iter().filter(|k| !f[*k].is_string()).collect();
+            if !missing.is_empty() {
+                return Err(format!("Finding is missing required field(s) {}: {f}", missing.join(", ")));
+            }
+            let sensitive: serde_json::Map<_, _> =
+                SENSITIVE.map(|k| (k.to_string(), f[k].clone())).into_iter().collect();
+            rows.push((PLAIN.map(|k| f[k].as_str().unwrap_or_default()), self.encrypt(&Value::Object(sensitive))));
+        }
+        let mut store = || -> rusqlite::Result<()> {
+            let tx = self.conn.transaction()?;
+            for (plain, payload) in &rows {
+                let [finding_id, rule_id, category, severity, fix, detected_at] = plain;
+                tx.execute(
+                    "INSERT INTO findings (scan_id, finding_id, rule_id, category, severity, fix_classification,
+                     detected_at, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![scan_id, finding_id, rule_id, category, severity, fix, detected_at, payload],
+                )?;
+            }
+            tx.commit()
+        };
+        store().map_err(|e| format!("database {}: {e}", self.db.display()))?;
+        Ok(rows.len())
+    }
+
+    /// Newest first, each with the fields A2 gave it plus `id` and `scan_id`.
+    pub fn findings(&self, filter: &FindingFilter) -> Result<Vec<Value>, String> {
+        let rows = self.query(
+            "SELECT id, scan_id, finding_id, rule_id, category, severity, fix_classification, detected_at, payload
+             FROM findings
+             WHERE (?1 IS NULL OR scan_id = ?1) AND (?2 IS NULL OR severity = ?2) AND (?3 IS NULL OR category = ?3)
+               AND (?4 IS NULL OR fix_classification = ?4) AND (?5 IS NULL OR finding_id = ?5)
+             ORDER BY id DESC",
+            params![filter.scan_id, filter.severity, filter.category, filter.fix_classification, filter.finding_id],
+            |r| {
+                let mut finding = json!({"id": r.get::<_, i64>(0)?, "scan_id": r.get::<_, Option<i64>>(1)?});
+                for (i, key) in PLAIN.iter().enumerate() {
+                    // The column order above is PLAIN's order.
+                    finding[*key] = json!(r.get::<_, String>(i + 2)?);
+                }
+                Ok((finding, r.get::<_, Vec<u8>>(8)?))
+            },
+        )?;
+        rows.into_iter()
+            .map(|(mut finding, payload)| {
+                let mut sensitive = self.decrypt(&payload)?;
+                for key in SENSITIVE {
+                    finding[key] = sensitive[key].take();
+                }
+                Ok(finding)
+            })
+            .collect()
+    }
+
+    /// Records a state, or something A4 did, and returns the row's id.
+    /// `source_scan_id` is the A1 scan it was based on.
+    pub fn write_snapshot(
+        &self,
+        target: &str,
+        snapshot_type: &str,
+        state: &Value,
+        reason: Option<&str>,
+        source_scan_id: Option<i64>,
+    ) -> Result<i64, String> {
+        let payload = self.encrypt(&json!({"state": state, "reason": reason}));
+        self.conn
+            .execute(
+                "INSERT INTO snapshots (created_at, target, snapshot_type, source_scan_id, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![now_utc(), target, snapshot_type, source_scan_id, payload],
+            )
+            .map_err(|e| self.fail(e))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn read_snapshots(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Snapshot>, String> {
+        let rows = self.query(sql, params, |r| {
+            let snapshot = Snapshot {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                target: r.get(2)?,
+                snapshot_type: r.get(3)?,
+                restored_at: r.get(4)?,
+                source_scan_id: r.get(5)?,
+                state: Value::Null,
+                reason: None,
+            };
+            Ok((snapshot, r.get::<_, Vec<u8>>(6)?))
+        })?;
+        rows.into_iter()
+            .map(|(mut snapshot, payload)| {
+                let mut data = self.decrypt(&payload)?;
+                snapshot.state = data["state"].take();
+                snapshot.reason = data["reason"].as_str().map(str::to_string);
+                Ok(snapshot)
+            })
+            .collect()
+    }
+
+    pub fn snapshot(&self, id: i64) -> Result<Option<Snapshot>, String> {
+        Ok(self.read_snapshots(&format!("{SNAPSHOT_COLUMNS} WHERE id = ?1"), [id])?.pop())
+    }
+
+    /// Newest first.
+    pub fn snapshots(&self, target: Option<&str>, kind: Option<&str>, limit: u32) -> Result<Vec<Snapshot>, String> {
+        let sql = format!(
+            "{SNAPSHOT_COLUMNS} WHERE (?1 IS NULL OR target = ?1) AND (?2 IS NULL OR snapshot_type = ?2)
+             ORDER BY id DESC LIMIT ?3"
+        );
+        self.read_snapshots(&sql, params![target, kind, limit])
+    }
+
+    pub fn mark_snapshot_restored(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE snapshots SET restored_at = ?1 WHERE id = ?2", params![now_utc(), id])
+            .map(drop)
+            .map_err(|e| self.fail(e))
+    }
+}
+
+/// Writes one row of each kind to a new database, reads them back, and checks
+/// that nothing private can be found in the file itself.
+pub fn selftest(db: &Path, key: &Path) -> Result<(), String> {
+    if db.exists() || key.exists() {
+        return Err(format!(
+            "Refusing to self-test over an existing {} or {} -- pass --db and --key pointing at throwaway paths.",
+            db.display(),
+            key.display()
+        ));
+    }
+    let result = selftest_in(db, key);
+    let _ = std::fs::remove_file(db);
+    let _ = std::fs::remove_file(key);
+    result
+}
+
+fn selftest_in(db: &Path, key: &Path) -> Result<(), String> {
+    const SECRET: &str = "SELFTEST-CANARY-f3a9c2";
+    let mut cache = Cache::open(db, key)?;
+    let scan_id = cache.write_scan(&json!({"local_ip": "10.0.0.5", "canary": SECRET}), Some("selftest"))?;
+    let finding = json!({
+        "finding_id": "selftest_finding", "rule_id": "selftest_rule", "category": "wifi", "severity": "info",
+        "target": SECRET, "summary": "selftest", "detail": SECRET, "fix_classification": "not-fixable",
+        "evidence": {"marker": SECRET}, "detected_at": now_utc(),
+    });
+    cache.write_findings(std::slice::from_ref(&finding), Some(scan_id))?;
+    let state = json!({"admin_enabled": true, "marker": SECRET});
+    let snapshot_id = cache.write_snapshot("selftest", "selftest", &state, Some(SECRET), Some(scan_id))?;
+
+    let scan = cache.scan(scan_id)?.ok_or("the scan wasn't found again")?;
+    let found = cache.findings(&FindingFilter { scan_id: Some(scan_id), ..Default::default() })?;
+    let snapshot = cache.snapshot(snapshot_id)?.ok_or("the snapshot wasn't found again")?;
+    drop(cache);
+    if scan.discovery["canary"] != SECRET {
+        return Err("the scan came back different".into());
+    }
+    if found.len() != 1 || PLAIN.iter().chain(&SENSITIVE).any(|k| found[0][*k] != finding[*k]) {
+        return Err("the finding came back different".into());
+    }
+    if snapshot.state != state
+        || snapshot.reason.as_deref() != Some(SECRET)
+        || snapshot.source_scan_id != Some(scan_id)
+        || snapshot.target != "selftest"
+    {
+        return Err("the snapshot came back different".into());
+    }
+    let raw = std::fs::read(db).map_err(|e| format!("could not read {}: {e}", db.display()))?;
+    if raw.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()) {
+        return Err("the test text can be read inside the database file, so it isn't being encrypted".into());
+    }
+    Ok(())
+}
+
+// ---- The program: options and printing ----
+
+/// Offline encrypted cache (Module A6): stores scans, findings and rollback events
+#[derive(Parser)]
+#[command(name = "a6_cache", version = VERSION)]
+struct Args {
+    /// Database file
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_DB)]
+    db: PathBuf,
+    /// Encryption key file
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_KEY)]
+    key: PathBuf,
+    /// Import an A1 --json export as a new scan
+    #[arg(long, value_name = "PATH")]
+    import_scan: Option<PathBuf>,
+    /// Label to store with an imported scan
+    #[arg(long, value_name = "TEXT")]
+    source_version: Option<String>,
+    /// Import an A2 --json export's findings
+    #[arg(long, value_name = "PATH")]
+    import_findings: Option<PathBuf>,
+    /// Attach --import-findings to this scan, or list only its findings
+    #[arg(long, value_name = "ID")]
+    scan_id: Option<i64>,
+    /// List recent scans
+    #[arg(long)]
+    list_scans: bool,
+    /// List findings
+    #[arg(long)]
+    list_findings: bool,
+    /// List snapshots and rollback events
+    #[arg(long)]
+    list_snapshots: bool,
+    /// Only findings with this severity
+    #[arg(long)]
+    severity: Option<String>,
+    /// Only findings in this category
+    #[arg(long)]
+    category: Option<String>,
+    /// Only snapshots of this target (e.g. an interface name)
+    #[arg(long)]
+    target: Option<String>,
+    /// Most rows for --list-scans and --list-snapshots
+    #[arg(long, default_value_t = 10)]
+    limit: u32,
+    /// Check storing, reading back and encryption on throwaway files, then exit
+    #[arg(long)]
+    selftest: bool,
+}
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("-")
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice(bytes).map_err(|e| format!("{} isn't valid JSON: {e}", path.display()))
+}
+
+fn run(args: &Args) -> Result<bool, String> {
+    if args.selftest {
+        selftest(&args.db, &args.key)?;
+        println!(
+            "PASS: a scan, a finding and a snapshot came back unchanged, and the database file doesn't show them."
+        );
+        return Ok(true);
+    }
+    let listing = args.list_scans || args.list_findings || args.list_snapshots;
+    if !listing && args.import_scan.is_none() && args.import_findings.is_none() {
+        return Ok(false);
+    }
+    let mut cache = Cache::open(&args.db, &args.key)?;
+    if let Some(path) = &args.import_scan {
+        let id = cache.write_scan(&read_json(path)?, args.source_version.as_deref())?;
+        println!("Imported scan from {} as scan id {id}", path.display());
+    }
+    if let Some(path) = &args.import_findings {
+        let data = read_json(path)?;
+        let findings = data["findings"].as_array().or(data.as_array());
+        let findings = findings.ok_or_else(|| format!("{} holds no list of findings", path.display()))?;
+        let count = cache.write_findings(findings, args.scan_id)?;
+        let link = args.scan_id.map_or("(no scan id given)".into(), |id| format!("linked to scan id {id}"));
+        println!("Imported {count} finding(s) from {} {link}", path.display());
+    }
+    if args.list_scans {
+        let scans = cache.scans(args.limit)?;
+        if scans.is_empty() {
+            println!("No scans yet.");
+        }
+        for s in scans {
+            println!(
+                "[{}] {}  source={}  local_ip={}  gateway={}",
+                s.id,
+                s.scanned_at,
+                s.source_version.as_deref().unwrap_or("-"),
+                text(&s.discovery["local_ip"]),
+                text(&s.discovery["gateway"])
+            );
+        }
+    }
+    if args.list_findings {
+        let findings = cache.findings(&FindingFilter {
+            scan_id: args.scan_id,
+            severity: args.severity.as_deref(),
+            category: args.category.as_deref(),
+            ..Default::default()
+        })?;
+        if findings.is_empty() {
+            println!("No findings match.");
+        }
+        for f in findings {
+            println!(
+                "[{:<8}] scan={} {:<10} {:<15} {}  (id {})",
+                text(&f["severity"]).to_uppercase(),
+                f["scan_id"].as_i64().map_or("-".into(), |id| id.to_string()),
+                text(&f["category"]),
+                text(&f["target"]),
+                text(&f["summary"]),
+                text(&f["finding_id"])
+            );
+        }
+    }
+    if args.list_snapshots {
+        let snapshots = cache.snapshots(args.target.as_deref(), None, args.limit)?;
+        if snapshots.is_empty() {
+            println!("No snapshots match.");
+        }
+        for s in snapshots {
+            println!(
+                "[{}] {}  {:<24} target={:<12} scan={:<4} {}",
+                s.id,
+                s.created_at,
+                s.snapshot_type,
+                s.target,
+                s.source_scan_id.map_or("-".into(), |id| id.to_string()),
+                s.restored_at.map_or("not restored".into(), |t| format!("restored {t}"))
+            );
+        }
+    }
+    Ok(true)
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    match run(&args) {
+        Ok(did_something) => {
+            if !did_something {
+                let _ = Args::command().print_help();
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fresh paths, removed afterwards.
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            let dir = std::env::temp_dir().join(format!("a6-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+        fn paths(&self) -> (PathBuf, PathBuf) {
+            (self.0.join("c.db"), self.0.join("c.key"))
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn selftest_passes_and_cleans_up() {
+        let t = Temp::new("selftest");
+        let (db, key) = t.paths();
+        selftest(&db, &key).unwrap();
+        assert!(!db.exists() && !key.exists());
+    }
+
+    #[test]
+    fn wrong_or_missing_key_is_reported() {
+        let t = Temp::new("key");
+        let (db, key) = t.paths();
+        Cache::open(&db, &key).unwrap().write_scan(&json!({"a": 1}), None).unwrap();
+        std::fs::write(&key, Fernet::generate_key()).unwrap();
+        let error = Cache::open(&db, &key).unwrap().scans(1).err().unwrap();
+        assert!(error.contains("wrong key file"), "{error}");
+        std::fs::remove_file(&key).unwrap();
+        assert!(Cache::open(&db, &key).err().unwrap().contains("missing"));
+        assert!(!key.exists(), "no new key may be made for an existing database");
+    }
+
+    #[test]
+    fn opens_a_v0_2_0_database() {
+        let t = Temp::new("old");
+        let (db, key) = t.paths();
+        std::fs::write(&key, Fernet::generate_key()).unwrap();
+        let old = Connection::open(&db).unwrap();
+        old.execute_batch(&TABLES.replace("    source_scan_id INTEGER REFERENCES scans(id),\n", "")).unwrap();
+        drop(old);
+        let cache = Cache::open(&db, &key).unwrap();
+        let id = cache.write_snapshot("x", "y", &json!({}), None, None).unwrap();
+        assert_eq!(cache.snapshot(id).unwrap().unwrap().source_scan_id, None);
+        cache.mark_snapshot_restored(id).unwrap();
+        assert!(cache.snapshots(Some("x"), None, 5).unwrap()[0].restored_at.is_some());
+        assert!(cache.snapshots(Some("z"), None, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn json_is_ascii_and_round_trips() {
+        let value = json!({"ssid": "شبكة 📶", "x": 1.0});
+        let text = to_ascii_json(&value);
+        assert!(text.is_ascii());
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+    }
+}

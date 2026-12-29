@@ -1,0 +1,1169 @@
+//! Module A4: compares this computer's network settings with a saved scan and
+//! puts back what changed.
+//!
+//! A Rust port of `a4_snapshot_rollback_v0.4.0.py`. The baseline is any A1
+//! scan in the A6 cache, so nothing has to be saved by hand beforehand. A1 is
+//! used for reading the live settings, so both sides are read the same way.
+//!
+//! What it covers: adapter on/off, MTU, DNS servers, DHCP or fixed address,
+//! Wi-Fi radio, added hosts-file lines, the system proxy, and Wi-Fi power
+//! saving on Linux. Everything else A1 finds is an observation, not a setting.
+//! This computer only: router settings need the Credential Manager first.
+//!
+//! VERSION: 0.5.0
+//!
+//! CHANGELOG
+//! 0.5.0 -- First Rust version. After changing something it reads the setting
+//!          again and reports failure if it didn't change. A changed fixed
+//!          address is now noticed too. See rust/README.md for the rest.
+
+// Other engines load this file too, and none of them uses all of it.
+#![allow(dead_code)]
+
+#[path = "a1_discovery.rs"]
+pub mod a1_discovery;
+use a1_discovery::a6_cache;
+
+use a1_discovery::{local, probes, util::Os};
+use a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, Scan};
+use clap::{CommandFactory, Parser};
+use diff::{Difference, Live};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+pub const VERSION: &str = "0.5.0";
+
+/// The outcome of one change: what was done, or why it failed.
+pub type Outcome = Result<String, String>;
+
+pub struct Comparison {
+    pub differences: Vec<Difference>,
+    /// Settings that couldn't be read just now, so weren't compared.
+    pub not_compared: Vec<String>,
+    pub scan: Scan,
+}
+
+pub fn baseline(cache: &Cache, scan_id: Option<i64>) -> Result<Scan, String> {
+    match scan_id {
+        Some(id) => cache.scan(id)?.ok_or_else(|| format!("No scan with id {id} in the cache.")),
+        None => cache.scans(1)?.pop().ok_or_else(|| "The cache has no scans yet -- run A1 with --cache first.".into()),
+    }
+}
+
+/// Compares the live settings with a scan, without changing anything.
+pub fn compare(os: Os, scan: Scan) -> Comparison {
+    let live = Live::read(os);
+    let (differences, not_compared) = diff::differences(os, &scan.discovery, &live);
+    Comparison { differences, not_compared, scan }
+}
+
+/// Puts back every difference that can be. With `dry_run`, only marks them.
+/// Either way the event is recorded in the cache.
+pub fn rollback(os: Os, cache: &Cache, scan: Scan, dry_run: bool) -> Comparison {
+    let mut result = compare(os, scan);
+    for d in &mut result.differences {
+        d.action = Some(match (d.revertible, dry_run) {
+            (false, _) => "skipped-not-revertible",
+            (true, true) => "skipped-dry-run",
+            (true, false) => match settings::revert(os, d) {
+                Ok(message) => {
+                    d.message = Some(message);
+                    "reverted"
+                }
+                Err(message) => {
+                    d.message = Some(message);
+                    "failed"
+                }
+            },
+        });
+    }
+    if result.differences.iter().any(|d| d.message.is_some()) {
+        check_applied(os, &result.scan.discovery, &mut result.differences);
+    }
+    let id = result.scan.id;
+    let reason = format!("rollback against scan {id}{}", if dry_run { " (dry run)" } else { "" });
+    let state = json!({"differences": result.differences, "dry_run": dry_run});
+    if let Err(e) = cache.write_snapshot("rollback", "rollback_event", &state, Some(&reason), Some(id)) {
+        eprintln!("! this rollback couldn't be recorded in the cache: {e}");
+    }
+    result
+}
+
+/// Reads the settings again: what a tool says about its own success isn't
+/// proof. Some changes take a few seconds, so look more than once.
+fn check_applied(os: Os, baseline: &Value, tried: &mut [Difference]) {
+    for wait in [0, 1, 2, 4] {
+        std::thread::sleep(Duration::from_secs(wait));
+        let live = Live::read(os);
+        let (still, _) = diff::differences(os, baseline, &live);
+        let mut pending = false;
+        for d in tried.iter_mut().filter(|d| d.message.is_some()) {
+            if !live.can_read(d.category) {
+                continue; // Can't check, so keep what the tool said.
+            }
+            let applied = !still.iter().any(|s| s.category == d.category && s.target == d.target);
+            if applied {
+                d.action = Some("reverted");
+            } else if d.action == Some("reverted") || d.action == Some("unconfirmed") {
+                d.action = Some("unconfirmed");
+                pending = true;
+            }
+        }
+        if !pending {
+            return;
+        }
+    }
+    for d in tried.iter_mut().filter(|d| d.action == Some("unconfirmed")) {
+        d.action = Some("failed");
+        let ran = d.message.take().unwrap_or_default();
+        d.message = Some(format!("{ran}, but the setting still isn't back to what it was"));
+    }
+}
+
+pub struct Verdict {
+    pub message: String,
+    /// Present only if a rollback was done.
+    pub rollback: Option<Comparison>,
+}
+
+/// Rolls back if the internet can't be reached. Decided by a real connection,
+/// not by pinging the router: many routers ignore ping while working fine.
+pub fn verify_and_rollback(os: Os, cache: &Cache, scan_id: Option<i64>) -> Result<Verdict, String> {
+    let scan = baseline(cache, scan_id)?;
+    let (ip, _) = local::local_ip_and_subnet(os);
+    let gateway = local::default_gateway(os, ip);
+    let loss = probes::gateway_latency(os, gateway.as_deref())["loss_percent"].clone();
+    if probes::internet_reachability()["reachable"] == true {
+        let loss = if loss.is_null() { "unknown".into() } else { format!("{loss}%") };
+        let message = format!("Still reachable (internet OK, gateway ping loss {loss}) -- no rollback needed.");
+        return Ok(Verdict { message, rollback: None });
+    }
+    let result = rollback(os, cache, scan, false);
+    let count = |action| result.differences.iter().filter(|d| d.action == Some(action)).count();
+    let (reverted, failed) = (count("reverted"), count("failed"));
+    let mut message =
+        format!("Internet unreachable -- rolled back against scan {}: {reverted} reverted", result.scan.id);
+    if failed > 0 {
+        message += &format!(", {failed} FAILED");
+    }
+    if reverted + failed == 0 {
+        message += " (nothing revertible was different)";
+    }
+    Ok(Verdict { message, rollback: Some(result) })
+}
+
+/// Finds which settings differ between a saved scan and the computer now.
+pub mod diff {
+    use super::a1_discovery::util::{Errors, Os};
+    use super::a1_discovery::{interfaces, local, system, wifi};
+    use serde::Serialize;
+    use serde_json::{Value, json};
+
+    /// One setting that isn't what it was. Stored in A6 in this shape.
+    #[derive(Serialize, Debug, Clone)]
+    pub struct Difference {
+        pub category: &'static str,
+        pub target: String,
+        pub baseline: Value,
+        pub current: Value,
+        pub revertible: bool,
+        /// Why it can't be put back.
+        pub note: Option<String>,
+        /// The name macOS and Linux tools use for the adapter's settings.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub connection_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub action: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub message: Option<String>,
+    }
+
+    impl Difference {
+        fn new(category: &'static str, target: &str, baseline: Value, current: Value) -> Difference {
+            Difference {
+                category,
+                target: target.into(),
+                baseline,
+                current,
+                revertible: true,
+                note: None,
+                connection_name: None,
+                action: None,
+                message: None,
+            }
+        }
+
+        fn not_revertible(mut self, why: impl Into<String>) -> Difference {
+            self.revertible = false;
+            self.note = Some(why.into());
+            self
+        }
+    }
+
+    /// The settings A4 can compare, as A1 reads them right now.
+    pub struct Live {
+        interfaces: Value,
+        network: Value,
+        radio: Value,
+        hosts: Value,
+        proxy: Value,
+        power_save: Value,
+        /// (section, why it couldn't be read)
+        unreadable: Vec<(&'static str, String)>,
+    }
+
+    impl Live {
+        pub fn read(os: Os) -> Live {
+            let mut unreadable = Vec::new();
+            let mut section = |name, (value, errors): (Value, Errors)| {
+                // Messages next to real data are only remarks.
+                let empty = match &value {
+                    Value::Null => true,
+                    Value::Array(a) => a.is_empty(),
+                    Value::Object(o) => o.values().all(Value::is_null),
+                    _ => false,
+                };
+                if empty && !errors.is_empty() {
+                    unreadable.push((name, errors.join("; ")));
+                }
+                value
+            };
+            let as_json = |(list, errors)| (json!(list), errors);
+            let hosts = system::hosts_file(os);
+            Live {
+                interfaces: section("network adapters", {
+                    let (list, errors) = interfaces::interface_status(os);
+                    (json!(list), errors)
+                }),
+                network: section("adapter addresses and DNS", local::interface_network_config(os)),
+                radio: section("Wi-Fi radio", wifi::radio_state(os)),
+                hosts: section("hosts file", (json!(hosts.0), hosts.1)),
+                proxy: section("system proxy", system::proxy_config(os)),
+                power_save: if os == Os::Linux {
+                    section("Wi-Fi power saving", as_json(wifi::power_save()))
+                } else {
+                    Value::Null
+                },
+                unreadable,
+            }
+        }
+
+        fn problem(&self, section: &str) -> Option<&str> {
+            self.unreadable.iter().find(|(name, _)| *name == section).map(|(_, why)| why.as_str())
+        }
+
+        /// Whether settings of this category could be read.
+        pub fn can_read(&self, category: &str) -> bool {
+            let section = match category {
+                "interface_admin_state" | "interface_mtu" => "network adapters",
+                "interface_dns" | "interface_ip_mode" => "adapter addresses and DNS",
+                "wifi_radio" => "Wi-Fi radio",
+                "hosts_file_entries" => "hosts file",
+                "system_proxy_config" => "system proxy",
+                _ => "Wi-Fi power saving",
+            };
+            self.problem(section).is_none()
+        }
+    }
+
+    fn items(v: &Value) -> &[Value] {
+        v.as_array().map_or(&[], Vec::as_slice)
+    }
+
+    fn sorted_text(v: &Value) -> Vec<&str> {
+        let mut list: Vec<&str> = items(v).iter().filter_map(Value::as_str).collect();
+        list.sort_unstable();
+        list
+    }
+
+    /// Returns the differences, and what couldn't be compared because it can't be
+    /// read now. The latter must be shown: silence would look like "no change".
+    pub fn differences(os: Os, baseline: &Value, live: &Live) -> (Vec<Difference>, Vec<String>) {
+        let mut out = Vec::new();
+        adapters(baseline, live, &mut out);
+        addresses(os, baseline, live, &mut out);
+        let on_off = |v: &Value| matches!(v.as_str(), Some("on" | "off"));
+
+        let (was, now) = (&baseline["wifi_radio_state"]["software"], &live.radio["software"]);
+        if on_off(was) && on_off(now) && was != now {
+            out.push(Difference::new("wifi_radio", "wifi", was.clone(), now.clone()));
+        }
+        hosts(baseline, live, &mut out);
+        proxy(os, baseline, live, &mut out);
+
+        let (was, now) = (&baseline["wifi_power_save"], &live.power_save);
+        if on_off(was) && on_off(now) && was != now {
+            out.push(Difference::new("wifi_power_management", "wifi", was.clone(), now.clone()));
+        }
+
+        let had = |key: &str| match &baseline[key] {
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => o.values().any(|v| !v.is_null()),
+            other => !other.is_null(),
+        };
+        let not_compared = [
+            ("network adapters", "interfaces"),
+            ("adapter addresses and DNS", "interface_network_config"),
+            ("Wi-Fi radio", "wifi_radio_state"),
+            ("hosts file", "hosts_file"),
+            ("system proxy", "system_proxy_config"),
+            ("Wi-Fi power saving", "wifi_power_save"),
+        ]
+        .into_iter()
+        .filter(|(_, key)| had(key))
+        .filter_map(|(section, _)| Some(format!("{section}: {}", live.problem(section)?)))
+        .collect();
+        (out, not_compared)
+    }
+
+    fn adapters(baseline: &Value, live: &Live, out: &mut Vec<Difference>) {
+        if live.problem("network adapters").is_some() {
+            return;
+        }
+        for was in items(&baseline["interfaces"]) {
+            let Some(name) = was["name"].as_str() else { continue };
+            let Some(now) = items(&live.interfaces).iter().find(|i| i["name"] == name) else {
+                out.push(
+                    Difference::new("interface_missing", name, was.clone(), Value::Null).not_revertible(format!(
+                        "{name} was in the baseline scan but isn't found on this machine now."
+                    )),
+                );
+                continue;
+            };
+            for (category, key) in [("interface_admin_state", "admin_enabled"), ("interface_mtu", "mtu")] {
+                if !was[key].is_null() && !now[key].is_null() && was[key] != now[key] {
+                    out.push(Difference::new(category, name, was[key].clone(), now[key].clone()));
+                }
+            }
+        }
+    }
+
+    fn addresses(os: Os, baseline: &Value, live: &Live, out: &mut Vec<Difference>) {
+        for (name, was) in baseline["interface_network_config"].as_object().into_iter().flatten() {
+            // Not listed now usually means switched off, which is reported above.
+            let Some(now) = live.network.get(name) else { continue };
+            let connection = now["connection_name"].as_str().map(str::to_string);
+            let no_connection = (os == Os::Linux && connection.is_none())
+                .then_some("no nmcli connection name for this interface -- can't revert");
+            let mut add = |mut d: Difference, problem: Option<&str>| {
+                d.connection_name = connection.clone();
+                out.push(match problem {
+                    Some(why) => d.not_revertible(why),
+                    None => d,
+                });
+            };
+
+            if sorted_text(&was["dns_servers"]) != sorted_text(&now["dns_servers"]) {
+                let servers = |v: &Value| json!(items(&v["dns_servers"]));
+                add(Difference::new("interface_dns", name, servers(was), servers(now)), no_connection);
+            }
+
+            let address = |v: &Value| {
+                json!({
+                    "mode": v["ip_assignment_mode"], "ip_address": v["ip_address"],
+                    "subnet_mask": v["subnet_mask"], "gateway": v["gateway"],
+                })
+            };
+            let (was, now) = (address(was), address(now));
+            // An address given by DHCP changes on its own; a fixed one doesn't.
+            let changed = match was["mode"].as_str() {
+                Some("dhcp") => now["mode"] != "dhcp",
+                Some("static") => was != now,
+                _ => false,
+            };
+            if changed {
+                let complete = ["ip_address", "subnet_mask", "gateway"].iter().all(|k| was[*k].is_string());
+                let incomplete = (was["mode"] == "static" && !complete)
+                    .then_some("baseline static config is incomplete -- can't revert to it");
+                add(Difference::new("interface_ip_mode", name, was, now), incomplete.or(no_connection));
+            }
+        }
+    }
+
+    /// Only lines added since the baseline. Lines that were removed aren't put
+    /// back: removing one is more likely a repair than a fault.
+    fn hosts(baseline: &Value, live: &Live, out: &mut Vec<Difference>) {
+        let key = |e: &Value| (e["ip"].clone(), sorted_text(&e["hostnames"]).join(" "));
+        let active = |list| items(list).iter().filter(|e| e["active"] == true);
+        let known: Vec<_> = active(&baseline["hosts_file"]).map(key).collect();
+        for entry in active(&live.hosts).filter(|e| !known.contains(&key(e))) {
+            let names: Vec<&str> = items(&entry["hostnames"]).iter().filter_map(Value::as_str).collect();
+            out.push(Difference::new("hosts_file_entries", &names.join(", "), Value::Null, entry.clone()));
+        }
+    }
+
+    fn proxy(os: Os, baseline: &Value, live: &Live, out: &mut Vec<Difference>) {
+        let was = &baseline["system_proxy_config"];
+        let now = &live.proxy;
+        if !was.is_object() || live.problem("system proxy").is_some() {
+            return;
+        }
+        let same = match os {
+            Os::Windows => ["proxy_enabled", "proxy_server"].iter().all(|k| was[*k] == now[*k]),
+            Os::Linux => ["http_proxy", "https_proxy"].iter().all(|k| was[*k] == now[*k]),
+            // macOS leaves settings out when they're off.
+            Os::MacOs => ["HTTP", "HTTPS"].iter().all(|kind| {
+                let field = |v: &Value, f| v[format!("{kind}{f}")].clone();
+                let on = |v| field(v, "Enable") == "1";
+                on(was) == on(now) && (!on(was) || ["Proxy", "Port"].iter().all(|f| field(was, f) == field(now, f)))
+            }),
+        };
+        if same {
+            return;
+        }
+        let d = Difference::new("system_proxy_config", "system_proxy", was.clone(), now.clone());
+        out.push(match os {
+            Os::Linux => d.not_revertible(
+                "Linux has no clean way to revert http_proxy/https_proxy -- those are environment variables of \
+             already-running processes, which can't be changed from outside them. Reported for visibility, not \
+             auto-reverted.",
+            ),
+            Os::MacOs if ["HTTPEnable", "HTTPSEnable"].iter().any(|k| was[*k] == "1") => d.not_revertible(
+                "A proxy was on in the baseline scan. This app can turn a Mac's proxy off, but not set one up again.",
+            ),
+            _ => d,
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn live() -> Live {
+            Live {
+                interfaces: json!([{"name": "Wi-Fi", "admin_enabled": true, "connected": true, "mtu": 1500}]),
+                network: json!({"Wi-Fi": {
+                "dns_servers": ["8.8.8.8", "1.1.1.1"], "ip_assignment_mode": "static", "ip_address": "192.168.1.9",
+                "subnet_mask": "255.255.255.0", "gateway": "192.168.1.1", "connection_name": "Shop"}}),
+                radio: json!({"hardware": "on", "software": "on"}),
+                hosts: json!([{"ip": "127.0.0.1", "hostnames": ["b", "a"], "active": true, "line_raw": "127.0.0.1 b a"}]),
+                proxy: json!({"proxy_enabled": false, "proxy_server": null}),
+                power_save: Value::Null,
+                unreadable: vec![],
+            }
+        }
+
+        fn baseline() -> Value {
+            let l = live();
+            json!({
+                "interfaces": l.interfaces, "interface_network_config": l.network, "wifi_radio_state": l.radio,
+                "hosts_file": l.hosts, "system_proxy_config": l.proxy, "wifi_power_save": null,
+            })
+        }
+
+        fn found(os: Os, scan: &Value, live: &Live) -> Vec<(&'static str, bool)> {
+            differences(os, scan, live).0.iter().map(|d| (d.category, d.revertible)).collect()
+        }
+
+        #[test]
+        fn same_settings_in_another_order_are_not_a_change() {
+            let mut scan = baseline();
+            scan["interface_network_config"]["Wi-Fi"]["dns_servers"] = json!(["1.1.1.1", "8.8.8.8"]);
+            scan["hosts_file"][0]["hostnames"] = json!(["a", "b"]);
+            assert_eq!(found(Os::Windows, &scan, &live()), []);
+        }
+
+        #[test]
+        fn fixed_address_changes_count_but_dhcp_ones_do_not() {
+            let mut scan = baseline();
+            scan["interface_network_config"]["Wi-Fi"]["ip_address"] = json!("192.168.1.5");
+            assert_eq!(found(Os::Windows, &scan, &live()), [("interface_ip_mode", true)]);
+            scan["interface_network_config"]["Wi-Fi"]["gateway"] = Value::Null;
+            assert_eq!(found(Os::Windows, &scan, &live()), [("interface_ip_mode", false)]);
+
+            scan["interface_network_config"]["Wi-Fi"]["ip_assignment_mode"] = json!("dhcp");
+            let mut now = live();
+            now.network["Wi-Fi"]["ip_assignment_mode"] = json!("dhcp");
+            assert_eq!(found(Os::Windows, &scan, &now), []);
+        }
+
+        #[test]
+        fn unreadable_settings_are_reported_not_guessed() {
+            let mut now = live();
+            now.interfaces = json!([]);
+            now.unreadable = vec![("network adapters", "netsh failed".into())];
+            let (found, not_compared) = differences(Os::Windows, &baseline(), &now);
+            assert!(found.is_empty(), "adapters must not be called missing: {found:?}");
+            assert_eq!(not_compared, ["network adapters: netsh failed"]);
+            assert!(!now.can_read("interface_mtu") && now.can_read("interface_dns"));
+        }
+
+        #[test]
+        fn mac_proxy_that_is_off_equals_one_never_set() {
+            let mut scan = baseline();
+            scan["system_proxy_config"] = json!({"ExceptionsList": "x"});
+            let mut now = live();
+            now.proxy = json!({"HTTPEnable": "0", "HTTPSEnable": "0"});
+            assert_eq!(found(Os::MacOs, &scan, &now), []);
+            now.proxy = json!({"HTTPEnable": "1", "HTTPProxy": "10.0.0.1", "HTTPPort": "80"});
+            assert_eq!(found(Os::MacOs, &scan, &now), [("system_proxy_config", true)]);
+        }
+    }
+}
+
+/// Puts one setting back. Each change is a short list of system commands, or
+/// a file or Windows API call where there's no command for it.
+///
+/// All of these need Administrator or root.
+pub mod settings {
+    use super::Outcome;
+    use super::a1_discovery::util::{Os, run};
+    use super::a1_discovery::{local, system, wifi};
+    use super::diff::Difference;
+    use serde_json::Value;
+
+    type Command = Vec<String>;
+
+    macro_rules! command {
+    ($($part:expr),+ $(,)?) => { vec![$($part.to_string()),+] };
+}
+    pub(crate) use command;
+
+    fn needs_admin(os: Os) -> &'static str {
+        match os {
+            Os::Windows => "this needs an elevated (Administrator) Command Prompt, if it isn't one already",
+            Os::Linux | Os::MacOs => "this needs root, if it isn't running as root already",
+        }
+    }
+
+    /// Runs the commands in order and stops at the first that fails.
+    pub(crate) fn run_all(os: Os, commands: &[Command]) -> Outcome {
+        let mut shown = Vec::new();
+        for command in commands {
+            let argv: Vec<&str> = command.iter().map(String::as_str).collect();
+            let quoted = |a: &&str| if a.is_empty() || a.contains(' ') { format!("\"{a}\"") } else { a.to_string() };
+            let label = argv.iter().map(quoted).collect::<Vec<_>>().join(" ");
+            let out = run(&argv, 30.0).map_err(|e| e.describe(&label))?;
+            if !out.ok {
+                return Err(format!("{label} failed: {} -- {}", out.message(), needs_admin(os)));
+            }
+            shown.push(label);
+        }
+        Ok(format!("Ran: {}", shown.join(" && ")))
+    }
+
+    /// Puts one difference back to its baseline value.
+    pub fn revert(os: Os, d: &Difference) -> Outcome {
+        let was_on = d.baseline == "on" || d.baseline == true;
+        let name = &d.target;
+        let commands = match d.category {
+            "interface_admin_state" => admin_state(os, name, was_on)?,
+            "interface_mtu" => mtu(os, name, &d.baseline)?,
+            "interface_dns" => {
+                let servers: Vec<&str> =
+                    d.baseline.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                dns(os, name, d.connection_name.as_deref(), &servers)?
+            }
+            "interface_ip_mode" => address(os, name, d.connection_name.as_deref(), &d.baseline)?,
+            "wifi_radio" => return wifi_radio(os, was_on),
+            "hosts_file_entries" => return remove_hosts_line(&system::hosts_path(os), &d.current),
+            "system_proxy_config" => return proxy(os, &d.baseline),
+            "wifi_power_management" => {
+                let mut errors = vec![];
+                let iface = wifi::iw_interface(&mut errors).ok_or_else(|| errors.join("; "))?;
+                vec![command!["iw", "dev", iface, "set", "power_save", if was_on { "on" } else { "off" }]]
+            }
+            other => return Err(format!("There is no way to put back {other}.")),
+        };
+        run_all(os, &commands)
+    }
+
+    /// macOS settings belong to a named service ("Wi-Fi"), not a device ("en0").
+    fn mac_service(device: &str, known: Option<&str>) -> Result<String, String> {
+        let find = || local::macos_hardware_ports().into_iter().find(|(d, _)| d == device).map(|(_, service)| service);
+        known.map(str::to_string).or_else(find).ok_or_else(|| format!("macOS lists no network service for {device}"))
+    }
+
+    fn admin_state(os: Os, name: &str, on: bool) -> Result<Vec<Command>, String> {
+        Ok(vec![match os {
+            Os::Windows => {
+                command![
+                    "netsh",
+                    "interface",
+                    "set",
+                    "interface",
+                    name,
+                    if on { "admin=enable" } else { "admin=disable" }
+                ]
+            }
+            Os::Linux => command!["ip", "link", "set", name, if on { "up" } else { "down" }],
+            Os::MacOs => {
+                let service = mac_service(name, None)?;
+                command!["networksetup", "-setnetworkserviceenabled", service, if on { "on" } else { "off" }]
+            }
+        }])
+    }
+
+    fn mtu(os: Os, name: &str, mtu: &Value) -> Result<Vec<Command>, String> {
+        let value = format!("mtu={mtu}");
+        Ok(vec![match os {
+            Os::Windows => {
+                command!["netsh", "interface", "ipv4", "set", "subinterface", name, value, "store=persistent"]
+            }
+            Os::Linux => command!["ip", "link", "set", name, "mtu", mtu],
+            Os::MacOs => command!["networksetup", "-setMTU", mac_service(name, None)?, mtu],
+        }])
+    }
+
+    /// No servers means "use the ones DHCP gives", not "no DNS".
+    fn dns(os: Os, name: &str, connection: Option<&str>, servers: &[&str]) -> Result<Vec<Command>, String> {
+        Ok(match os {
+            Os::Windows => {
+                let Some((first, rest)) = servers.split_first() else {
+                    return Ok(vec![command!["netsh", "interface", "ip", "set", "dns", name, "dhcp"]]);
+                };
+                let mut commands = vec![command!["netsh", "interface", "ip", "set", "dns", name, "static", first]];
+                for (i, server) in rest.iter().enumerate() {
+                    let index = format!("index={}", i + 2);
+                    commands.push(command!["netsh", "interface", "ip", "add", "dns", name, server, index]);
+                }
+                commands
+            }
+            Os::Linux => {
+                let connection = connection.ok_or_else(|| format!("no nmcli connection name known for {name}"))?;
+                let ignore_dhcp = if servers.is_empty() { "no" } else { "yes" };
+                vec![
+                    command![
+                        "nmcli",
+                        "con",
+                        "mod",
+                        connection,
+                        "ipv4.dns",
+                        servers.join(" "),
+                        "ipv4.ignore-auto-dns",
+                        ignore_dhcp
+                    ],
+                    command!["nmcli", "con", "up", connection],
+                ]
+            }
+            Os::MacOs => {
+                let mut command = command!["networksetup", "-setdnsservers", mac_service(name, connection)?];
+                command.extend(if servers.is_empty() { &["empty"] } else { servers }.iter().map(|s| s.to_string()));
+                vec![command]
+            }
+        })
+    }
+
+    /// Back to DHCP, or to the fixed address in the baseline.
+    fn address(os: Os, name: &str, connection: Option<&str>, baseline: &Value) -> Result<Vec<Command>, String> {
+        let field = |key: &str| baseline[key].as_str().ok_or_else(|| format!("the baseline has no {key} for {name}"));
+        let fixed = match field("mode")? {
+            "dhcp" => None,
+            _ => Some((field("ip_address")?, field("subnet_mask")?, field("gateway")?)),
+        };
+        Ok(match (os, fixed) {
+            (Os::Windows, None) => vec![command!["netsh", "interface", "ip", "set", "address", name, "dhcp"]],
+            (Os::Windows, Some((ip, mask, gateway))) => {
+                vec![command!["netsh", "interface", "ip", "set", "address", name, "static", ip, mask, gateway]]
+            }
+            (Os::Linux, _) => {
+                let connection = connection.ok_or_else(|| format!("no nmcli connection name known for {name}"))?;
+                // Clearing the old fixed address matters: NetworkManager would
+                // otherwise keep it next to the one from DHCP.
+                let (method, addresses, gateway) = match fixed {
+                    None => ("auto", String::new(), ""),
+                    Some((ip, mask, gateway)) => ("manual", format!("{ip}/{}", prefix_length(mask)?), gateway),
+                };
+                vec![
+                    command![
+                        "nmcli",
+                        "con",
+                        "mod",
+                        connection,
+                        "ipv4.method",
+                        method,
+                        "ipv4.addresses",
+                        addresses,
+                        "ipv4.gateway",
+                        gateway
+                    ],
+                    command!["nmcli", "con", "up", connection],
+                ]
+            }
+            (Os::MacOs, None) => vec![command!["networksetup", "-setdhcp", mac_service(name, connection)?]],
+            (Os::MacOs, Some((ip, mask, gateway))) => {
+                vec![command!["networksetup", "-setmanual", mac_service(name, connection)?, ip, mask, gateway]]
+            }
+        })
+    }
+
+    /// "255.255.255.0" -> 24
+    fn prefix_length(mask: &str) -> Result<u32, String> {
+        let bits =
+            mask.parse::<std::net::Ipv4Addr>().map(u32::from).map_err(|_| format!("{mask} isn't a subnet mask"))?;
+        if bits.leading_ones() == bits.count_ones() {
+            Ok(bits.count_ones())
+        } else {
+            Err(format!("{mask} isn't valid"))
+        }
+    }
+
+    fn wifi_radio(os: Os, on: bool) -> Outcome {
+        match os {
+            Os::Linux => run_all(os, &[command!["rfkill", if on { "unblock" } else { "block" }, "wifi"]]),
+            #[cfg(windows)]
+            Os::Windows => super::windows::set_wifi_radio(on),
+            #[cfg(not(windows))]
+            Os::Windows => Err("the Windows Wi-Fi radio can only be set on Windows".into()),
+            Os::MacOs => Err("macOS has no separate software switch for the Wi-Fi radio".into()),
+        }
+    }
+
+    /// Removes one line, matched exactly as A1 read it, and leaves every other
+    /// byte of the file as it was.
+    fn remove_hosts_line(path: &str, entry: &Value) -> Outcome {
+        let target = entry["line_raw"].as_str().ok_or("this hosts entry has no line to look for")?;
+        let bytes = std::fs::read(path).map_err(|e| format!("could not read {path}: {e}"))?;
+        let is_target = |line: &&[u8]| {
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)) == target
+        };
+        let lines: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
+        let kept: Vec<&[u8]> = lines.iter().copied().filter(|l| !is_target(l)).collect();
+        if kept.len() == lines.len() {
+            return Ok("The line was already gone from the hosts file".into());
+        }
+        std::fs::write(path, kept.concat()).map_err(|e| format!("could not write {path}: {e} -- this needs admin"))?;
+        Ok(format!("Removed \"{target}\" from the hosts file"))
+    }
+
+    fn proxy(os: Os, baseline: &Value) -> Outcome {
+        match os {
+            #[cfg(windows)]
+            Os::Windows => {
+                super::windows::set_proxy(baseline["proxy_enabled"] == true, baseline["proxy_server"].as_str())
+            }
+            #[cfg(not(windows))]
+            Os::Windows => Err(format!("the Windows proxy ({baseline}) can only be set on Windows")),
+            Os::Linux => Err("a Linux proxy can't be changed for programs that are already running".into()),
+            Os::MacOs => {
+                // There's no system-wide switch on macOS, only one per service.
+                let listing = run(&["networksetup", "-listallnetworkservices"], 10.0)
+                    .map_err(|e| e.describe("networksetup -listallnetworkservices"))?;
+                // The first line explains the "*" that marks disabled services.
+                let services = listing.stdout.lines().skip(1).map(|l| l.trim_start_matches('*').trim());
+                let commands: Vec<Command> = services
+                    .filter(|s| !s.is_empty())
+                    .flat_map(|s| {
+                        ["-setwebproxystate", "-setsecurewebproxystate"]
+                            .map(|flag| command!["networksetup", flag, s, "off"])
+                    })
+                    .collect();
+                if commands.is_empty() {
+                    return Err("macOS listed no network services to turn the proxy off for".into());
+                }
+                run_all(os, &commands)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn masks() {
+            assert_eq!(prefix_length("255.255.252.0"), Ok(22));
+            assert_eq!(prefix_length("0.0.0.0"), Ok(0));
+            assert!(prefix_length("255.0.255.0").is_err());
+            assert!(prefix_length("x").is_err());
+        }
+
+        #[test]
+        fn hosts_line_removal_keeps_every_other_byte() {
+            let path = std::env::temp_dir().join(format!("a4-hosts-{}", std::process::id()));
+            let path = path.to_str().unwrap();
+            let before = b"# caf\xe9\r\n127.0.0.1 localhost\r\n1.2.3.4  bad.example\r\n\n1.2.3.4 bad.example\n::1 x";
+            std::fs::write(path, before).unwrap();
+            let entry = json!({"line_raw": "1.2.3.4  bad.example"});
+            remove_hosts_line(path, &entry).unwrap();
+            let after = std::fs::read(path).unwrap();
+            assert_eq!(after, b"# caf\xe9\r\n127.0.0.1 localhost\r\n\n1.2.3.4 bad.example\n::1 x");
+            assert!(remove_hosts_line(path, &entry).unwrap().contains("already gone"));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// One-off repairs that aren't a rollback. Each is recorded in the cache,
+/// whether it worked or not.
+pub mod actions {
+    use super::Outcome;
+    use super::a1_discovery::firewall;
+    use super::a1_discovery::util::{CmdError, Os, run, run_quiet};
+    use super::a6_cache::{Cache, FindingFilter};
+    use super::settings::{command, run_all};
+    use serde_json::{Value, json};
+
+    fn record(cache: &Cache, target: &str, action: &str, reason: &str, outcome: Outcome) -> Outcome {
+        let (ok, message) = match &outcome {
+            Ok(m) => (true, m),
+            Err(m) => (false, m),
+        };
+        let state = json!({"action": action, "ok": ok, "message": message});
+        if let Err(e) = cache.write_snapshot(target, "one_shot_action", &state, Some(reason), None) {
+            eprintln!("! this action couldn't be recorded in the cache: {e}");
+        }
+        outcome
+    }
+
+    /// Clears the names this computer has looked up and remembered.
+    pub fn flush_dns_cache(os: Os, cache: &Cache) -> Outcome {
+        let outcome = match os {
+            Os::Windows => run_all(os, &[command!["ipconfig", "/flushdns"]]),
+            Os::Linux => {
+                // The same tool, under its new name and its old one.
+                if matches!(run(&["resolvectl", "--version"], 10.0), Err(CmdError::NotFound)) {
+                    run_all(os, &[command!["systemd-resolve", "--flush-caches"]])
+                        .map_err(|e| format!("{e} (this app only knows systemd's DNS cache)"))
+                } else {
+                    run_all(os, &[command!["resolvectl", "flush-caches"]])
+                }
+            }
+            // macOS keeps two caches.
+            Os::MacOs => {
+                run_all(os, &[command!["dscacheutil", "-flushcache"], command!["killall", "-HUP", "mDNSResponder"]])
+            }
+        };
+        record(cache, "dns_cache", "flush_dns_cache", "DNS cache flush requested", outcome)
+    }
+
+    /// Sets the clock from the internet now.
+    pub fn sync_clock(os: Os, cache: &Cache) -> Outcome {
+        let outcome = match os {
+            Os::Windows => run_all(os, &[command!["w32tm", "/resync"]]).map_err(|e| {
+                // 0x80070426: the service is stopped, in any display language.
+                if e.contains("0x80070426") {
+                    format!("{e}. The Windows Time service isn't running; start it first with: net start w32time")
+                } else {
+                    e
+                }
+            }),
+            Os::Linux => {
+                let mut commands = vec![command!["timedatectl", "set-ntp", "true"]];
+                // Where chrony keeps the time, tell it not to correct slowly.
+                if run_quiet(&["chronyc", "tracking"], 10.0).is_some() {
+                    commands.push(command!["chronyc", "makestep"]);
+                }
+                run_all(os, &commands)
+            }
+            Os::MacOs => run_all(os, &[command!["sntp", "-sS", "time.apple.com"]]),
+        };
+        record(cache, "system_clock", "sync_system_clock", "System clock sync requested", outcome)
+    }
+
+    /// Switches off the firewall rule that an A2 finding blamed. Never guesses:
+    /// only a rule A2 linked to a real symptom, and only if it's still blocking.
+    /// The rule isn't deleted, so it can be switched back on.
+    pub fn fix_firewall_finding(os: Os, cache: &Cache, finding_id: &str) -> Outcome {
+        let filter = FindingFilter { finding_id: Some(finding_id), ..Default::default() };
+        let findings = cache.findings(&filter)?;
+        let finding = findings.first().ok_or_else(|| format!("No finding with id {finding_id} in the cache."))?;
+        let rule = &finding["evidence"]["firewall_rule"];
+        let target = rule["name"].as_str().unwrap_or("firewall");
+        record(cache, target, "fix_firewall_rule", &format!("fix for finding {finding_id}"), disable_rule(os, rule))
+    }
+
+    fn disable_rule(os: Os, rule: &Value) -> Outcome {
+        if os != Os::Windows {
+            return Err("Firewall rules can only be switched off on Windows so far. Linux and macOS have no way to \
+                    switch one rule off, only to delete it."
+                .into());
+        }
+        let commands = disable_commands(rule)?;
+        let still_there = || {
+            let (rules, errors) = firewall::blocking_rules(os);
+            if rules.is_empty() && !errors.is_empty() {
+                return Err(format!("could not read the firewall rules: {}", errors.join("; ")));
+            }
+            Ok(rules.iter().any(|r| json!(r) == *rule))
+        };
+        if !still_there()? {
+            return Ok("That rule isn't blocking anything any more, so nothing was changed.".into());
+        }
+        let done = run_all(os, &commands)?;
+        if still_there()? {
+            return Err(format!("{done}, but the rule is still blocking"));
+        }
+        let undo = done.trim_start_matches("Ran: ").replace("enable=no", "enable=yes");
+        Ok(format!("{done} (switched off, not deleted). To switch it back on: {undo}"))
+    }
+
+    fn disable_commands(rule: &Value) -> Result<Vec<Vec<String>>, String> {
+        let name = rule["name"].as_str().filter(|n| !n.is_empty() && *n != "unnamed rule");
+        let name = name.ok_or("This finding doesn't name a firewall rule to switch off.")?;
+        if name.starts_with("Windows Firewall profile default") {
+            return Err(
+                "This is the Windows Firewall's own default setting, not a rule, so there's no rule to switch \
+                    off. Change it in Windows Defender Firewall, under Properties, Outbound connections."
+                    .into(),
+            );
+        }
+        let mut command = command!["netsh", "advfirewall", "firewall", "set", "rule", format!("name={name}")];
+        // netsh changes every rule with this name, so narrow it to the one found.
+        if let Some(direction @ ("in" | "out")) = rule["direction"].as_str() {
+            command.push(format!("dir={direction}"));
+        }
+        if let Some(protocol @ ("tcp" | "udp")) = rule["protocol"].as_str() {
+            command.push(format!("protocol={protocol}"));
+        }
+        command.extend(command!["new", "enable=no"]);
+        Ok(vec![command])
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn firewall_command_names_one_rule() {
+            let rule = json!({"name": "Block DNS", "direction": "out", "protocol": "udp"});
+            assert_eq!(
+                disable_commands(&rule).unwrap()[0][5..],
+                ["name=Block DNS", "dir=out", "protocol=udp", "new", "enable=no"]
+            );
+            for name in ["Windows Firewall profile default (Outbound connections: Block)", "unnamed rule", ""] {
+                assert!(disable_commands(&json!({"name": name})).is_err());
+            }
+            assert!(disable_commands(&Value::Null).is_err());
+        }
+    }
+}
+
+/// The two settings Windows has no command for.
+#[cfg(windows)]
+pub mod windows {
+    use super::Outcome;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::NetworkManagement::WiFi::*;
+    use windows_sys::Win32::Networking::WinInet::{
+        INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
+    };
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+
+    /// Turns the proxy on or off, and tells running programs to notice.
+    pub fn set_proxy(on: bool, server: Option<&str>) -> Outcome {
+        let path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let write = || -> std::io::Result<()> {
+            let key = winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(path, KEY_SET_VALUE)?;
+            key.set_value("ProxyEnable", &u32::from(on))?;
+            match server {
+                Some(server) => key.set_value("ProxyServer", &server),
+                None => match key.delete_value("ProxyServer") {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(()),
+                },
+            }
+        };
+        write().map_err(|e| format!("could not write the proxy settings: {e}"))?;
+        for option in [INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH] {
+            // SAFETY: these two options take no handle and no data.
+            unsafe { InternetSetOptionW(null(), option, null(), 0) };
+        }
+        Ok(format!("Set the Windows proxy to {} (server: {})", if on { "on" } else { "off" }, server.unwrap_or("none")))
+    }
+
+    /// Turns the Wi-Fi radio's software switch on or off, as the Windows network
+    /// menu does, on every Wi-Fi adapter.
+    pub fn set_wifi_radio(on: bool) -> Outcome {
+        let check = |call: &str, code: u32| match code {
+            0 => Ok(()),
+            5 => Err(format!("{call} was refused -- this needs an elevated (Administrator) Command Prompt")),
+            code => Err(format!("{call} failed with Windows error code {code}")),
+        };
+        // SAFETY: every pointer passed in is to a live local, or was returned by
+        // the previous successful call and is freed exactly once, after its last
+        // use. Array lengths come from the API's own counts, capped to the array.
+        unsafe {
+            let mut handle: HANDLE = null_mut();
+            let mut version = 0;
+            check("WlanOpenHandle", WlanOpenHandle(2, null(), &mut version, &mut handle))?;
+            let result = (|| {
+                let mut adapters: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
+                check("WlanEnumInterfaces", WlanEnumInterfaces(handle, null(), &mut adapters))?;
+                let count = (*adapters).dwNumberOfItems as usize;
+                let first = (&raw const (*adapters).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>();
+                let guids: Vec<_> = (0..count).map(|i| (*first.add(i)).InterfaceGuid).collect();
+                WlanFreeMemory(adapters.cast());
+                if guids.is_empty() {
+                    return Err("this computer has no Wi-Fi adapter Windows can control".to_string());
+                }
+                for guid in &guids {
+                    let mut size = 0;
+                    let mut data = null_mut();
+                    let opcode = wlan_intf_opcode_radio_state;
+                    let query = WlanQueryInterface(handle, guid, opcode, null(), &mut size, &mut data, null_mut());
+                    check("WlanQueryInterface", query)?;
+                    let state = *data.cast::<WLAN_RADIO_STATE>();
+                    WlanFreeMemory(data);
+                    // An adapter can have several radios (one per band).
+                    for radio in state.PhyRadioState.iter().take(state.dwNumberOfPhys as usize) {
+                        let wanted = WLAN_PHY_RADIO_STATE {
+                            dwPhyIndex: radio.dwPhyIndex,
+                            dot11SoftwareRadioState: if on { dot11_radio_state_on } else { dot11_radio_state_off },
+                            dot11HardwareRadioState: radio.dot11HardwareRadioState,
+                        };
+                        let size = size_of::<WLAN_PHY_RADIO_STATE>() as u32;
+                        let set = WlanSetInterface(handle, guid, opcode, size, (&raw const wanted).cast(), null());
+                        check("WlanSetInterface", set)?;
+                    }
+                }
+                Ok(format!("Turned the Wi-Fi radio {}", if on { "on" } else { "off" }))
+            })();
+            WlanCloseHandle(handle, null());
+            result
+        }
+    }
+}
+
+// ---- The program: options and printing ----
+
+/// Offline snapshot/rollback manager (Module A4): compares this computer's settings with a saved scan and puts back
+/// what changed
+#[derive(Parser)]
+#[command(name = "a4_rollback", version = VERSION)]
+struct Args {
+    /// Show what changed since the saved scan, without changing anything
+    #[arg(long)]
+    diff: bool,
+    /// Put back everything that changed since the saved scan
+    #[arg(long)]
+    rollback: bool,
+    /// With --rollback, show what would be put back without changing anything
+    #[arg(long, requires = "rollback")]
+    dry_run: bool,
+    /// Compare with this scan instead of the latest
+    #[arg(long, value_name = "ID")]
+    scan_id: Option<i64>,
+    /// Check the internet connection, and roll back if it's down
+    #[arg(long)]
+    verify_and_rollback: bool,
+    /// Switch off the Windows Firewall rule this A2 finding blamed
+    #[arg(long, value_name = "FINDING_ID")]
+    fix_firewall_finding: Option<String>,
+    /// Clear the DNS cache
+    #[arg(long)]
+    flush_dns_cache: bool,
+    /// Set the clock from the internet now
+    #[arg(long)]
+    sync_clock: bool,
+    /// List past rollbacks
+    #[arg(long)]
+    list_events: bool,
+    /// Cache database path
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_DB)]
+    cache_db: PathBuf,
+    /// Cache key file path
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_KEY)]
+    cache_key: PathBuf,
+}
+
+fn print_differences(differences: &[Difference], not_compared: &[String]) {
+    for problem in not_compared {
+        println!("  ! not compared, because it can't be read now -- {problem}");
+    }
+    if differences.is_empty() {
+        println!("No differences from the baseline scan.");
+    }
+    for d in differences {
+        let tag = d.action.map(|a| format!(" [{a}]")).unwrap_or_default();
+        println!("  {:<20} {:<14} baseline={} current={}{tag}", d.category, d.target, d.baseline, d.current);
+        if let Some(note) = &d.note {
+            println!("    ! {note}");
+        }
+        if let Some(message) = d.message.as_ref().filter(|_| d.action == Some("failed")) {
+            println!("    ! {message}");
+        }
+    }
+    let switched_on =
+        |d: &Difference| d.category == "interface_admin_state" && d.action == Some("reverted") && d.baseline == true;
+    if differences.iter().any(switched_on) {
+        println!(
+            "  An adapter was switched back on. Its other settings couldn't be read while it was off, so run --diff \
+             again in a minute."
+        );
+    }
+}
+
+/// Returns whether everything asked for worked.
+fn run(args: &Args) -> Result<bool, String> {
+    let os = Os::current();
+    let one_off = args.flush_dns_cache || args.sync_clock || args.fix_firewall_finding.is_some();
+    if !(args.diff || args.rollback || args.verify_and_rollback || args.list_events || one_off) {
+        let _ = Args::command().print_help();
+        return Ok(true);
+    }
+    let cache = Cache::open(&args.cache_db, &args.cache_key)?;
+    let mut ok = true;
+    if args.diff {
+        let result = compare(os, baseline(&cache, args.scan_id)?);
+        println!("Diff against scan id {} (scanned_at={}):", result.scan.id, result.scan.scanned_at);
+        print_differences(&result.differences, &result.not_compared);
+    }
+    if args.rollback {
+        let result = rollback(os, &cache, baseline(&cache, args.scan_id)?, args.dry_run);
+        println!("{} against scan id {}:", if args.dry_run { "Dry run" } else { "Rollback" }, result.scan.id);
+        print_differences(&result.differences, &result.not_compared);
+        ok &= result.differences.iter().all(|d| d.action != Some("failed"));
+    }
+    if args.verify_and_rollback {
+        let verdict = verify_and_rollback(os, &cache, args.scan_id)?;
+        println!("{}", verdict.message);
+        if let Some(result) = verdict.rollback {
+            print_differences(&result.differences, &result.not_compared);
+            ok &= result.differences.iter().all(|d| d.action != Some("failed"));
+        }
+    }
+    let mut report = |outcome: Outcome| match outcome {
+        Ok(message) => println!("{message}"),
+        Err(message) => {
+            println!("! {message}");
+            ok = false;
+        }
+    };
+    if let Some(id) = &args.fix_firewall_finding {
+        report(actions::fix_firewall_finding(os, &cache, id));
+    }
+    if args.flush_dns_cache {
+        report(actions::flush_dns_cache(os, &cache));
+    }
+    if args.sync_clock {
+        report(actions::sync_clock(os, &cache));
+    }
+    if args.list_events {
+        let events = cache.snapshots(None, Some("rollback_event"), 50)?;
+        if events.is_empty() {
+            println!("No rollback events yet.");
+        }
+        for e in events {
+            let differences = e.state["differences"].as_array().map_or(&[][..], Vec::as_slice);
+            let count = |action| differences.iter().filter(|d| d["action"] == action).count();
+            println!(
+                "[{}] {}  scan={}  {} difference(s), {} reverted, {} failed{}",
+                e.id,
+                e.created_at,
+                e.source_scan_id.map_or("-".into(), |id| id.to_string()),
+                differences.len(),
+                count("reverted"),
+                count("failed"),
+                if e.state["dry_run"] == true { " (dry run)" } else { "" }
+            );
+        }
+    }
+    Ok(ok)
+}
+
+fn main() -> ExitCode {
+    match run(&Args::parse()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
