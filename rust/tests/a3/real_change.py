@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SYSTEM = platform.system()
@@ -23,6 +24,10 @@ PROXY = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 DEAD = "203.0.113.7"  # Reserved for examples, so nothing ever answers there.
 HIJACK = f"{DEAD} example.com"
 failures = []
+START = time.monotonic()
+# After this, only put things back. The time limit in rust.yml must be longer:
+# being killed halfway would leave the network broken.
+MINUTES = 25
 work = tempfile.mkdtemp()
 
 
@@ -34,16 +39,19 @@ def sh(*argv):
 
 
 def check(what, ok, output=""):
-    print(f"{'ok    ' if ok else 'FAILED'} {what}")
+    print(f"{'ok    ' if ok else 'FAILED'} {time.monotonic() - START:4.0f}s {what}")
     if not ok:
         failures.append(what)
         print("  " + str(output).strip().replace("\n", "\n  "))
 
 
 def app(name, *args):
+    left = MINUTES * 60 - (time.monotonic() - START)
+    if left < 1:
+        raise TimeoutError("out of time")
     exe = Path(sys.argv[1]).resolve() / (name + (".exe" if SYSTEM == "Windows" else ""))
     where = ["--cache-db", f"{work}/c.db", "--cache-key", f"{work}/c.key"]
-    done = subprocess.run([exe, *args, *where], capture_output=True, text=True, encoding="utf-8", timeout=240,
+    done = subprocess.run([exe, *args, *where], capture_output=True, text=True, encoding="utf-8", timeout=min(left, 240),
                           stdin=subprocess.DEVNULL)
     return done.returncode, done.stdout + done.stderr
 
@@ -99,7 +107,11 @@ def main():
     finally:
         HOSTS.write_bytes(hosts_before)
 
-    {"Linux": linux, "Darwin": macos, "Windows": windows}[SYSTEM](adapter, config)
+    try:
+        {"Linux": linux, "Darwin": macos, "Windows": windows}[SYSTEM](adapter, config)
+    except (TimeoutError, subprocess.TimeoutExpired) as e:
+        check("finishes in time", False, e)
+        return 1
 
     code, out = app("a3_fix", "--auto")
     print(out)
@@ -178,10 +190,23 @@ def windows(adapter, _):
     def rule():
         return re.findall(r"Enabled:\s+(\w+)", sh(*firewall, "show", "rule", "name=A3 test"))
 
+    sh("netsh", "advfirewall", "set", "allprofiles", "state", "on")
+    try:
+        sh(*firewall, "add", "rule", "name=A3 test", "dir=out", "action=block", "protocol=udp", "remoteport=53")
+        scenario("firewall", "firewall_blocking_connectivity", "A3 test", rule, lambda enabled: enabled == ["Yes"])
+    finally:
+        sh(*firewall, "delete", "rule", "name=A3 test")
+    try:
+        sh("reg", "add", PROXY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f")
+        sh("reg", "add", PROXY, "/v", "ProxyServer", "/d", f"{DEAD}:8080", "/f")
+        scenario("proxy", "proxy_configured", None, proxy, lambda text: "0x1" in text)
+    finally:
+        sh("reg", "add", PROXY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f")
+        sh("reg", "delete", PROXY, "/v", "ProxyServer", "/f")
+    # Last, because this machine needs DNS to report its results.
     print(dns())
     automatic = "configured through DHCP" in dns()
     servers = re.findall(r"\d+\.\d+\.\d+\.\d+", dns())
-    sh("netsh", "advfirewall", "set", "allprofiles", "state", "on")
     try:
         if automatic:
             # The router's own servers stop answering. Undo has to go back to
@@ -200,18 +225,6 @@ def windows(adapter, _):
             sh(*netsh, "set", "dns", adapter, "dhcp")
         elif servers:
             sh(*netsh, "set", "dns", adapter, "static", servers[0], "validate=no")
-    try:
-        sh(*firewall, "add", "rule", "name=A3 test", "dir=out", "action=block", "protocol=udp", "remoteport=53")
-        scenario("firewall", "firewall_blocking_connectivity", "A3 test", rule, lambda enabled: enabled == ["Yes"])
-    finally:
-        sh(*firewall, "delete", "rule", "name=A3 test")
-    try:
-        sh("reg", "add", PROXY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f")
-        sh("reg", "add", PROXY, "/v", "ProxyServer", "/d", f"{DEAD}:8080", "/f")
-        scenario("proxy", "proxy_configured", None, proxy, lambda text: "0x1" in text)
-    finally:
-        sh("reg", "add", PROXY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f")
-        sh("reg", "delete", PROXY, "/v", "ProxyServer", "/f")
     code, out = app("a4_rollback", "--renew-address", adapter)
     check(f"--renew-address: {out.strip()[:200]}", code == 0, out)
 

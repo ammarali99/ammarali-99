@@ -20,7 +20,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 80
     defaults:
       run:
         shell: bash
@@ -54,7 +54,8 @@ jobs:
             tee real_change.txt
       - name: Break real settings and let A3 repair them
         if: success() || failure()
-        timeout-minutes: 10
+        # Longer than the limit in the script, which has to put things back.
+        timeout-minutes: 32
         run: |
           sudo=; [ "$RUNNER_OS" = Windows ] || sudo=sudo
           $sudo "$(command -v python)" -u tests/a3/real_change.py target/release --change-this-computer 2>&1 |
