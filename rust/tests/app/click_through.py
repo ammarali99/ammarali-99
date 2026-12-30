@@ -27,6 +27,8 @@ def sh(*argv):
 
 
 def main():
+    # The window also shows Arabic, which Windows can't print by default.
+    sys.stdout.reconfigure(encoding="utf-8")
     if "--change-this-computer" not in sys.argv:
         return "This changes a network setting for a moment. Read the top of the file first."
     app = Path(sys.argv[1]).resolve() / ("network_app.exe" if SYSTEM == "Windows" else "network_app")
