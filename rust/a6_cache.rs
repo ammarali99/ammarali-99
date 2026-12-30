@@ -855,4 +855,196 @@ mod tests {
         assert!(text.is_ascii());
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
     }
+
+    fn finding() -> Value {
+        json!({"finding_id": "f", "rule_id": "r", "category": "c", "severity": "info", "fix_classification": "auto-fix",
+               "detected_at": "x", "target": "t", "summary": "s", "detail": "d", "evidence": {}})
+    }
+
+    /// One row of everything, twice.
+    fn fill(cache: &mut Cache) {
+        for i in 0..2 {
+            let scan = cache.write_scan(&json!({"n": i, "pad": "x".repeat(3000)}), None).unwrap();
+            cache.write_findings(&[finding()], Some(scan)).unwrap();
+            cache.write_report(scan, "v", &json!({"n": i})).unwrap();
+            cache.write_snapshot("t", "k", &json!({"n": i}), Some("why"), Some(scan)).unwrap();
+            cache.start_fix("f", "r", "a", "fixed", &json!({"n": i})).unwrap();
+        }
+    }
+
+    fn read_all(cache: &Cache) -> Result<usize, String> {
+        let scans = cache.scans(99)?;
+        let reports: Vec<_> = scans.iter().map(|s| cache.report(s.id)).collect::<Result<_, _>>()?;
+        Ok(scans.len()
+            + reports.iter().flatten().count()
+            + cache.findings(&FindingFilter::default())?.len()
+            + cache.fixes(None, 99)?.len()
+            + cache.snapshots(None, None, 99)?.len())
+    }
+
+    #[test]
+    fn a_cut_off_database_is_set_aside() {
+        let t = Temp::new("cut");
+        let (db, key) = t.paths();
+        fill(&mut Cache::open(&db, &key).unwrap());
+        let (good_db, good_key) = (std::fs::read(&db).unwrap(), std::fs::read(&key).unwrap());
+        for part in 0..12 {
+            // From just the first bytes to one byte short.
+            let len = if part == 0 { 50 } else { good_db.len() * part / 11 - 1 };
+            std::fs::write(&db, &good_db[..len]).unwrap();
+            std::fs::write(&key, &good_key).unwrap();
+            let (cache, moved) = Cache::open_or_replace(&db, &key).unwrap_or_else(|e| panic!("{len} bytes: {e}"));
+            // Only the last byte may be missed, and only if nothing was in it.
+            let Some(moved) = moved else {
+                assert!(part == 11 && read_all(&cache) == Ok(10), "{len} of {} bytes went unnoticed", good_db.len());
+                continue;
+            };
+            assert_eq!(read_all(&cache), Ok(0));
+            assert_eq!(std::fs::read(moved.join("c.db")).unwrap(), &good_db[..len], "the old file is kept");
+        }
+    }
+
+    /// Whatever is wrong with the key file, the app has to start again.
+    #[test]
+    fn a_damaged_key_is_set_aside() {
+        for (i, bad) in [&b""[..], b"\n", b"short", &[0; 44], &[0xFF; 44], "\u{634}".as_bytes()].iter().enumerate() {
+            let t = Temp::new(&format!("badkey{i}"));
+            let (db, key) = t.paths();
+            fill(&mut Cache::open(&db, &key).unwrap());
+            std::fs::write(&key, bad).unwrap();
+            let result = Cache::open_or_replace(&db, &key);
+            let (cache, moved) = result.unwrap_or_else(|e| panic!("with the key {bad:?} the app can't start: {e}"));
+            assert!(moved.is_some() && read_all(&cache) == Ok(0));
+        }
+    }
+
+    /// The check at the start must not call a cache fine that can't be read later.
+    #[test]
+    fn a_damaged_row_is_found_at_the_start() {
+        let mut blocked = Vec::new();
+        for table in ["scans", "findings", "reports", "snapshots", "fixes"] {
+            for row in 1..=2 {
+                let t = Temp::new(&format!("row-{table}{row}"));
+                let (db, key) = t.paths();
+                fill(&mut Cache::open(&db, &key).unwrap());
+                let id = if table == "reports" { "scan_id" } else { "id" };
+                let damage = format!("UPDATE {table} SET payload = zeroblob(100) WHERE {id} = {row}");
+                assert_eq!(Connection::open(&db).unwrap().execute(&damage, []).unwrap(), 1);
+                let (cache, _) = Cache::open_or_replace(&db, &key).unwrap();
+                if read_all(&cache).is_err() {
+                    blocked.push(format!("{table} {row}"));
+                }
+            }
+        }
+        assert!(
+            blocked.is_empty(),
+            "damage in these rows (1 = old, 2 = new) isn't noticed and now blocks: {blocked:?}"
+        );
+    }
+
+    #[test]
+    fn random_damage_never_blocks_the_start() {
+        let t = Temp::new("random");
+        let (db, key) = t.paths();
+        fill(&mut Cache::open(&db, &key).unwrap());
+        let (good_db, good_key) = (std::fs::read(&db).unwrap(), std::fs::read(&key).unwrap());
+        let mut seed = 77u64;
+        for round in 0..40 {
+            let mut bytes = good_db.clone();
+            for _ in 0..300 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                // The first page (tables, layout) only in every other round.
+                let from = if round % 2 == 0 { 0 } else { 4096 };
+                let at = from + (seed >> 20) as usize % (bytes.len() - from);
+                bytes[at] = (seed >> 8) as u8;
+            }
+            std::fs::write(&db, bytes).unwrap();
+            std::fs::write(&key, &good_key).unwrap();
+            if let Err(e) = Cache::open_or_replace(&db, &key) {
+                panic!("round {round}: the app can't start: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn opens_a_v0_5_0_database_and_older() {
+        let t = Temp::new("older");
+        let (db, key) = t.paths();
+        fill(&mut Cache::open(&db, &key).unwrap());
+        for missing in ["reports", "fixes"] {
+            Connection::open(&db).unwrap().execute_batch(&format!("DROP TABLE {missing}")).unwrap();
+            let (cache, moved) = Cache::open_or_replace(&db, &key).unwrap();
+            assert!(moved.is_none() && cache.scans(9).unwrap().len() == 2);
+            let latest = cache.scans(1).unwrap()[0].id;
+            cache.write_report(latest, "v", &json!({})).unwrap();
+            cache.start_fix("f", "r", "a", "fixed", &json!({})).unwrap();
+            assert!(read_all(&cache).is_ok());
+        }
+    }
+
+    /// The first start, with a double click.
+    #[test]
+    fn many_first_starts_at_once() {
+        for round in 0..15 {
+            let t = Temp::new(&format!("first{round}"));
+            let (db, key) = t.paths();
+            let start = std::sync::Barrier::new(6);
+            let results: Vec<Result<bool, String>> = std::thread::scope(|s| {
+                let open = || {
+                    start.wait();
+                    let (cache, moved) = Cache::open_or_replace(&db, &key)?;
+                    cache.write_scan(&json!({}), None)?;
+                    Ok(moved.is_none())
+                };
+                let all: Vec<_> = (0..6).map(|_| s.spawn(open)).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(
+                results.iter().all(|r| *r == Ok(true)),
+                "round {round}, (opened a new cache as it should): {results:?}"
+            );
+            assert_eq!(Cache::open(&db, &key).unwrap().scans(99).map(|s| s.len()), Ok(6));
+        }
+    }
+
+    #[test]
+    fn writes_from_several_programs_all_arrive() {
+        let t = Temp::new("parallel");
+        let (db, key) = t.paths();
+        drop(Cache::open(&db, &key).unwrap());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..25 {
+                        let mut cache = Cache::open(&db, &key).unwrap();
+                        let scan = cache.write_scan(&json!({}), None).unwrap();
+                        cache.write_findings(&[finding(), finding()], Some(scan)).unwrap();
+                        let fix = cache.start_fix("f", "r", "a", "started", &json!({})).unwrap();
+                        cache.finish_fix(fix, "fixed", &json!({"scan": scan})).unwrap();
+                    }
+                });
+            }
+        });
+        let cache = Cache::open(&db, &key).unwrap();
+        assert_eq!((cache.scans(999).unwrap().len(), cache.fixes(None, 999).unwrap().len()), (100, 100));
+        assert_eq!(cache.findings(&FindingFilter::default()).unwrap().len(), 200);
+    }
+
+    /// Damaged isn't the same as busy: nothing may be moved then.
+    #[test]
+    fn a_busy_or_unusable_database_is_left_alone() {
+        if module_path!().matches("::").count() > 1 {
+            return; // Slow, so not in every program that has this file.
+        }
+        let t = Temp::new("busy");
+        let (db, key) = t.paths();
+        fill(&mut Cache::open(&db, &key).unwrap());
+        let other = Connection::open(&db).unwrap();
+        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(Cache::open_or_replace(&db, &key).err().unwrap().contains("locked"));
+        other.execute_batch("COMMIT").unwrap();
+        assert!(Cache::open_or_replace(&db, &key).unwrap().1.is_none());
+        // A folder where the database should be.
+        assert!(Cache::open_or_replace(&t.0, &key).is_err() && t.0.exists());
+    }
 }

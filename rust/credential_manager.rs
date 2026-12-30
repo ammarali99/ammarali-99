@@ -296,4 +296,91 @@ mod tests {
         assert!(Vault::open(&file).is_err_and(|e| e.contains("missing")));
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("credentials-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn odd_and_long_passwords_come_back_unchanged() {
+        let dir = folder("odd");
+        let file = dir.join(DEFAULT_FILE);
+        let long = "\u{1F511}\u{643}\u{644}\u{645}\u{629}".repeat(100_000);
+        for password in [" ", "\0", "\r\n", "\"}],", "\u{202E}abc", "e\u{301}", &long] {
+            Vault::open(&file).unwrap().set(login("\u{202E}192.168.1.1 \"", password)).unwrap();
+            let vault = Vault::open(&file).unwrap();
+            assert!(vault.get("\u{202E}192.168.1.1 \"").unwrap().password == password);
+        }
+        assert!(Vault::open(&file).unwrap().set(login(" \t", "x")).is_err(), "a device is needed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_vault_is_reported_and_kept() {
+        let dir = folder("damaged");
+        let file = dir.join(DEFAULT_FILE);
+        Vault::open(&file).unwrap().set(login("192.168.1.1", "secret")).unwrap();
+        let (good, good_key) = (std::fs::read(&file).unwrap(), std::fs::read(key_path(&file)).unwrap());
+        let mut flipped = good.clone();
+        flipped[good.len() / 2] ^= 1;
+        for bad in [&good[..good.len() / 2], &flipped, b"", b"\xff\xfe", &[0; 200]] {
+            std::fs::write(&file, bad).unwrap();
+            let error = Vault::open(&file).err().expect("damage is noticed");
+            assert!(!error.contains("secret"));
+            assert_eq!(std::fs::read(&file).unwrap(), bad);
+        }
+        std::fs::write(&file, &good).unwrap();
+        for bad in [Fernet::generate_key().as_bytes(), b"", b"\xff\xfe", b"short"] {
+            std::fs::write(key_path(&file), bad).unwrap();
+            assert!(Vault::open(&file).is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), good, "never replaced by an empty one");
+        }
+        std::fs::write(key_path(&file), good_key).unwrap();
+        assert_eq!(Vault::open(&file).unwrap().get("192.168.1.1").unwrap().password, "secret");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Each command from the window opens the vault on a thread of its own.
+    #[test]
+    fn logins_saved_at_the_same_time_are_all_kept() {
+        let dir = folder("parallel");
+        let file = dir.join(DEFAULT_FILE);
+        drop(Vault::open(&file).unwrap());
+        let start = std::sync::Barrier::new(8);
+        let saved: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let save = |i: usize| {
+                start.wait();
+                Vault::open(&file)?.set(login(&format!("10.0.0.{i}"), "x"))
+            };
+            let all: Vec<_> = (0..8).map(|i| s.spawn(move || save(i))).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let kept = Vault::open(&file).map(|v| v.list().count());
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(kept, Ok(8), "what each save said: {saved:?}");
+    }
+
+    #[test]
+    fn a_first_start_twice_at_once_makes_one_key() {
+        for round in 0..20 {
+            let dir = folder(&format!("first{round}"));
+            let file = dir.join(DEFAULT_FILE);
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for i in 0..4 {
+                    let (start, file) = (&start, &file);
+                    s.spawn(move || {
+                        start.wait();
+                        let _ = Vault::open(file).and_then(|mut v| v.set(login(&format!("10.0.0.{i}"), "x")));
+                    });
+                }
+            });
+            let after = Vault::open(&file).map(|_| ());
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(after, Ok(()), "round {round}: the logins can never be read again");
+        }
+    }
 }

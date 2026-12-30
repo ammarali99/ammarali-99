@@ -773,6 +773,96 @@ pub mod util {
         getrandom::fill(&mut buf).expect("the OS random source is available");
         buf
     }
+
+    /// Broken input for the tests. The same seed always gives the same input, so
+    /// a failure can be repeated.
+    #[cfg(test)]
+    pub mod broken {
+        pub struct Random(pub u64);
+
+        impl Random {
+            /// A number below `limit` (xorshift).
+            pub fn below(&mut self, limit: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 16) as usize % limit.max(1)
+            }
+
+            pub fn bytes(&mut self, len: usize) -> Vec<u8> {
+                (0..len).map(|_| self.below(256) as u8).collect()
+            }
+
+            /// `good` with a few things wrong: cut off, flipped, doubled, taken out or put in.
+            pub fn damage(&mut self, good: &[u8]) -> Vec<u8> {
+                const ODD: [&[u8]; 12] = [
+                    b":",
+                    b"\n",
+                    b"\0",
+                    b"\xff\xfe",
+                    b"99999999999999999999999",
+                    b"-1",
+                    b"\xe2\x80\xae",
+                    b" : \n : ",
+                    b"\xc0\x0c",
+                    b"\xff\xff\xff\xff",
+                    "\u{634}\u{628}\u{643}\u{629}".as_bytes(),
+                    b"NaN inf 1e999",
+                ];
+                let mut data = good.to_vec();
+                for _ in 0..=self.below(4) {
+                    let at = self.below(data.len() + 1);
+                    let end = (at + self.below(40)).min(data.len());
+                    match self.below(5) {
+                        0 => data.truncate(at),
+                        1 if at < data.len() => data[at] = self.below(256) as u8,
+                        2 => drop(data.drain(at..end)),
+                        3 => {
+                            let piece = data[at..end].to_vec();
+                            data.splice(at..at, piece);
+                        }
+                        _ => drop(data.splice(at..at, ODD[self.below(ODD.len())].iter().copied())),
+                    }
+                }
+                data
+            }
+
+            /// Gives `test` many damaged versions of each text.
+            pub fn texts(&mut self, rounds: usize, good: &[&str], test: impl Fn(&str)) {
+                for text in good {
+                    test(text);
+                    for _ in 0..rounds {
+                        test(&String::from_utf8_lossy(&self.damage(text.as_bytes())));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Some tools leave a helper running that keeps their output open.
+        #[test]
+        #[cfg(unix)]
+        fn a_tool_that_leaves_a_helper_behind_is_not_waited_for() {
+            let start = Instant::now();
+            let out = run(&["sh", "-c", "sleep 3 & echo hello"], 1.0).ok().unwrap();
+            assert!(out.ok && out.stdout.contains("hello"));
+            let took = start.elapsed().as_secs_f64();
+            assert!(took < 2.0, "waited {took:.1} s for a helper, with a time limit of 1 s");
+        }
+
+        #[test]
+        fn numbers_that_make_no_sense() {
+            for (text, number) in [("", None), ("NaN", None), ("inf", None), ("1e999", None), (" -42.0 ", Some(-42))] {
+                assert_eq!(to_int(text), number, "{text:?}");
+            }
+            assert_eq!(to_int("99999999999999999999999"), Some(i64::MAX));
+            assert!(round_to(f64::NAN, 1).is_nan() && round_to(f64::INFINITY, 1).is_infinite());
+        }
+    }
 }
 
 /// This machine's own addressing: IP, subnet, gateway, DNS servers,
@@ -1278,6 +1368,7 @@ pub mod local {
 
     #[cfg(test)]
     mod tests {
+        use super::super::util::broken::Random;
         use super::*;
 
         #[test]
@@ -1313,6 +1404,24 @@ pub mod local {
             let out = "Ethernet adapter Ethernet:\n   DNS Servers . . . . . . . . . . . : fe80::1%4\n        fe80::2%4\n        \
                    192.168.1.1\n        8.8.8.8\n   NetBIOS over Tcpip. . . . . . . . : Enabled\n";
             assert_eq!(parse_windows_network_config(out)["Ethernet"]["dns_servers"], json!(["192.168.1.1", "8.8.8.8"]));
+        }
+
+        #[test]
+        fn damaged_ipconfig_output() {
+            let good = include_str!("tests/a1/fixtures/windows/ipconfig _all.txt");
+            let ip = Ipv4Addr::new(192, 168, 1, 5);
+            Random(1).texts(400, &[good], |text| {
+                for (name, config) in parse_windows_network_config(text) {
+                    assert!(!name.is_empty() && config["dns_servers"].is_array(), "{text}");
+                }
+                for block in unindented_blocks(text) {
+                    // The router must never be anything but an address.
+                    let gateway = windows_gateway(&block);
+                    assert!(gateway.is_none_or(|g| g.parse::<Ipv4Addr>().is_ok()), "{text}");
+                    mentions_ip(&block, ip);
+                }
+                block_with_ip(text, ip);
+            });
         }
     }
 }
@@ -2071,6 +2180,20 @@ pub mod wifi {
             assert_eq!(freq_to_channel("5955"), Some(1));
             assert_eq!(freq_to_channel("900"), None);
         }
+
+        #[test]
+        fn odd_channels_and_escapes() {
+            let nets: Vec<Value> = [i64::MIN, -1, 0, 1, 14, 15, 35, 36, i64::MAX]
+                .iter()
+                .flat_map(|c| [i64::MIN, 0, i64::MAX].map(|s| json!({"channel": c, "signal": s})))
+                .collect();
+            let advice = suggest_channel(&nets);
+            assert!([1, 6, 11].iter().any(|c| advice["2.4ghz"]["recommended_channel"] == *c));
+            for odd in [r"", r"\\", r"\\:", r":::", r"\:\:\:", "شبكة\\:1:2:3"] {
+                assert!(!split_nmcli(odd).is_empty());
+            }
+            assert_eq!(freq_to_channel("1e300"), None);
+        }
     }
 }
 
@@ -2701,6 +2824,7 @@ pub mod lan {
 
     #[cfg(test)]
     mod tests {
+        use super::super::util::broken::Random;
         use super::*;
 
         #[test]
@@ -2780,6 +2904,95 @@ pub mod lan {
             packet.extend([0, 54, 4, 10, 0, 0, 1, 255]);
             assert_eq!(dhcp_offer_server(&packet, 7, sender), Some(IpAddr::from([10, 0, 0, 1])));
             assert_eq!(dhcp_offer_server(&packet, 8, sender), None);
+        }
+
+        /// Anyone on the network can send these packets.
+        #[test]
+        fn hostile_packets() {
+            let mut random = Random(2);
+            let sender = IpAddr::from([192, 168, 1, 1]);
+            let mut offer = dhcp_discover(7);
+            offer[0] = 2;
+            offer.truncate(240);
+            offer.extend([53, 1, 2, 54, 4, 10, 0, 0, 1, 255]);
+            let mdns = b"\0\0\x84\0\0\x01\0\x02\0\0\0\0\x04_ipp\x04_tcp\x05local\0\0\x0c\0\x01\xc0\x0c\0\x0c\0\x01\0\0\0\x3c\0\x0a\
+                \x07Printer\xc0\x0c\xc0\x0c\0\x10\0\x01\0\0\0\x3c\0\x06\x05ty=HP";
+            for round in 0..3000 {
+                let noise = random.below(600);
+                let noise = random.bytes(noise);
+                for packet in [noise, random.damage(mdns)] {
+                    let mut found = MdnsAnswers::default();
+                    assert_eq!(read_mdns(&packet, &mut found).is_some(), packet.len() >= 12);
+                    for at in [0, 12, packet.len(), packet.len() + 1, usize::MAX / 2] {
+                        assert!(dns_name(&packet, at).0.len() <= 128 * 192 * 3);
+                    }
+                }
+                let packet = random.damage(&offer);
+                let server = dhcp_offer_server(&packet, 7, sender);
+                assert!(round > 0 || server.is_none() || server.unwrap().is_ipv4());
+            }
+            // Names that point at themselves, at each other, and past the end.
+            for loops in [&b"\xc0\x00"[..], b"\xc0\x02\xc0\x00", b"\x01a\xc0\x00", b"\xff\xff", b"\xc0", b"\x3f"] {
+                assert!(dns_name(loops, 0).0.len() < 1000);
+            }
+            // Many records that each follow a long loop must not take long.
+            let mut packet = vec![0, 0, 0x84, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 63];
+            packet.extend([b'a'; 63]);
+            packet.extend([0xc0, 12]);
+            while packet.len() < 9000 {
+                packet.extend([0xc0, 12, 0, 12, 0, 1, 0, 0, 0, 1, 0, 2, 0xc0, 12]);
+            }
+            let start = Instant::now();
+            read_mdns(&packet, &mut MdnsAnswers::default());
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+
+        #[test]
+        fn malformed_upnp_descriptions() {
+            let good = format!(
+                "<?xml version=\"1.0\"?><root xmlns=\"{UPNP_NS}\"><device><friendlyName>Ro&amp;uter</friendlyName>\
+                 <serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+                 <controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>"
+            );
+            let read = |xml: &str| -> Option<(String, String)> {
+                let doc = Document::parse(xml).ok()?;
+                find_service(&doc, "http://192.168.1.1", &["WANIPConnection"])
+            };
+            assert_eq!(read(&good).unwrap().0, "http://192.168.1.1/ctl/IPConn");
+            Random(3).texts(2000, &[&good], |xml| drop(read(xml)));
+            let empty = good.replace("/ctl/IPConn", "");
+            assert_eq!(read(&empty), None, "a service without an address can't be asked");
+            // Entities that grow without end ("billion laughs").
+            let bomb = "<!DOCTYPE x [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\"><!ENTITY c \
+                        \"&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;\"><!ENTITY d \"&d;&c;&c;&c;\">]>";
+            assert_eq!(read(&good.replace("<?xml version=\"1.0\"?>", bomb).replace("&amp;", "&d;")), None);
+            for url in ["", "http://", "192.168.1.1", "http://[::1", "\u{202E}", "http://a b/"] {
+                assert_eq!(base_url(url), None, "{url:?}");
+            }
+        }
+
+        #[test]
+        fn damaged_arp_output() {
+            let windows = include_str!("tests/a1/fixtures/windows/arp -a.txt");
+            let mac = include_str!("tests/a1/fixtures/macos/arp -an.txt");
+            Random(4).texts(400, &[windows, mac], |text| {
+                for mac in parse_arp_a(text).values() {
+                    assert!(mac.len() == 17 && !vendor(Some(mac)).is_empty(), "{mac} from {text}");
+                }
+            });
+            for mac in ["", ":", "C8", "ZZ:ZZ:ZZ:ZZ:ZZ:ZZ", "\u{634}\u{628}\u{643}\u{629}\u{634}\u{628}\u{643}"] {
+                assert_eq!(vendor(Some(mac)), "Unknown");
+            }
+        }
+
+        #[test]
+        fn nonsense_from_the_router_makes_sane_notes() {
+            for uptime in ["", "-5", "1e9", "99999999999999999999999", "18446744073709551615", " 5 "] {
+                for ip in ["", "0.0.0.0", "::", "fe80::1", "not an address", "\u{202E}1.1.1.1"] {
+                    let info = json!({"external_ip": ip, "uptime_seconds": uptime, "total_bytes_sent": null});
+                    assert!(sanity_notes(info.as_object().unwrap()).iter().all(|n| !n.contains("NaN")));
+                }
+            }
         }
 
         #[test]
@@ -3261,6 +3474,7 @@ filters ICMP outright -- both look identical from ping's output alone.";
 
     #[cfg(test)]
     mod tests {
+        use super::super::util::broken::Random;
         use super::*;
 
         fn hop(hop: u32, ip: Option<&str>, rtts: &[f64]) -> Hop {
@@ -3331,6 +3545,56 @@ filters ICMP outright -- both look identical from ping's output alone.";
             assert_eq!(suspect_blackhole(&[ok, (1472, true, false), (1500, false, true)]), Some(false));
             assert_eq!(suspect_blackhole(&[ok, (1472, false, true), (1500, false, true)]), None);
             assert_eq!(suspect_blackhole(&[(1400, false, false), (1500, false, false)]), None);
+            assert_eq!(suspect_blackhole(&[]), None);
+        }
+
+        #[test]
+        fn hostile_replies() {
+            let mut random = Random(5);
+            let (_, id) = stun_request();
+            let mut stun = vec![0x01, 0x01, 0, 24, 0x21, 0x12, 0xA4, 0x42];
+            stun.extend(id);
+            stun.extend([0x80, 0x22, 0, 5, b'x', b'y', b'z', b'x', b'y', 0, 0, 0]);
+            stun.extend([0x00, 0x20, 0, 8, 0, 1, 1, 2, 3, 4, 5, 6]);
+            assert!(stun_reply(&stun, &id).is_some());
+            let dns = [0xAB, 0xCD, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0];
+            for _ in 0..3000 {
+                let mut packet = random.damage(&stun);
+                stun_reply(&packet, &id);
+                // Past the header check, with every length possible.
+                packet.resize(20 + random.below(40), 0xFF);
+                packet[..20].copy_from_slice(&stun[..20]);
+                packet[2..4].copy_from_slice(&[0xFF, 0xFF]);
+                stun_reply(&packet, &id);
+                let packet = random.damage(&dns);
+                assert!(dns_reply(&packet, 0xABCD).is_none() || packet.len() >= 12);
+                assert_eq!(dns_reply(&packet[..packet.len().min(11)], 0xABCD), None);
+            }
+            // An error, or a question sent back, is not a working DNS server.
+            assert_eq!(dns_reply(&[0xAB, 0xCD, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0], 0xABCD), Some((3, 0)));
+        }
+
+        #[test]
+        fn damaged_traces_and_proxies() {
+            let good = [
+                include_str!("tests/a1/fixtures/linux/traceroute -n -m 15 192.168.1.1.txt"),
+                " 1?: [LOCALHOST]  pmtu 1500\n 1:  192.0.2.1   0.177ms \n 2:  no reply\n",
+                "  1    <1 ms     1 ms     2 ms  192.168.1.1 \n  2     *        *        *     Request timed out.\n",
+            ];
+            Random(6).texts(400, &good, |text| {
+                for tool in ["traceroute", "tracert", "tracepath"] {
+                    assert!(parse_trace(tool, text).iter().all(|h| h.ip.is_some() || h.rtts_ms.is_empty()));
+                }
+            });
+            for server in ["", ";", "=", "http=", "http=;https=", "://", "a b", "\u{202E}:1", "http=http://x:1"] {
+                let config = json!({"proxy_enabled": true, "proxy_server": server});
+                for scheme in ["http", "https"] {
+                    http_agent(Duration::from_secs(1), proxy_for(scheme, &config));
+                }
+            }
+            for odd in [json!(null), json!([]), json!("x"), json!({"proxy_enabled": 1, "http_proxy": 5})] {
+                assert_eq!(proxy_for("http", &odd), None);
+            }
         }
     }
 }
@@ -3938,6 +4202,7 @@ pub mod system {
 
     #[cfg(test)]
     mod tests {
+        use super::super::util::broken::Random;
         use super::*;
 
         #[test]
@@ -3949,6 +4214,25 @@ pub mod system {
             assert!(entries[0].active && !entries[1].active);
             assert_eq!(entries[1].hostnames, ["ads.example", "old"]);
             assert_eq!(entries[1].line_raw, "#0.0.0.0 ads.example # old");
+        }
+
+        /// What's written after a "#" is a remark, not a name.
+        #[test]
+        fn a_remark_in_the_hosts_file_is_not_a_name() {
+            let entries = parse_hosts("10.0.0.5 intranet # moved here from example.com\n10.0.0.6 a#b\n");
+            assert_eq!(entries[0].hostnames, ["intranet"]);
+        }
+
+        #[test]
+        fn damaged_system_output() {
+            let hosts = "127.0.0.1 localhost\r\n#0.0.0.0 ads.example # old\n::1 ip6 \u{634}\nfe80::1%lo0 x\n";
+            let ipconfig = include_str!("tests/a1/fixtures/windows/ipconfig _all.txt");
+            let cache = include_str!("tests/a1/fixtures/windows/ipconfig _displaydns.txt");
+            Random(7).texts(400, &[hosts, ipconfig, cache], |text| {
+                assert!(parse_hosts(text).iter().all(|e| !e.hostnames.is_empty() && text.contains(&e.line_raw)));
+                assert!(parse_ipconfig_extra(text).adapters.iter().all(|(name, _)| !name.is_empty()), "{text}");
+                assert!(parse_dns_cache(text).iter().all(|e| e["name"].is_string()));
+            });
         }
 
         #[test]
@@ -4297,6 +4581,19 @@ pub mod firewall {
             assert_eq!(any.service, "ALL");
             assert_eq!(windows(&[("Direction", "Out"), ("Protocol", "Any"), ("RemoteIP", "203.0.113.9/32")]), None);
             assert_eq!(windows(&[("Direction", "In"), ("Protocol", "Any")]), None);
+        }
+
+        #[test]
+        fn odd_port_lists_and_lines() {
+            for field in ["-", "1-", "-53", "60-50", "53-53-53", ",,", "99999", "0-70000", "\u{663}"] {
+                assert!(!port_matches(field, 53), "{field}");
+            }
+            assert!(port_matches(" 1 - 65535 ,x", 53));
+            let re = re!(r"dport\s+(\d+)");
+            for line in ["", "udp", "udp dport 99999999999", "tcp dport", "\u{634}"] {
+                classify_line(line, false, re);
+            }
+            assert_eq!(windows_rule(&HashMap::new()), None);
         }
     }
 }

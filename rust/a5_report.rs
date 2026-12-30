@@ -1092,4 +1092,89 @@ mod tests {
         drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// Direction marks and line breaks in a name could make a question or report
+    /// say something else than what's done.
+    #[test]
+    fn a_repair_is_described_with_clean_names() {
+        let odd = "Wi\u{202E}-F\u{2066}i\n\u{0}<b>";
+        let mut f = fix(1, "interface_disabled", "fixed");
+        f.details = json!({"what": format!("Turn on the network adapter '{odd}'"),
+                           "changes": [{"target": odd, "baseline": [odd], "current": {"line_raw": odd}}]});
+        let r = report(vec![], vec![f]);
+        for lang in [Lang::En, Lang::Ar] {
+            let page = to_html(&r, lang);
+            assert!(!page.contains("<b>"));
+            assert!(!page.contains(['\u{202E}', '\u{2066}', '\u{0}']), "{lang:?}: {page:?}");
+        }
+        for action in ["switch_dns", "remove_hosts_line", "firewall_rule_off", "lower_mtu", "enable_adapter"] {
+            let ar = describe_action(
+                action,
+                odd,
+                &json!([{"target": odd, "baseline": [odd], "current": {"line_raw": odd}}]),
+            )
+            .ar;
+            assert!(
+                !ar.contains(['\u{202E}', '\n']) && ar.matches('\u{2068}').count() == ar.matches('\u{2069}').count()
+            );
+        }
+    }
+
+    /// The clock is one of the things this app sets, so it jumps.
+    #[test]
+    fn a_clock_that_was_set_back_does_not_mix_up_checks() {
+        let dir = std::env::temp_dir().join(format!("a5-clock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, key) = (dir.join("c.db"), dir.join("c.key"));
+        let mut cache = Cache::open(&db, &key).unwrap();
+        let mut f = finding("interface_disabled", "warning");
+        f["category"] = json!("interface");
+        f["detected_at"] = json!("x");
+        let scan = json!({"internet": {"reachable": true}});
+        let old = cache.write_scan(&scan, None).unwrap();
+        cache.write_findings(std::slice::from_ref(&f), Some(old)).unwrap();
+        cache.start_fix("interface_disabled", "interface_disabled", "enable_adapter", "fixed", &json!({})).unwrap();
+        let sql = "UPDATE scans SET scanned_at = '2031-01-01T10:00:00.000000+00:00';
+                   UPDATE fixes SET started_at = '2031-01-01T10:01:00.000000+00:00';";
+        rusqlite::Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+        // The clock is right again, and a new check finds the same problem.
+        let new = cache.write_scan(&scan, None).unwrap();
+        cache.write_findings(&[f], Some(new)).unwrap();
+        let solved = |scan| make(&db, &key, Some(scan)).unwrap().1["problems"][0]["solved"].clone();
+        let (old, new) = (solved(old), solved(new));
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+        // The repair belongs to the first check. In the second one the problem
+        // is back, and nothing was done about it yet.
+        assert_eq!((old, new), (json!(true), json!(false)), "solved in the (first, second) check");
+    }
+
+    /// "Go back to an earlier check" can bring a repaired problem back.
+    #[test]
+    fn a_repair_that_was_rolled_back_is_not_solved() {
+        let scan = json!({"internet": {"reachable": false}});
+        let event = Snapshot {
+            id: 1,
+            created_at: "2026-12-30T10:05:00+00:00".into(),
+            target: "rollback".into(),
+            snapshot_type: "rollback_event".into(),
+            restored_at: None,
+            source_scan_id: Some(1),
+            state: json!({"dry_run": false, "differences": [{"category": "interface_admin_state", "target": "Wi-Fi",
+                          "baseline": false, "current": true, "action": "reverted"}]}),
+            reason: None,
+        };
+        let mut f = fix(1, "interface_disabled", "fixed");
+        f.details["changes"][0]["category"] = json!("interface_admin_state");
+        let r = build(Input {
+            scan_id: 1,
+            scanned_at: "2026-12-30T10:00:00+00:00",
+            scan: &scan,
+            findings: vec![finding("interface_disabled", "warning")],
+            fixes: vec![f],
+            rollbacks: vec![event],
+        });
+        assert_eq!(r["changes"][0]["kind"], "rollback", "the newest comes first");
+        assert_eq!(r["problems"][0]["solved"], false, "the adapter is off again");
+    }
 }

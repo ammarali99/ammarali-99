@@ -600,6 +600,54 @@ pub mod diff {
             assert!(!now.can_read("interface_mtu") && now.can_read("interface_dns"));
         }
 
+        /// If the earlier check couldn't read a setting, "nothing there" isn't what
+        /// it was, and going back to it would delete what the customer has.
+        #[test]
+        fn what_the_earlier_check_could_not_read_is_not_taken_away() {
+            let mut scan = baseline();
+            for unread in [json!([]), Value::Null] {
+                scan["hosts_file"] = unread;
+                scan["hosts_file_errors"] = json!(["permission denied reading hosts"]);
+                assert_eq!(found(Os::Windows, &scan, &live()), [], "it would remove every line of the hosts file");
+            }
+        }
+
+        #[test]
+        fn a_proxy_the_earlier_check_could_not_read_is_kept() {
+            let mut scan = baseline();
+            scan["system_proxy_config"] = json!({});
+            scan["system_proxy_config_errors"] = json!(["could not open the registry"]);
+            let mut now = live();
+            now.proxy = json!({"proxy_enabled": true, "proxy_server": "10.0.0.9:8080"});
+            assert_eq!(found(Os::Windows, &scan, &now), [], "it would delete the proxy's address");
+        }
+
+        #[test]
+        fn odd_scans_do_not_stop_a_comparison() {
+            let odd =
+                [json!(null), json!(-1), json!("x"), json!([]), json!({}), json!([null, 5, {}]), json!({"Wi-Fi": 3})];
+            for key in
+                ["interfaces", "interface_network_config", "wifi_radio_state", "hosts_file", "system_proxy_config"]
+            {
+                for value in &odd {
+                    let mut scan = baseline();
+                    scan[key] = value.clone();
+                    for os in [Os::Windows, Os::Linux, Os::MacOs] {
+                        for d in differences(os, &scan, &live()).0 {
+                            let stored = serde_json::to_value(&d).unwrap();
+                            let read = Difference::from_json(&stored);
+                            assert!(read.is_none_or(|r| r.target == d.target && r.baseline == d.baseline));
+                        }
+                    }
+                }
+            }
+            for v in
+                [json!(null), json!({}), json!({"category": "interface_mtu"}), json!({"category": "x", "target": "y"})]
+            {
+                assert!(Difference::from_json(&v).is_none());
+            }
+        }
+
         #[test]
         fn mac_proxy_that_is_off_equals_one_never_set() {
             let mut scan = baseline();

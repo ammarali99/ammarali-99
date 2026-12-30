@@ -687,8 +687,9 @@ mod tests {
         fn working_dns(&self, _: &[String]) -> Vec<String> {
             vec![]
         }
-        fn current(&self, _: &Difference) -> Result<Value, String> {
-            Ok(json!(self.0.load(Ordering::SeqCst)))
+        fn current(&self, d: &Difference) -> Result<Value, String> {
+            let on = json!(self.0.load(Ordering::SeqCst));
+            Ok(if d.category == "system_proxy_config" { json!({"proxy_enabled": true}) } else { on })
         }
         fn change(&self, d: &Difference) -> Outcome {
             self.0.store(d.baseline == true, Ordering::SeqCst);
@@ -843,5 +844,472 @@ mod tests {
         assert!(!state.to_string().contains("s3cret"));
         m.run(&json!({"do": "remove_login", "device": "192.168.1.1"})).ok().unwrap();
         assert_eq!(m.state().unwrap()["logins"], json!([]));
+    }
+
+    // ---- Odd and hostile input ----
+
+    const BAD_NAME: &str = "<script>alert(1)</script>\u{202E}\u{0}\n\"'&\u{634}\u{628}\u{643}\u{629}";
+
+    /// Scans that set off every rule there is.
+    fn everything_wrong(internet: bool) -> Value {
+        let n = BAD_NAME;
+        let mut scan = json!({
+            "local_ip": "192.168.1.5", "gateway": "192.168.1.1", "internet": {"reachable": internet, "checks": []},
+            "wifi_radio_state": {"software": "off", "hardware": "off"},
+            "interfaces": [{"name": n, "admin_enabled": false, "connected": false},
+                           {"name": "Wi-Fi", "admin_enabled": true, "connected": false},
+                           {"name": "LAN", "admin_enabled": true, "connected": true}],
+            "interface_network_config": {"LAN": {"ip_assignment_mode": "static", "dns_servers": [],
+                                                 "ip_address": "192.168.1.5"}},
+            "gateway_latency": {"target": "192.168.1.1", "sent": 4, "received": 2, "loss_percent": 50.0,
+                                "avg_ms": 200.5, "jitter_ms": 90.0},
+            "pool_usage": {"subnet": "192.168.1.0/24", "percent_used": 97.5, "used": 250, "total_usable": 254},
+            "upnp_gateway": {"external_ip": "10.0.0.1", "notes": [n]},
+            "devices": [{"ip": "192.168.1.9", "hostname": n, "vendor": n, "mac": "x", "open_ports": [23]},
+                        {"ip": "192.168.1.1"}],
+            "upnp_devices": [{"ip": "192.168.1.1", "friendly_name": n}],
+            "channel_recommendation": {"2.4ghz": {"recommended_channel": 6}},
+            "dns_servers": ["192.168.1.1"], "dns_scan_errors": [],
+            "dns_resolution": {"any_working": false, "servers_tested": [{"server": n}]},
+            "firewall_rules": [{"name": n, "direction": "out", "protocol": "all", "service": "ALL", "port": null}],
+            "rogue_dhcp_servers": {"count": 2, "responding_servers": ["192.168.1.1", n]},
+            "duplicate_ip": {"conflicts": [{"ip": n}], "note": "x"},
+            "routing_table": [{"family": "ipv4", "destination": "default"}, {"family": "ipv4", "destination": "0.0.0.0"}],
+            "hosts_file": [{"ip": "10.0.0.5", "hostnames": ["example.com"], "active": true, "line_raw": n}],
+            "system_proxy_config": {"proxy_enabled": true, "proxy_server": n},
+            "vpn_interfaces": [{"name": n}],
+            "pmtu_check": {"blackhole_suspected": true, "sizes_tested": [{"size": 1400, "success": true}]},
+            "captive_portal": {"portal_detected": true},
+            "wifi_connection": {"ssid": n, "signal_dbm": -80, "noise_dbm": -85},
+            "wifi_networks": [{"ssid": n, "wps_enabled": true}], "wifi_power_save": "on",
+            "clock_drift": {"synchronized": false}, "throughput": {"mbps": 0.1},
+        });
+        if !internet {
+            // The rules that can't be set off together with the others.
+            scan["gateway"] = Value::Null;
+            scan["dns_servers"] = json!([]);
+            scan["gateway_latency"]["loss_percent"] = json!(100.0);
+        }
+        scan
+    }
+
+    /// Puts each of a scan's values, one at a time, in place of something else.
+    fn each_value(scan: &mut Value, path: String, test: &mut dyn FnMut(&str, &mut dyn FnMut(Value) -> Value)) {
+        let keys: Vec<String> = match scan {
+            Value::Object(o) => o.keys().map(|k| k.replace('~', "~0").replace('/', "~1")).collect(),
+            Value::Array(a) => (0..a.len()).map(|i| i.to_string()).collect(),
+            _ => vec![],
+        };
+        for key in keys {
+            let here = format!("{path}/{key}");
+            test(&here, &mut |odd| {
+                let mut changed = scan.clone();
+                *changed.pointer_mut(&format!("/{key}")).unwrap() = odd;
+                changed
+            });
+            let mut inner = scan.pointer(&format!("/{key}")).unwrap().clone();
+            let outer = &*scan;
+            each_value(&mut inner, here, &mut |path, change| {
+                test(path, &mut |odd| {
+                    let mut changed = outer.clone();
+                    *changed.pointer_mut(&format!("/{key}")).unwrap() = change(odd);
+                    changed
+                })
+            });
+        }
+    }
+
+    /// What A2, A5 and A3 make of a scan has to be fit to show. Returns the rules.
+    fn judge(scan: &Value, about: &str) -> Vec<String> {
+        let (findings, _) = a2_rules::evaluate(scan);
+        let (at, name) = ("2026-12-30T10:00:00+00:00", |f: &Value| f["rule_id"].as_str().unwrap().to_string());
+        let rules = findings.iter().map(name).collect();
+        let blank = |t: &str| t.chars().all(|c| c.is_whitespace() || ('\u{2066}'..='\u{2069}').contains(&c));
+        for f in &findings {
+            let e = a5_report::explain(f);
+            for t in [&e.title, &e.meaning].into_iter().chain(&e.steps) {
+                assert!(!blank(&t.en) && t.ar.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c)), "{about}: {t:?}");
+            }
+            // A1 writes the router notes itself, so they are never empty.
+            assert!(!blank(f["summary"].as_str().unwrap()) || f["rule_id"] == "upnp_sanity_note", "{about}: {f}");
+            let pc = Pc(Default::default(), Default::default());
+            for step in a3_fix::plan(&pc, std::slice::from_ref(f)).unwrap_or_default() {
+                let t = step_text(&step);
+                assert!(!blank(&t.en) && !blank(&t.ar) && !t.ar.contains(['\u{202E}', '\n']), "{about}: {t:?}");
+            }
+        }
+        let input = a5_report::Input { scan_id: 1, scanned_at: at, scan, findings, fixes: vec![], rollbacks: vec![] };
+        let report = a5_report::build(input);
+        for lang in [Lang::En, Lang::Ar] {
+            assert!(!a5_report::to_text(&report, lang).is_empty());
+            let page = a5_report::to_html(&report, lang);
+            // A1 only takes a router that is an address, so its name isn't cleaned.
+            let marks = page.contains(['\u{202E}', '\u{0}']) && scan["gateway"] != BAD_NAME;
+            assert!(!page.contains("<script") && !marks, "{about}: {page}");
+        }
+        network_map(scan);
+        rules
+    }
+
+    #[test]
+    fn a_scan_with_anything_in_it_still_makes_a_report() {
+        if module_path!() != "manager::tests" {
+            return; // Takes some seconds, so not again in the app's own tests.
+        }
+        let mut rules: Vec<String> = [true, false].iter().flat_map(|i| judge(&everything_wrong(*i), "")).collect();
+        rules.extend(judge(&json!({"gateway_latency": {"target": "x", "loss_percent": 100.0}}), ""));
+        rules.sort();
+        rules.dedup();
+        assert_eq!(rules.len(), 31, "every rule, or this test looks at too little: {rules:?}");
+
+        let odd = [
+            json!(null),
+            json!(true),
+            json!(-1),
+            json!(1e308),
+            json!(u64::MAX),
+            json!(""),
+            json!(" "),
+            json!(BAD_NAME),
+            json!([]),
+            json!({}),
+            json!([null, 7, [], {}]),
+            json!({"a": {"b": null}, "": 1}),
+        ];
+        for internet in [true, false] {
+            each_value(&mut everything_wrong(internet), String::new(), &mut |path, change| {
+                for value in &odd {
+                    judge(&change(value.clone()), &format!("{path} = {value}"));
+                }
+            });
+        }
+        for scan in &odd {
+            judge(scan, "the whole scan");
+        }
+    }
+
+    // ---- What can go wrong while it runs ----
+
+    /// A machine that does what the test says.
+    struct Odd<S, P>(S, P);
+
+    impl<S, P> Machine for Odd<S, P>
+    where
+        S: Fn() -> Value + Send + Sync,
+        P: Fn() -> Box<dyn Computer> + Send + Sync,
+    {
+        fn scan(&self, _: Skip, _: &dyn Fn(&'static str)) -> Value {
+            (self.0)()
+        }
+        fn computer(&self) -> Box<dyn Computer> {
+            (self.1)()
+        }
+    }
+
+    /// The pretend computer, with one thing that goes differently.
+    struct Changed(Pc, Box<dyn Fn(&Difference) -> Outcome + Send>);
+
+    impl Computer for Changed {
+        fn os(&self) -> Os {
+            self.0.os()
+        }
+        fn check(&self, f: &Value) -> Check {
+            self.0.check(f)
+        }
+        fn connection(&self) -> Connection {
+            self.0.connection()
+        }
+        fn network(&self) -> Value {
+            self.0.network()
+        }
+        fn working_dns(&self, servers: &[String]) -> Vec<String> {
+            self.0.working_dns(servers)
+        }
+        fn current(&self, d: &Difference) -> Result<Value, String> {
+            self.0.current(d)
+        }
+        fn change(&self, d: &Difference) -> Outcome {
+            (self.1)(d)
+        }
+        fn one_off(&self, cache: &Cache, action: &OneOff) -> Outcome {
+            self.0.one_off(cache, action)
+        }
+        fn is_admin(&self) -> bool {
+            true
+        }
+        fn wait(&self, _: u64) {}
+    }
+
+    fn adapter_off() -> Value {
+        json!({"gateway": "192.168.1.1", "internet": {"reachable": false}, "dns_servers": ["192.168.1.1"],
+               "gateway_latency": {"received": 4},
+               "interfaces": [{"name": "Wi-Fi", "admin_enabled": false, "connected": null}]})
+    }
+
+    fn open(folder: &Path, machine: impl Machine + 'static) -> (Arc<Manager>, Receiver<Value>) {
+        let (send, receive) = channel();
+        let send = Mutex::new(send);
+        let emit: Emit = Box::new(move |e| drop(send.lock().unwrap().send(e)));
+        (Arc::new(Manager::new(folder, Arc::new(machine), emit).unwrap()), receive)
+    }
+
+    fn id_of(state: &Value, rule: &str) -> String {
+        problem(state, rule)["finding_id"].as_str().unwrap().into()
+    }
+
+    /// The window waits for a "state" after every command. Without one it stays
+    /// on "One moment" until the app is started again.
+    #[test]
+    fn a_crash_in_a_repair_is_reported_and_can_be_undone() {
+        let folder = folder("repair-crash");
+        let on: Arc<AtomicBool> = Default::default();
+        let pc = on.clone();
+        let computer = move || -> Box<dyn Computer> {
+            let setting = pc.clone();
+            let dies = move |d: &Difference| {
+                setting.store(d.baseline == true, Ordering::SeqCst);
+                panic!("a pretend crash, just after the change");
+            };
+            Box::new(Changed(Pc(pc.clone(), Default::default()), Box::new(dies)))
+        };
+        let (m, events) = open(&folder, Odd(adapter_off, computer));
+        m.check(true, false).ok().unwrap();
+        let id = id_of(&m.state().unwrap(), "interface_disabled");
+        while events.try_recv().is_ok() {}
+        m.handle(json!({"do": "fix", "finding_id": id}));
+        wait_for(&events, "question");
+        m.handle(json!({"do": "answer", "yes": true}));
+        let mut after = vec![];
+        while let Ok(event) = events.recv_timeout(Duration::from_secs(3)) {
+            after.push(event["type"].as_str().unwrap().to_string());
+        }
+        assert!(!m.busy.load(Ordering::SeqCst) && !m.changing.load(Ordering::SeqCst));
+        drop(m);
+
+        // As after a power cut: opened again, the way back is offered and works.
+        assert!(on.load(Ordering::SeqCst));
+        let computer = on.clone();
+        let (m, _) = open(&folder, Odd(adapter_off, move || Box::new(Pc(computer.clone(), Default::default())) as _));
+        let state = m.state().unwrap();
+        assert_eq!(
+            (&state["history"][0]["status"], &state["history"][0]["can_undo"]),
+            (&json!("started"), &json!(true))
+        );
+        m.undo(state["history"][0]["id"].as_i64().unwrap()).ok().unwrap();
+        assert!(!on.load(Ordering::SeqCst));
+        assert!(
+            after.contains(&"error".to_string()) && after.contains(&"state".to_string()),
+            "the window heard only {after:?} after the crash, so it waits for ever"
+        );
+    }
+
+    #[test]
+    fn a_crash_or_failure_in_each_step_leaves_the_app_usable() {
+        let (m, events) = manager("steps", Pretend::default());
+        for bad in [
+            json!({"do": "fix", "finding_id": "nothing"}),
+            json!({"do": "fix"}),
+            json!({"do": "undo"}),
+            json!({"do": "undo", "fix_id": 99}),
+            json!({"do": "undo", "fix_id": "1"}),
+            json!({"do": "undo", "fix_id": i64::MIN}),
+            json!({"do": "restore", "scan_id": 99}),
+            json!({"do": "restore", "scan_id": null}),
+            json!({"do": "save_login"}),
+            json!({"do": "save_login", "device": " ", "password": "x"}),
+            json!({"do": "nonsense"}),
+            json!({"do": 5}),
+            json!([]),
+            json!(null),
+        ] {
+            m.handle(bad.clone());
+            let error = wait_for(&events, "error");
+            assert!(!error["text"]["en"].as_str().unwrap().is_empty() && error["text"]["ar"].is_string(), "{bad}");
+            assert_eq!(wait_for(&events, "state")["busy"], false, "{bad}");
+        }
+        m.handle(json!({"do": "remove_login", "device": "not there"}));
+        m.handle(json!({"do": "answer", "yes": true})); // Nobody asked.
+        wait_for(&events, "state");
+        m.check(true, false).ok().unwrap();
+        assert!(m.export(Lang::En, true).is_ok());
+
+        // The files go bad while the app is open.
+        std::fs::write(m.db(), vec![9; 5000]).unwrap();
+        m.handle(json!({"do": "check"}));
+        wait_for(&events, "error");
+        assert!(m.check(true, false).is_err() && m.fix("x", false).is_err() && m.undo(1).is_err());
+        assert!(m.check_if_due().is_ok() || !m.busy.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_double_click_repairs_once_and_undoes_once() {
+        let (m, events) = manager("double", Pretend::default());
+        m.check(true, false).ok().unwrap();
+        let id = id_of(&m.state().unwrap(), "interface_disabled");
+        while events.try_recv().is_ok() {}
+        for _ in 0..3 {
+            m.handle(json!({"do": "fix", "finding_id": id}));
+        }
+        let errors = [wait_for(&events, "error"), wait_for(&events, "error")];
+        assert!(errors.iter().all(|e| e["technical"] == "another job is running"));
+        std::thread::sleep(Duration::from_millis(200));
+        m.handle(json!({"do": "answer", "yes": true}));
+        m.handle(json!({"do": "answer", "yes": true}));
+        while m.busy.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let done = |status: &str| {
+            let history = m.state().unwrap()["history"].clone();
+            history.as_array().unwrap().iter().filter(|h| h["status"] == status && h["can_undo"] == true).count()
+        };
+        assert_eq!(done("fixed"), 1);
+        let fix = m.state().unwrap()["history"][0]["id"].as_i64().unwrap();
+        m.undo(fix).ok().unwrap();
+        assert!(m.undo(fix).is_err_and(|p| p.technical.contains("nothing to undo")));
+        assert_eq!(done("fixed"), 0);
+    }
+
+    /// Two copies of the app on the same files.
+    #[test]
+    fn two_copies_do_not_repair_at_the_same_time() {
+        let folder = folder("two");
+        let on: Arc<AtomicBool> = Default::default();
+        let machine = || {
+            let pc = on.clone();
+            Odd(adapter_off, move || Box::new(Pc(pc.clone(), Default::default())) as Box<dyn Computer>)
+        };
+        let ((a, events), (b, _)) = (open(&folder, machine()), open(&folder, machine()));
+        a.check(true, false).ok().unwrap();
+        let id = id_of(&b.state().unwrap(), "interface_disabled");
+        a.handle(json!({"do": "fix", "finding_id": id}));
+        wait_for(&events, "question");
+        assert!(b.fix(&id, false).is_err_and(|p| p.technical.contains("Another fix is running")));
+        assert!(b.undo(1).is_err_and(|p| p.technical.contains("Another fix is running")));
+        assert!(b.check(true, false).is_ok(), "looking is fine at any time");
+        a.handle(json!({"do": "answer", "yes": true}));
+        let state = wait_for(&events, "state");
+        assert!(on.load(Ordering::SeqCst), "{state}");
+        assert_eq!(b.state().unwrap()["history"][0]["status"], "fixed");
+    }
+
+    #[test]
+    fn two_copies_started_at_the_same_time() {
+        for round in 0..10 {
+            let folder = folder(&format!("start{round}"));
+            let start = std::sync::Barrier::new(4);
+            let failed: Vec<String> = std::thread::scope(|s| {
+                let open = || {
+                    start.wait();
+                    let m = Manager::new(&folder, Arc::new(Pretend::default()), Box::new(|_| {}))?;
+                    if m.notice.lock().unwrap().is_some() { Err("says the history was damaged".into()) } else { Ok(()) }
+                };
+                let all: Vec<_> = (0..4).map(|_| s.spawn(open)).collect();
+                all.into_iter().filter_map(|t| t.join().unwrap().err()).collect()
+            });
+            assert!(failed.is_empty(), "round {round}: {failed:?}");
+        }
+    }
+
+    #[test]
+    fn damaged_settings_are_ignored() {
+        let (m, _) = manager("settings", Pretend::default());
+        let normal = json!({"lang": "en", "check_every_hours": 0});
+        let file = m.folder.join("settings.json");
+        for bad in [
+            "",
+            "{",
+            "[]",
+            "5",
+            "null",
+            "\u{0}\u{0}",
+            r#"{"lang": 5, "check_every_hours": "1"}"#,
+            r#"{"lang": "<b>", "check_every_hours": -1}"#,
+            r#"{"check_every_hours": 1e99}"#,
+        ] {
+            std::fs::write(&file, bad).unwrap();
+            assert_eq!(m.settings(), normal, "{bad:?}");
+            assert_eq!(m.state().unwrap()["settings"], normal);
+            assert!(!m.check_if_due().ok().unwrap());
+        }
+        std::fs::write(&file, [0xFF, 0xFE, 0, 1]).unwrap();
+        m.run(&json!({"do": "settings", "lang": "ar"})).ok().unwrap();
+        assert_eq!(m.settings()["lang"], "ar", "it can be saved again");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(m.run(&json!({"do": "settings", "lang": "ar"})).is_err() && m.settings() == normal);
+    }
+
+    /// The limit on saved checks mustn't touch the repairs.
+    #[test]
+    fn a_repair_can_be_undone_after_a_hundred_checks() {
+        let folder = folder("hundred");
+        let on: Arc<AtomicBool> = Default::default();
+        let (scan, pc) = (on.clone(), on.clone());
+        let scan = move || if scan.load(Ordering::SeqCst) { json!({"gateway": "x"}) } else { adapter_off() };
+        let (m, events) = open(&folder, Odd(scan, move || Box::new(Pc(pc.clone(), Default::default())) as _));
+        m.check(true, false).ok().unwrap();
+        let id = id_of(&m.state().unwrap(), "interface_disabled");
+        m.handle(json!({"do": "fix", "finding_id": id}));
+        wait_for(&events, "question");
+        m.handle(json!({"do": "answer", "yes": true}));
+        wait_for(&events, "state");
+        for _ in 0..KEEP_SCANS + 3 {
+            m.check(true, true).ok().unwrap();
+        }
+        let cache = m.cache().unwrap();
+        assert_eq!(cache.scan_times(999).unwrap().len(), KEEP_SCANS as usize);
+        assert!(cache.scan(1).unwrap().is_none() && cache.report(1).unwrap().is_none());
+        assert!(m.restore(1, false).is_err());
+        let state = m.state().unwrap();
+        assert_eq!((&state["history"][0]["can_undo"], state["checks"][0]["id"].as_i64()), (&json!(true), Some(104)));
+        m.undo(state["history"][0]["id"].as_i64().unwrap()).ok().unwrap();
+        assert!(!on.load(Ordering::SeqCst));
+        m.check(true, false).ok().unwrap();
+        assert_eq!(problem(&m.state().unwrap(), "interface_disabled")["solved"], false);
+    }
+
+    /// The card says "Solved", so the line above it can't say "1 problem is open".
+    #[test]
+    fn a_problem_that_went_away_counts_as_solved_everywhere() {
+        let on: Arc<AtomicBool> = Default::default();
+        let pc = on.clone();
+        let mut scan = adapter_off();
+        scan["internet"]["reachable"] = Value::Null;
+        let (m, _) =
+            open(&folder("gone"), Odd(move || scan.clone(), move || Box::new(Pc(pc.clone(), Default::default())) as _));
+        m.check(true, false).ok().unwrap();
+        let id = id_of(&m.state().unwrap(), "interface_disabled");
+        on.store(true, Ordering::SeqCst); // Somebody turned it on by hand.
+        assert_eq!(m.fix(&id, false).ok().unwrap(), Status::AlreadyGone);
+        let state = m.state().unwrap();
+        assert_eq!(problem(&state, "interface_disabled")["solved"], true);
+        assert_eq!(state["report"]["status"], "good", "{}", state["report"]["summary"]["en"]);
+    }
+
+    /// One unreadable old row must not take the whole app with it.
+    #[test]
+    fn a_damaged_old_repair_does_not_block_the_window() {
+        let (m, _) = manager("row", Pretend::default());
+        m.check(true, false).ok().unwrap();
+        let cache = m.cache().unwrap();
+        cache.start_fix("x", "x", "x", "fixed", &json!({})).unwrap();
+        let sql = "UPDATE fixes SET payload = zeroblob(9) WHERE id = 1";
+        assert_eq!(rusqlite::Connection::open(m.db()).unwrap().execute(sql, []).unwrap(), 1);
+        let again = Manager::new(&m.folder, Arc::new(Pretend::default()), Box::new(|_| {})).unwrap();
+        assert!(again.notice.lock().unwrap().is_some() || again.state().is_ok(), "{:?}", again.state().err());
+    }
+
+    #[test]
+    fn closing_the_app_answers_no_and_waits() {
+        let (m, events) = manager("close", Pretend::default());
+        m.finish(); // Nothing to wait for.
+        m.check(true, false).ok().unwrap();
+        let id = id_of(&m.state().unwrap(), "interface_disabled");
+        m.handle(json!({"do": "fix", "finding_id": id}));
+        wait_for(&events, "question");
+        let start = std::time::Instant::now();
+        m.finish();
+        assert!(start.elapsed() < Duration::from_secs(5) && !m.changing.load(Ordering::SeqCst));
+        assert_eq!(problem(&m.state().unwrap(), "interface_disabled")["solved"], false);
     }
 }

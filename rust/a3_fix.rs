@@ -1493,4 +1493,102 @@ mod tests {
             assert!(source.contains(&format!("\"{rule}\"")) || rule.starts_with("wifi_radio_"), "{rule}");
         }
     }
+
+    /// Changes the stored times of all fixes, as a wrong clock would have.
+    fn set_times(name: &str, started: &str, finished: &str) {
+        let db = std::env::temp_dir().join(format!("a3-{}-{name}/c.db", std::process::id()));
+        let sql = "UPDATE fixes SET started_at = strftime('%Y-%m-%dT%H:%M:%S', ?1, (id * 7) || ' days'),
+                                    finished_at = strftime('%Y-%m-%dT%H:%M:%S', ?2, (id * 7) || ' days')";
+        rusqlite::Connection::open(db).unwrap().execute(sql, [started, finished]).unwrap();
+    }
+
+    /// Repairs from weeks apart, while the clock was some years ahead.
+    #[test]
+    fn a_clock_that_was_ahead_does_not_stop_repairs_for_years() {
+        with_cache("ahead", |cache| {
+            for _ in 0..MAX_TRIES {
+                let id = cache.start_fix("interface_disabled-id", "x", "enable_adapter", "fixed", &json!({})).unwrap();
+                cache.finish_fix(id, "fixed", &json!({})).unwrap();
+            }
+            set_times("ahead", "2031-01-01", "2031-01-01");
+            let pc = adapter_off();
+            let report = engine(&pc, cache, true).fix(&finding("interface_disabled", "Wi-Fi", "guided-fix")).unwrap();
+            assert_eq!(report.status, Status::Fixed, "{}", report.message);
+        });
+    }
+
+    /// With an empty battery on the board, the clock starts at the same wrong
+    /// date every morning. Setting it is this repair's whole job.
+    #[test]
+    fn the_clock_is_set_every_morning() {
+        with_cache("battery", |cache| {
+            for _ in 0..MAX_TRIES {
+                let id = cache.start_fix("clock_not_synced-id", "x", "sync_clock", "fixed", &json!({})).unwrap();
+                cache.finish_fix(id, "fixed", &json!({})).unwrap();
+            }
+            // Started at the wrong date, finished at the right one, a week apart.
+            set_times("battery", "2031-01-01", "2036-01-01");
+            let db = std::env::temp_dir().join(format!("a3-{}-battery/c.db", std::process::id()));
+            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+            rusqlite::Connection::open(db).unwrap().execute("UPDATE fixes SET started_at = ?1", [now]).unwrap();
+            let mut pc = Fake::new(&[], json!({}));
+            pc.broken = Box::new(|pc| pc.log.borrow().is_empty());
+            let report =
+                engine(&pc, cache, false).fix(&finding("clock_not_synced", "system_clock", "auto-fix")).unwrap();
+            assert_eq!(report.status, Status::Fixed, "{}", report.message);
+        });
+    }
+
+    /// Cut off at any moment, the way back is there.
+    #[test]
+    fn cut_off_at_any_moment() {
+        for changed in [false, true] {
+            with_cache(&format!("moment{changed}"), |cache| {
+                let pc = adapter_off();
+                let f = finding("interface_disabled", "Wi-Fi", "guided-fix");
+                let mut dies = adapter_off();
+                dies.connection = Box::new(move |pc| {
+                    // The second time is after the change.
+                    let now_on = pc.get(ADAPTER.0, ADAPTER.1) == true;
+                    assert!(now_on != changed, "the power goes");
+                    Connection::Internet
+                });
+                let crash =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine(&dies, cache, true).fix(&f)));
+                assert!(crash.is_err());
+                let past = cache.fixes(None, 9).unwrap();
+                assert_eq!(past.len(), usize::from(changed), "nothing is recorded before the change starts");
+                if changed {
+                    assert_eq!(past[0].status, STARTED);
+                    pc.settings.borrow_mut().insert((ADAPTER.0.into(), ADAPTER.1.into()), json!(true));
+                    let e = engine(&pc, cache, true);
+                    e.undo(Some(past[0].id)).unwrap();
+                    assert_eq!(pc.get(ADAPTER.0, ADAPTER.1), false);
+                    assert!(e.undo(Some(past[0].id)).is_err(), "only once");
+                    assert_eq!(e.fix(&f).unwrap().status, Status::Fixed);
+                }
+            });
+        }
+    }
+
+    /// An undo that fails can be tried again, and a failure to save changes nothing.
+    #[test]
+    fn a_failed_undo_can_be_repeated() {
+        with_cache("undo", |cache| {
+            let pc = adapter_off();
+            let e = engine(&pc, cache, true);
+            e.fix(&finding("interface_disabled", "Wi-Fi", "guided-fix")).unwrap();
+            pc.refuse.set(true);
+            assert!(e.undo(None).unwrap_err().contains("couldn't be undone"));
+            assert_eq!(statuses(cache), ["undo-failed"]);
+            pc.refuse.set(false);
+            e.undo(None).unwrap();
+            assert_eq!((pc.get(ADAPTER.0, ADAPTER.1), statuses(cache)), (json!(false), vec!["undone".to_string()]));
+            let db = std::env::temp_dir().join(format!("a3-{}-undo/c.db", std::process::id()));
+            rusqlite::Connection::open(db).unwrap().execute_batch("DROP TABLE fixes").unwrap();
+            let before = pc.log.borrow().len();
+            assert!(e.fix(&finding("interface_disabled", "Wi-Fi", "guided-fix")).is_err());
+            assert_eq!(pc.log.borrow().len(), before, "without a way back nothing is changed");
+        });
+    }
 }

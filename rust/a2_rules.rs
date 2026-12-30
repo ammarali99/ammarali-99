@@ -1039,3 +1039,59 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules_found(scan: Value) -> Vec<String> {
+        evaluate(&scan).0.iter().map(|f| f["rule_id"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn something_that_is_not_a_scan_is_reported() {
+        for odd in [json!(null), json!([]), json!("x"), json!(5)] {
+            let (findings, errors) = evaluate(&odd);
+            assert!(findings.is_empty() && errors.len() == 1);
+        }
+        for key in LISTS.iter().chain(&OBJECTS) {
+            assert_eq!(evaluate(&json!({*key: "text"})).1.len(), 1, "{key}");
+            assert_eq!(evaluate(&json!({*key: null})).1.len(), 0, "{key}");
+        }
+    }
+
+    #[test]
+    fn numbers_at_the_edge() {
+        let wifi = |signal: Value, noise: Value| json!({"wifi_connection": {"signal_dbm": signal, "noise_dbm": noise}});
+        for (signal, noise) in [
+            (json!(i64::MIN), json!(1)),
+            (json!(i64::MAX), json!(-1)),
+            (json!(u64::MAX), json!(1e308)),
+            (json!(-1e308), json!(1e308)),
+        ] {
+            evaluate(&wifi(signal, noise));
+        }
+        let weak = "wifi_weak_signal".to_string();
+        assert!(rules_found(wifi(json!(-80), json!(-94))).contains(&weak));
+        assert!(!rules_found(wifi(json!(-80), json!(-95))).contains(&weak));
+    }
+
+    /// Names of websites are the same in capitals, also in the hosts file.
+    #[test]
+    fn a_redirect_in_capitals_is_a_redirect() {
+        let hosts = |name: &str| json!({"hosts_file": [{"ip": "10.0.0.5", "hostnames": [name], "active": true}]});
+        let hijack = "hosts_file_hijack".to_string();
+        assert!(rules_found(hosts("example.com")).contains(&hijack));
+        assert!(!rules_found(hosts("example.org")).contains(&hijack));
+        assert!(rules_found(hosts("Example.COM")).contains(&hijack));
+    }
+
+    #[test]
+    fn the_same_problem_keeps_its_number() {
+        let scan = json!({"gateway": null, "clock_drift": {"synchronized": false}});
+        let ids = || evaluate(&scan).0.iter().map(|f| f["finding_id"].clone()).collect::<Vec<_>>();
+        assert_eq!(ids(), ids());
+        assert_ne!(finding_id("a", "b:c"), finding_id("a", "b"));
+        assert_eq!(finding_id("x", "\u{0}\u{202E}\u{634}").len(), 12);
+    }
+}
