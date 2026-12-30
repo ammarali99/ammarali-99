@@ -17,7 +17,7 @@ is also a complete program of its own, for testing:
 | A6 Encrypted Cache | `a6_cache.rs` v0.7.1 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes and reports |
 | Credential Manager | `credential_manager.rs` v0.2.1 | New. Keeps router logins. Nothing uses them yet |
 | Manager | `manager.rs` v0.3.1 | New. Starts each engine when it's its turn |
-| App window | `app.rs` + `app.html` v0.2.0 | New. What the customer sees |
+| App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
 | Phone app | `phone.rs` + `phone.html` v0.1.1 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;

@@ -93,8 +93,9 @@ jobs:
       # The app to try on a phone. Signed with a key that is thrown away: not for customers.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: network-app-test
           path: apk/network-app-test.apk
+          # As it is, not in a zip, so a phone can open it right after the download.
+          archive: false
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -142,15 +142,29 @@ in `rust/`, one file per engine:
 
 | File | Version | What it is |
 |---|---|---|
-| `a1_discovery.rs` | 0.19.0 | A1 |
-| `a2_rules.rs` | 0.12.0 | A2, 27 rules |
-| `a3_fix.rs` | 0.3.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one |
-| `a4_rollback.rs` | 0.7.0 | A4 |
-| `a5_report.rs` | 0.2.0 | A5, English and Arabic |
-| `a6_cache.rs` | 0.7.0 | A6 |
-| `credential_manager.rs` | 0.2.0 | Encrypted router logins. Nothing uses them yet |
-| `manager.rs` | 0.2.0 | Starts each engine in order |
-| `app.rs` + `app.html` | 0.2.0 | The app window (WebView2 on Windows) |
+| `a1_discovery.rs` | 0.20.1 | A1 |
+| `a2_rules.rs` | 0.13.1 | A2, 27 rules, and 10 more that only a phone needs |
+| `a3_fix.rs` | 0.4.1 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again |
+| `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
+| `a5_report.rs` | 0.3.1 | A5, English and Arabic |
+| `a6_cache.rs` | 0.7.1 | A6 |
+| `credential_manager.rs` | 0.2.1 | Encrypted router logins. Nothing uses them yet |
+| `manager.rs` | 0.3.1 | Starts each engine in order |
+| `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
+| `phone.rs` + `phone.html` | 0.1.1 | The Android app: the same engines as one library, and the page the customer sees |
+
+**Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
+app is a small Java shell in `android/` around `phone.rs`. Its look is new: a
+pigeon flies along the wire from the phone to the router, the internet company
+and the websites, and the wire is cut where the problem is. Android lets no
+ordinary app change Wi-Fi, DNS, IP or proxy settings, so **a repair on a phone
+means: open the right settings screen, say what to press, check again on return
+and say honestly whether it's solved.** There is nothing to undo. MAC addresses,
+the firewall and other DHCP servers can't be seen there. `android.yml` builds
+the APK and runs the whole app on emulators with real faults;
+`android-release.yml` makes the signed one, by hand, with a key only Ammar has.
+From 2027 Google wants the maker of an app registered before people can easily
+install it outside the Play Store.
 
 `rust/README.md` says how to run, build and test them, which problem gets which
 fix, what differs from Python and why, and the known gaps. The Python files stay
@@ -1077,14 +1091,9 @@ A7 and AI1 are not started yet.
   easier to write, but doesn't remove either constraint — the root/admin
   requirement and the mobile-OS block are both below what any Python
   library can reach.
-- **Open question this raises: is iOS/Android a target platform for this
-  app at all?** Nothing in A1 today assumes mobile — `netsh`/`ip`/
-  `ifconfig` are all desktop-native tools. If mobile ends up in scope,
-  it's a bigger conversation than just CDP/LLDP: even basic local network
-  scanning is restricted on iOS (explicit "Local Network" permission
-  required since iOS 14, multicast/broadcast limited) and behaves
-  differently on Android. Not yet decided — revisit before building
-  anything that assumes a target platform.
+- **Android is a target platform** (Ammar, 2026-12-30), see "Current state".
+  iPhone hasn't been asked for. CDP and LLDP stay impossible on a phone. An iPhone version
+  would be a project of its own: Apple allows even less than Android.
 - **Web-UI scraping for consumer routers (Tenda/TP-Link) — flagged, not
   built.** UPnP IGD (built, see A1's current state above) covers WAN
   IP/connection status/traffic with zero router credentials, but it
