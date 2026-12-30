@@ -148,7 +148,7 @@ the npm package `oui-data` 2.1.89.
   outgoing traffic can cause. So was a rule that blocks only HTTP/3 (UDP 443).
 - A proxy set on a Mac was never recognised.
 - A router that ignores pings was called a critical problem even with working internet. Many do that on purpose, so it's
-  now only a note then.
+  now only a note then, and a firewall rule isn't blamed for it.
 
 ### A4
 

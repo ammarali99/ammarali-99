@@ -57,16 +57,24 @@ dashboard artifact — keep that panel in sync with this section).
 | AI1 | AI Advisory Layer | **Deferred to post-v1.** Runs locally on-device (never cloud — see constraint above). Does anomaly detection on A1's raw data and correlation on A2's findings, outputs confidence-scored *suggestions only* — never executes fixes itself. Versioned, with rollback, same as rules |
 | A3 | Fix Engine | Executes fixes, classified per-finding as **auto-fix**, **guided-fix**, or **not-fixable**. Idempotent, with a circuit-breaker that stops itself if a fix loops. Draws credentials from the Credential Manager |
 | A4 | Snapshot/Rollback Manager | Pre-fix snapshot before A3 touches anything, config rollback on demand, and **auto-rollback if the device becomes unreachable** after a fix attempt |
-| A5 | Report Generator | Plain-language findings for non-technical users, with an **offline template fallback** (canned templates) if nothing richer is available |
+| A5 | Report Generator | Plain-language report for non-technical users, in English and Arabic, from **offline templates**. Reads only from A6 (findings, fixes, and rollbacks by A3 or A4) and saves its report there |
 | A6 | Encrypted local cache | SQLite, encrypted at rest. **Every module writes here first** — scan data, findings, fix outcomes, snapshots, AI suggestions, reports |
 | A7 | Sync Layer | The *only* module allowed to touch the internet, and it's opportunistic/optional — never required for a fix to work. **Push:** logs + fix outcomes (queued if offline). **Pull:** updated rules + retrained AI models, handed off to A2/A3 (and AI1) locally |
 
-**Client UI — Local App Screen:** what the customer actually sees on the
-device. Shows the topology map and findings (pulled from A6), and the
-Fix/Rollback buttons the customer clicks, which call into A3/A4.
+**Manager** (`rust/manager.rs`): the small program that starts each engine when
+its turn comes: A1, A2, A5, A3's automatic repairs, then A5 again. The app
+window's buttons go to it. It holds no data of its own.
 
-**Data flow:** every module writes to A6 first. Only A7 ever touches the
-internet, and only opportunistically. Nothing else is allowed to make an
+**Client UI — Local App Screen** (`rust/app.rs` + `rust/app.html`): the window
+the customer sees, in English and Arabic. Shows the report, the network map and
+the history, with the Fix, Undo and Restore buttons.
+
+**Data flow (Ammar, 2026-12-30; differs from the original flowchart picture on
+purpose):** all data between engines goes through A6. Each engine reads what it
+needs from A6 and writes its result back. Only two links are direct: A3 tells A4
+"do it" and gets the result back, and the Credential Manager hands a password to
+A3 (passwords never go into A6). Only A7 ever touches the internet, and only
+opportunistically. Nothing else is allowed to make an
 outbound call — that's not a style preference, it's the core offline-first
 constraint.
 
@@ -104,7 +112,8 @@ rule break. No other module gets this exception.
 
 **Credential Manager** lives locally inside the Core Engine (not the cloud) —
 device/router login credentials, encrypted at rest, never leave the device.
-Feeds A3 so fixes on managed devices still work during an outage.
+Feeds A3 so fixes on managed devices still work during an outage. Built
+(`rust/credential_manager.rs`): it saves logins, but no fix uses them yet.
 
 **Safeguards that are non-negotiable:** idempotent fixes, circuit-breaker on
 fix attempts, auto-rollback if a fixed device goes unreachable, versioned
@@ -127,19 +136,29 @@ ever sees what A7 chooses to push, on its own schedule.
 
 ## Current state
 
-**The app moved from Python to Rust (2026-12-29, Ammar's decision).** Every
-module that existed in Python is ported, in `rust/`, one file per engine:
-`a1_discovery.rs` v0.17.0, `a2_rules.rs` v0.10.0, `a4_rollback.rs` v0.6.0,
-`a6_cache.rs` v0.5.0. **A3 (Fix Engine) is new, `a3_fix.rs` v0.1.1:** it
-repairs what A2 found on this computer, asks before changing a setting,
-checks the result, puts it back if it did harm or no good, stops fixes that
-repeat, and can undo each one. `rust/README.md` says which problem gets which
-fix. Make changes there, not in the Python files, which stay
-only as the reference the parity tests compare with. `rust/README.md` lists
-how to run and test them, what differs from Python and why, and the known
-gaps. GitHub tests every pull request on Windows, Linux and macOS, including
-real setting changes that A4 has to put back. Not yet run on Ammar's own PC
-and router. Next after this would be A5.
+**The whole local offline app is built, in Rust, with a window (2026-12-30).**
+Not built: A7 (needs the cloud part) and AI1 (planned after v1). Everything is
+in `rust/`, one file per engine:
+
+| File | Version | What it is |
+|---|---|---|
+| `a1_discovery.rs` | 0.18.0 | A1 |
+| `a2_rules.rs` | 0.11.0 | A2, 27 rules |
+| `a3_fix.rs` | 0.2.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one |
+| `a4_rollback.rs` | 0.6.0 | A4 |
+| `a5_report.rs` | 0.1.0 | A5, English and Arabic |
+| `a6_cache.rs` | 0.6.0 | A6 |
+| `credential_manager.rs` | 0.1.0 | Encrypted router logins. Nothing uses them yet |
+| `manager.rs` | 0.1.0 | Starts each engine in order |
+| `app.rs` + `app.html` | 0.1.0 | The app window (WebView2 on Windows) |
+
+`rust/README.md` says how to run, build and test them, which problem gets which
+fix, what differs from Python and why, and the known gaps. The Python files stay
+only as the reference the parity tests compare with, so make changes in Rust.
+GitHub tests every pull request on Windows, Linux and macOS, including real
+setting changes that A4 has to put back, and clicks through the real app window.
+Not yet run on Ammar's own PC and router. The Arabic texts still need a native
+reader's check. Python to Rust was Ammar's decision (2026-12-29).
 
 The rest of this section describes the Python versions. The behaviour is the
 same in Rust except where `rust/README.md` says otherwise.
@@ -1021,8 +1040,9 @@ applied here):
   `eth0` and the real `/etc/hosts` confirmed byte-identical before and
   after all testing.
 
-Everything else (A5, A7, the Credential Manager, AI1) is not
-started yet.
+Everything else in this section's Python history predates A3, A5, the
+Credential Manager, the manager and the app window, which exist only in Rust.
+A7 and AI1 are not started yet.
 
 ## Flagged / open decisions
 
@@ -1074,9 +1094,8 @@ started yet.
   brand. Those endpoints are unofficial, vary by model/region/firmware,
   and need per-model reverse engineering (capturing what the router's
   own admin UI does via browser dev tools) rather than one integration
-  that works everywhere. Deferred until the Credential Manager exists —
-  no point building something that needs a stored router login before
-  there's a safe place to keep one.
+  that works everywhere. The Credential Manager now exists, so there
+  is a safe place for the router login this needs.
 - **Router/device-side fix and rollback (A3 and A4 both) needs to cover
   two genuinely different device classes, not just consumer routers —
   flagged, not built.** Ammar's explicit ask: A4 should eventually be
@@ -1094,10 +1113,10 @@ started yet.
       platform — SSH/CLI, NETCONF, or REST). Technically more
       straightforward than the consumer path once credentials exist, and
       *full automation* is reasonable here (per Working Conventions) —
-      a plausible actual A3/A4 v2 candidate once the Credential Manager
+      a plausible actual A3/A4 v2 candidate now that the Credential Manager
       exists, likely before the harder consumer web-UI work.
-  Both branches share the same blocker: neither can start before the
-  Credential Manager exists, and A4's snapshot/rollback side specifically
+  Both branches needed the Credential Manager first, which now exists.
+  A4's snapshot/rollback side specifically
   needs a way to read a device's current config *before* a fix and
   restore it after, which for managed devices likely means exporting the
   running config via the same API/SSH path (e.g., MikroTik's
@@ -1107,7 +1126,8 @@ started yet.
 ## Working conventions
 
 - **One engine, one file, on the main branch** (Ammar, 2026-12-29). Each engine,
-  including later ones, is a single Rust file in `rust/`. The main branch is
+  including later ones, is a single Rust file in `rust/` (the app window also has
+  its page, `app.html`). The main branch is
   `master`, which also holds an older website: leave those files alone.
 
 - **Module-by-module, tested against real hardware before moving on.**
@@ -1187,14 +1207,12 @@ untested.
       on this sandbox's Linux `iptables` path (which the function
       correctly refuses to touch, since it's Windows-only by design), and
       via mocking for the actual Windows command.
-- **A3 (Fix Engine) is built** (`rust/a3_fix.rs` v0.1.1). It makes its
+- **A3 (Fix Engine) is built** (`rust/a3_fix.rs`). It makes its
   changes through A4, with the classes, idempotency and circuit breaker the
-  architecture section calls for. Still open: a run on Ammar's own PC, and
-  repeating the macOS `--auto` check, which failed on v0.1.0 because of a
-  message that v0.1.1 rewrote (GitHub had no free Mac to repeat it). Both A3
+  architecture section calls for. Still open: a run on Ammar's own PC. Both A3
   and A4 are PC-side only by explicit choice — router/device-side fix and
   rollback is flagged above under "Router/device-side fix and rollback," and
-  waits for the Credential Manager.
+  needs the Credential Manager, which now exists but has no fix using it yet.
 - **Extend the firewall fix beyond Windows** — `fix_firewall_rule()` is
   Windows-only for now (matching A2's `check_firewall_blocking()` finding
   shape, which already fires on all three platforms). Linux

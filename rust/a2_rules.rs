@@ -13,6 +13,7 @@
 //! CHANGELOG
 //! 0.11.0 -- A router that ignores pings is only worth a note when the internet
 //!           works: the connection goes through it, so it can't be unreachable.
+//!           A firewall rule is no longer called critical because of it either.
 //! 0.10.0 -- First Rust version, with the same 27 rules. Firewall rules that
 //!           only affect incoming or forwarded traffic, or only HTTP/3, are no
 //!           longer blamed for a failure they can't cause. A Mac's proxy is
@@ -434,7 +435,9 @@ fn dns_not_resolving(scan: &Value) -> Findings {
 /// A1 has no check that uses port 80 to link them to.
 fn firewall_blocking(scan: &Value) -> Findings {
     let internet_down = Internet::of(scan) == Internet::Down;
-    let router_silent = scan["gateway_latency"]["loss_percent"].as_f64() == Some(100.0);
+    // With working internet, a router that ignores pings isn't a symptom.
+    let router_silent =
+        Internet::of(scan) != Internet::Working && scan["gateway_latency"]["loss_percent"].as_f64() == Some(100.0);
     let no_gateway = text(&scan["gateway"]).is_none();
     let symptoms = [
         (no_gateway, "no gateway/router could be found"),

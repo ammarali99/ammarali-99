@@ -10,6 +10,8 @@
 //! 0.18.0 -- For the app window: `run_discovery` reports which stage it's in,
 //!           and Windows tools no longer flash a black window when the program
 //!           that runs them has none.
+//!           Docker's firewall chains on Linux are no longer taken for rules on
+//!           this computer's own traffic.
 //! 0.17.0 -- The vendor table is now the full IEEE list instead of 17 entries
 //!           (3 of which were wrong). DNS servers listed below two or more IPv6
 //!           ones on Windows are no longer missed. Saving to the cache goes
@@ -4141,6 +4143,8 @@ pub mod firewall {
             "INPUT" => "in".to_string(),
             "OUTPUT" => "out".to_string(),
             "FORWARD" => "forward".to_string(),
+            // Docker's own chains only see traffic to its containers.
+            docker if docker.starts_with("DOCKER") => "forward".to_string(),
             other => other.to_string(),
         };
         let mut rules = Vec::new();
