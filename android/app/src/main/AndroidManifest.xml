@@ -31,10 +31,11 @@
         <meta-data android:name="android.webkit.WebView.MetricsOptOut" android:value="true" />
         <meta-data android:name="android.webkit.WebView.EnableSafeBrowsing" android:value="false" />
 
-        <!-- Turning the phone does not restart the page. A change between light and dark does. -->
+        <!-- The page stays as it is when the phone is turned, or when its SIM card comes and goes (mcc, mnc: also with
+             airplane mode), or when its colours change. Light or dark and the letter size start it anew. -->
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|touchscreen|locale|layoutDirection"
+            android:configChanges="mcc|mnc|orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|touchscreen|locale|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender|assetsPaths"
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">

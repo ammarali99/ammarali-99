@@ -3,20 +3,22 @@
 The app moved from Python to Rust one module at a time, so customers get programs with nothing to install. Everything
 that existed in Python is done, and new modules are written here directly. The Python files in the folder above are kept as the reference the tests compare with.
 
-Customers start one program, `network_app`: a window that holds all the engines. Each engine is one file, and that file
+Customers start one program, `network_app`: a window that holds all the engines. On Android it's an app with the same
+engines, see [Android](#android). Each engine is one file, and that file
 is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.19.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
-| A2 Rule Engine | `a2_rules.rs` v0.12.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py` |
-| A3 Fix Engine | `a3_fix.rs` v0.3.0 | New, no Python version. See below |
-| A4 Snapshot/Rollback | `a4_rollback.rs` v0.7.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A5 Report Generator | `a5_report.rs` v0.2.0 | New. Explains everything in plain English and Arabic |
-| A6 Encrypted Cache | `a6_cache.rs` v0.7.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes and reports |
-| Credential Manager | `credential_manager.rs` v0.2.0 | New. Keeps router logins. Nothing uses them yet |
-| Manager | `manager.rs` v0.2.0 | New. Starts each engine when it's its turn |
+| A1 Discovery | `a1_discovery.rs` v0.20.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
+| A2 Rule Engine | `a2_rules.rs` v0.13.1 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 10 problems that only a phone has |
+| A3 Fix Engine | `a3_fix.rs` v0.4.1 | New, no Python version. See below |
+| A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
+| A5 Report Generator | `a5_report.rs` v0.3.1 | New. Explains everything in plain English and Arabic |
+| A6 Encrypted Cache | `a6_cache.rs` v0.7.1 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes and reports |
+| Credential Manager | `credential_manager.rs` v0.2.1 | New. Keeps router logins. Nothing uses them yet |
+| Manager | `manager.rs` v0.3.1 | New. Starts each engine when it's its turn |
 | App window | `app.rs` + `app.html` v0.2.0 | New. What the customer sees |
+| Phone app | `phone.rs` + `phone.html` v0.1.1 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `Cargo.toml`, which lists the libraries; and the tests. Engines that
@@ -110,6 +112,42 @@ again since, it's left alone. A fix that was cut off (power, crash) can be undon
 
 **Internet use.** A3 makes no checks of its own. It runs A1's again to see if a fix worked, and asks 1.1.1.1 and 8.8.8.8
 one DNS question before suggesting them. None of it is needed for a fix to run.
+
+## Android
+
+The app for Android 10 and newer has the same engines, compiled into one library. `phone.rs` takes the place of the
+window, `phone.html` is what people see, and a small Java part in `../android` shows that page and asks Android for facts:
+which connection the phone uses, the Wi-Fi's signal, and settings such as airplane mode. A1 then runs its tests on
+exactly that connection, so mobile data can't answer for a Wi-Fi without internet.
+
+**Building.** GitHub does it (`.github/workflows/android.yml`) for every pull request that touches it, and keeps the test
+app as `network-app-test`. By hand it needs the Android SDK and NDK 29:
+
+    cd rust && cargo ndk -t arm64-v8a -t armeabi-v7a -P 29 -o ../android/app/src/main/jniLibs \
+      build --lib --profile phone --no-default-features --features phone
+    cd ../android && ./gradlew assembleDebug
+
+`android-release.yml` makes the signed app for customers. The beginning of that file says how.
+
+**What it can repair.** Android lets no app change network settings. So for 15 problems the app opens the right settings
+screen, says what to do there, and checks again when the person comes back. For the rest it shows the steps. It never
+changes anything itself, so there's no undo and no going back to an earlier check. It keeps no router logins either.
+Hardware addresses, the firewall and the DHCP search can't be seen on Android; the scan leaves them out.
+
+**Tests**, none of which need Android except the last:
+
+    cargo test --lib --no-default-features    # every situation of a phone, and a pretend Android
+    node tests/phone/page.mjs                 # the page with a pretend engine (needs Playwright)
+    node tests/phone/seam.mjs                 # the page with the real engine, on a pretend phone
+    tests/phone/engine.sh                     # the library as Java loads it (needs a JDK)
+    tests/phone/emulator.py                   # the whole app on an emulator, with real faults. GitHub runs it
+
+**Known gaps on Android**
+- It hasn't been tried on a real phone yet, only on emulators. Phone makers name and place some settings differently.
+- When this app gets no answer from anything while Android is content, it can't tell an always-on VPN from a maker's own
+  switch for each app. It says what's likeliest and names the other.
+- A Wi-Fi with a wrong clock and no trust from Android gets no word about the clock: nothing trustworthy tells the time.
+- Checks don't run by themselves in the background.
 
 ## What changed from the Python version
 

@@ -77,7 +77,7 @@ const TESTS = {
   async "a check shows its steps and ends"() {
     const p = await open({ speed: 6 });
     await p.key("big-check");
-    for (const words of ["Zajil starts at your phone", "looks around your home", "listens to your Wi-Fi", "flies out to the internet", "asks your router"]) {
+    for (const words of ["Zajil starts at your phone", "Now he looks around", "listens to your Wi-Fi", "flies out to the internet", "asks your router"]) {
       await p.says(words);
     }
     assert.equal(await p.getAttribute("#tiles", "role"), "progressbar");

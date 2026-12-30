@@ -45,7 +45,7 @@ jobs:
           rustup update stable && rustup default stable
           rustup target add aarch64-linux-android armv7-linux-androideabi
           cargo install cargo-ndk --version 4.1.2 --locked
-          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865 ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865
           cargo ndk -t arm64-v8a -t armeabi-v7a -P 29 -o ../android/app/src/main/jniLibs build --locked --lib --profile phone --no-default-features --features phone
       - name: Build the app
         working-directory: android

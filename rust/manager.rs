@@ -17,9 +17,12 @@
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.3.0
+//! VERSION: 0.3.1
 //!
 //! CHANGELOG
+//! 0.3.1 -- On a phone: the page hears that something changed before it hears how a
+//!          visit to the settings ended, and a report from before that is marked as
+//!          outdated until the next check.
 //! 0.3.0 -- For Android: visits to the phone's settings, and what the page needs to
 //!          draw a phone (additions only). A check can be stopped.
 //! 0.2.0 -- Every job ends on the screen, also one that crashes. Undo asks first.
@@ -41,7 +44,7 @@ pub mod a5_report;
 mod credential_manager;
 
 use a3_fix::a4_rollback::Comparison;
-use a3_fix::a4_rollback::a1_discovery::a6_cache::{Cache, Scan};
+use a3_fix::a4_rollback::a1_discovery::a6_cache::{Cache, Fix, Scan};
 use a3_fix::a4_rollback::a1_discovery::util::Os;
 use a3_fix::a4_rollback::a1_discovery::{self, Skip};
 use a3_fix::a4_rollback::diff::Difference;
@@ -59,7 +62,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.3.1";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -246,6 +249,26 @@ impl From<String> for Problem {
     }
 }
 
+impl Problem {
+    /// The same in the words that people use for a phone.
+    fn on_a_phone(mut self) -> Problem {
+        for (from, to) in [
+            ("The disk is full", "The phone's storage is full"),
+            (" If it was a repair, open History to undo it.", " Try again."),
+        ] {
+            self.plain.en = self.plain.en.replace(from, to);
+        }
+        for (from, to) in [
+            ("القرص ممتلئ", "ذاكرة الهاتف ممتلئة"),
+            (" إذا كان ذلك إصلاحاً، فافتح السجل للتراجع عنه.", " حاول مرة أخرى."),
+            ("البرنامج", "التطبيق"),
+        ] {
+            self.plain.ar = self.plain.ar.replace(from, to);
+        }
+        self
+    }
+}
+
 type Done = Result<(), Problem>;
 
 /// Marks the manager as free again, even if a job panics.
@@ -288,15 +311,23 @@ impl Manager {
         let (cache, moved) = Cache::open_or_replace(&manager.db(), &manager.key())?;
         if let Some(folder) = moved {
             let folder = folder.display();
-            *locked(&manager.notice) = Some(Text {
-                en: format!(
-                    "The saved history was damaged, so the app started a new one. Earlier repairs can't be undone from \
+            // Nobody can open that folder on a phone, and there was nothing to undo.
+            *locked(&manager.notice) = Some(if manager.on_phone() {
+                text(
+                    "The saved results were damaged, so the app started over. Check again to get a new one.",
+                    "كانت النتائج المحفوظة تالفة، فبدأ التطبيق من جديد. افحص مرة أخرى لتحصل على نتيجة جديدة.",
+                )
+            } else {
+                Text {
+                    en: format!(
+                        "The saved history was damaged, so the app started a new one. Earlier repairs can't be undone from \
                      here any more. The old files are in {folder}."
-                ),
-                ar: format!(
-                    "كان السجل المحفوظ تالفاً، فبدأ البرنامج سجلاً جديداً. لا يمكن التراجع عن الإصلاحات السابقة من هنا بعد \
+                    ),
+                    ar: format!(
+                        "كان السجل المحفوظ تالفاً، فبدأ البرنامج سجلاً جديداً. لا يمكن التراجع عن الإصلاحات السابقة من هنا بعد \
                      الآن. الملفات القديمة موجودة في \u{2068}{folder}\u{2069}."
-                ),
+                    ),
+                }
             });
         } else if a3_fix::was_cut_off(&cache)? && a3_fix::lock(&manager.db()).is_ok() {
             // Not cut off if another program is still at it.
@@ -412,10 +443,14 @@ impl Manager {
                 "تعذر تقييم بعض الفحوصات، لذلك قد تكون النتيجة غير كاملة."), "technical": errors.join("; ")}));
         }
         self.report(scan_id)?;
+        if self.on_phone() {
+            *locked(&self.notice) = None; // It asked for this check.
+        }
 
+        // The only repair a phone allows without a question is a part of its scan.
         let harmless: Vec<Value> = a3_fix::findings_of(&cache, scan_id)?
             .into_iter()
-            .filter(|f| f["fix_classification"] == a2_rules::FIX_AUTO)
+            .filter(|f| f["fix_classification"] == a2_rules::FIX_AUTO && !self.on_phone())
             .collect();
         if !harmless.is_empty() {
             self.show(json!({"type": "check", "stage": "repairs"}));
@@ -486,6 +521,12 @@ impl Manager {
         }
     }
 
+    /// How a repair ended, in words.
+    fn describe(&self, status: Status) -> Text {
+        let describe = if self.on_phone() { a5_report::describe_status_on_phone } else { a5_report::describe_status };
+        describe(status.name())
+    }
+
     /// Lets A3 work on one problem and remembers how it ended.
     fn repair(&self, cache: &Cache, finding: &Value, ask: &dyn Fn(&Step) -> bool) -> Result<Status, Problem> {
         let id = &finding["finding_id"];
@@ -517,7 +558,7 @@ impl Manager {
         let report = Engine { pc: computer.as_ref(), cache, ask, say: &say }.fix(finding)?;
         let result = json!({
             "status": report.status.name(),
-            "text": a5_report::describe_status(report.status.name()),
+            "text": self.describe(report.status),
             "technical": report.message,
         });
         locked(&self.results)[id.as_str().unwrap_or_default()] = result;
@@ -545,10 +586,12 @@ impl Manager {
         })?;
         self.report(scan_id)?;
         let visited = matches!(a3_fix::button(self.machine.os(), rule), Some(Button::Visit(_)));
-        if visited && matches!(status, Status::Fixed | Status::NotYet) {
-            let text = a5_report::describe_status(status.name());
+        if visited && matches!(status, Status::Fixed | Status::NotYet | Status::AlreadyGone) {
+            let text = self.describe(status);
+            // First the news, so that the page never shows the old result again.
+            self.show(self.state()?);
             self.show(json!({"type": "visited", "finding_id": finding_id, "status": status.name(), "text": text}));
-            if status == Status::Fixed {
+            if status != Status::NotYet {
                 // What was behind it may show only now.
                 drop(lock);
                 self.check_now(true, false)?;
@@ -701,6 +744,12 @@ impl Manager {
                 p["result"] = results[p["finding_id"].as_str().unwrap_or_default()].clone();
             }
             map = network_map(&scan.discovery);
+            if self.on_phone() {
+                // The person changed something in the settings after this check.
+                let changed =
+                    |f: &Fix| f.details["scan_id"] == scan.id && ["fixed", "unconfirmed"].contains(&&*f.status);
+                report["outdated"] = json!(cache.fixes(None, 20)?.iter().any(changed));
+            }
         }
         let text = |lang| if report.is_null() { String::new() } else { a5_report::to_text(&report, lang) };
         let text = json!({"en": text(Lang::En), "ar": text(Lang::Ar)});
@@ -829,6 +878,7 @@ impl Manager {
     }
 
     fn show_problem(&self, p: Problem) {
+        let p = if self.on_phone() { p.on_a_phone() } else { p };
         self.show(json!({"type": "error", "text": p.plain, "technical": p.technical}));
     }
 
@@ -1353,7 +1403,7 @@ mod tests {
         let judged = phones.each_ref().map(|scan| judge(scan, ""));
         for (rules, own) in judged.iter().zip([
             &["phone_private_dns_broken", "phone_data_saver"][..],
-            &["phone_on_mobile_data", "phone_data_saver"],
+            &["phone_on_mobile_data", "phone_private_dns_broken", "phone_data_saver"],
             &["phone_not_connected", "phone_data_saver"],
         ]) {
             let phone: Vec<&String> = rules.iter().filter(|r| r.starts_with("phone_")).collect();

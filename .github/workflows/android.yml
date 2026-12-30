@@ -51,6 +51,7 @@ jobs:
             echo "497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7  android/gradle/wrapper/gradle-wrapper.jar" | sha256sum -c
           } 2>&1 | tee tools.txt
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
       - name: Build the engines
         working-directory: rust
         run: |
@@ -101,10 +102,10 @@ jobs:
           path: apk/emulator-*.apk
           retention-days: 3
 
-  # The page in Chromium, with a pretend engine.
+  # The page in Chromium: with a pretend engine, and then with the real one on a pretend phone.
   page:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -116,9 +117,14 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/page" --ignore-scripts --no-audit --no-fund playwright@1.63.0
           "$RUNNER_TEMP/page/node_modules/.bin/playwright" install --with-deps --only-shell chromium
       - run: node rust/tests/phone/page.mjs "$RUNNER_TEMP/page/node_modules" 2>&1 | tee page.txt
+      - if: success() || failure()
+        run: node rust/tests/phone/seam.mjs "$RUNNER_TEMP/page/node_modules" 2>&1 | tee seam.txt
       - name: Show the results
         if: always()
-        run: rust/tests/phone/show.sh "page" page.txt "${{ job.status }}"
+        run: |
+          for f in page seam; do
+            rust/tests/phone/show.sh "$f" $f.txt "${{ job.status }}"
+          done
 
   # The whole app on pretend phones, whose network is really broken and repaired.
   emulator:
@@ -128,6 +134,12 @@ jobs:
       matrix:
         # 29 is the oldest Android the app runs on. 37 is the newest, and its emulator isn't always healthy.
         api: [29, 34, 36, 37]
+        android: [google_apis]
+        include:
+          # An Android as on phones in shops, for the app as people get it. The others are test builds of Android.
+          - api: 36
+            android: google_apis_playstore
+            only: release
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     continue-on-error: ${{ matrix.api == 37 }}
@@ -152,7 +164,7 @@ jobs:
         id: image
         run: |
           manager=$(printf '%s\n' "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)
-          "$manager" --list 2>/dev/null | grep -oE "system-images;android-${{ matrix.api }}(\.0)?;google_apis(_ps16k)?;x86_64" | sort -u > image.txt || true
+          "$manager" --list 2>/dev/null | grep -oE "system-images;android-${{ matrix.api }}(\.0)?;${{ matrix.android }}(_ps16k)?;x86_64" | LC_ALL=C sort -u > image.txt || true
           cat image.txt
           IFS=';' read -r _ level target _ < image.txt || { echo "no image for ${{ matrix.api }}" | tee -a image.txt; exit 1; }
           echo "level=${level#android-}" >> "$GITHUB_OUTPUT"
@@ -166,9 +178,9 @@ jobs:
           profile: pixel_6
           cores: 4
           ram-size: 4096M
-          script: bash -c "set -o pipefail; python3 -u rust/tests/phone/emulator.py apk 2>&1 | tee emulator.txt"
+          script: bash -c "set -o pipefail; python3 -u rust/tests/phone/emulator.py apk ${{ matrix.only }} 2>&1 | tee emulator.txt"
       - name: Show the results
         if: always()
         run: |
           [ -s emulator.txt ] || echo "the emulator didn't start" > emulator.txt
-          rust/tests/phone/show.sh "API ${{ matrix.api }}" emulator.txt "${{ job.status }}"
+          rust/tests/phone/show.sh "API ${{ matrix.api }} ${{ matrix.only }}" emulator.txt "${{ job.status }}"

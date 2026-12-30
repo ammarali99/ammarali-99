@@ -331,6 +331,7 @@ dialog[open] { animation: rise .26s cubic-bezier(.2, .8, .3, 1); }
   <symbol id="d-speaker" viewBox="0 0 48 48"><rect x="11" y="3" width="26" height="42" rx="5" fill="#a24526"/><circle cx="24" cy="30" r="9" fill="#17264a"/><circle cx="24" cy="30" r="3.5" fill="#ffbf29"/><circle cx="24" cy="13" r="4.5" fill="#17264a"/></symbol>
   <symbol id="d-camera" viewBox="0 0 48 48"><path d="M4 12l31-5 3 17-31 5z" fill="#fff" stroke="#17264a" stroke-width="2.5" stroke-linejoin="round"/><circle cx="33" cy="16" r="5" fill="#17264a"/><path d="M18 28l3 10h16M37 32v12" fill="none" stroke="#17264a" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="d-storage" viewBox="0 0 48 48"><path d="M9 5h30v38H9z" fill="#5d6f8f"/><path d="M13 10h22v8H13zM13 22h22v8H13z" fill="#17264a"/><circle cx="31" cy="14" r="1.8" fill="#ffbf29"/><circle cx="31" cy="26" r="1.8" fill="#ffbf29"/><path d="M14 37h8" stroke="#fff" stroke-width="2.5"/></symbol>
+  <symbol id="d-other" viewBox="0 0 48 48"><rect x="6" y="10" width="36" height="28" rx="6" fill="#17264a"/><path d="M15 24h.1M24 24h.1M33 24h.1" stroke="#ffbf29" stroke-width="5" stroke-linecap="round"/></symbol>
   <symbol id="d-router" viewBox="0 0 48 48"><path d="M10 28L6 6M38 28l4-22" stroke="#17264a" stroke-width="4" stroke-linecap="round"/><path d="M3 26h42v15H3z" fill="#fff" stroke="#17264a" stroke-width="2.5" stroke-linejoin="round"/><path d="M11 34h.1M18 34h.1M25 34h.1" stroke="#146b47" stroke-width="4.5" stroke-linecap="round"/><path d="M18 17a9 9 0 0112 0M14 11a16 16 0 0120 0" fill="none" stroke="#0f8c94" stroke-width="3" stroke-linecap="round"/></symbol>
 </defs>
 </svg>
@@ -424,51 +425,50 @@ const WORDS = {
     ready_fine: "Your phone says the internet works", ready_fine_text: "Is something still slow or not opening? Zajil can look at the whole way.",
     stage: {
       computer: ["Zajil starts at your phone", "Is it connected? Is its clock right?"],
-      devices: ["Now he looks around your home", "Which devices share your Wi-Fi?"],
+      devices: ["Now he looks around", "Which devices share your Wi-Fi?"],
       wifi: ["Now he listens to your Wi-Fi", "Is it strong enough where you are?"],
       internet: ["Now he flies out to the internet", "Do messages get there and come back?"],
       firewall: ["Back at your phone", "Is anything holding messages back?"],
       router: ["Now he asks your router", "What does it say about its own line?"],
-      rules: ["Zajil is home again", "He puts together what he saw."],
+      rules: ["Zajil is back", "He puts together what he saw."],
       repairs: ["He puts small things right", "Only what is safe and needs no question."],
     },
     check_time: "This usually takes less than a minute. Keep the app open.", stop: "Stop the check", progress: "Progress of the check",
     v_good: "Everything works", v_good_text: "The whole way from your phone to the internet is fine.",
     v_link: "Your phone can't reach the router", v_router: "The router isn't answering",
     v_internet: "Your Wi-Fi is fine. The problem is most likely at your internet company.",
-    v_internet_mobile: "Your phone is fine. The problem is most likely at your mobile company.",
-    v_websites: "The internet works, but websites don't open", v_weak: "The Wi-Fi reaches you only weakly",
+        v_websites: "The internet works, but websites don't open", v_weak: "The Wi-Fi reaches you only weakly",
     v_slow: "The internet works, but slowly", v_minor: "The internet works. Something needs a look.",
     v_airplane: "Airplane mode is on", v_airplane_text: "Your phone has switched off every connection. Start a check, and Zajil takes you to the right switch.",
     v_none: "Your phone isn't connected", v_none_text: "It has no Wi-Fi and no mobile data now. Start a check, and Zajil helps you connect.",
-    checked: "Checked", about: "What does this mean?", also: "Also worth a look", good_to_know: "Good to know", solved_list: "Solved",
+    checked: "Checked", other_network: "The last check was on another connection.", outdated: "Something may have changed since the last check.", about: "What does this mean?", also: "Also worth a look", good_to_know: "Good to know", solved_list: "Solved",
     guide: "Show me step by step", fix: "Fix it", anyway: "Try anyway", technical: "More details", send: "Send this result to someone",
     send_why: "To your internet company or a technician",
     means: "What this means for you", will: "What happens when you tap the button", todo: "What you can do",
     will_visit: "Zajil opens the right place in your phone's settings. You decide there. When you come back, he looks again.",
-    will_repair: "The app does it for you, and asks you first. If it doesn't help, it puts everything back.",
+    will_repair: "The app does it for you. If a setting has to change, it asks you first.",
     will_guide: "The app can't do this one for you, but it goes through it with you, one step at a time.",
     promise: "Nothing changes until you say yes.",
     ask: "May the app do this?", ask_visit: "Zajil takes you there", ask_undo: "Put it back as it was?", yes: "Yes, do it", no: "No, leave it", yes_undo: "Yes, put it back",
     ask_why: "If it doesn't help, the app puts the earlier setting back.", there: "What to do there",
     repairing: "Zajil is on it", waiting: "Your turn", undoing: "One moment…",
-    solved: "Solved!", solved_next: "Next problem", solved_ok: "Good", not_yet: "Not solved yet", no_luck: "That didn't solve it", nothing_changed: "The app stopped here",
+    solved: "Solved!", solved_next: "Next problem", solved_ok: "Good", not_yet: "Not solved yet", not_yet_text: "Zajil looked again, and the problem is still there. Go through the steps once more, one at a time.", no_luck: "That didn't solve it", nothing_changed: "The app stopped here",
     try_again: "Try again", all_well: "It works again!", one_more: "Zajil takes one more look at the whole way.",
     step: (i, n) => `Step ${i} of ${n}`, next: "Done, next step", before: "Step before", last: "Done. Check again",
     router_page: "Open the router's page", count: "Count the seconds for me", unplug: "Leave it unplugged…", plug: "Now plug it in. It needs 2 minutes to start.", counted: "Ready. You can go on.",
-    building: "Your home", building_text: (n) => (n === 1 ? "1 device was here at the last check." : `${n} devices were here at the last check.`),
-    building_empty: "Every device on your Wi-Fi gets a window here", building_empty_text: "Run a check, and you see who is home.",
-    may_look: "Let the app look around your home", may_look_text: "Android asks you first whether an app may look for devices nearby. The app needs this to find your router and your devices. It doesn't change anything on them.",
+    building: "Your devices", building_text: (n) => (n === 1 ? "1 device was here at the last check." : `${n} devices were here at the last check.`),
+    building_empty: "Every device on your Wi-Fi gets a window here", building_empty_text: "Run a check, and you see which ones are there.",
+    may_look: "Let the app look around your network", may_look_text: "Android asks you first whether an app may look for devices nearby. The app needs this to find your router and your devices. It doesn't change anything on them.",
     allow: "Allow", more_devices: (n) => `Show ${n} more`, this_phone: "This phone", stranger: "Unknown device",
     kind: { router: "Router", phone: "Phone", computer: "Computer", printer: "Printer", tv: "TV", speaker: "Speaker", camera: "Camera", storage: "Storage" },
     stranger_text: "This device doesn't say what it is. That's normal for many phones, TVs and lamps. If you count more devices here than you own, change your Wi-Fi password.",
     known_text: "It's connected to your Wi-Fi.", me_text: "This is the phone in your hand.", router_text: "All your devices go through this box to the internet.",
-    address: "Address", maker: "Maker", hardware: "Hardware address", ports: "Open ports", name: "Name", speed: "Download speed", wifi: "Wi-Fi", band: "Band",
+    address: "Address", maker: "Maker", hardware: "Hardware address", ports: "Services it offers (numbers)", name: "Name", speed: "Download speed", wifi: "Wi-Fi", band: "Band",
     language: "Language", look: "Light or dark", look_auto: "Like the phone", look_light: "Day", look_dark: "Night",
     auto: "Check by itself", every: { 0: "Off", 1: "Every hour", 6: "Every 6 hours", 24: "Every day" },
-    history: "History", history_text: "Everything the app did, with an undo where possible", history_empty: "Nothing yet. When the app repairs something, you see it here and can undo it.", undo: "Undo", undone: "Put back as it was",
+    history: "History", history_text: "Everything the app did, and how it ended", history_empty: "Nothing yet. When you solve something with the app, you see it here.", undo: "Undo", undone: "Put back as it was",
     privacy: "Your privacy", privacy_text: "The results stay on this phone, locked. During a check the app contacts a few public internet services to test your connection. It doesn't send them your results. There is no account and no advertising.",
-    permissions: "What the app may do", p_nearby: "Look for devices in your home", p_wifi: "Show the Wi-Fi's name and the best channel",
+    permissions: "What the app may do", p_nearby: "Look for devices in your network", p_wifi: "Show the Wi-Fi's name and the best channel",
     p_wifi_text: "Android calls this \"location\", because a Wi-Fi name can tell where somebody is. The app doesn't use or keep your position. Everything else works without it.",
     p_yes: "Allowed", p_no: "Not allowed", app_settings: "Open the app's settings", version: "Version",
     share: "Send the result", share_text: "This is what the other person will read. Your Wi-Fi password isn't in it; the app doesn't know it.", share_button: "Choose who to send it to", copy: "Copy the text", copied: "Copied. You can paste it in a message.", save: "Save as a file", saved: "Saved:",
@@ -477,82 +477,81 @@ const WORDS = {
     at: {
       phone: { good: "Your phone is connected and works.", weak: "Something on your phone holds the internet back.", bad: "The way stops here, at your phone.", unknown: "After a check you see here how your phone is doing." },
       router: { good: "Your router answers, and your Wi-Fi reaches you well.", weak: "Your router answers, but the Wi-Fi reaches you weakly. Sit closer to it and see if it gets better.", bad: "Your phone gets no answer from the router. Does it have power?", unknown: "After a check you see here how your router is doing.", left_out: "On mobile data or with a VPN, the router can't be seen from here. That's not a fault." },
-      company: { good: "The line from your home to the internet works.", weak: "The line works, but slowly.", bad: "No internet comes in here. If restarting the router doesn't help, call your internet company.", unknown: "This is the line from your home to the internet company. It's checked once your router answers." },
+      company: { good: "The line from your place to the internet works.", weak: "The line works, but slowly.", bad: "No internet comes in here. If restarting the router doesn't help, call your internet company.", unknown: "This is the line from your place to the internet company. It's checked once your router answers." },
       internet: { good: "Websites open and answer.", weak: "Websites answer slowly.", bad: "The line works, but websites can't be found.", unknown: "This is everything outside: WhatsApp, YouTube, your bank. It can be checked once the line works." },
     },
     w_meet: "This is Zajil", w_meet_text: "A homing pigeon always finds the way. When your internet stops, he finds out where, and what you can do.",
-    w_facts: ["He explains it in plain words", "He asks before anything changes", "He works without internet too"], w_next: "Nice to meet you",
-    w_allow: "May he look around your home?", w_start: "Start the first check", ask_soon: "Android asks you now",
+    w_facts: ["He explains it in plain words", "He asks before anything changes", "He works without internet too"], w_next: "Let's start",
+    w_allow: "May he look around your network?", w_start: "Start the first check", ask_soon: "Android asks you now",
     trouble: "Something went wrong", menu: "Main menu",
   },
   ar: {
     home: "الرئيسية", devices: "الأجهزة", more: "المزيد", back: "رجوع", close: "إغلاق",
-    phone: "هاتفك", router: "الراوتر", company: "شركة الإنترنت", mobile_company: "شركة الهاتف", internet: "المواقع",
+    phone: "هاتفك", router: "الراوتر", company: "شركة الإنترنت", mobile_company: "شركة الاتصالات", internet: "المواقع",
     good: "سليم", weak: "ضعيف", bad: "مقطوع", unknown: "غير معروف بعد", left_out: "لم يُفحص",
     moment: "لحظة من فضلك…", check: "افحص الإنترنت عندي", again: "افحص مرة أخرى", later: "ليس الآن", go_on: "متابعة",
     hello: "هل عندك مشكلة في الإنترنت؟", hello_text: "يطير زاجل على طول الطريق من هاتفك إلى الإنترنت، ويريك أين يتوقف.",
     ready_fine: "هاتفك يقول إن الإنترنت يعمل", ready_fine_text: "هل هناك شيء بطيء أو لا يفتح؟ يستطيع زاجل أن يفحص الطريق كله.",
     stage: {
       computer: ["يبدأ زاجل من هاتفك", "هل هو متصل؟ وهل ساعته صحيحة؟"],
-      devices: ["الآن ينظر حوله في بيتك", "ما الأجهزة التي تستخدم الواي فاي عندك؟"],
+      devices: ["الآن ينظر حوله في شبكتك", "ما الأجهزة التي تستخدم الواي فاي عندك؟"],
       wifi: ["الآن يستمع إلى الواي فاي", "هل الإشارة قوية في مكانك؟"],
       internet: ["الآن يطير إلى الإنترنت", "هل تصل الرسائل وتعود؟"],
       firewall: ["عاد إلى هاتفك", "هل هناك ما يمنع الرسائل؟"],
       router: ["الآن يسأل الراوتر", "ماذا يقول الراوتر عن خطه؟"],
-      rules: ["عاد زاجل إلى البيت", "يجمع الآن كل ما رآه."],
+      rules: ["عاد زاجل", "يجمع الآن كل ما رآه."],
       repairs: ["يصلح الأشياء الصغيرة", "فقط ما هو آمن ولا يحتاج إلى سؤالك."],
     },
     check_time: "يستغرق هذا عادةً أقل من دقيقة. اترك التطبيق مفتوحاً.", stop: "أوقف الفحص", progress: "تقدم الفحص",
     v_good: "كل شيء يعمل", v_good_text: "الطريق كله من هاتفك إلى الإنترنت سليم.",
     v_link: "هاتفك لا يصل إلى الراوتر", v_router: "الراوتر لا يستجيب",
     v_internet: "الواي فاي عندك سليم. المشكلة على الأغلب عند شركة الإنترنت.",
-    v_internet_mobile: "هاتفك سليم. المشكلة على الأغلب عند شركة الهاتف.",
     v_websites: "الإنترنت يعمل، لكن المواقع لا تفتح", v_weak: "الواي فاي يصلك ضعيفاً",
-    v_slow: "الإنترنت يعمل، لكنه بطيء", v_minor: "الإنترنت يعمل، وهناك شيء يحتاج إلى نظرة.",
+    v_slow: "الإنترنت يعمل، لكنه بطيء", v_minor: "الإنترنت يعمل، وهناك شيء يحتاج إلى انتباهك.",
     v_airplane: "وضع الطيران مفعّل", v_airplane_text: "أوقف هاتفك كل الاتصالات. ابدأ الفحص، وسيأخذك زاجل إلى الزر الصحيح.",
-    v_none: "هاتفك غير متصل", v_none_text: "لا يوجد واي فاي ولا بيانات هاتف الآن. ابدأ الفحص، وسيساعدك زاجل على الاتصال.",
-    checked: "وقت الفحص:", about: "ماذا يعني هذا؟", also: "أشياء أخرى تستحق النظر", good_to_know: "للعلم", solved_list: "تم حلها",
+    v_none: "هاتفك غير متصل", v_none_text: "لا يوجد واي فاي ولا بيانات موبايل الآن. ابدأ الفحص، وسيساعدك زاجل على الاتصال.",
+    checked: "وقت الفحص:", other_network: "كان آخر فحص على اتصال آخر.", outdated: "ربما تغير شيء منذ آخر فحص.", about: "ماذا يعني هذا؟", also: "أشياء أخرى تستحق النظر", good_to_know: "للعلم", solved_list: "تم حلها",
     guide: "أرني خطوة بخطوة", fix: "أصلحها", anyway: "حاول رغم ذلك", technical: "تفاصيل أكثر", send: "أرسل هذه النتيجة إلى شخص",
     send_why: "إلى شركة الإنترنت أو إلى فني",
     means: "ماذا يعني هذا لك", will: "ماذا يحدث عندما تضغط الزر", todo: "ما يمكنك فعله",
     will_visit: "يفتح لك زاجل المكان الصحيح في إعدادات هاتفك، وأنت تقرر هناك. وعندما تعود، يفحص مرة أخرى.",
-    will_repair: "يقوم التطبيق بذلك بدلاً منك، ويسألك أولاً. وإذا لم يفد، يعيد كل شيء كما كان.",
+    will_repair: "يقوم التطبيق بذلك بدلاً منك. وإذا كان لا بد من تغيير أي إعداد، يسألك أولاً.",
     will_guide: "لا يستطيع التطبيق فعل هذا بدلاً منك، لكنه يرافقك فيه خطوة بخطوة.",
     promise: "لا يتغير أي شيء قبل أن توافق.",
     ask: "هل تسمح للتطبيق بهذا؟", ask_visit: "زاجل يأخذك إلى هناك", ask_undo: "هل نعيده كما كان؟", yes: "نعم، موافق", no: "لا، اتركه", yes_undo: "نعم، أعده",
     ask_why: "إذا لم يفد ذلك، يعيد التطبيق الإعداد السابق.", there: "ماذا تفعل هناك",
     repairing: "زاجل يعمل على ذلك", waiting: "دورك الآن", undoing: "لحظة من فضلك…",
-    solved: "تم حل المشكلة!", solved_next: "المشكلة التالية", solved_ok: "ممتاز", not_yet: "لم تُحل بعد", no_luck: "لم يحل ذلك المشكلة", nothing_changed: "توقف التطبيق هنا",
+    solved: "تم حل المشكلة!", solved_next: "المشكلة التالية", solved_ok: "ممتاز", not_yet: "لم تُحل بعد", not_yet_text: "نظر زاجل مرة أخرى، والمشكلة ما زالت موجودة. اتبع الخطوات من جديد، واحدة بعد الأخرى.", no_luck: "لم يحل ذلك المشكلة", nothing_changed: "توقف التطبيق هنا",
     try_again: "حاول مرة أخرى", all_well: "عاد الإنترنت يعمل!", one_more: "ينظر زاجل الآن إلى الطريق كله مرة أخرى.",
     step: (i, n) => `الخطوة ${i} من ${n}`, next: "تم، الخطوة التالية", before: "الخطوة السابقة", last: "تم. افحص مرة أخرى",
     router_page: "افتح صفحة الراوتر", count: "احسب لي الثواني", unplug: "اتركه مفصولاً…", plug: "أعد توصيله الآن. يحتاج دقيقتين ليعمل.", counted: "جاهز. يمكنك المتابعة.",
-    building: "بيتك", building_text: (n) => `عدد الأجهزة في آخر فحص: ${n}`,
-    building_empty: "لكل جهاز على الواي فاي شباك هنا", building_empty_text: "ابدأ فحصاً لترى من في البيت.",
-    may_look: "اسمح للتطبيق أن ينظر حوله في بيتك", may_look_text: "يسألك أندرويد أولاً إن كان التطبيق يستطيع البحث عن الأجهزة القريبة. يحتاج التطبيق ذلك ليجد الراوتر وأجهزتك، ولا يغيّر فيها أي شيء.",
+    building: "أجهزتك", building_text: (n) => `عدد الأجهزة في آخر فحص: ${n}`,
+    building_empty: "لكل جهاز على الواي فاي شباك هنا", building_empty_text: "ابدأ فحصاً لترى الأجهزة المتصلة.",
+    may_look: "اسمح للتطبيق أن ينظر حوله في شبكتك", may_look_text: "يسألك أندرويد أولاً إن كان التطبيق يستطيع البحث عن الأجهزة القريبة. يحتاج التطبيق ذلك ليجد الراوتر وأجهزتك، ولا يغيّر فيها أي شيء.",
     allow: "اسمح", more_devices: (n) => `أظهر ${n} أخرى`, this_phone: "هذا الهاتف", stranger: "جهاز غير معروف",
     kind: { router: "راوتر", phone: "هاتف", computer: "كمبيوتر", printer: "طابعة", tv: "تلفزيون", speaker: "سماعة", camera: "كاميرا", storage: "وحدة تخزين" },
     stranger_text: "هذا الجهاز لا يقول ما هو. هذا طبيعي في كثير من الهواتف والتلفزيونات والمصابيح. إذا رأيت هنا أجهزة أكثر مما تملك، غيّر كلمة مرور الواي فاي.",
     known_text: "متصل بالواي فاي عندك.", me_text: "هذا هو الهاتف الذي في يدك.", router_text: "تمر كل أجهزتك عبر هذا الجهاز إلى الإنترنت.",
-    address: "العنوان", maker: "الشركة المصنعة", hardware: "العنوان الفيزيائي", ports: "المنافذ المفتوحة", name: "الاسم", speed: "سرعة التحميل", wifi: "الواي فاي", band: "التردد",
+    address: "العنوان", maker: "الشركة المصنعة", hardware: "العنوان الفيزيائي", ports: "خدمات يقدمها (أرقام)", name: "الاسم", speed: "سرعة التحميل", wifi: "الواي فاي", band: "التردد",
     language: "اللغة", look: "فاتح أو داكن", look_auto: "مثل الهاتف", look_light: "نهار", look_dark: "ليل",
     auto: "الفحص التلقائي", every: { 0: "متوقف", 1: "كل ساعة", 6: "كل 6 ساعات", 24: "كل يوم" },
-    history: "السجل", history_text: "كل ما قام به التطبيق، مع إمكانية التراجع إن أمكن", history_empty: "لا شيء بعد. عندما يصلح التطبيق شيئاً، تراه هنا ويمكنك التراجع عنه.", undo: "تراجع", undone: "عاد كما كان",
+    history: "السجل", history_text: "كل ما قام به التطبيق، وكيف انتهى", history_empty: "لا شيء بعد. عندما تحل مشكلة بمساعدة التطبيق، تراها هنا.", undo: "تراجع", undone: "عاد كما كان",
     privacy: "خصوصيتك", privacy_text: "تبقى النتائج مقفلة على هذا الهاتف. أثناء الفحص يتصل التطبيق ببعض خدمات الإنترنت العامة لاختبار الاتصال، ولا يرسل إليها نتائجك. لا يوجد حساب ولا إعلانات.",
-    permissions: "ما يُسمح للتطبيق به", p_nearby: "البحث عن الأجهزة في بيتك", p_wifi: "إظهار اسم الواي فاي وأفضل قناة",
+    permissions: "ما يُسمح للتطبيق به", p_nearby: "البحث عن الأجهزة في شبكتك", p_wifi: "إظهار اسم الواي فاي وأفضل قناة",
     p_wifi_text: "يسمي أندرويد هذا \"الموقع\"، لأن اسم الواي فاي قد يدل على المكان. لا يستخدم التطبيق موقعك ولا يحفظه، وكل شيء آخر يعمل بدون ذلك.",
     p_yes: "مسموح", p_no: "غير مسموح", app_settings: "افتح إعدادات التطبيق", version: "الإصدار",
     share: "أرسل النتيجة", share_text: "هذا ما سيقرؤه الشخص الآخر. كلمة مرور الواي فاي ليست فيه، فالتطبيق لا يعرفها.", share_button: "اختر لمن ترسلها", copy: "انسخ النص", copied: "تم النسخ. يمكنك لصقه في رسالة.", save: "احفظها كملف", saved: "تم الحفظ:",
-    live_wifi: "الواي فاي", live_to: "متصل بشبكة", live_connected: "متصل بالواي فاي", live_mobile: "على بيانات الهاتف", live_cable: "متصل بكيبل", live_none: "غير متصل", live_air: "وضع الطيران",
+    live_wifi: "الواي فاي", live_to: "متصل بشبكة", live_connected: "متصل بالواي فاي", live_mobile: "على بيانات الموبايل", live_cable: "متصل بكيبل", live_none: "غير متصل", live_air: "وضع الطيران",
     bars: (n) => `الإشارة ${n} من 4`,
     at: {
       phone: { good: "هاتفك متصل ويعمل.", weak: "هناك شيء في هاتفك يعيق الإنترنت.", bad: "يتوقف الطريق هنا، عند هاتفك.", unknown: "بعد الفحص ترى هنا حال هاتفك." },
-      router: { good: "الراوتر يستجيب، والواي فاي يصلك جيداً.", weak: "الراوتر يستجيب، لكن الواي فاي يصلك ضعيفاً. اقترب منه وانظر هل يتحسن.", bad: "لا يحصل هاتفك على جواب من الراوتر. هل هو موصول بالكهرباء؟", unknown: "بعد الفحص ترى هنا حال الراوتر.", left_out: "على بيانات الهاتف أو مع VPN لا يمكن رؤية الراوتر من هنا، وهذا ليس عطلاً." },
-      company: { good: "الخط من بيتك إلى الإنترنت يعمل.", weak: "الخط يعمل، لكنه بطيء.", bad: "لا يصل الإنترنت من هنا. إذا لم تنفع إعادة تشغيل الراوتر، فاتصل بشركة الإنترنت.", unknown: "هذا هو الخط من بيتك إلى شركة الإنترنت. يُفحص عندما يستجيب الراوتر." },
+      router: { good: "الراوتر يستجيب، والواي فاي يصلك جيداً.", weak: "الراوتر يستجيب، لكن الواي فاي يصلك ضعيفاً. اقترب منه وانظر هل يتحسن.", bad: "لا يحصل هاتفك على جواب من الراوتر. هل هو موصول بالكهرباء؟", unknown: "بعد الفحص ترى هنا حال الراوتر.", left_out: "على بيانات الموبايل أو مع VPN لا يمكن رؤية الراوتر من هنا، وهذا ليس عطلاً." },
+      company: { good: "الخط من مكانك إلى الإنترنت يعمل.", weak: "الخط يعمل، لكنه بطيء.", bad: "لا يصل الإنترنت من هنا. إذا لم تنفع إعادة تشغيل الراوتر، فاتصل بشركة الإنترنت.", unknown: "هذا هو الخط من مكانك إلى شركة الإنترنت. يُفحص عندما يستجيب الراوتر." },
       internet: { good: "المواقع تفتح وتستجيب.", weak: "المواقع تستجيب ببطء.", bad: "الخط يعمل، لكن لا يمكن العثور على المواقع.", unknown: "هذا كل ما في الخارج: واتساب ويوتيوب والبنك. يُفحص عندما يعمل الخط." },
     },
     w_meet: "هذا زاجل", w_meet_text: "الحمام الزاجل يعرف طريقه دائماً. عندما يتوقف الإنترنت عندك، يعرف أين توقف وماذا يمكنك أن تفعل.",
-    w_facts: ["يشرح لك بكلمات بسيطة", "يسألك قبل أن يتغير أي شيء", "يعمل حتى بدون إنترنت"], w_next: "أهلاً زاجل",
-    w_allow: "هل تسمح له أن ينظر حوله في بيتك؟", w_start: "ابدأ أول فحص", ask_soon: "سيسألك أندرويد الآن",
+    w_facts: ["يشرح لك بكلمات بسيطة", "يسألك قبل أن يتغير أي شيء", "يعمل حتى بدون إنترنت"], w_next: "هيا نبدأ",
+    w_allow: "هل تسمح له أن ينظر حوله في شبكتك؟", w_start: "ابدأ أول فحص", ask_soon: "سيسألك أندرويد الآن",
     trouble: "حدث خطأ ما", menu: "القائمة الرئيسية",
   },
 };
@@ -570,6 +569,7 @@ function send(message) {
 function receive(event) {
   const handler = EVENTS[event && event.type];
   if (handler) {
+    unheard = unheard && ["state", "phone", "saved"].includes(event.type);
     handler(event);
     draw();
   }
@@ -578,7 +578,9 @@ function receive(event) {
 /* ---- What the page knows ---- */
 let state = null, phone = null, now = null, waiting = false, errors = [];
 let tab = "home", pages = [], sheet = null, question = null, outcome = null, welcome = 0, asked = false;
-let job = null, fixing = null, undoing = null, cheer = false, wasBroken = false, lang = (navigator.language || "").startsWith("ar") ? "ar" : "en", manyDevices = false;
+let agreed = null, job = null, fixing = null, undoing = null, cheer = false, wasBroken = false, lang = (navigator.language || "").startsWith("ar") ? "ar" : "en", manyDevices = false;
+/** After a tap, until the engine's first word about that job: a state that says "not busy" is then from before the tap. */
+let unheard = false, unheardTimer = null;
 let look = "auto";
 try { look = localStorage.getItem("look") || "auto"; } catch { /* no storage: it follows the phone */ }
 
@@ -587,7 +589,14 @@ const say = (text) => (text ? String((typeof text === "string" ? text : text[lan
 const isBusy = () => waiting || Boolean(state && state.busy);
 const can = (feature, usual) => { const f = state && state.features; return f && feature in f ? f[feature] === true : usual; };
 const problems = () => ((state && state.report && state.report.problems) || []);
-const open = () => problems().filter((p) => !p.solved && p.severity !== "info").sort((a, b) => (a.severity !== "critical") - (b.severity !== "critical"));
+/** Which problems belong to which place on the way, so that the picture and the words are about the same one. */
+const ABOUT = { phone: /airplane|clock|app_blocked|vpn_lock/, link: /wifi_weak|wifi_radio|not_connected/, router: /^gateway|fixed_address/, internet: /internet_unreachable|captive|throughput|vpn_active/, websites: /dns|proxy/ };
+const isAbout = (p, fault) => Boolean(fault && ABOUT[fault].test(p.rule_id));
+/** What needs a look: the worst first, and of those the one where the way stops. */
+function open() {
+  const fault = faultOf(way()), order = (p) => (p.severity === "critical" ? 0 : 2) + (isAbout(p, fault) ? 0 : 1);
+  return problems().filter((p) => !p.solved && p.severity !== "info").sort((a, b) => order(a) - order(b));
+}
 const problem = (id) => problems().find((p) => p.finding_id === id);
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -602,7 +611,7 @@ const EVENTS = {
     if (e.now && !now) {
       EVENTS[e.now.type](e.now);
     }
-    if (!e.busy) {
+    if (!e.busy && !unheard) {
       finish(before);
     }
   },
@@ -637,6 +646,11 @@ const EVENTS = {
     }
   },
   question(e) {
+    if (e.text && e.kind === "visit" && agreed && agreed === fixing) { // The button in the steps already said where it leads.
+      agreed = null;
+      send({ do: "answer", yes: true });
+      return;
+    }
     question = e.text ? e : null;
     if (question) {
       sheet = null;
@@ -685,6 +699,7 @@ function finish(before) {
   }
   now = job = fixing = undoing = null;
   waiting = false;
+  agreed = null;
   question = null;
 }
 
@@ -701,6 +716,17 @@ function start(command) {
   if (command.do !== "undo") {
     goHome();
   }
+  unheard = true;
+  clearTimeout(unheardTimer);
+  unheardTimer = setTimeout(() => { // It never began, so the last state was right after all.
+    if (unheard) {
+      unheard = false;
+      if (state && !state.busy) {
+        finish(state);
+        draw();
+      }
+    }
+  }, 4000);
   send(command);
   draw();
 }
@@ -812,6 +838,10 @@ const showSheet = (value) => { sheet = value; draw(); };
 /* ---- The way from the phone to the internet ---- */
 const PLACES = ["phone", "link", "router", "internet", "websites"];
 const noNetwork = () => phone && (phone.airplane || phone.connection === "none");
+/** The person changed something in the phone's settings after the last check. */
+const outdated = () => Boolean(state && state.report && state.report.outdated);
+/** The last check looked at another network than the one the phone is on now, or before a change, so its result says nothing about now. */
+const isOld = () => { if (outdated()) { return true; } const then = state && state.report && state.report.facts.connection; return Boolean(then && phone && phone.connection && !noNetwork() && then !== phone.connection); };
 const onMobile = () => (phone ? phone.connection === "mobile" : Boolean(state && state.report && state.report.facts.connection === "mobile"));
 function way() {
   const unknown = Object.fromEntries(PLACES.map((p) => [p, "unknown"]));
@@ -819,10 +849,10 @@ function way() {
     return unknown;
   }
   const report = state && state.report, repairing = isBusy();
-  if (noNetwork() && !repairing && !(report && report.facts.path && [report.facts.path.phone, report.facts.path.link].includes("bad"))) {
+  if (noNetwork() && !repairing && !(report && !outdated() && report.facts.path && [report.facts.path.phone, report.facts.path.link].includes("bad"))) {
     return { ...unknown, ...(phone.airplane ? { phone: "bad" } : { phone: "good", link: "bad" }) };
   }
-  if (report) {
+  if (report && !isOld()) {
     const f = report.facts;
     return { ...unknown, ...(f.path || { phone: "good", internet: f.internet === true ? "good" : f.internet === false ? "bad" : "unknown",
       websites: f.internet === true ? (f.dns_working === false ? "bad" : "good") : "unknown" }) };
@@ -844,15 +874,22 @@ function verdict() {
     if (report.status === "good") {
       return t("v_good");
     }
-    if (top && path[fault] === "bad" && (top.rule_id === "captive_portal" || fault === "phone" || fault === "link")) {
+    // Only who saw the Wi-Fi and the router work can say that the company is to blame.
+    const company = report.facts.connection === "wifi" && path.link === "good" && path.router === "good" && !(top && top.rule_id === "captive_portal");
+    if (top && path[fault] === "bad" && (fault === "phone" || fault === "link" || (fault === "internet" && !company))) {
       return say(top.title);
     }
-    const bad = { link: "v_link", router: "v_router", internet: onMobile() ? "v_internet_mobile" : "v_internet", websites: "v_websites" };
+    if (top && top.rule_id === "phone_fixed_address") { // The router isn't to blame.
+      return say(top.title);
+    }
+    const bad = { link: "v_link", router: "v_router", internet: "v_internet", websites: "v_websites" };
     const weak = { link: "v_weak", internet: "v_slow", websites: "v_slow" };
-    const key = fault && (path[fault] === "bad" ? bad : weak)[fault];
+    const key = fault && (path[fault] === "bad" ? bad[fault] : top && isAbout(top, fault) && weak[fault]);
     return key ? t(key) : report.facts.internet === true ? t("v_minor") : say(report.headline);
   })();
-  return { title, text };
+  // "Something needs a look" doesn't say what.
+  const what = top && [t("v_minor"), say(report.headline)].includes(title) ? say(top.title) : null;
+  return { title, what, text };
 }
 
 /* The shell gives the bars at the edges of the screen these colours, and asks the page about Back only while there is something to close. */
@@ -959,7 +996,7 @@ function drawPicture() {
     toggle($(id).querySelector(".cut"), "off", !broken);
   }
   ["router", "wire1"].forEach((id) => toggle($(id), "dim", mobile));
-  toggle($("wifi"), "off", mobile);
+  toggle($("wifi"), "off", mobile || path.phone === "bad");
   toggle($("mobile"), "off", !mobile);
   toggle($("wifi"), "dim", path.link === "weak" || path.router === "bad");
   const dark = fault && path[fault] === "bad";
@@ -971,7 +1008,7 @@ function drawPicture() {
   toggle($("router").querySelector(".lights"), "off", path.router === "bad");
   toggle($("router").querySelector(".alarm"), "off", !cut.wire1);
   const mark = $("break");
-  toggle(mark, "off", !fault || checking);
+  toggle(mark, "off", !fault || checking || (path[fault] === "weak" && Boolean(state && state.report) && state.report.status === "good"));
   if (fault) {
     const [x, y] = BREAKS[fault];
     mark.setAttribute("transform", `translate(${x} ${y})`);
@@ -1003,7 +1040,7 @@ function drawLive() {
     : t({ mobile: "live_mobile", cable: "live_cable" }[phone.connection] || "live_none");
   const known = bars !== null && bars !== undefined, drawing = (known || noNetwork()) && el("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, ...[0, 1, 2, 3].map((i) =>
     el("rect", { x: 1 + i * 6, y: 16 - i * 5, width: 4, height: 6 + i * 5, fill: known && i < bars ? "currentColor" : "none", stroke: "currentColor", "stroke-width": 1.4 })));
-  box.replaceChildren(...[drawing, el("span", {}, text, known && el("span", { class: "away" }, `, ${t("bars")(bars)}`))].filter(Boolean));
+  box.replaceChildren(...[drawing, el("span", {}, text, known && el("span", { class: "away" }, `${lang === "ar" ? "،" : ","} ${t("bars")(bars)}`))].filter(Boolean));
 }
 
 function drawTiles(at) {
@@ -1106,10 +1143,11 @@ function notes() {
 const heading = (text) => el("h1", {}, typeof text === "string" ? text.replaceAll("Wi-Fi", "Wi\u2060-\u2060Fi") : text);
 const para = (text, cls = "") => text && el("p", { class: cls }, text);
 
-/** The one button of a problem. */
-function action(p) {
+/** The one button of a problem. A repair that didn't help makes way for the steps, except where it's offered `again`. */
+function action(p, again = false) {
   const status = p.result && p.result.status, button = p.button === undefined ? (p.can_fix ? { kind: "repair", label: null } : null) : p.button;
-  if (button && !p.solved && status !== "manual") {
+  const useless = !again && button && button.kind === "repair" && ["no-help", "failed", "rolled-back"].includes(status) && p.steps.length > 0;
+  if (button && !p.solved && status !== "manual" && !useless) {
     return { label: status === "stopped" ? t("anyway") : say(button.label) || t("fix"), kind: button.kind, icon: button.kind === "visit" ? "i-out" : null, click: () => fix(p) };
   }
   return p.steps.length ? { label: t("guide"), kind: "guide", click: () => go("guide", { id: p.finding_id, i: 0 }) } : null;
@@ -1129,7 +1167,7 @@ function panel() {
   }
   if (now && now.type === "check") {
     const [title, text] = t("stage")[now.stage] || t("stage").rules;
-    return [...notes(), heading(title), para(now.text ? say(now.text) : text), para(t("check_time"), "soft"), can("stop", false) && second(t("stop"), () => send({ do: "stop" }))];
+    return [...notes(), heading(title), para(now.text ? say(now.text) : text), para(t("check_time"), "soft"), can("stop", false) && !["rules", "repairs"].includes(now.stage) && second(t("stop"), () => send({ do: "stop" }))];
   }
   if (now && now.type === "repair") {
     return [...notes(), heading(t(now.waiting ? "waiting" : "repairing")), para(say(now.text))];
@@ -1147,23 +1185,25 @@ function panel() {
   }
   const report = state.report, checkButton = (label, main = true) => (main ? big : second)(label, check, { k: "check" });
   if (noNetwork()) {
-    const top = open()[0], mine = top && report.facts.path && ["phone", "link"].includes(faultOf(report.facts.path));
+    const top = open()[0], mine = top && !outdated() && report.facts.path && ["phone", "link"].includes(faultOf(report.facts.path));
     if (!mine) {
       const air = phone.airplane;
       return [...notes(), heading(t(air ? "v_airplane" : "v_none")), para(t(air ? "v_airplane_text" : "v_none_text")), checkButton(t("check"))];
     }
   }
-  if (!report) {
+  const checkedAt = report && el("p", { class: "soft" }, `${t("checked")} `, el("bdi", {}, when(report.scanned_at)));
+  if (!report || isOld()) {
     const fine = phone && phone.internet;
-    return [...notes(), heading(t(fine ? "ready_fine" : "hello")), para(t(fine ? "ready_fine_text" : "hello_text")), checkButton(t("check"))];
+    return [...notes(), heading(t(fine ? "ready_fine" : "hello")), para(t(fine ? "ready_fine_text" : "hello_text")), checkButton(t("check")),
+      report && para(t(outdated() ? "outdated" : "other_network"), "soft"), checkedAt];
   }
-  const { title, text } = verdict(), [top, ...others] = open();
+  const { title, what, text } = verdict(), [top, ...others] = open();
   const info = problems().filter((p) => !p.solved && p.severity === "info"), solved = problems().filter((p) => p.solved);
   const list = (ps) => el("ul", { class: "rows" }, ps.map((p) => el("li", {}, problemRow(p))));
-  return [...notes(), heading(title), para(text), top && actionButton(top), top && link(t("about"), () => go("problem", { id: top.finding_id })),
+  return [...notes(), heading(title), what && el("h2", {}, what), para(text), top && actionButton(top), top && link(t("about"), () => go("problem", { id: top.finding_id })),
     others.length > 0 && el("h2", { class: "group" }, t("also")), others.length > 0 && list(others),
     top ? checkButton(t("again"), false) : checkButton(t("again")),
-    el("p", { class: "soft" }, `${t("checked")} `, el("bdi", {}, when(report.scanned_at))),
+    checkedAt,
     solved.length > 0 && fold(`${t("solved_list")} (${solved.length})`, "solved", list(solved)), info.length > 0 && fold(`${t("good_to_know")} (${info.length})`, "info", list(info)),
     row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share")];
 }
@@ -1173,17 +1213,17 @@ function outcomePanel() {
   if (outcome.status === "well") {
     return [heading(t("all_well")), para(t("v_good_text")), big(t("solved_ok"), done)];
   }
-  const p = problem(outcome.id), left = open();
-  if (["fixed", "already-gone"].includes(outcome.status) && !errors.length) {
+  const p = problem(outcome.id), left = outdated() ? [] : open();
+  if (["fixed", "already-gone"].includes(outcome.status)) { // Also if the check after it failed: the notes say so.
     return [...notes(), heading(t("solved")), para(say(outcome.text || (p && p.result && p.result.text))), left.length ? big(t("solved_next"), done) : big(t("solved_ok"), done), technical(p && p.result && p.result.technical, "outcome")];
   }
   if (!p || !p.result) {
     outcome = null;
     return panel();
   }
-  const a = action(p), title = { "not-yet": "not_yet", manual: "nothing_changed", "needs-admin": "nothing_changed", "not-fixable": "nothing_changed", unconfirmed: "solved_list" }[outcome.status] || "no_luck";
+  const a = action(p, true), title = { "not-yet": "not_yet", manual: "nothing_changed", "needs-admin": "nothing_changed", "not-fixable": "nothing_changed", unconfirmed: "solved_list" }[outcome.status] || "no_luck";
   const guide = () => go("guide", { id: p.finding_id, i: 0 });
-  return [...notes(), heading(outcome.status === "unconfirmed" ? say(p.title) : t(title)), para(say(p.result.text)),
+  return [...notes(), heading(outcome.status === "unconfirmed" ? say(p.title) : t(title)), para(outcome.status === "not-yet" ? t("not_yet_text") : say(p.result.text)),
     p.steps.length ? big(t("guide"), guide) : big(t("again"), check), a && a.kind !== "guide" && second(outcome.status === "stopped" ? t("anyway") : t("try_again"), a.click),
     link(t("close"), done), technical(p.result.technical, "outcome")];
 }
@@ -1236,10 +1276,12 @@ const PAGES = {
     if (!p || !p.steps.length) {
       return gone();
     }
-    const n = p.steps.length, i = Math.min(view.i, n - 1), step = p.steps[i], art = drawingFor(String(step.en || ""));
+    const n = p.steps.length, i = Math.min(view.i, n - 1), step = p.steps[i], art = drawingFor(step, p);
     const move = (by) => () => { stopClock(); view.i = i + by; draw(); };
+    // A step in the phone's settings has the button that leads there.
+    const visit = art === "settings" && !p.solved && action(p, true), there = visit && visit.kind === "visit" && second(visit.label, () => { visit.click(); agreed = p.finding_id; }, { icon: "i-out", k: "there", disabled: isBusy() });
     return [topbar(), el("div", { class: "stage" }, ART[art]()), inner(el("p", { class: "count" }, t("step")(i + 1, n)), el("h1", { class: "step" }, say(step)),
-      art === "plug" && clockBox(), p.router_page === true && state.map && state.map.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
+      there, art === "plug" && clockBox(), p.router_page === true && state.map && state.map.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
       art === "call" && second(t("send"), () => go("share")),
       i < n - 1 ? big(t("next"), move(1)) : big(t("last"), check, { disabled: isBusy() }), i > 0 && link(t("before"), move(-1)))];
   },
@@ -1322,7 +1364,7 @@ const nameOf = (d) => (d.this ? t("this_phone") : tidy(d.name) || (kindOf(d) ? t
 function windowOf(d) {
   const kind = kindOf(d), arch = "M10 92V44C10 22 27 8 50 8s40 14 40 36v48z";
   return el("svg", { class: "frame", viewBox: "0 0 100 104", "aria-hidden": "true" }, el("path", { d: "M4 92V44C4 18 24 2 50 2s46 16 46 42v48z", fill: "var(--sand)" }), el("path", { d: arch, fill: kind || d.name ? "var(--lit)" : "#17264a" }),
-    kind || d.name ? el("use", { href: `#d-${kind || "computer"}`, x: 25, y: 34, width: 50, height: 50 })
+    kind || d.name ? el("use", { href: `#d-${kind || "other"}`, x: 25, y: 34, width: 50, height: 50 })
       : [el("path", { d: "M50 8C27 8 10 22 10 44v48h33c4-26 7-52 7-84z", fill: "#4c86a6" }), el("path", { d: "M50 8c23 0 40 14 40 36v48H57C53 66 50 40 50 8z", fill: "#3b7394" }), el("path", { d: "M22 34c0 22-1 40-3 58M35 16c0 30-1 54-4 76M78 34c0 22 1 40 3 58M65 16c0 30 1 54 4 76", fill: "none", stroke: "#17264a", "stroke-opacity": .35, "stroke-width": 2.5 })],
     el("path", { d: "M0 92h100v10H0z", fill: "var(--sand-dark)" }));
 }
@@ -1330,8 +1372,12 @@ const roof = () => el("svg", { class: "roof turn", viewBox: "0 0 360 56", preser
   el("path", { d: "M-200 40h760v16h-760z", fill: "var(--sand)" }), ...Array.from({ length: 24 }, (_, i) => el("path", { d: `M${-196 + i * 32} 41v-10l9-8 9 8v10z`, fill: "var(--sand)" })), el("path", { d: "M-200 51h760v5h-760z", fill: "var(--sand-dark)" }),
   el("use", { href: "#zajil", x: 276, y: -13, width: 52, height: 43.7 }));
 
-/* Pictures for the steps on the router. The words decide which one; if none fits, Zajil waits. */
-const drawingFor = (text) => (/unplug|30 seconds/i.test(text) ? "plug" : /provider|company|technician/i.test(text) ? "call" : /light|power/i.test(text) ? "lights" : /closer|higher|open place/i.test(text) ? "closer" : "wait");
+/* Pictures for the steps on the router. The engine says which one; without its word the text decides. If none fits: the settings, or Zajil waits. */
+const drawingFor = (step, p) => {
+  const name = step.picture === undefined ? guess(String(step.en || "")) : step.picture;
+  return Object.hasOwn(ART, name || "") ? name : p.button && p.button.kind === "visit" ? "settings" : "wait";
+};
+const guess = (text) => (/unplug|30 seconds/i.test(text) ? "plug" : /provider|company|technician/i.test(text) ? "call" : /light|power/i.test(text) ? "lights" : /closer|higher|open place/i.test(text) ? "closer" : "wait");
 const room = (...inside) => el("svg", { viewBox: "0 0 360 216", "aria-hidden": "true" }, el("path", { d: "M-400 0h1160v216h-1160z", fill: "var(--room)" }), el("path", { d: "M-400 168h1160v48h-1160z", fill: "var(--room-low)" }), ...inside);
 const use = (id, x, y, w, h = w) => el("use", { href: `#${id}`, x, y, width: w, height: h });
 const line = (d, color, width) => el("path", { d, fill: "none", stroke: color, "stroke-width": width, "stroke-linecap": "round", "stroke-linejoin": "round" });
@@ -1342,6 +1388,8 @@ const ART = {
   lights: () => room(shelf(40, 280), use("d-router", 60, 22, 156), el("circle", { cx: 95.8, cy: 132.5, r: 9, fill: "#c3203f" }), use("zajil", 220, 92, 92, 77)),
   call: () => room(use("d-phone", 70, 28, 156), line("M184 74a40 40 0 010 60M204 56a66 66 0 010 96", "var(--tile-a)", 8), el("path", { d: "M228 168h100v9H228z", fill: "var(--wood)" }), use("zajil", 232, 92, 92, 77)),
   closer: () => room(shelf(220, 120), use("d-router", 228, 66, 104), use("d-phone", 20, 96, 92), el("path", { d: "M118 138h62m-20-20l22 20-22 20", fill: "none", stroke: "var(--tile-a)", "stroke-width": 9, "stroke-linecap": "round", "stroke-linejoin": "round" })),
+  settings: () => room(use("d-phone", 70, 28, 156), el("rect", { x: 132, y: 76, width: 32, height: 16, rx: 8, fill: "#0f8c94" }), el("circle", { cx: 156, cy: 84, r: 6, fill: "#fff" }), el("rect", { x: 132, y: 104, width: 32, height: 16, rx: 8, fill: "#5d6f8f" }), el("circle", { cx: 140, cy: 112, r: 6, fill: "#fff" }),
+    el("path", { d: "M228 168h100v9H228z", fill: "var(--wood)" }), use("zajil", 232, 92, 92, 77)),
   wait: () => room(shelf(70, 220), use("zajil", 80, 62, 128, 107), use("d-router", 200, 92, 78)),
 };
 /* Counts the 30 seconds without power and the 2 minutes of starting. */
@@ -1411,7 +1459,7 @@ function questionSheet() {
 const SHEETS = {
   stop({ id }) {
     const path = way(), value = stops(path)[id], f = (state && state.report && state.report.facts) || {}, top = open()[0], fault = faultOf(path);
-    const mine = top && !isBusy() && ({ phone: ["phone"], router: ["link", "router"], company: ["internet"], internet: ["websites"] }[id]).includes(fault);
+    const mine = top && !isBusy() && !isOld() && isAbout(top, fault) && ({ phone: ["phone"], router: ["link", "router"], company: ["internet"], internet: ["websites"] }[id]).includes(fault);
     const facts = { phone: [["address", f.local_ip]], router: [["wifi", f.wifi], ["band", f.wifi_band], ["address", f.router]], company: [["speed", f.download_mbps && `${f.download_mbps} Mbps`]], internet: [] }[id].filter(([, v]) => v);
     return [el("div", { class: "row" }, value === "left_out" ? sign("unknown") : sign(value), el("div", {}, heading(stopName(id)))), para(t("at")[id][value] || t("at")[id].unknown), mine && actionButton(top),
       id === "router" && phone && phone.connection === "wifi" && ["ask", "blocked"].includes((phone.permissions || {}).wifi_name) && [el("h2", { class: "group" }, t("p_wifi")), para(t("p_wifi_text")),
@@ -1422,7 +1470,7 @@ const SHEETS = {
   device({ device: d }) {
     const kind = kindOf(d), known = kind || d.name;
     const facts = [["name", d.name], ["address", d.ip], ["maker", d.vendor], ["hardware", d.mac], ["ports", (d.ports || []).join(", ")]].filter(([, v]) => v);
-    return [el("div", { class: "row" }, known ? pic(`d-${kind || "computer"}`, "pic device") : sign("unknown"), el("div", {}, heading(el("bdi", {}, nameOf(d))))), para(d.this ? t("me_text") : d.router ? t("router_text") : known ? t("known_text") : t("stranger_text")),
+    return [el("div", { class: "row" }, known ? pic(`d-${kind || "other"}`, "pic device") : sign("unknown"), el("div", {}, heading(el("bdi", {}, nameOf(d))))), para(d.this ? t("me_text") : d.router ? t("router_text") : known ? t("known_text") : t("stranger_text")),
       d.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
       facts.length > 0 && fold(t("technical"), "device", el("dl", {}, facts.flatMap(([k, v]) => [el("dt", {}, t(k)), el("dd", {}, el("bdi", {}, tidy(v, 200)))]))), link(t("close"), goBack)];
   },

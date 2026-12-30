@@ -11,10 +11,13 @@
 //! A scan of a phone has a part called "phone": what Android says. There are
 //! rules only for that, and some of the others judge a phone differently.
 //!
-//! VERSION: 0.13.0
+//! VERSION: 0.13.1
 //!
 //! CHANGELOG
-//! 0.13.0 -- Scans of a phone: 8 rules of their own, and no two problems for one
+//! 0.13.1 -- On a phone: says so when a VPN or a setting keeps this app offline, instead
+//!           of blaming the router. A VPN without internet and an address set by hand
+//!           are the main problem. A dead Private DNS server is always recognised.
+//! 0.13.0 -- Scans of a phone: 8 problems of their own, and no two problems for one
 //!           cause. Nothing changes for a computer.
 //! 0.12.0 -- A redirect in the hosts file is also found when it's in capitals, and
 //!           impossible signal numbers no longer stop the Wi-Fi rule.
@@ -41,7 +44,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.13.0";
+pub const VERSION: &str = "0.13.1";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";
@@ -958,21 +961,56 @@ fn phone_fixed_address(scan: &Value) -> Findings {
         return vec![];
     }
     let summary = "This Wi-Fi is set to a fixed address, and neither the router nor the internet answers.";
-    phone_finding("phone_fixed_address", "dhcp", WARNING, phone, summary)
+    phone_finding("phone_fixed_address", "dhcp", CRITICAL, phone, summary)
+}
+
+/// Nothing answers this app, not even the router, but Android says that all is
+/// well or that this app has no network at all. Then the phone itself keeps the
+/// app offline, and the router and the provider are not to blame. Mobile data
+/// has no router to ask, so there only Android's "no network at all" counts.
+fn phone_shut_out(scan: &Value) -> Findings {
+    let Some(phone) = phone(scan) else { return vec![] };
+    // Without an address from the router there's another problem.
+    let connected = checked(phone) == "mobile" || at_home(phone) && text(&scan["gateway"]).is_some();
+    if !connected
+        || phone["vpn"] == true
+        || Internet::of(scan) != Internet::Down
+        || router_answers(scan)
+        || phone["captive"] == true
+    {
+        return vec![];
+    }
+    let wifi = checked(phone) != "mobile";
+    if phone["default"] == "none" && wifi {
+        let summary = "The phone is connected, but gives this app no network. An always-on VPN that isn't running does \
+                       that.";
+        return phone_finding("phone_vpn_lock", "wan", CRITICAL, phone, summary);
+    }
+    if phone["default"] != "none" && !(wifi && phone["validated"] == true) {
+        return vec![];
+    }
+    let summary = "The phone is connected, but nothing answers this app, so a setting may keep it offline.";
+    phone_finding("phone_app_blocked", "wan", CRITICAL, phone, summary)
 }
 
 /// The phone looks for websites through a server that somebody typed in, and
-/// that one doesn't answer although the network's own servers do.
+/// finds none. The network's own servers aren't asked then, so whether they
+/// work says nothing. If Android doesn't tell about such a server, but the
+/// network's own ones work and the phone still finds nothing, it must be one.
 fn private_dns_is_broken(scan: &Value) -> bool {
-    let typed_in = |p: &Value| text(&p["link"]["private_dns_name"]).is_some();
-    phone(scan).is_some_and(typed_in) && dns_is_broken(scan) && scan["dns_resolution"]["raw_working"] == true
+    let Some(phone) = phone(scan) else { return false };
+    let typed_in = text(&phone["link"]["private_dns_name"]).is_some();
+    let passed_by = phone["vpn"] != true && scan["dns_resolution"]["raw_working"] == true;
+    dns_is_broken(scan) && (typed_in || passed_by)
 }
 
 fn phone_private_dns(scan: &Value) -> Findings {
     match phone(scan) {
         Some(phone) if private_dns_is_broken(scan) => {
-            let summary = "The Private DNS server set on this phone doesn't answer, but the network's own DNS works.";
-            phone_finding("phone_private_dns_broken", "dhcp", CRITICAL, phone, summary)
+            let summary = "Internet is working, but the Private DNS server set on this phone finds no names.";
+            // Without a name it's only the likeliest reason.
+            let severity = if phone["link"]["private_dns_name"].is_string() { CRITICAL } else { WARNING };
+            phone_finding("phone_private_dns_broken", "dhcp", severity, phone, summary)
         }
         _ => vec![],
     }
@@ -1017,7 +1055,7 @@ fn phone_wifi_open(scan: &Value) -> Findings {
 
 /// Problems that the person solves in the phone's own settings. A3 has the screen
 /// for each.
-pub const PHONE_VISITS: [&str; 13] = [
+pub const PHONE_VISITS: [&str; 15] = [
     "phone_airplane_mode",
     "wifi_radio_software_off",
     "phone_not_connected",
@@ -1025,6 +1063,8 @@ pub const PHONE_VISITS: [&str; 13] = [
     "phone_fixed_address",
     "phone_private_dns_broken",
     "phone_data_saver",
+    "phone_vpn_lock",
+    "phone_app_blocked",
     "gateway_not_found",
     "dns_not_configured",
     "proxy_configured",
@@ -1035,10 +1075,25 @@ pub const PHONE_VISITS: [&str; 13] = [
 
 /// What's different about the findings on a phone.
 fn for_a_phone(findings: &mut Findings, phone: &Value) {
-    let there = |rule: &str| findings.iter().any(|f| f["rule_id"] == rule && f["severity"] != INFO);
-    // That there is no internet follows from each of these.
-    if ["captive_portal", "gateway_not_found", "gateway_unreachable"].into_iter().any(there) {
-        findings.retain(|f| f["rule_id"] != "internet_unreachable");
+    let there =
+        |findings: &Findings, rule: &str| findings.iter().any(|f| f["rule_id"] == rule && f["severity"] != INFO);
+    // One cause is one problem. What only follows from it is left out: who gave no
+    // address gave no DNS servers either, and without those no name is found.
+    const NO_ANSWER: &[&str] = &["gateway_not_found", "gateway_unreachable", "internet_unreachable"];
+    let causes: [(&str, &[&str]); 8] = [
+        ("phone_vpn_lock", NO_ANSWER),
+        ("phone_app_blocked", NO_ANSWER),
+        ("phone_fixed_address", &["phone_vpn_lock", "phone_app_blocked"]),
+        ("phone_fixed_address", NO_ANSWER),
+        ("vpn_active", &["internet_unreachable"]),
+        ("captive_portal", &["internet_unreachable"]),
+        ("gateway_not_found", &["internet_unreachable", "dns_not_configured"]),
+        ("gateway_unreachable", &["internet_unreachable"]),
+    ];
+    for (cause, follows) in causes.into_iter().chain([("dns_not_configured", &["dns_not_resolving"][..])]) {
+        if there(findings, cause) {
+            findings.retain(|f| follows.iter().all(|rule| f["rule_id"] != *rule));
+        }
     }
     for f in findings {
         let rule = f["rule_id"].as_str().unwrap_or_default().to_string();
@@ -1047,9 +1102,12 @@ fn for_a_phone(findings: &mut Findings, phone: &Value) {
             visit if PHONE_VISITS.contains(&visit) => FIX_GUIDED,
             _ => FIX_NONE,
         });
-        // Most home routers are sold like this, so it's no reason for alarm.
-        if rule == "wps_enabled" {
-            f["severity"] = json!(INFO);
+        match rule.as_str() {
+            // Most home routers are sold like this, so it's no reason for alarm.
+            "wps_enabled" => f["severity"] = json!(INFO),
+            // Behind a VPN nothing else can be seen, so it's the first thing to try.
+            "vpn_active" if f["severity"] != INFO => f["severity"] = json!(CRITICAL),
+            _ => {}
         }
         let words = [
             ("this machine", "this phone"),
@@ -1063,18 +1121,20 @@ fn for_a_phone(findings: &mut Findings, phone: &Value) {
         evidence["device"] = json!("phone");
         evidence["connection"] = json!(checked(phone));
         evidence["vpn"] = json!(phone["vpn"] == true);
+        evidence["auto_time"] = phone["auto_time"].clone();
         evidence["mobile_instead"] = json!(checked(phone) == "wifi" && phone["default"] == "mobile");
     }
 }
 
 /// Every rule, in the order findings are reported.
-const RULES: [fn(&Value) -> Findings; 33] = [
+const RULES: [fn(&Value) -> Findings; 34] = [
     phone_not_on_wifi,
     wifi_radio_off,
     interfaces,
     gateway_missing,
     gateway_latency,
     phone_fixed_address,
+    phone_shut_out,
     internet_unreachable,
     pool_usage,
     upnp_notes,

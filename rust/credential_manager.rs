@@ -9,9 +9,11 @@
 //! and macOS the key file is only readable by its owner; using their key stores
 //! (Secret Service, Keychain) is still to do.
 //!
-//! VERSION: 0.2.0
+//! VERSION: 0.2.1
 //!
 //! CHANGELOG
+//! 0.2.1 -- Logins saved while the clock was ahead can still be read after it's set
+//!          right.
 //! 0.2.0 -- Logins saved at the same moment are all kept, and two first starts
 //!          at once make one key.
 //! 0.1.0 -- First version. Nothing uses the logins yet: repairs on a router are
@@ -27,7 +29,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.2.1";
 
 pub const DEFAULT_FILE: &str = "credentials.vault";
 
@@ -116,7 +118,12 @@ impl Vault {
             return Ok(vec![]);
         }
         let token = String::from_utf8(read(file)?).unwrap_or_default();
-        let plain = self.fernet.decrypt(&token).map_err(|_| format!("{} can't be decrypted", file.display()))?;
+        // The library refuses what is from the future. A clock can be wrong.
+        let any_time = u64::MAX / 2;
+        let plain = self
+            .fernet
+            .decrypt_at_time(&token, None, any_time)
+            .map_err(|_| format!("{} can't be decrypted", file.display()))?;
         serde_json::from_slice(&plain).map_err(|e| format!("{} isn't valid: {e}", file.display()))
     }
 
@@ -322,6 +329,19 @@ mod tests {
         assert!(Fernet::new(&String::from_utf8_lossy(&std::fs::read(key_path(&file)).unwrap())).is_none());
         std::fs::remove_file(key_path(&file)).unwrap();
         assert!(Vault::open(&file).is_err_and(|e| e.contains("missing")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn logins_saved_with_a_fast_clock_stay_readable() {
+        let dir = folder("clock");
+        let file = dir.join(DEFAULT_FILE);
+        let mut vault = Vault::open(&file).unwrap();
+        vault.set(login("192.168.1.1", "x")).unwrap();
+        let later = chrono::Utc::now().timestamp() as u64 + 7200;
+        let token = vault.fernet.encrypt_at_time(&serde_json::to_vec(&vault.logins).unwrap(), later);
+        std::fs::write(&file, token).unwrap();
+        assert_eq!(Vault::open(&file).unwrap().get("192.168.1.1").unwrap().password, "x");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

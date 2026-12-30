@@ -15,6 +15,14 @@ found=$("$tools"/aapt2 dump permissions "$apk" | sed -n "s/^uses-permission: nam
 exported=$("$tools"/aapt2 dump xmltree --file AndroidManifest.xml "$apk" | grep -c 'exported.*=true' || true)
 [ "$exported" = 1 ] && say ok "one door for other apps: the launcher" || say FAIL "$exported exported parts"
 
+# The app that people get opens no door for looking inside. Only the test build may.
+debuggable=$("$tools"/aapt2 dump badging "$apk" | grep -c '^application-debuggable' || true)
+case $(basename "$apk") in
+  *test*) wanted=1 ;;
+  *) wanted=0 ;;
+esac
+[ "$debuggable" = "$wanted" ] && say ok "debuggable: $debuggable" || say FAIL "debuggable is $debuggable, not $wanted"
+
 size=$(stat -c %s "$apk")
 [ "$size" -lt 15000000 ] && say ok "size: $((size / 1000)) kB" || say FAIL "size: $((size / 1000)) kB is too much"
 

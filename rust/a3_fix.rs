@@ -22,9 +22,11 @@
 //! screen where the person can do it, waits for them to come back, and checks
 //! again. Nothing is changed by A3 itself, so there's nothing to undo.
 //!
-//! VERSION: 0.4.0
+//! VERSION: 0.4.1
 //!
 //! CHANGELOG
+//! 0.4.1 -- Two more settings screens on a phone: the VPN that must be on, and what
+//!          this app may use.
 //! 0.4.0 -- For Android: "take me there" (a visit to a settings screen), the result
 //!          "not-yet", and one repair: asking Android to test the network again.
 //! 0.3.0 -- "Go back to an earlier check" works through A3, so it has the same way
@@ -59,7 +61,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.4.1";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;
@@ -108,6 +110,8 @@ pub enum Screen {
     PrivateDns,
     Date,
     DataUsage,
+    /// What Android allows this app.
+    App,
 }
 
 impl Screen {
@@ -121,6 +125,7 @@ impl Screen {
             Screen::PrivateDns => "network",
             Screen::Date => "date",
             Screen::DataUsage => "data_usage",
+            Screen::App => "app",
         }
     }
 
@@ -134,6 +139,7 @@ impl Screen {
             Screen::PrivateDns => "visit_network",
             Screen::Date => "visit_date",
             Screen::DataUsage => "visit_data_usage",
+            Screen::App => "visit_app",
         }
     }
 }
@@ -457,7 +463,8 @@ pub fn button(os: Os, rule: &str) -> Option<Button> {
         "wifi_radio_software_off" => Screen::WifiPanel,
         "phone_not_connected" | "phone_on_mobile_data" | "phone_fixed_address" => Screen::WifiList,
         "gateway_not_found" | "dns_not_configured" | "proxy_configured" | "captive_portal" => Screen::WifiList,
-        "vpn_active" => Screen::Vpn,
+        "vpn_active" | "phone_vpn_lock" => Screen::Vpn,
+        "phone_app_blocked" => Screen::App,
         "phone_private_dns_broken" => Screen::PrivateDns,
         "clock_not_synced" => Screen::Date,
         "phone_data_saver" => Screen::DataUsage,
@@ -1022,7 +1029,7 @@ impl Engine<'_> {
                 if after < before {
                     undo(Status::RolledBack, format!("{what}: this made the connection worse."))
                 } else {
-                    match self.recheck(finding, harmless && step.action == "flush_dns_cache") {
+                    match self.recheck(finding, harmless && step.action != "sync_clock") {
                         Check::Still(_) => undo(Status::NoHelp, format!("{what}: done, but it didn't help.")),
                         Check::Gone => {
                             let mut message = format!("{what}: done, and the problem is gone.");
@@ -1713,7 +1720,7 @@ mod tests {
             let auto = finding("phone_airplane_mode", "phone", "auto-fix");
             assert_eq!(fix(&pc, &auto, false), Status::NeedsYes);
             let unsure = finding("phone_android_unsure", "phone", "auto-fix");
-            assert_eq!(fix(&phone(3, false), &unsure, false), Status::Fixed, "harmless, so unasked");
+            assert_eq!(fix(&phone(2, false), &unsure, false), Status::Fixed, "harmless, so unasked");
             assert_eq!(fix(&pc, &finding("telnet_open", "192.168.1.1", "not-fixable"), true), Status::NotFixable);
             assert!(undoable(cache).unwrap().is_empty());
 

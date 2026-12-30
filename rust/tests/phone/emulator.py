@@ -2,7 +2,9 @@
 Uses the real Android app on an emulator like a person: runs checks, turns the phone around, leaves and comes back,
 goes through each repair. For that it really breaks the emulator's network and puts it back.
 
-    python3 tests/phone/emulator.py FOLDER     (with emulator-debug.apk and emulator-release.apk)
+    python3 tests/phone/emulator.py FOLDER [release]     (with emulator-debug.apk and emulator-release.apk)
+
+With "release" it tries only what customers get, on an emulator with an Android as it is on phones in shops.
 
 It talks to the app's page through the WebView's own test door, which only the debug build opens, and to Android through
 adb. One line per thing that was tried. Needs nothing but Python and adb.
@@ -22,7 +24,14 @@ APP = "io.github.ammarali99.networkapp"
 WINDOW = f"{APP}/.MainActivity"
 OLDEST_WEBVIEW = 113
 PORT = 9322
+# When the page and the engines have nothing to do. A state alone doesn't tell: it can be from before the last tap.
+FREE = "!isBusy() && !now"
 failed = []
+pids = set()
+
+
+class AppDied(Exception):
+    pass
 
 
 def adb(*argv, timeout=60, check=False):
@@ -37,7 +46,7 @@ def sh(command, timeout=60):
 
 
 def say(ok, name, detail=""):
-    print(f"{'ok  ' if ok else 'FAIL'}  {name}{f': {detail}' if detail != '' else ''}", flush=True)
+    print(f"{'ok  ' if ok else 'FAIL'}  {name}{f': {detail}' if detail != '' else ''}"[:900], flush=True)
     if not ok:
         failed.append(name)
     return ok
@@ -55,26 +64,50 @@ def until(what, seconds, ask, every=0.5):
         time.sleep(every)
 
 
+def pid():
+    """The app's process, or an empty text."""
+    found = sh(f"pidof {APP}").split()
+    pids.update(found)
+    return found[0] if found else ""
+
+
+def why():
+    """After a failure: what is in front, and the last words about our app. Nothing about others."""
+    print(f"      in front: {on_top()} / {focus()}; process: {pid() or 'none'}")
+    if not page.socket:
+        print(f"      on the screen: {screen_text()[:300] or 'no text'}")
+    lines = []
+    for line in adb("logcat", "-d", "-b", "main,system,crash,events", "-v", "threadtime").splitlines():
+        part = line.split(None, 6)
+        ours = len(part) == 7 and part[2] in pids and (part[4] in "EF" or part[5].startswith(("NetworkApp", "AndroidRuntime")))
+        about = APP in line and re.search(r"(?:am|wm)_\w*(?:crash|anr|died|kill|relaunch|restart)\w*|ANR in|Force finishing", line)
+        if ours or about:
+            lines.append(line[:220])
+    for line in lines[-14:]:
+        print(f"      {line}")
+
+
 # ---- The page, through the WebView's test door (a WebSocket) ----
 class Page:
     def __init__(self):
         self.socket = None
         self.number = 0
+        self.pid = ""
 
     def connect(self, seconds=30):
         """Finds the page of the app that runs now, and starts writing down the events it gets."""
         self.close()
         until("the page", seconds, self.try_connect)
-        until("the page's script", seconds, lambda: self.js("typeof receive === 'function' && typeof state === 'object' && Boolean(state)"))
-        self.js("""if (!window.heard) { window.heard = []; const old = window.receive;
+        until("the page's script", seconds, lambda: self.ask("typeof receive === 'function' && typeof state === 'object' && Boolean(state)"))
+        self.ask("""if (!window.heard) { window.heard = []; const old = window.receive;
                    window.receive = (e) => { heard.push(e); old(e); }; }""")
 
     def try_connect(self):
-        pid = sh(f"pidof {APP}").split()
-        if not pid:
+        self.pid = pid()
+        if not self.pid:
             return False
         try:
-            adb("forward", f"tcp:{PORT}", f"localabstract:webview_devtools_remote_{pid[0]}", check=True)
+            adb("forward", f"tcp:{PORT}", f"localabstract:webview_devtools_remote_{self.pid}", check=True)
             with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/json", timeout=5) as answer:
                 pages = json.load(answer)
             path = next(p["webSocketDebuggerUrl"] for p in pages if p["type"] == "page").split("/", 3)[3]
@@ -125,7 +158,8 @@ class Page:
         self.number += 1
         data = json.dumps({"id": self.number, "method": method, "params": params}).encode()
         size = len(data)
-        head = bytes([0x81]) + (bytes([0x80 | size]) if size < 126 else bytes([0x80 | 126]) + size.to_bytes(2, "big"))
+        length = [0x80 | size] if size < 126 else [0x80 | 126, *size.to_bytes(2, "big")] if size < 65536 else [0x80 | 127, *size.to_bytes(8, "big")]
+        head = bytes([0x81, *length])
         mask = os.urandom(4)
         self.socket.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
         while True:
@@ -134,6 +168,19 @@ class Page:
                 return answer.get("result", answer)
 
     def js(self, code):
+        """Like ask, but looks for the page once more if it went away while the app lives on."""
+        try:
+            return self.ask(code)
+        except OSError as e:
+            self.close()
+            if pid() != self.pid:
+                raise AppDied(f"the app ended or was started anew ({e})") from e
+            time.sleep(2)
+            print(f"      note: looking for the page again ({e})")
+            self.connect()
+            return self.ask(code)
+
+    def ask(self, code):
         result = self.command("Runtime.evaluate", expression=code, returnByValue=True, awaitPromise=True)
         if "exceptionDetails" in result:
             raise RuntimeError(f"{code[:80]}: {result['exceptionDetails']}"[:400])
@@ -152,6 +199,16 @@ page = Page()
 # ---- What a person does ----
 def start(connect=True):
     text = sh(f"am start -W -n {WINDOW}")
+
+    def in_front():
+        if on_top() == APP and APP in focus():
+            return True
+        # Something of a phone that has just been started lies over it: the lock, the first set-up, a late home screen.
+        sh("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
+        sh(f"am start -W -n {WINDOW}")
+        return False
+
+    until("our window in front", 60, in_front, every=2)
     if connect:
         page.connect()
     return text
@@ -181,7 +238,7 @@ def check(quick=True, during=None):
     page.wait("the check starts", 15, "heard.some((e) => e.type === 'check')")
     if during:
         during()
-    page.wait("the check ends", 240, f"!state.busy && state.report && state.report.scan_id > {before}")
+    page.wait("the check ends", 240, f"{FREE} && state.report && state.report.scan_id > {before}")
     return page.js("state.report")
 
 
@@ -202,6 +259,11 @@ def healthy(name, report):
 def network(kind, seconds=60):
     """Waits until the app itself has noticed this kind of connection."""
     page.wait(f"connection {kind}", seconds, f"phone && phone.connection === '{kind}'")
+
+
+def focus():
+    found = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([^}]+)\}", sh("dumpsys window"))
+    return found[1] if found else ""
 
 
 def healthy_again():
@@ -346,20 +408,18 @@ def visit(name, rule, damage, repair, severities=("critical", "warning"), kind=N
         repair()
         time.sleep(4)
         come_back()
-        event = page.wait("the visit's end", 120, "heard.find((e) => e.type === 'visited')")
+        try:
+            event = page.wait("the visit's end", 120, "heard.find((e) => e.type === 'visited')")
+        except TimeoutError as e:
+            raise TimeoutError(f"{e}; since the tap: {page.js('heard.map((e) => e.stage || e.status || (e.text && e.text.en) || e.type)')}") from e
         say(event["status"] == "fixed", f"{name}: solved", event["status"])
-        page.wait("the check afterwards", 240, "heard.some((e) => e.type === 'check') && !state.busy")
+        page.wait("the check afterwards", 240, f"{FREE} && state.report.scan_id > {report['scan_id']}")
         healthy(f"{name}: afterwards", page.js("state.report"))
     finally:
         repair()
         come_back()
-        page.wait("the app is free", 60, "!state.busy")
+        page.wait("the app is free", 120, FREE)
         healthy_again()
-
-
-def focus():
-    found = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([^}]+)\}", sh("dumpsys window"))
-    return found[1] if found else ""
 
 
 def clock(shift):
@@ -428,7 +488,7 @@ def other_screens():
         say(True, f"{name} opens", top)
         time.sleep(1)
         come_back()
-    say(page.js("!state.busy"), "nothing hangs after these")
+    say(page.js(FREE), "nothing hangs after these")
     for command in ("not json", "[]", "{}", '{"do":"open","what":"router","address":"http://example.com"}', '{"do":"restore","scan_id":1}', "x" * 70000):
         page.js(f"window.ipc.postMessage({json.dumps(command)})")
     time.sleep(2)
@@ -437,7 +497,7 @@ def other_screens():
 
 def page_crash():
     """The part that draws the page dies. The app makes a new one."""
-    pid = sh(f"pidof {APP}")
+    before = pid()
     try:
         page.socket.settimeout(5)
         page.command("Page.crash")
@@ -445,7 +505,7 @@ def page_crash():
         pass
     time.sleep(3)
     page.connect()
-    say(sh(f"pidof {APP}") == pid and page.js("Boolean(state.report)"), "a new page after a crash of the old one")
+    say(pid() == before and page.js("Boolean(state.report)"), "a new page after a crash of the old one")
 
 
 def log(name):
@@ -459,41 +519,78 @@ def log(name):
 
 
 def screen_text():
-    sh("uiautomator dump /sdcard/screen.xml", timeout=90)
+    sh("rm -f /sdcard/screen.xml; uiautomator dump /sdcard/screen.xml", timeout=90)
     return " | ".join(t for t in re.findall(r'(?:text|content-desc)="([^"]+)"', sh("cat /sdcard/screen.xml")))
 
 
 def release(apk):
     """What customers get, but for the signature: starts, and has no test door."""
-    adb("uninstall", APP)
-    adb("logcat", "-c")
-    adb("install", str(apk), timeout=180, check=True)
+    install(apk)
     start(connect=False)
     text = until("words on the screen", 60, lambda: (t := screen_text()) and re.search("Zajil|زاجل|العربية", t) and t, every=2)
     say(True, "the release build shows its page", text[:120])
     say("not debuggable" in sh(f"run-as {APP} ls"), "the release build is closed")
-    pid = sh(f"pidof {APP}")
-    say(f"webview_devtools_remote_{pid}" not in sh("cat /proc/net/unix"), "the release build has no test door")
+    if sh("getprop ro.debuggable") == "1":
+        say(True, "its test door can't be judged here", "this is a test build of Android, which opens that door in every app")
+    else:
+        say(not test_door(), "the release build has no test door")
     log("release build")
+
+
+def test_door():
+    return f"webview_devtools_remote_{pid()}" in sh("cat /proc/net/unix")
+
+
+def like_in_shops(folder):
+    """On an Android that isn't a test build. The debug build comes first, to see that a test door would be noticed."""
+    say(sh("getprop ro.debuggable") == "0", "an Android as in shops", sh("getprop ro.build.type"))
+    install(folder / "emulator-debug.apk")
+    start(connect=False)
+    until("the debug build's test door", 60, test_door)
+    say(True, "the debug build has a test door")
+    release(folder / "emulator-release.apk")
 
 
 def old_webview():
     start(connect=False)
     text = until("the plain screen", 40, lambda: (t := screen_text()) and "too old" in t and t, every=2)
-    say(sh(f"pidof {APP}") != "" and "قديم" in text, "an old WebView gets a plain screen, in both languages", text[:200])
+    say(pid() != "" and "قديم" in text, "an old WebView gets a plain screen, in both languages", text[:200])
     log("old WebView")
+
+
+def booted():
+    """The emulator says it's ready some time before it is."""
+    until("the start of Android", 180, lambda: sh("getprop sys.boot_completed") == "1" and "package:" in sh("pm path android"), every=2)
+    try:
+        until("the home screen", 90, lambda: re.search("launcher", on_top(), re.I), every=3)
+    except TimeoutError:
+        print(f"      note: no home screen, in front is {on_top() or focus() or 'nothing'}")
+
+
+def install(apk):
+    """Again and again for a while: a phone that was just started has no room for apps yet."""
+    adb("uninstall", APP)
+    end, text = time.time() + 180, ""
+    while "Success" not in text:
+        if time.time() > end:
+            raise RuntimeError(f"it can't be installed: {re.sub(r'(?m)^\s+at .*\n?', '', text)[:300]}")
+        time.sleep(5 if text else 0)
+        text = adb("install", "-r", str(apk), timeout=180)
+    adb("logcat", "-b", "all", "-c")
 
 
 def main():
     folder = Path(sys.argv[1])
+    booted()
     say(True, "Android", f"{sh('getprop ro.build.version.sdk')}, {sh('getprop ro.product.model')}")
     found = re.search(r"Current WebView package.*\(([\w.]+), (\d+)\.", sh("dumpsys webviewupdate"))
     version = int(found[2]) if found else 0
     say(version > 0, "WebView", version)
     sh("svc power stayon true; wm dismiss-keyguard; settings put global hide_error_dialogs 1")
-    adb("uninstall", APP)
-    adb("install", str(folder / "emulator-debug.apk"), timeout=180, check=True)
-    adb("logcat", "-c")
+    if sys.argv[2:] == ["release"]:
+        like_in_shops(folder)
+        return
+    install(folder / "emulator-debug.apk")
     if version < OLDEST_WEBVIEW:
         old_webview()
         return
@@ -502,7 +599,8 @@ def main():
         try:
             test()
         except Exception as e:
-            say(False, test.__name__, f"{type(e).__name__}: {e}; in front: {on_top()}"[:600])
+            say(False, test.__name__, f"{type(e).__name__}: {e}")
+            why()
             # So that the next test starts from a good place.
             sh("cmd connectivity airplane-mode disable; svc wifi enable; svc data enable")
             sh("settings put global private_dns_mode opportunistic; settings put global auto_time 1")
@@ -517,6 +615,6 @@ if __name__ == "__main__":
         main()
     except Exception as e:
         say(False, "the run stopped", f"{type(e).__name__}: {e}")
-        print("\n".join(adb("logcat", "-d", "-t", "4000", "*:W").splitlines()[-25:])[-2500:])
+        why()
     print(f"{len(failed)} failed: {', '.join(failed)}" if failed else "all passed")
     sys.exit(1 if failed else 0)

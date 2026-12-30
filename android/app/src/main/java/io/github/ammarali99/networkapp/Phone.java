@@ -115,6 +115,7 @@ final class Phone implements Engine.Shell {
     }
 
     void signal(String what) {
+        Log.i(TAG, what);
         if (started) {
             Engine.signal(what);
         }
@@ -383,10 +384,27 @@ final class Phone implements Engine.Shell {
         put(link, "dhcp_server", dhcp);
         put(link, "fixed_address", isWifi && own != null ? dhcp == null : null);
         put(link, "mtu", from.getMtu() > 0 ? from.getMtu() : null);
-        put(link, "private_dns_name", from.getPrivateDnsServerName());
+        put(link, "private_dns_name", privateDnsName(from));
         put(link, "proxy", proxy == null ? null
                 : script ? proxy.getPacFileUrl().toString() : proxy.getHost() + ":" + proxy.getPort());
         return link;
+    }
+
+    /**
+     * The Private DNS server that the person typed in, or null. Android tells it with the network, but after a change in the
+     * settings only when the network joins again or that server answers. A name that doesn't exist never answers.
+     */
+    private String privateDnsName(LinkProperties link) {
+        try {
+            String mode = Settings.Global.getString(context.getContentResolver(), "private_dns_mode");
+            String name = Settings.Global.getString(context.getContentResolver(), "private_dns_specifier");
+            if (mode != null) {
+                return mode.equals("hostname") && name != null && !name.isEmpty() ? name : null;
+            }
+        } catch (SecurityException e) {
+            Log.i(TAG, "Private DNS: this phone doesn't show the setting");
+        }
+        return link.getPrivateDnsServerName();
     }
 
     /** Who gave the phone its address. Asked in two ways, so that "nobody" is never a misunderstanding. */
@@ -644,10 +662,16 @@ final class Phone implements Engine.Shell {
         }
     }
 
+    /** For the message only. The file is already saved, so nothing that goes wrong here counts. */
     private String nameOf(Uri file) {
         try (Cursor row = context.getContentResolver()
                 .query(file, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-            return row != null && row.moveToFirst() && row.getString(0) != null ? row.getString(0) : "network-report.html";
+            if (row != null && row.moveToFirst() && row.getString(0) != null) {
+                return row.getString(0);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "The file's name can't be read");
         }
+        return "network-report.html";
     }
 }

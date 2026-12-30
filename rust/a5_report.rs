@@ -8,9 +8,13 @@
 //! rollbacks (A4) from A6, and saves the report there. It never talks to the
 //! other engines, and uses no internet: every text is a template in this file.
 //!
-//! VERSION: 0.3.0
+//! VERSION: 0.3.1
 //!
 //! CHANGELOG
+//! 0.3.1 -- On a phone: a VPN or a setting that keeps this app offline, and other
+//!          steps for a clock that's wrong although it's set automatically. Simpler
+//!          words for lost messages, large messages, weak Wi-Fi, unsafe logins and
+//!          a full network, and better Arabic. These are also on the computer.
 //! 0.3.0 -- Texts for a phone, the buttons that lead to its settings, and the way
 //!          from the phone to a website for the drawing.
 //! 0.2.0 -- What was done is described from the changes themselves. A repair
@@ -32,7 +36,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.3.1";
 
 /// The same text in both languages.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -205,10 +209,12 @@ fn explain_for_all(finding: &Value) -> Explained {
                 t("The connection to the router is unstable", "الاتصال بالراوتر غير مستقر"),
                 t(
                     format!(
-                        "{loss}% of the test messages to the router got lost. Pages may load slowly and calls may cut \
-                         out."
+                        "Part of what is sent to the router never arrives ({loss}% in this test). Pages may load slowly \
+                         and calls may cut out."
                     ),
-                    format!("ضاع {loss}% من رسائل الاختبار إلى الراوتر. قد تفتح الصفحات ببطء وقد تنقطع المكالمات."),
+                    format!(
+                        "جزء مما يُرسل إلى الراوتر لا يصل ({loss}% في هذا الفحص). قد تفتح الصفحات ببطء وقد تنقطع المكالمات."
+                    ),
                 ),
                 vec![
                     t(
@@ -280,8 +286,8 @@ fn explain_for_all(finding: &Value) -> Explained {
             vec![
                 t("Disconnect devices that aren't used.", "افصل الأجهزة غير المستخدمة."),
                 t(
-                    "In the router's page, make the DHCP range larger or the lease time shorter.",
-                    "من صفحة إعدادات الراوتر، وسّع نطاق DHCP أو قلّل مدة الحجز (Lease Time).",
+                    "In the router's page, let it serve more devices: make its address range (DHCP range) larger.",
+                    "من صفحة إعدادات الراوتر، اسمح بعدد أكبر من الأجهزة: وسّع نطاق العناوين (DHCP).",
                 ),
             ],
         ),
@@ -296,15 +302,18 @@ fn explain_for_all(finding: &Value) -> Explained {
             vec![],
         ),
         "telnet_open" => (
-            t(format!("Device {target} accepts unsafe logins"), format!("الجهاز {target} فيه منفذ غير آمن")),
             t(
-                "This device accepts Telnet, an old way to log in that sends passwords unprotected. Anyone on your \
-                 network could read them.",
-                "هذا الجهاز يقبل Telnet، وهي طريقة دخول قديمة ترسل كلمات المرور بدون حماية. يمكن لأي شخص في شبكتك قراءتها.",
+                format!("Device {target} can be entered in an unsafe way"),
+                format!("الجهاز {target} فيه باب دخول غير آمن"),
+            ),
+            t(
+                "Whoever manages this device can log in to it in an old way that doesn't hide the password. Somebody on \
+                 your network could read it.",
+                "يمكن الدخول إلى إعدادات هذا الجهاز بطريقة قديمة لا تخفي كلمة المرور. قد يقرؤها شخص آخر في شبكتك.",
             ),
             vec![t(
-                "In that device's own settings page, turn Telnet off. Use SSH or HTTPS instead if it has them.",
-                "من صفحة إعدادات ذلك الجهاز، أطفئ Telnet واستخدم SSH أو HTTPS إن وُجد.",
+                "In that device's own settings page, turn off \"Telnet\". That's the name of the old way.",
+                "من صفحة إعدادات ذلك الجهاز، أطفئ «Telnet»، وهو اسم هذه الطريقة القديمة.",
             )],
         ),
         "wifi_channel_recommendation" => {
@@ -435,14 +444,16 @@ fn explain_for_all(finding: &Value) -> Explained {
             vec![t("Turn the VPN off and try again.", "أطفئ الـ VPN ثم حاول مرة أخرى.")],
         ),
         "pmtu_blackhole" => (
-            t("Large messages get lost on the way", "البيانات الكبيرة تضيع في الطريق"),
+            t("Some pages and files get stuck", "بعض الصفحات والملفات تتوقف"),
             t(
-                "Small pages open, but larger ones or uploads may hang. Sending smaller packets usually solves it.",
-                "تفتح الصفحات الصغيرة، لكن الكبيرة أو رفع الملفات قد يتوقف. إرسال حزم أصغر يحل المشكلة عادةً.",
+                "Small pages open, but big ones or sent photos may get stuck halfway. Sending everything in smaller \
+                 pieces usually solves it.",
+                "تفتح الصفحات الصغيرة، لكن الكبيرة أو الصور المرسلة قد تتوقف في منتصف الطريق. إرسال البيانات في أجزاء أصغر يحل \
+                 المشكلة عادةً.",
             ),
             vec![t(
-                "In the router's internet (WAN) settings, set the MTU to 1452 or 1400.",
-                "من إعدادات الإنترنت (WAN) في الراوتر، اجعل قيمة MTU تساوي 1452 أو 1400.",
+                "In the router's internet (WAN) settings, change the number next to MTU to 1452, or to 1400.",
+                "من إعدادات الإنترنت (WAN) في الراوتر، غيّر الرقم بجانب MTU إلى 1452 أو 1400.",
             )],
         ),
         "captive_portal" => (
@@ -460,8 +471,8 @@ fn explain_for_all(finding: &Value) -> Explained {
         "wifi_weak_signal" => (
             t("The Wi-Fi signal is weak", "إشارة الواي فاي ضعيفة"),
             t(
-                "The signal is barely stronger than the noise around it, so the connection is slow or drops.",
-                "الإشارة أقوى بقليل فقط من التشويش حولها، لذلك يكون الاتصال بطيئاً أو ينقطع.",
+                "This computer hardly hears the router, so the connection is slow or drops.",
+                "بالكاد يلتقط هذا الكمبيوتر إشارة الراوتر، لذلك يكون الاتصال بطيئاً أو ينقطع.",
             ),
             vec![t(
                 "Move closer to the router, or place the router higher and in the open.",
@@ -637,9 +648,9 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
         "phone_private_dns_broken" => (
             t("A setting on this phone stops websites", "أحد إعدادات هذا الهاتف يمنع فتح المواقع"),
             t(
-                "The internet works, but the phone looks for websites through a server that was typed in by hand \
-                 (Private DNS), and that server doesn't answer.",
-                "الإنترنت يعمل، لكن الهاتف يبحث عن المواقع عن طريق خادم مكتوب يدوياً (DNS الخاص)، وهذا الخادم لا يستجيب.",
+                "The internet works, but the phone looks for websites with the help of a server that somebody typed in \
+                 (Private DNS), and that doesn't work.",
+                "الإنترنت يعمل، لكن الهاتف يبحث عن المواقع بمساعدة خادم كتبه شخص ما في الإعدادات (DNS الخاص)، وهذا لا يعمل.",
             ),
             vec![
                 t(
@@ -647,6 +658,47 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                     "اضغط على «DNS الخاص». في هواتف سامسونج تجده في «الاتصالات» ثم «المزيد من إعدادات الاتصال».",
                 ),
                 t("Choose Automatic, and save.", "اختر «تلقائي» ثم احفظ."),
+                back(),
+            ],
+        ),
+        "phone_vpn_lock" => (
+            t("A setting on this phone keeps this app offline", "أحد إعدادات هذا الهاتف يمنع هذا التطبيق من الاتصال"),
+            t(
+                "The phone is connected, but lets this app through only with a VPN, and that isn't running. Your router \
+                 is probably fine, but it couldn't be checked.",
+                "الهاتف متصل، لكنه لا يسمح لهذا التطبيق بالاتصال إلا عبر VPN، وهو لا يعمل الآن. الراوتر سليم على الأغلب، لكن لم \
+                 يتمكن التطبيق من فحصه.",
+            ),
+            vec![
+                t(
+                    "Tap the gear next to the VPN. Turn off \"Always-on VPN\" and \"Block connections without VPN\".",
+                    "اضغط على رمز الترس بجانب VPN. أطفئ «VPN دائم التشغيل» و«حظر الاتصالات بدون VPN».",
+                ),
+                t("If you need the VPN, turn it on instead.", "إذا كنت تحتاج إلى VPN، فشغّله بدلاً من ذلك."),
+                t(
+                    "If there's no VPN: the phone's settings for this app may forbid it to use Wi-Fi. Allow it there.",
+                    "إذا لم تجد أي VPN، فقد تكون إعدادات هذا التطبيق في الهاتف تمنعه من استخدام الواي فاي. اسمح له بذلك.",
+                ),
+                back(),
+            ],
+        ),
+        "phone_app_blocked" => (
+            t("Something on this phone keeps this app offline", "شيء ما في هذا الهاتف يمنع هذا التطبيق من الاتصال"),
+            t(
+                "The phone is connected, but this app gets no answer from anywhere, not even from nearby. A setting for \
+                 this app is the likeliest reason. Your network is probably fine.",
+                "الهاتف متصل، لكن هذا التطبيق لا يحصل على رد من أي مكان. السبب على الأغلب إعداد خاص بهذا التطبيق، وشبكتك سليمة على \
+                 الأغلب.",
+            ),
+            vec![
+                t(
+                    "Look for \"Mobile data\" or \"Data usage\", and allow Wi-Fi and mobile data for this app.",
+                    "ابحث عن «بيانات الموبايل» أو «استخدام البيانات»، واسمح لهذا التطبيق باستخدام الواي فاي وبيانات الموبايل.",
+                ),
+                t(
+                    "If you have an app that blocks the internet for others, allow this one there.",
+                    "إذا كان عندك تطبيق يمنع الإنترنت عن التطبيقات الأخرى، فاسمح لهذا التطبيق من خلاله.",
+                ),
                 back(),
             ],
         ),
@@ -667,8 +719,8 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
         "phone_wifi_open" => (
             t("This Wi-Fi isn't protected", "شبكة الواي فاي هذه غير محمية"),
             t(
-                "It has no password, or one of an old kind that's easy to break. Anybody nearby can use it.",
-                "هي بدون كلمة مرور، أو تستخدم حماية قديمة يسهل كسرها. يمكن لأي شخص قريب استخدامها.",
+                "It has no password, or an old kind of protection that's easy to break. Anybody nearby can use it.",
+                "لا توجد لها كلمة مرور، أو أن حمايتها قديمة ويسهل كسرها. يمكن لأي شخص قريب استخدامها.",
             ),
             vec![
                 t(
@@ -682,10 +734,10 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
             ],
         ),
         "phone_android_unsure" => (
-            t("Android hasn't noticed that this Wi-Fi works", "لم يلاحظ أندرويد أن هذا الواي فاي يعمل"),
+            t("Your phone may be using mobile data for nothing", "قد يستهلك هاتفك بيانات الموبايل بدون داعٍ"),
             t(
-                "The internet works on this Wi-Fi, but Android isn't sure and may use your mobile data instead.",
-                "الإنترنت يعمل على هذا الواي فاي، لكن أندرويد غير متأكد وقد يستخدم بيانات الموبايل بدلاً منه.",
+                "This Wi-Fi has internet, but your phone thinks it hasn't. So it may use your mobile data instead.",
+                "الإنترنت يعمل على هذا الواي فاي، لكن هاتفك يظن أنه لا يعمل، لذلك قد يستخدم بيانات الموبايل بدلاً منه.",
             ),
             vec![t("Turn Wi-Fi off and on again.", "أطفئ الواي فاي ثم شغّله من جديد.")],
         ),
@@ -733,14 +785,6 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 ),
             ],
         ),
-        "internet_unreachable" if evidence["vpn"] == true => (
-            t("There is no internet", "لا يوجد إنترنت"),
-            t(
-                "A VPN is on, so the app couldn't look at the router. The VPN itself may be the cause.",
-                "يوجد VPN يعمل، لذلك لم يتمكن التطبيق من فحص الراوتر. قد يكون الـ VPN نفسه هو السبب.",
-            ),
-            vec![t("Turn the VPN off, then check again.", "أطفئ الـ VPN ثم افحص مرة أخرى."), restart_router()],
-        ),
         "internet_unreachable" => {
             let mut meaning = t(
                 "Your Wi-Fi works and the router answers, but it has no internet. The cause is most likely the line or \
@@ -752,6 +796,12 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 meaning.ar += " في هذه الأثناء يستخدم هاتفك بيانات الموبايل.";
             }
             (t("There is no internet", "لا يوجد إنترنت"), meaning, explain_for_all(finding).steps)
+        }
+        "wifi_channel_recommendation" => {
+            // A2 writes the band as "2.4ghz".
+            let mut finding = finding.clone();
+            finding["target"] = json!(field(&finding, "target").replace("ghz", " GHz"));
+            return Some(explain_for_all(&finding));
         }
         "ip_pool_near_exhaustion" => (
             t("The network is almost full", "الشبكة شبه ممتلئة"),
@@ -799,6 +849,19 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 back(),
             ],
         ),
+        "vpn_active" if finding["severity"] == "critical" => (
+            t("A VPN is on, and nothing gets through", "يوجد VPN يعمل ولا يمر شيء"),
+            t(
+                "Everything goes through a VPN, and there's no internet. The VPN is the first thing to try. While it's on, \
+                 your router can't be checked.",
+                "يمر كل شيء عبر VPN ولا يوجد إنترنت. ابدأ بإطفاء الـ VPN، فلا يمكن فحص الراوتر وهو يعمل.",
+            ),
+            vec![
+                t("Turn the VPN off, here or in the VPN's own app.", "أطفئ الـ VPN من هنا أو من تطبيقه الخاص."),
+                back(),
+                t("If there's still no internet, check again.", "إذا بقي الإنترنت مقطوعاً، افحص مرة أخرى."),
+            ],
+        ),
         "vpn_active" => (
             t("A VPN is on", "يوجد VPN يعمل"),
             t(
@@ -830,8 +893,8 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
         "wifi_weak_signal" => (
             t("The Wi-Fi signal is weak", "إشارة الواي فاي ضعيفة"),
             t(
-                "The phone hardly hears the router, so the connection is slow or drops.",
-                "بالكاد يلتقط الهاتف إشارة الراوتر، لذلك يكون الاتصال بطيئاً أو ينقطع.",
+                "You're far from the router, or something is in between. The internet is slow here or stops at times.",
+                "أنت بعيد عن الراوتر أو يوجد حاجز بينكما، لذلك يكون الإنترنت هنا بطيئاً أو ينقطع أحياناً.",
             ),
             explain_for_all(finding).steps,
         ),
@@ -842,7 +905,14 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "الفرق أكثر من 5 دقائق. إذا كان الوقت خاطئاً، ترفض المواقع الآمنة وتطبيقات البنوك أن تعمل.",
             ),
             vec![
-                t("Turn on setting the time automatically.", "فعّل ضبط الوقت تلقائياً."),
+                if evidence["auto_time"] == true {
+                    t(
+                        "Turn setting the time automatically off and on again. If that doesn't help, set the time by hand.",
+                        "أطفئ ضبط الوقت تلقائياً ثم فعّله من جديد. إذا لم يفد ذلك، اضبط الوقت يدوياً.",
+                    )
+                } else {
+                    t("Turn on setting the time automatically.", "فعّل ضبط الوقت تلقائياً.")
+                },
                 t("Check that the time zone is right too.", "تأكد أيضاً من صحة المنطقة الزمنية."),
                 back(),
             ],
@@ -872,6 +942,14 @@ pub fn describe_visit(rule: &str) -> Visit {
             t("Set Private DNS to Automatic", "جعل DNS الخاص تلقائياً"),
             t("Open network settings", "افتح إعدادات الشبكة"),
         ),
+        "phone_vpn_lock" => (
+            t("Let apps through without the VPN", "السماح بالاتصال بدون VPN"),
+            t("Open VPN settings", "افتح إعدادات VPN"),
+        ),
+        "phone_app_blocked" => (
+            t("Allow this app to use the network", "السماح لهذا التطبيق باستخدام الشبكة"),
+            t("Open this app's settings", "افتح إعدادات هذا التطبيق"),
+        ),
         "phone_data_saver" => {
             (t("Turn Data Saver off", "إطفاء توفير البيانات"), t("Open data settings", "افتح إعدادات البيانات"))
         }
@@ -896,6 +974,7 @@ fn picture(step: &str) -> Option<&'static str> {
         ("call", &["provider", "company"]),
         ("lights", &["light", "power"]),
         ("closer", &["closer", "higher", "open place"]),
+        ("wait", &["come back"]),
     ]
     .iter()
     .find(|(_, words)| has(words))
@@ -925,10 +1004,21 @@ pub fn way(scan: &Value) -> Value {
     } else {
         yes_no(internet)
     };
+    // The phone keeps this app offline. A2 has the same condition, with the reasons.
+    let kept_out = ["wifi", "cable"].contains(&checked)
+        && phone["vpn"] != true
+        && phone["captive"] != true
+        && internet == Some(false)
+        && router == "bad"
+        && !scan["gateway"].is_null()
+        && phone["link"]["fixed_address"] != true
+        && (phone["default"] == "none" || phone["validated"] == true)
+        || checked == "mobile" && phone["default"] == "none" && internet == Some(false);
     let places = [
         (
             "phone",
             match () {
+                _ if kept_out => "bad",
                 _ if phone["airplane"] == true && checked == "none" => "bad",
                 _ if scan["clock_drift"]["synchronized"] == false => "weak",
                 _ => "good",
@@ -975,6 +1065,7 @@ pub fn describe_action(action: &str, what: &str, changes: &Value) -> Text {
         "retest" => t("Let Android test this network again", "جعل أندرويد يفحص هذه الشبكة من جديد"),
         "visit_wifi_panel" | "visit_wifi" => t("Opened the Wi-Fi settings", "فتح إعدادات الواي فاي"),
         "visit_airplane" => t("Opened airplane mode", "فتح وضع الطيران"),
+        "visit_app" => t("Opened this app's settings", "فتح إعدادات هذا التطبيق"),
         "visit_vpn" => t("Opened the VPN settings", "فتح إعدادات VPN"),
         "visit_network" => t("Opened the network settings", "فتح إعدادات الشبكة"),
         "visit_date" => t("Opened the date and time settings", "فتح إعدادات التاريخ والوقت"),
@@ -1065,7 +1156,7 @@ fn describe_value(d: &Value) -> Text {
 /// How a repair ended. `status` is A3's name for it.
 pub fn describe_status(status: &str) -> Text {
     match status {
-        "fixed" => t("Done, and the problem is gone.", "تم، والمشكلة اختفت."),
+        "fixed" => t("Done, and the problem is gone.", "تم، ولم تعد المشكلة موجودة."),
         "already-gone" => {
             t("The problem isn't there any more, so nothing was changed.", "المشكلة لم تعد موجودة، فلم يتغير شيء.")
         }
@@ -1106,6 +1197,37 @@ pub fn describe_status(status: &str) -> Text {
         "undone" => t("Undone. The earlier setting is back.", "تم التراجع، وعاد الإعداد السابق."),
         "started" => t("Interrupted before it finished. You can undo it.", "انقطع قبل أن يكتمل. يمكنك التراجع عنه."),
         other => t(other, other),
+    }
+}
+
+/// The same on a phone, where no setting is ever changed by the app, so nothing
+/// is put back or undone.
+pub fn describe_status_on_phone(status: &str) -> Text {
+    match status {
+        "manual" => t(
+            "The app can't do this one by itself. Nothing was changed. Follow the steps.",
+            "لا يستطيع التطبيق حل هذه المشكلة بنفسه. لم يتغير شيء. اتبع الخطوات.",
+        ),
+        "not-fixable" => {
+            t("The app can't fix this one. Nothing was changed.", "لا يستطيع التطبيق حل هذه المشكلة. لم يتغير شيء.")
+        }
+        // Android ended the app meanwhile, or the test couldn't tell.
+        "unconfirmed" => t(
+            "The app couldn't see whether it helped. Check again to find out.",
+            "لم يتمكن التطبيق من معرفة ما إذا أفاد ذلك. افحص مرة أخرى لتعرف.",
+        ),
+        "no-help" => t("It didn't help. Nothing was changed.", "لم يفد ذلك. لم يتغير شيء."),
+        "started" => t("Interrupted before it finished.", "انقطع قبل أن يكتمل."),
+        other => describe_status(other),
+    }
+}
+
+/// How this repair ended. What only a phone does is told in a phone's words.
+fn describe_end(fix: &Fix) -> Text {
+    if fix.action == "retest" || fix.action.starts_with("visit_") {
+        describe_status_on_phone(&fix.status)
+    } else {
+        describe_status(&fix.status)
     }
 }
 
@@ -1232,11 +1354,11 @@ fn summary(internet: Option<bool>, open: usize, solved: usize) -> Text {
         text.ar += &format!(" {ar}");
     };
     match open {
-        0 => add("No open problems.".into(), "لا توجد مشاكل مفتوحة.".into()),
-        1 => add("1 problem is open.".into(), "توجد مشكلة واحدة مفتوحة.".into()),
-        2 => add("2 problems are open.".into(), "توجد مشكلتان مفتوحتان.".into()),
-        n @ 3..=10 => add(format!("{n} problems are open."), format!("توجد {n} مشاكل مفتوحة.")),
-        n => add(format!("{n} problems are open."), format!("توجد {n} مشكلة مفتوحة.")),
+        0 => add("No open problems.".into(), "لا توجد مشاكل حالياً.".into()),
+        1 => add("1 problem is open.".into(), "توجد مشكلة واحدة.".into()),
+        2 => add("2 problems are open.".into(), "توجد مشكلتان.".into()),
+        n @ 3..=10 => add(format!("{n} problems are open."), format!("توجد {n} مشاكل.")),
+        n => add(format!("{n} problems are open."), format!("توجد {n} مشكلة.")),
     }
     match solved {
         0 => {}
@@ -1284,7 +1406,7 @@ fn problem(finding: &Value, fixes: &[Fix], rollbacks: &[Snapshot]) -> Value {
         "last_result": if back {
             Some(t("It was repaired, but then the earlier setting was put back.", "تم إصلاحها، ثم أُعيد الإعداد السابق."))
         } else {
-            last.map(|f| describe_status(&f.status))
+            last.map(describe_end)
         },
         // For a technician. In English only, as the engines write it.
         "technical": finding["summary"],
@@ -1295,7 +1417,7 @@ fn change(fix: &Fix) -> Value {
     let undoable = ["fixed", "unconfirmed", "undo-failed", "started"].contains(&fix.status.as_str());
     let result = match (fix.action.as_str(), fix.status.as_str()) {
         ("restore", "fixed") => put_back(list(&fix.details["changes"]).len(), &fix.details["failed"]),
-        (_, status) => describe_status(status),
+        _ => describe_end(fix),
     };
     json!({
         "kind": "fix",
@@ -1437,7 +1559,9 @@ fn sections(report: &Value, lang: Lang) -> Vec<(String, Vec<String>)> {
         .map(|c| format!("{}  {}: {}", local_time(field(c, "when")), say(&c["what"], lang), say(&c["result"], lang)))
         .collect();
     if !changes.is_empty() {
-        out.push((pick("What this app did", "ما قام به البرنامج").into(), changes));
+        let on_phone = report["facts"]["connection"].is_string();
+        let did = if on_phone { "ما قام به التطبيق" } else { "ما قام به البرنامج" };
+        out.push((pick("What this app did", did).into(), changes));
     }
     let facts = &report["facts"];
     let yes_no = |v: &Value| match v.as_bool() {
@@ -1659,7 +1783,20 @@ mod tests {
         assert_eq!(step("internet_unreachable", 2), "call");
         assert_eq!(step("wifi_weak_signal", 0), "closer");
         assert!(step("phone_airplane_mode", 0).is_null());
+        assert_eq!(step("phone_airplane_mode", 1), "wait", "nothing to open for \"come back\"");
         assert!(problem(&finding("internet_unreachable", "critical"), &[], &[])["steps"][0].get("picture").is_none());
+    }
+
+    #[test]
+    fn a_clock_that_is_set_automatically_needs_another_step() {
+        let first = |auto: Value| {
+            let mut f = finding("clock_not_synced", "warning");
+            f["evidence"] = json!({"device": "phone", "connection": "wifi", "auto_time": auto});
+            explain(&f).steps[0].en.clone()
+        };
+        assert_eq!(first(json!(false)), "Turn on setting the time automatically.");
+        assert_eq!(first(json!(null)), first(json!(false)));
+        assert!(first(json!(true)).contains("off and on again"));
     }
 
     #[test]

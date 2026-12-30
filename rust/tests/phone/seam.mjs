@@ -1,0 +1,476 @@
+/* The real engine with the real page (rust/phone.html), walked through as a person would: node seam.mjs [folder of the global node modules]
+   Needs Playwright and cargo. bridge.rs passes everything on between the two; this script plays Android and the network.
+   Words are checked in Arabic, because that's what most people will use. */
+import { createRequire } from "module";
+import { execFileSync, spawn } from "child_process";
+import { createInterface } from "readline";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { fileURLToPath } from "url";
+import assert from "assert/strict";
+const RUST = fileURLToPath(new URL("../..", import.meta.url)), HOME = "https://appassets.androidplatform.net/";
+const { chromium } = createRequire(`${process.argv[2] || "/opt/node22/lib/node_modules"}/`)("playwright");
+const html = readFileSync(`${RUST}phone.html`, "utf8"), sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const built = execFileSync("cargo", ["test", "--locked", "--lib", "--no-default-features", "--no-run", "--message-format=json"], { cwd: RUST, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1e9 });
+const program = built.toString().split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l)).filter((m) => m.executable && m.target.name === "phone").at(-1).executable;
+const browser = await chromium.launch();
+
+/* ---- What Android says, and what A1's tests find ---- */
+const plain = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
+const merge = (a, b) => (plain(a) && plain(b) ? Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map((k) => [k, k in b ? merge(a[k], b[k]) : a[k]])) : b);
+const device = (n, hostname = null, open_ports = []) => ({ ip: `192.168.1.${n}`, mac: null, vendor: null, hostname, open_ports });
+const GOOD = {
+  api: 36, lang: "ar", airplane: false, wifi_on: true, auto_time: true, checked: "wifi", default: "wifi", network: "432902426637", vpn: false, metered: false, data_saver: false, validated: true, captive: false, stage_ms: 20,
+  link: { interface: "wlan0", address: "192.168.1.23", prefix: 24, gateway: "192.168.1.1", dns: ["192.168.1.1"], dhcp_server: "192.168.1.1", fixed_address: false, mtu: 1500, private_dns_name: null, proxy: null },
+  wifi: { ssid: null, rssi: -61, frequency: 5180, link_mbps: 390, rx_mbps: 433, standard: "802.11ac", open: false }, networks: [], location: "ask",
+  found: {
+    gateway_latency: { target: "192.168.1.1", sent: 10, received: 10, loss_percent: 0, avg_ms: 4, jitter_ms: 2, answers_tcp: true }, internet: { reachable: true, checks: [] },
+    dns_resolution: { servers_tested: [{ server: "192.168.1.1", working: true }], any_working: true, raw_working: true }, captive_portal: { portal_detected: false, status_code: 204, error: null },
+    clock_drift: { synchronized: true, offset_seconds: 1 }, throughput: { mbps: 21.5 }, pool_usage: { subnet: "192.168.1.0/24", percent_used: 2.4, used: 6, total_usable: 254 }, devices: [device(1, null, [53, 80]), device(23), device(40)],
+  },
+};
+const phone = (facts, ...found) => merge(merge(GOOD, facts), { found: found.reduce(merge, {}) });
+const DOWN = { internet: { reachable: false }, dns_resolution: { any_working: false, raw_working: false }, captive_portal: { status_code: null, error: "x" }, clock_drift: { synchronized: null, offset_seconds: null }, throughput: { mbps: null } };
+const SILENT = { gateway_latency: { received: 0, loss_percent: 100, avg_ms: null, jitter_ms: null, answers_tcp: false } };
+const no_names = (raw_working) => ({ dns_resolution: { any_working: false, raw_working }, captive_portal: { status_code: null, error: "x" } });
+const ALONE = { checked: "none", default: "none", network: null, link: null, wifi: null, validated: false };
+const MOBILE = { checked: "mobile", default: "mobile", metered: true, wifi: null, link: { interface: "rmnet0", address: "10.23.4.5", prefix: 30, gateway: "10.23.4.6", dns: ["10.0.0.1"], dhcp_server: null, fixed_address: null } };
+const LONG = "شبكة عائلة أبو مصطفى الكرادة الطابق الثاني 5G", around = ["A", "B", "MyHome", "C"].map((ssid, i) => ({ ssid, frequency: 2437, rssi: -50 - i, capabilities: "[WPA2][WPS]" }));
+
+const COMPANY = "المشكلة على الأغلب عند شركة الإنترنت", FINE = "كل شيء يعمل", LOOK = "وهناك شيء يحتاج إلى انتباهك", NAMES = "لكن المواقع لا تفتح", NO_ROUTER = "الراوتر لا يستجيب", NO_INTERNET = "لا يوجد إنترنت";
+/** The situation, the words it has to show, and the place that the picture marks ("" = none). `what`: the problem named under "something needs a look". */
+const STORIES = {
+  healthy: [phone({}), FINE, ""],
+  "the router ignores pings": [phone({}, SILENT), FINE, ""],
+  "names allowed": [phone({ location: "granted", wifi: { ssid: LONG, frequency: 2437 }, networks: around }), FINE, ""],
+  "weak, but no harm": [phone({ wifi: { rssi: -83 } }), FINE, ""],
+  "slow router": [phone({}, { gateway_latency: { avg_ms: 240, jitter_ms: 90 } }), FINE, ""],
+  "mobile data": [phone({ ...MOBILE, data_saver: true }), FINE, ""],
+  "Wi-Fi off, on mobile data": [phone({ ...MOBILE, wifi_on: false }), FINE, ""],
+  VPN: [phone({ vpn: true }), FINE, ""],
+  proxy: [phone({ link: { proxy: "10.0.0.9:8080" } }), FINE, ""],
+  "no password": [phone({ wifi: { open: true } }), FINE, ""],
+  "two routers": [phone({}, { upnp_gateway: { external_ip: "192.168.0.10", notes: ["external_ip is a private address"] } }), FINE, ""],
+  "Android isn't sure": [phone({ validated: false }), FINE, ""],
+  "airplane mode": [phone({ ...ALONE, airplane: true, wifi_on: false }), "وضع الطيران مفعّل", "phone"],
+  "Wi-Fi off": [phone({ ...ALONE, wifi_on: false }), "الواي فاي مطفأ", "link"],
+  "joined nothing": [phone(ALONE), "الهاتف غير متصل بأي شبكة", "link"],
+  "sign-in page": [phone({ validated: false, captive: true }, DOWN, { captive_portal: { portal_detected: true, status_code: 302, error: null } }), "تسجيل الدخول", "internet"],
+  "the line is down": [phone({ validated: false }, DOWN), COMPANY, "internet"],
+  "the line is down, with a proxy": [phone({ validated: false, link: { proxy: "10.0.0.9:8080" } }, DOWN), COMPANY, "internet"],
+  "VPN without internet": [phone({ vpn: true, validated: false }, DOWN), "يوجد VPN يعمل ولا يمر شيء", "internet"],
+  "an always-on VPN that isn't running": [phone({ default: "none", validated: false }, DOWN, SILENT), "يمنع هذا التطبيق من الاتصال", "phone"],
+  "the phone keeps the app offline": [phone({ network: "1" }, DOWN, SILENT), "شيء ما في هذا الهاتف يمنع هذا التطبيق", "phone"],
+  "mobile data without internet": [phone({ ...MOBILE, validated: false }, DOWN), NO_INTERNET, "internet"],
+  "frozen router": [phone({ validated: false }, DOWN, SILENT), NO_ROUTER, "router"],
+  "address from another network": [phone({ validated: false, link: { fixed_address: true, dhcp_server: null } }, DOWN, SILENT), "عنوان هذا الهاتف مضبوط يدوياً", "router"],
+  "no address": [phone({ validated: false, link: { address: null, gateway: null, dns: [] } }, DOWN), NO_ROUTER, "router"],
+  "no DNS": [phone({ link: { dns: [] } }, no_names(null)), NAMES, "websites"],
+  "DNS is down": [phone({ validated: false }, no_names(false)), NAMES, "websites"],
+  "DNS is down, and Telnet is open": [phone({ validated: false }, no_names(false), { devices: [device(1, null, [23, 80])] }), NAMES, "websites"],
+  "Private DNS is broken": [phone({ validated: false, link: { private_dns_name: "dns.example.net" } }, no_names(true)), NAMES, "websites"],
+  "Private DNS with a name that doesn't exist": [phone({ link: { private_dns_name: "nobody.invalid" } }, no_names(false)), NAMES, "websites"],
+  slow: [phone({}, { throughput: { mbps: 0.4 } }), "لكنه بطيء", "internet"],
+  "everything is slow": [phone({ wifi: { rssi: -84 } }, { gateway_latency: { received: 6, loss_percent: 40, avg_ms: 300, jitter_ms: 120 }, throughput: { mbps: 0.3 } }), "يصلك ضعيفاً", "link"],
+  "messages get lost": [phone({ wifi: { rssi: -78 } }, { gateway_latency: { received: 7, loss_percent: 30 } }), LOOK, "router", "غير مستقر"],
+  "wrong clock": [phone({}, { clock_drift: { synchronized: false, offset_seconds: -7200 } }), LOOK, "phone", "ساعة هذا الهاتف"],
+  "Android avoids the Wi-Fi": [phone({ validated: false, default: "mobile" }), LOOK, "", "بيانات الموبايل"],
+  "nearly full": [phone({}, { pool_usage: { percent_used: 97, used: 246, total_usable: 254 } }), LOOK, "", "ممتلئة"],
+  Telnet: [phone({}, { devices: [device(1, null, [23, 80])] }), LOOK, "", "192.168.1.1"],
+  "large messages get lost": [phone({}, { pmtu_check: { sizes_tested: [], blackhole_suspected: true } }), LOOK, "", "تتوقف"],
+  crowded: [phone({ location: "granted", wifi: { ssid: "Very Long Network Name 123456789", rssi: -78 } }, { gateway_latency: { received: 7, loss_percent: 30 }, devices: Array.from({ length: 41 }, (_, i) => device(i + 1, [null, `DESKTOP-ABCDEFGHIJKLMNOP-${i}.local.lan.example`, LONG, null][i % 4])) }), LOOK, "router", "غير مستقر"],
+};
+
+/* ---- The engine's program, and the page ---- */
+const running = new Set();
+class Engine {
+  constructor(facts, folder = mkdtempSync(`${tmpdir()}/seam-`)) {
+    Object.assign(this, { folder, facts, events: [], calls: [], page: null, errors: "" });
+    this.program = spawn(program, ["bridge::bridge", "--ignored", "--exact", "--nocapture"], { env: { ...process.env, SEAM_FOLDER: folder } });
+    running.add(this);
+    this.program.stderr.on("data", (d) => { this.errors += d; });
+    this.gone = new Promise((done) => this.program.on("exit", done));
+    this.ready = new Promise((ready) => createInterface({ input: this.program.stdout }).on("line", (line) => {
+      const at = line.indexOf("{");
+      const said = at < 0 ? {} : JSON.parse(line.slice(at));
+      if (said.ready) { ready(); }
+      if (said.call) { this.calls.push(said.call); }
+      if (said.event) {
+        this.events.push(said.event);
+        this.page?.evaluate((e) => window.receive && window.receive(e), said.event).catch(() => {});
+      }
+    }));
+    this.write({ facts });
+  }
+  write(line) { this.program.stdin.write(`${JSON.stringify(line)}\n`); }
+  signals(...all) { all.forEach((signal) => this.write({ signal })); }
+  /** The person leaves the app, something changes, and they come back. */
+  away(facts = this.facts) { this.signals("paused", "stopped"); this.write({ facts }); this.signals("changed", "started", "resumed"); }
+  async until(test, from = 0) {
+    for (const end = Date.now() + 45000; Date.now() < end; await sleep(30)) {
+      const event = this.events.slice(from).find(test);
+      if (event) { return event; }
+    }
+    throw new Error(`the engine didn't say it: ${test} ${this.errors.slice(-400)}`);
+  }
+  done(from = 0) { return this.until((e) => e.type === "state" && !e.busy && e.report, from); }
+  async kill() { this.program.kill("SIGKILL"); await this.gone; running.delete(this); }
+}
+
+async function open(facts, { folder, welcomed = true, lang, size = [360, 760], font = 16, calm = true } = {}) {
+  const engine = new Engine(facts, folder);
+  await engine.ready;
+  if (welcomed) {
+    engine.write({ do: "settings", welcomed, ...(lang ? { lang } : {}) });
+    await engine.until((e) => e.type === "state" && e.settings.welcomed);
+  }
+  const context = await browser.newContext({ viewport: { width: size[0], height: size[1] }, hasTouch: true, isMobile: true, reducedMotion: calm ? "reduce" : "no-preference" }), p = await context.newPage();
+  Object.assign(p, { engine, wrong: [] });
+  p.setDefaultTimeout(8000);
+  p.on("console", (m) => ["error", "warning"].includes(m.type()) && p.wrong.push(m.text()));
+  p.on("pageerror", (e) => p.wrong.push(`${e} ${e.stack}`));
+  await p.route("**/*", (route) => (route.request().url() === HOME ? route.fulfill({ contentType: "text/html; charset=utf-8", body: html.replaceAll("NONCE", "seam") }) : route.abort()));
+  await p.exposeFunction("toEngine", (command) => engine.write(JSON.parse(command)));
+  await p.addInitScript(() => { window.ipc = { postMessage: (s) => window.toEngine(s), drawn() {} }; });
+  engine.page = p;
+  if (font !== 16) {
+    await (await context.newCDPSession(p)).send("Page.setFontSizes", { fontSizes: { standard: font } });
+  }
+  await p.goto(HOME);
+  p.key = (k) => p.click(`[data-k="${k}"]`);
+  p.says = (text) => p.waitForFunction((x) => [...document.querySelectorAll("dialog[open] h1, main:not([hidden]) h1")].some((h) => h.textContent.replaceAll("\u2060", "").includes(x)), text, { timeout: 30000 });
+  p.panel = () => p.innerText("#panel");
+  p.end = async () => { await engine.kill(); await context.close(); };
+  await p.waitForFunction(() => !document.querySelector("#panel h1").textContent.includes("…"));
+  return p;
+}
+async function checked(facts, options) {
+  const p = await open(facts, options), from = p.engine.events.length;
+  await p.key("big-check");
+  p.state = await p.engine.done(from);
+  await sleep(100);
+  return p;
+}
+
+/* ---- Every word on every screen of a situation ---- */
+const LATIN = /\b(VPN|DNS|DHCP|WPS|WPA2|WPA3|MTU|WAN|PON|Internet|IP|Telnet|SSH|HTTPS|Lease Time|GHz|Mbps|English)\b/g; // As they stand on the devices.
+const OTHER = { ar: /كمبيوتر|حاسوب|كيبل|ويندوز|لوحة المفاتيح|البرنامج|undefined|null|NaN/, en: /computer|cable|windows|keyboard|\bFn\b|administrator|\bundo\b|undefined|null|NaN/i };
+async function everyWord(p, lang) {
+  const wrong = [];
+  const look = async (where) => {
+    await sleep(50);
+    const seen = await p.evaluate(() => {
+      const root = document.querySelector("dialog[open]") || document.body, out = [...root.querySelectorAll("[aria-label]")].map((n) => n.getAttribute("aria-label")), box = document.getElementById("scroll");
+      document.querySelectorAll("details").forEach((d) => { d.open = true; });
+      for (const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); walk.nextNode();) {
+        const n = walk.currentNode.parentElement;
+        if (walk.currentNode.data.trim() && n.getClientRects().length && !n.closest("script, style, .technical, bdi, [lang]:not(html)")) { out.push(walk.currentNode.data); }
+      }
+      return box.scrollWidth > box.clientWidth ? [...out, "null: sticks out"] : out;
+    });
+    for (const text of seen) {
+      const own = text.replace(/\u2068[^\u2069]*\u2069/g, "").replace(LATIN, "");
+      if (OTHER[lang].test(own) || (lang === "ar" ? /[A-Za-z]{2}/ : /[\u0621-\u064a]/).test(own)) { wrong.push(`${where}: ${text.trim().slice(0, 160)}`); }
+    }
+    return seen.length;
+  };
+  await look("home");
+  for (const place of ["phone", "router", "company", "internet"]) {
+    await p.click(`#at-${place}`);
+    await look(place);
+    await p.keyboard.press("Escape");
+    await p.waitForFunction(() => !document.querySelector("dialog").open);
+  }
+  for (const { finding_id: id, steps, rule_id, button } of p.state.report.problems) {
+    await p.evaluate((x) => go("problem", { id: x }), id);
+    await look(rule_id);
+    for (let i = 0; i < steps.length; i += 1) {
+      await p.evaluate(([x, n]) => { pages = []; go("guide", { id: x, i: n }); }, [id, i]);
+      await look(`${rule_id}, step ${i + 1}`);
+      const drawn = await p.evaluate(([x, n]) => drawingFor(problem(x).steps[n], problem(x)), [id, i]);
+      assert.equal(drawn, steps[i].picture ?? (button?.kind === "visit" ? "settings" : "wait"));
+    }
+  }
+  await p.evaluate(() => { goHome(); draw(); });
+  await p.key("share");
+  await look("share");
+  await p.key("nav-devices");
+  await look("devices");
+  await p.locator(".windows button:not(.text)").last().click({ timeout: 1000 }).then(() => look("device")).catch(() => {});
+  await p.evaluate(() => { goHome(); tab = "more"; draw(); });
+  await look("more");
+  await p.key("history");
+  assert(await look("history") > 0);
+  await p.evaluate(() => { goHome(); draw(); });
+  assert.deepEqual([...new Set(wrong)], []);
+}
+
+const TESTS = {
+  async "first start in Arabic: nothing in between but the check"() {
+    const p = await open(phone({ stage_ms: 300 }), { welcomed: false, calm: false });
+    assert.equal(await p.getAttribute("html", "dir"), "rtl");
+    await p.key("ar");
+    await p.says("هذا زاجل");
+    await p.evaluate(() => { window.titles = []; new MutationObserver(() => { const h = document.querySelector("#panel h1"); if (h && h.textContent !== window.titles.at(-1)) { window.titles.push(h.textContent); } }).observe(document.querySelector("#panel"), { childList: true, subtree: true }); });
+    await p.key("big-main");
+    await p.says(FINE);
+    const titles = await p.evaluate(() => window.titles);
+    assert(titles.length >= 6 && titles.slice(1, -1).every((t) => /زاجل|الآن/.test(t)), titles.join(" > "));
+    return p;
+  },
+  async "take me there: solved, and it's in the history without an undo"() {
+    const p = await checked(STORIES["airplane mode"][0]), from = p.engine.events.length;
+    await p.key("big-main");
+    await p.says("إطفاء وضع الطيران");
+    await p.click("dialog .big");
+    await p.says("دورك الآن");
+    await p.engine.until((e) => e.waiting);
+    await sleep(100);
+    assert.deepEqual(p.engine.calls, [["open", "airplane"]]);
+    p.engine.away(phone({}));
+    await p.says("تم حل المشكلة");
+    await p.engine.done(from);
+    await sleep(100);
+    await p.key("big-main");
+    await p.says(FINE);
+    await p.key("nav-more");
+    await p.key("history");
+    assert.match(await p.innerText("#page"), /فتح وضع الطيران\s+تم، ولم تعد المشكلة موجودة\./);
+    assert.equal(await p.locator('[data-k^="second-undo"]').count(), 0);
+    return p;
+  },
+  async "take me there: solved, and then the next problem"() {
+    const p = await checked(STORIES["airplane mode"][0]), from = p.engine.events.length;
+    await p.key("big-main");
+    await p.click("dialog .big");
+    await p.engine.until((e) => e.waiting);
+    await sleep(100);
+    p.engine.away(phone(ALONE));
+    await p.engine.done(from);
+    await p.waitForSelector("text=المشكلة التالية");
+    await p.key("big-main");
+    await p.says("الهاتف غير متصل بأي شبكة");
+    return p;
+  },
+  async "take me there: solved, but the check after it is stopped"() {
+    const p = await checked(STORIES["airplane mode"][0]);
+    await p.evaluate(() => { window.titles = []; new MutationObserver(() => window.titles.push(document.querySelector("#panel h1")?.textContent)).observe(document.querySelector("#panel"), { childList: true, subtree: true }); });
+    await p.key("big-main");
+    await p.click("dialog .big");
+    await p.engine.until((e) => e.waiting);
+    await sleep(100);
+    const from = p.engine.events.length;
+    p.engine.away(phone({ stage_ms: 1000 }));
+    await p.engine.until((e) => e.type === "visited", from);
+    await p.engine.until((e) => e.type === "check" && e.stage === "wifi", from);
+    p.engine.write({ do: "stop" });
+    const state = await p.engine.done(from);
+    assert.deepEqual([state.report.outdated, state.report.facts.connection], [true, "none"]);
+    await p.says("تم حل المشكلة");
+    await p.key("big-main");
+    await p.says("هاتفك يقول إن الإنترنت يعمل");
+    await p.waitForSelector("text=ربما تغير شيء منذ آخر فحص");
+    const titles = await p.evaluate(() => window.titles), solved = titles.findIndex((t) => t?.includes("تم حل المشكلة"));
+    assert(solved > 0 && !titles.slice(solved).some((t) => t?.includes("وضع الطيران")), titles.join(" > "));
+    await p.key("big-check");
+    await p.says(FINE);
+    return p;
+  },
+  async "take me there: from the steps, without asking twice"() {
+    const p = await checked(STORIES["airplane mode"][0]);
+    await p.key("text-ماذا يعني هذا؟");
+    await p.click("#page .second");
+    await p.click('[data-k="second-there"]');
+    await p.engine.until((e) => e.waiting);
+    await p.says("دورك الآن");
+    assert.deepEqual([p.engine.calls, await p.locator("dialog[open]").count()], [[["open", "airplane"]], 0]);
+    await sleep(100);
+    p.engine.away();
+    await p.says("لم تُحل بعد");
+    const panel = await p.panel();
+    assert.equal(panel.split("لم تُحل").length, 2, panel);
+    await p.key("big-main");
+    await p.says("اضغط المفتاح");
+    await p.key("big-main"); // The step "come back" has nothing to open.
+    assert.equal(await p.locator('[data-k="second-there"]').count(), 0);
+    // The next time from the front it asks as usual.
+    await p.evaluate(() => { goHome(); draw(); });
+    await p.key("text-إغلاق");
+    await p.key("big-main");
+    await p.says("إطفاء وضع الطيران");
+    return p;
+  },
+  async "the Wi-Fi's band is written as people know it"() {
+    const facts = phone({ location: "granted", wifi: { ssid: "MyHome", frequency: 2437 }, networks: around }), p = await checked(facts);
+    const found = p.state.report.problems.find((x) => x.rule_id === "wifi_channel_recommendation");
+    assert(found && [found.title.en, found.title.ar].every((x) => x.includes("2.4 GHz")), JSON.stringify(found));
+    return p;
+  },
+  async "take me there: not solved, refused, or no"() {
+    const p = await checked(STORIES["Wi-Fi off"][0]);
+    await p.key("big-main");
+    await p.says("تشغيل الواي فاي");
+    const from = p.engine.events.length;
+    await p.click("dialog .second");
+    await p.engine.done(from);
+    await p.says("الواي فاي مطفأ");
+    await p.key("big-main");
+    await p.click("dialog .big");
+    await p.engine.until((e) => e.waiting);
+    await sleep(100);
+    p.engine.away();
+    await p.says("لم تُحل بعد");
+    p.engine.write({ facts: { ...p.engine.facts, refuses: "open" } });
+    await p.click("#panel .second"); // Try again.
+    await p.click("dialog .big");
+    await p.says("لم يحل ذلك المشكلة");
+    await p.key("big-main");
+    await p.waitForSelector("text=الخطوة 1 من 3");
+    return p;
+  },
+  async "stopped in the middle, then again"() {
+    const p = await open(phone({ validated: false, stage_ms: 400 }, DOWN));
+    for (const report of [null, "object"]) {
+      const from = p.engine.events.length;
+      await p.click('[data-k$="-check"]');
+      await sleep(600);
+      await p.click("#panel .second");
+      const state = await p.engine.until((e) => e.type === "state" && !e.busy, from);
+      assert.equal(state.report === null, report === null);
+      await p.waitForSelector('[data-k$="-check"]:enabled');
+      if (!report) {
+        await p.key("big-check");
+        await p.engine.done(from);
+        await p.says(COMPANY);
+      }
+    }
+    await p.says(COMPANY);
+    return p;
+  },
+  async "the app is killed in the settings"() {
+    const old = await checked(STORIES["airplane mode"][0]);
+    await old.key("big-main");
+    await old.click("dialog .big");
+    await old.engine.until((e) => e.waiting);
+    await sleep(100);
+    await old.end();
+    const p = await open(phone({}), { folder: old.engine.folder });
+    await p.waitForSelector("text=أهلاً بعودتك");
+    await p.says("هاتفك يقول إن الإنترنت يعمل"); // Not the airplane mode of before.
+    await p.key("big-check");
+    await p.says("عاد الإنترنت يعمل");
+    assert(!(await p.panel()).includes("أهلاً بعودتك"));
+    return p;
+  },
+  async "the app is killed in a check, and the settings stay"() {
+    const old = await open(phone({ validated: false, stage_ms: 500 }, DOWN));
+    await old.key("nav-more");
+    await old.click('[data-k$="-dark"]');
+    await old.click('[data-k$="-en"]');
+    await old.engine.until((e) => e.type === "state" && e.settings.lang === "en" && e.settings.look === "dark");
+    await old.key("nav-home");
+    await old.key("big-check");
+    await sleep(700);
+    await old.end();
+    const p = await open(STORIES["the line is down"][0], { folder: old.engine.folder });
+    assert.deepEqual([await p.getAttribute("html", "data-look"), await p.getAttribute("html", "dir")], ["dark", "ltr"]);
+    await p.key("big-check");
+    await p.says("Your Wi-Fi is fine");
+    await p.key("share");
+    await p.key("big-main");
+    await p.key("text-Save as a file");
+    await sleep(300);
+    const [share, save] = p.engine.calls;
+    assert(share[0] === "share" && share[1].includes("There is no internet") && save[0] === "save" && save[1].includes("<html lang=\"en\""));
+    return p;
+  },
+  async "damaged results, then a new start"() {
+    const old = await checked(STORIES["the line is down"][0]);
+    await old.end();
+    writeFileSync(`${old.engine.folder}/network_cache.db`, "garbage".repeat(2000));
+    const p = await open(STORIES["the line is down"][0], { folder: old.engine.folder });
+    await p.waitForSelector("text=كانت النتائج المحفوظة تالفة");
+    assert(!(await p.panel()).includes("/"), "no folder that nobody can open");
+    await p.key("big-check");
+    await p.says(COMPANY);
+    assert.equal(await p.locator("#panel .note").count(), 0);
+    return p;
+  },
+  async "the page is made anew in a check, a question and a visit"() {
+    const p = await open(phone({ ...ALONE, wifi_on: false, stage_ms: 500 }));
+    await p.key("big-check");
+    await sleep(700);
+    await p.reload();
+    await p.waitForFunction(() => document.querySelector("#tiles").classList.contains("counting"));
+    await p.engine.done();
+    await p.says("الواي فاي مطفأ");
+    await p.key("big-main");
+    await p.says("تشغيل الواي فاي");
+    await p.reload();
+    await p.says("تشغيل الواي فاي");
+    await p.click("dialog .big");
+    await p.engine.until((e) => e.waiting);
+    await p.reload();
+    await p.says("دورك الآن");
+    p.engine.away(phone({}));
+    await p.says("تم حل المشكلة");
+    return p;
+  },
+  async "on another network the old result isn't told as today's"() {
+    const p = await checked(STORIES["the line is down"][0]);
+    p.engine.away(phone(MOBILE));
+    await p.says("هاتفك يقول إن الإنترنت يعمل");
+    assert(await p.locator("#break.off").count());
+    assert.notEqual(await p.getAttribute("#at-company", "data-value"), "bad");
+    p.engine.away(p.engine.facts);
+    await p.says(COMPANY);
+    return p;
+  },
+};
+for (const [name, [facts, title, place, what]] of Object.entries(STORIES)) {
+  TESTS[`${name}: one message, the right picture, every word`] = async () => {
+    const p = await checked(facts), seen = await p.innerText("#panel h1"), sub = await p.locator("#panel h1 + h2").allInnerTexts();
+    assert(seen.replaceAll("\u2060", "").includes(title), seen);
+    assert.deepEqual([sub.length, sub.every((s) => s.includes(what))], [what ? 1 : 0, true], sub.join());
+    const mark = await p.evaluate(() => (document.querySelector("#break").classList.contains("off") ? "" : faultOf(way())));
+    assert.equal(mark, place);
+    assert.equal(await p.locator("#panel .big").count(), 1, "one thing to do");
+    if (title === FINE) {
+      assert.equal(await p.locator("#panel .note, #stops .bad").count(), 0, "calm");
+    }
+    await everyWord(p, "ar");
+    p.engine.write({ do: "settings", lang: "en" });
+    await p.waitForFunction(() => document.documentElement.lang === "en");
+    await everyWord(p, "en");
+    return p;
+  };
+}
+for (const lang of ["ar", "en"]) {
+  TESTS[`crowded, with letters of 200%, ${lang}`] = async () => {
+    const p = await checked(STORIES.crowded[0], { lang, size: [320, 640], font: 32 });
+    await everyWord(p, lang);
+    return p;
+  };
+}
+
+let failed = 0;
+const waiting = Object.entries(TESTS);
+await Promise.all(Array.from({ length: 8 }, async () => {
+  for (let next = waiting.shift(); next; next = waiting.shift()) {
+    const [name, run] = next;
+    try {
+      const p = await run();
+      assert.deepEqual(p.wrong, []);
+      await p.end();
+      rmSync(p.engine.folder, { recursive: true, force: true });
+      console.log(`ok    ${name}`);
+    } catch (e) {
+      failed += 1;
+      console.log(`FAIL  ${name}\n      ${String(e.message).slice(0, 900)}`);
+    }
+  }
+}));
+await browser.close();
+await Promise.all([...running].map(async (e) => { await e.kill(); rmSync(e.folder, { recursive: true, force: true }); }));
+console.log(failed ? `${failed} failed` : "all passed");
+process.exit(failed ? 1 : 0);

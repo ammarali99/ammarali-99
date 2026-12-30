@@ -11,9 +11,12 @@
 //! copied database, not a computer someone else controls. The Credential
 //! Manager needs the operating system's key store; A6 should move with it.
 //!
-//! VERSION: 0.7.0
+//! VERSION: 0.7.1
 //!
 //! CHANGELOG
+//! 0.7.1 -- What was saved while the clock was ahead can still be read after it's
+//!          set right. Before, everything looked damaged then, and a new start put
+//!          the whole history aside.
 //! 0.7.0 -- Every row is checked when the app starts, so old damage is noticed
 //!          then. A key that isn't text counts as damaged too, and a database that
 //!          is busy, read-only or on a full disk never does. Two programs can start
@@ -40,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.7.1";
 
 pub const DEFAULT_DB: &str = "network_cache.db";
 pub const DEFAULT_KEY: &str = "network_cache.key";
@@ -289,6 +292,14 @@ fn insert_findings(conn: &Connection, scan_id: Option<i64>, rows: &[FindingRow])
     Ok(())
 }
 
+/// Opens what was locked with this key, whenever that was. The library itself
+/// refuses anything from the future, which only means that the clock was wrong
+/// then or is wrong now.
+fn unlock(fernet: &Fernet, token: &str) -> Option<Vec<u8>> {
+    const ANY_TIME: u64 = u64::MAX / 2;
+    fernet.decrypt_at_time(token, None, ANY_TIME).ok()
+}
+
 pub struct Cache {
     conn: Connection,
     fernet: Fernet,
@@ -340,7 +351,7 @@ impl Cache {
     }
 
     fn decrypt(&self, blob: &[u8]) -> Result<Value, String> {
-        let text = std::str::from_utf8(blob).ok().and_then(|token| self.fernet.decrypt(token).ok());
+        let text = std::str::from_utf8(blob).ok().and_then(|token| unlock(&self.fernet, token));
         text.and_then(|t| serde_json::from_slice(&t).ok()).ok_or_else(|| {
             self.damaged.set(true);
             format!(
@@ -943,6 +954,24 @@ mod tests {
         std::fs::remove_file(&key).unwrap();
         assert!(Cache::open(&db, &key).err().unwrap().contains("missing"));
         assert!(!key.exists(), "no new key may be made for an existing database");
+    }
+
+    /// A phone or computer whose clock was two hours ahead, and was then set right.
+    #[test]
+    fn what_was_saved_with_a_fast_clock_stays_readable() {
+        let t = Temp::new("clock");
+        let (db, key) = t.paths();
+        let cache = Cache::open(&db, &key).unwrap();
+        cache.start_fix("f", "clock_not_synced", "visit_date", "started", &json!({"what": "x"})).unwrap();
+        let later = chrono::Utc::now().timestamp() as u64 + 7200;
+        let from_the_future = cache.fernet.encrypt_at_time(br#"{"what": "x"}"#, later).into_bytes();
+        cache.conn.execute("UPDATE fixes SET payload = ?1", [from_the_future]).unwrap();
+        assert_eq!(cache.fixes(None, 9).unwrap()[0].details["what"], "x");
+        drop(cache);
+        let (cache, moved) = Cache::open_or_replace(&db, &key).unwrap();
+        assert!(moved.is_none() && cache.fixes(None, 9).unwrap().len() == 1, "nothing is damaged");
+        // A wrong key is still noticed.
+        assert!(unlock(&Fernet::new(&Fernet::generate_key()).unwrap(), &cache.fernet.encrypt(b"x")).is_none());
     }
 
     #[test]

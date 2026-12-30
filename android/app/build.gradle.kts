@@ -8,6 +8,8 @@ android {
     namespace = "io.github.ammarali99.networkapp"
     compileSdk = 37
     ndkVersion = "29.0.14206865"
+    // There is no Kotlin code, so no Kotlin library either.
+    enableKotlin = false
 
     defaultConfig {
         applicationId = "io.github.ammarali99.networkapp"

@@ -17,7 +17,7 @@
       title: T("Airplane mode is on", "وضع الطيران مفعّل"), meaning: T("Your phone has switched off every connection, so nothing can reach the internet.", "أوقف هاتفك كل الاتصالات، لذلك لا يصل أي شيء إلى الإنترنت."),
       steps: [T("Tap the switch next to Airplane mode, so that it's off.", "اضغط المفتاح بجانب وضع الطيران حتى ينطفئ."), back] },
     nowifi: { rule_id: "wifi_radio_software_off", severity: "critical", button: wifiSettings, title: T("Wi-Fi is switched off", "الواي فاي مطفأ"),
-      meaning: T("Wi-Fi is turned off on this phone, so it can't join your home network.", "الواي فاي مطفأ في هذا الهاتف، لذلك لا يمكنه الاتصال بشبكة بيتك."),
+      meaning: T("Wi-Fi is turned off on this phone, so it can't join your network.", "الواي فاي مطفأ في هذا الهاتف، لذلك لا يمكنه الاتصال بشبكتك."),
       steps: [T("Tap the switch next to Wi-Fi.", "اضغط المفتاح بجانب الواي فاي."), T("Tap the name of your network.", "اضغط اسم شبكتك."), back] },
     provider: { rule_id: "internet_unreachable", severity: "critical", button: null, title: T("There is no internet", "لا يوجد إنترنت"),
       meaning: T("Your router works, but it has no internet. The cause is most likely the line or your internet provider.", "الراوتر يعمل، لكن لا يصله إنترنت. السبب غالباً في الخط أو عند شركة الإنترنت."),
@@ -70,7 +70,7 @@
     error: { phone: home, path: good, problems: [], after: "error" },
   };
   const STATUS = {
-    fixed: T("Done, and the problem is gone.", "تم، والمشكلة اختفت."), "not-yet": T("It isn't solved yet. You can try again or follow the steps.", "لم تُحل المشكلة بعد. يمكنك المحاولة مرة أخرى أو اتباع الخطوات."),
+    fixed: T("Done, and the problem is gone.", "تم، ولم تعد المشكلة موجودة."), "not-yet": T("It isn't solved yet. You can try again or follow the steps.", "لم تُحل المشكلة بعد. يمكنك المحاولة مرة أخرى أو اتباع الخطوات."),
     "no-help": T("It didn't help, so everything was put back as it was.", "لم يفد ذلك، فتمت إعادة كل شيء كما كان."), "needs-yes": T("Nothing was changed, because you didn't agree.", "لم يتغير شيء لأنك لم توافق."),
     manual: T("The app can't do this one by itself. Nothing was changed. Follow the steps below.", "لا يستطيع البرنامج حل هذه المشكلة بنفسه. لم يتغير شيء. اتبع الخطوات أدناه."), undone: T("Undone. The earlier setting is back.", "تم التراجع، وعاد الإعداد السابق."),
     stopped: T("Stopped, because this repair was tried before and didn't last. Something else is causing the problem.", "تم الإيقاف، لأن هذا الإصلاح جُرّب من قبل ولم يدم. هناك سبب آخر للمشكلة."),
@@ -89,7 +89,7 @@
     const status = left.some((p) => p.severity === "critical") ? "problem" : left.length ? "attention" : "good";
     return { report_version: "0.2.0", scan_id: 1, scanned_at: "2026-12-30T11:20:00+00:00", status,
       headline: { good: T("Your network looks good", "شبكتك تعمل بشكل جيد"), attention: T("Your network needs some attention", "شبكتك تحتاج إلى بعض الانتباه"), problem: T("Your network has a problem", "توجد مشكلة في شبكتك") }[status],
-      summary: internet ? T("The internet works. No open problems.", "الإنترنت يعمل. لا توجد مشاكل مفتوحة.") : T("There was no internet during this check.", "لم يكن هناك إنترنت أثناء هذا الفحص."), problems: list, changes: [],
+      summary: internet ? T("The internet works. No open problems.", "الإنترنت يعمل. لا توجد مشاكل حالياً.") : T("There was no internet during this check.", "لم يكن هناك إنترنت أثناء هذا الفحص."), problems: list, changes: [],
       facts: { local_ip: "192.168.1.5", router: path.router === "good" ? "192.168.1.1" : null, internet, dns_working: path.websites === "good", devices: 7, wifi: phone.wifi, download_mbps: story.mbps || 14.2, connection: phone.connection, signal: phone.signal,
         wifi_band: "5 GHz", link_mbps: 390, path } };
   };

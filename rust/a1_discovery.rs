@@ -4,9 +4,11 @@
 //! the same keys in the same order, so A2 reads either version's export.
 //! It finds and reports; deciding what's wrong is A2's job.
 //!
-//! VERSION: 0.20.0
+//! VERSION: 0.20.1
 //!
 //! CHANGELOG
+//! 0.20.1 -- On a phone: an answer that isn't protected no longer proves that the
+//!           internet works or what time it is while Android doubts the network.
 //! 0.20.0 -- Runs on an Android phone too (`phone`): what Android says takes the
 //!           place of the system's tools, pings need no special rights, and
 //!           devices are found by whether they answer. No change on a computer.
@@ -47,7 +49,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use util::{Errors, Os};
 
-pub const VERSION: &str = "0.20.0";
+pub const VERSION: &str = "0.20.1";
 
 /// Which optional steps to leave out.
 #[derive(Default, Clone, Copy)]
@@ -5516,16 +5518,29 @@ pub mod phone {
     }
 
     /// Android looks for sign-in pages too, and two opinions are better than one.
-    /// Our test counts as proof that the internet works, but not alone as proof
-    /// of a portal: some providers answer in the test site's place.
+    /// Our test counts as proof that the internet works, unless Android doubts it
+    /// too, but not alone as proof of a portal: some providers answer in the test
+    /// site's place.
     pub(super) fn judge_portal(facts: &Value, portal: &mut Value, internet: &mut Value) {
         let (ours, reached) = (portal["portal_detected"] == true, internet["reachable"] == true);
         let doubtful = facts["validated"] == true && reached;
         // Somebody may have signed in just now, and Android hasn't looked again.
         let through = portal["status_code"] == 204 && reached;
         portal["portal_detected"] = json!(facts["captive"] == true && !through || ours && !doubtful);
-        if portal["status_code"] == 204 && !ours {
+        if portal["status_code"] == 204 && !ours && facts["validated"] != false {
             internet["reachable"] = json!(true);
+        }
+    }
+
+    /// Android's last word on the network that was checked. Only one that it
+    /// trusts can say what time it is: the answer isn't protected, so anybody in
+    /// between could change it.
+    pub fn settle(scan: &mut Value, facts: &Value) {
+        for key in ["validated", "captive"] {
+            scan["phone"][key] = facts[key].clone();
+        }
+        if facts["validated"] != true {
+            scan["clock_drift"] = clock_drift(None);
         }
     }
 
@@ -5742,6 +5757,21 @@ pub mod phone {
             assert_eq!(judge(json!(true), false, 200, true), (false, true), "the provider changes the answer");
             assert_eq!(judge(json!(true), false, 302, false), (true, false), "the time paid for is over");
             assert_eq!(judge(Value::Null, false, 204, false), (false, true), "1.1.1.1 is blocked, the rest works");
+            assert_eq!(judge(json!(true), false, 204, false), (false, true));
+            assert_eq!(judge(json!(false), false, 204, false), (false, false), "anybody could send this answer");
+        }
+
+        #[test]
+        fn only_a_network_that_android_trusts_tells_the_time() {
+            for (validated, verdict) in
+                [(json!(true), json!(false)), (json!(false), json!(null)), (json!(null), json!(null))]
+            {
+                let wrong = clock_drift(Some((Utc::now() - chrono::Duration::hours(2)).into()));
+                let mut scan = json!({"phone": {"validated": true}, "clock_drift": wrong});
+                settle(&mut scan, &json!({"validated": validated, "captive": false}));
+                assert_eq!((&scan["clock_drift"]["synchronized"], &scan["phone"]["validated"]), (&verdict, &validated));
+                assert_eq!(scan["clock_drift"]["offset_seconds"].is_null(), verdict.is_null());
+            }
         }
 
         #[test]
