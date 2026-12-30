@@ -8,9 +8,13 @@
 //! rollbacks (A4) from A6, and saves the report there. It never talks to the
 //! other engines, and uses no internet: every text is a template in this file.
 //!
-//! VERSION: 0.1.0
+//! VERSION: 0.2.0
 //!
 //! CHANGELOG
+//! 0.2.0 -- What was done is described from the changes themselves. A repair
+//!          belongs to its check by number, not by time. A repair that was put
+//!          back to an earlier check isn't "solved", and a problem that went away
+//!          is, in the headline too. The history keeps everything Undo can reach.
 //! 0.1.0 -- First version.
 
 // Other parts of the app load this file too, and none of them uses all of it.
@@ -26,7 +30,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 /// The same text in both languages.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -519,31 +523,97 @@ pub fn explain(finding: &Value) -> Explained {
     Explained { title, meaning, steps }
 }
 
-/// What a repair does. `what` is A3's own English text.
+/// What a repair does, told from the settings it changes. `what` is A3's own
+/// English text, only used for a repair this file doesn't know.
 pub fn describe_action(action: &str, what: &str, changes: &Value) -> Text {
     let first = &list(changes).first().cloned().unwrap_or_default();
     let target = own(&first["target"]);
-    let ar = match action {
-        "flush_dns_cache" => "مسح عناوين المواقع المحفوظة".to_string(),
-        "switch_dns" => {
-            let servers: Vec<String> = list(&first["baseline"]).iter().map(own).collect();
-            format!("استخدام خوادم DNS أخرى على {target}: {}", servers.join("، "))
-        }
-        "sync_clock" => "ضبط ساعة الكمبيوتر من الإنترنت".into(),
-        "renew_address" => "طلب عنوان جديد من الراوتر".into(),
-        "wifi_on" => "تشغيل الواي فاي".into(),
-        "enable_adapter" => format!("تشغيل كرت الشبكة {target}"),
-        "remove_hosts_line" => {
-            let lines: Vec<String> = list(changes).iter().map(|c| own(&c["current"]["line_raw"])).collect();
-            format!("حذف {} من ملف hosts في هذا الكمبيوتر", lines.join("، "))
-        }
-        "firewall_rule_off" => format!("إيقاف (وليس حذف) قاعدة جدار الحماية {target}"),
-        "proxy_off" => "إيقاف البروكسي (يبقى عنوانه محفوظاً)".into(),
-        "lower_mtu" => format!("إرسال حزم أصغر على {target} (MTU {})", own(&first["baseline"])),
-        "wifi_power_saving_off" => "إيقاف توفير طاقة الواي فاي".into(),
-        _ => what.into(),
+    let joined = |values: Vec<&Value>| {
+        let names: Vec<String> = values.into_iter().map(own).collect();
+        (names.join(", "), names.join("، "))
     };
-    t(what, ar)
+    match action {
+        "flush_dns_cache" => t("Clear the remembered website addresses", "مسح عناوين المواقع المحفوظة"),
+        "switch_dns" => {
+            let (en, ar) = joined(list(&first["baseline"]).iter().collect());
+            t(format!("Use other DNS servers on {target}: {en}"), format!("استخدام خوادم DNS أخرى على {target}: {ar}"))
+        }
+        "sync_clock" => t("Set this computer's clock from the internet", "ضبط ساعة الكمبيوتر من الإنترنت"),
+        "renew_address" => t("Ask the router for a new address", "طلب عنوان جديد من الراوتر"),
+        "wifi_on" => t("Turn Wi-Fi on", "تشغيل الواي فاي"),
+        "enable_adapter" => t(format!("Turn on the network adapter {target}"), format!("تشغيل كرت الشبكة {target}")),
+        "remove_hosts_line" => {
+            let (en, ar) = joined(list(changes).iter().map(|c| &c["current"]["line_raw"]).collect());
+            t(format!("Remove {en} from this computer's hosts file"), format!("حذف {ar} من ملف hosts في هذا الكمبيوتر"))
+        }
+        "firewall_rule_off" => t(
+            format!("Switch off (not delete) the firewall rule {target}"),
+            format!("إيقاف (وليس حذف) قاعدة جدار الحماية {target}"),
+        ),
+        "proxy_off" => t("Turn off the proxy (its address stays saved)", "إيقاف البروكسي (يبقى عنوانه محفوظاً)"),
+        "lower_mtu" => {
+            let mtu = own(&first["baseline"]);
+            t(
+                format!("Send smaller packets on {target} (MTU {mtu})"),
+                format!("إرسال حزم أصغر على {target} (MTU {mtu})"),
+            )
+        }
+        "wifi_power_saving_off" => t("Turn off Wi-Fi power saving", "إيقاف توفير طاقة الواي فاي"),
+        "restore" => {
+            let what = describe_changes(changes);
+            t(format!("Go back to an earlier check. {}", what.en), format!("العودة إلى فحص سابق. {}", what.ar))
+        }
+        _ => {
+            let what = own(&json!(what));
+            t(what.clone(), what)
+        }
+    }
+}
+
+/// What each setting becomes, for asking before an undo.
+pub fn describe_changes(changes: &Value) -> Text {
+    let each: Vec<Text> = list(changes)
+        .iter()
+        .map(|d| {
+            let (name, value) = (describe_setting(field(d, "category"), field(d, "target")), describe_value(d));
+            t(format!("{}: {}", name.en, value.en), format!("{}: {}", name.ar, value.ar))
+        })
+        .collect();
+    let join = |pick: fn(&Text) -> &str, mark| each.iter().map(pick).collect::<Vec<_>>().join(mark);
+    t(join(|x| &x.en, "; "), join(|x| &x.ar, "؛ "))
+}
+
+/// The new value of one change, as A4 stores it.
+fn describe_value(d: &Value) -> Text {
+    let v = &d["baseline"];
+    let on = |on: bool| if on { t("on", "مشغّل") } else { t("off", "مطفأ") };
+    let automatic = || t("automatic, from the router", "تلقائي من الراوتر");
+    let plain = |v: &Value| t(own(v), own(v));
+    match field(d, "category") {
+        "interface_dns" if list(v).is_empty() => automatic(),
+        "interface_dns" => {
+            let servers: Vec<String> = list(v).iter().map(own).collect();
+            t(servers.join(", "), servers.join("، "))
+        }
+        "interface_ip_mode" if v["mode"] == "dhcp" => automatic(),
+        "interface_ip_mode" => plain(&v["ip_address"]),
+        "hosts_file_entries" if v.is_null() => {
+            let line = own(&d["current"]["line_raw"]);
+            t(format!("remove {line}"), format!("حذف {line}"))
+        }
+        "hosts_file_entries" => plain(&v["line_raw"]),
+        "system_proxy_config" => {
+            match ["proxy_server", "HTTPProxy", "HTTPSProxy"].iter().find(|k| v[**k].is_string()) {
+                Some(key) if v["proxy_enabled"] == true || v["HTTPEnable"] == "1" || v["HTTPSEnable"] == "1" => {
+                    plain(&v[*key])
+                }
+                _ => on(v["proxy_enabled"] == true),
+            }
+        }
+        "firewall_rule" => on(v["enabled"] == true),
+        "interface_mtu" => plain(v),
+        _ => on(v == "on" || v == true),
+    }
 }
 
 /// How a repair ended. `status` is A3's name for it.
@@ -632,25 +702,16 @@ pub fn build(mut input: Input) -> Value {
     input.findings.retain(|f| seen.insert(field(f, "finding_id").to_string()));
     input.findings.sort_by_key(|f| SEVERITIES.iter().position(|s| f["severity"] == *s));
 
-    let problems: Vec<Value> = input.findings.iter().map(|f| problem(f, &input.fixes)).collect();
-    let open = |severity: &str| problems.iter().filter(|p| p["severity"] == severity && p["solved"] == false).count();
-    let (critical, warning) = (open("critical"), open("warning"));
-    let solved = problems.iter().filter(|p| p["solved"] == true && p["severity"] != "info").count();
-    let status = match (critical, warning) {
-        (0, 0) => "good",
-        (0, _) => "attention",
-        _ => "problem",
-    };
-
+    let problems: Vec<Value> = input.findings.iter().map(|f| problem(f, &input.fixes, &input.rollbacks)).collect();
     let scan = input.scan;
     let wifi = scan["wifi_connection"]["ssid"].as_str().filter(|s| !s.is_empty());
-    json!({
+    let mut report = json!({
         "report_version": VERSION,
         "scan_id": input.scan_id,
         "scanned_at": input.scanned_at,
-        "status": status,
-        "headline": headline(status),
-        "summary": summary(scan, critical + warning, solved),
+        "status": null,
+        "headline": null,
+        "summary": null,
         "problems": problems,
         "changes": changes(&input.fixes, &input.rollbacks),
         "facts": {
@@ -662,7 +723,26 @@ pub fn build(mut input: Input) -> Value {
             "wifi": wifi,
             "download_mbps": scan["throughput"]["mbps"],
         },
-    })
+    });
+    judge(&mut report);
+    report
+}
+
+/// Says how things are, from the problems in the report.
+fn judge(report: &mut Value) {
+    let count = |test: &dyn Fn(&Value) -> bool| list(&report["problems"]).iter().filter(|p| test(p)).count();
+    let open = |severity: &str| count(&|p| p["severity"] == severity && p["solved"] == false);
+    let (critical, warning) = (open("critical"), open("warning"));
+    let solved = count(&|p| p["solved"] == true && p["severity"] != "info");
+    let status = match (critical, warning) {
+        (0, 0) => "good",
+        (0, _) => "attention",
+        _ => "problem",
+    };
+    let summary = summary(report["facts"]["internet"].as_bool(), critical + warning, solved);
+    report["status"] = json!(status);
+    report["headline"] = json!(headline(status));
+    report["summary"] = json!(summary);
 }
 
 fn changes(fixes: &[Fix], rollbacks: &[Snapshot]) -> Vec<Value> {
@@ -680,8 +760,8 @@ fn headline(status: &str) -> Text {
     }
 }
 
-fn summary(scan: &Value, open: usize, solved: usize) -> Text {
-    let mut text = match scan["internet"]["reachable"].as_bool() {
+fn summary(internet: Option<bool>, open: usize, solved: usize) -> Text {
+    let mut text = match internet {
         Some(true) => t("The internet works.", "الإنترنت يعمل."),
         Some(false) => t("There was no internet during this check.", "لم يكن هناك إنترنت أثناء هذا الفحص."),
         None => t("The internet wasn't checked.", "لم يتم فحص الإنترنت."),
@@ -707,9 +787,24 @@ fn summary(scan: &Value, open: usize, solved: usize) -> Text {
     text
 }
 
-fn problem(finding: &Value, fixes: &[Fix]) -> Value {
+/// Whether going back to an earlier check changed a repaired setting again.
+fn taken_back(fix: &Fix, fixes: &[Fix], rollbacks: &[Snapshot]) -> bool {
+    // Rollbacks from before A3 made them were events of their own.
+    let events = rollbacks.iter().filter(|r| r.created_at > fix.started_at);
+    let events = events.flat_map(|r| list(&r.state["differences"])).filter(|d| d["action"] == "reverted");
+    let in_place =
+        |f: &&Fix| f.id > fix.id && f.action == "restore" && !["undone", "failed", "rolled-back"].contains(&&*f.status);
+    let later: Vec<&Value> =
+        events.chain(fixes.iter().filter(in_place).flat_map(|f| list(&f.details["changes"]))).collect();
+    list(&fix.details["changes"]).iter().any(|c| {
+        later.iter().any(|d| ["category", "target"].iter().all(|k| d[k] == c[k]) && d["baseline"] != c["baseline"])
+    })
+}
+
+fn problem(finding: &Value, fixes: &[Fix], rollbacks: &[Snapshot]) -> Value {
     let Explained { title, meaning, steps } = explain(finding);
     let last = fixes.iter().find(|f| f.finding_id == field(finding, "finding_id") && f.status != "reset");
+    let back = last.is_some_and(|f| f.status == "fixed" && taken_back(f, fixes, rollbacks));
     json!({
         "finding_id": finding["finding_id"],
         "rule_id": finding["rule_id"],
@@ -718,8 +813,12 @@ fn problem(finding: &Value, fixes: &[Fix]) -> Value {
         "title": title,
         "meaning": meaning,
         "steps": steps,
-        "solved": last.is_some_and(|f| f.status == "fixed"),
-        "last_result": last.map(|f| describe_status(&f.status)),
+        "solved": last.is_some_and(|f| f.status == "fixed") && !back,
+        "last_result": if back {
+            Some(t("It was repaired, but then the earlier setting was put back.", "تم إصلاحها، ثم أُعيد الإعداد السابق."))
+        } else {
+            last.map(|f| describe_status(&f.status))
+        },
         // For a technician. In English only, as the engines write it.
         "technical": finding["summary"],
     })
@@ -727,17 +826,26 @@ fn problem(finding: &Value, fixes: &[Fix]) -> Value {
 
 fn change(fix: &Fix) -> Value {
     let undoable = ["fixed", "unconfirmed", "undo-failed", "started"].contains(&fix.status.as_str());
+    let result = match (fix.action.as_str(), fix.status.as_str()) {
+        ("restore", "fixed") => put_back(list(&fix.details["changes"]).len(), &fix.details["failed"]),
+        (_, status) => describe_status(status),
+    };
     json!({
         "kind": "fix",
         "id": fix.id,
         "when": fix.started_at,
         "what": describe_action(&fix.action, field(&fix.details, "what"), &fix.details["changes"]),
-        "result": describe_status(&fix.status),
+        "result": result,
         "status": fix.status,
         // As in A3: a repair that changed no setting leaves nothing to undo.
         "can_undo": undoable && !list(&fix.details["changes"]).is_empty(),
         "technical": fix.details["message"],
     })
+}
+
+fn put_back(back: usize, failed: &Value) -> Text {
+    let failed = failed.as_u64().unwrap_or(0);
+    t(format!("Put back: {back}. Failed: {failed}."), format!("تمت إعادة: {back}. فشل: {failed}."))
 }
 
 fn rollback(event: &Snapshot) -> Value {
@@ -754,7 +862,7 @@ fn rollback(event: &Snapshot) -> Value {
         "id": event.id,
         "when": event.created_at,
         "what": t("Settings put back to an earlier check", "إعادة الإعدادات إلى فحص سابق"),
-        "result": t(format!("Put back: {back}. Failed: {failed}."), format!("تمت إعادة: {back}. فشل: {failed}.")),
+        "result": put_back(back, &json!(failed)),
         "status": if failed > 0 { "failed" } else { "done" },
         "settings": settings,
         "can_undo": false,
@@ -763,22 +871,28 @@ fn rollback(event: &Snapshot) -> Value {
 }
 
 /// Makes the report on a scan, or on the latest one, and saves it in A6.
-/// Returns it with the scan's number.
-pub fn make(db: &Path, key: &Path, scan_id: Option<i64>) -> Result<(i64, Value), String> {
+/// Returns it with the scan's number. `gone` are the findings that weren't there
+/// any more when somebody wanted to repair them: nothing in A6 says so.
+pub fn make(db: &Path, key: &Path, scan_id: Option<i64>, gone: &[String]) -> Result<(i64, Value), String> {
     let cache = Cache::open(db, key)?;
     let scan = match scan_id {
         Some(id) => cache.scan(id)?.ok_or_else(|| format!("There is no scan number {id}."))?,
         None => cache.scans(1)?.pop().ok_or("There is no saved scan yet. Run A1 and then A2 with --cache first.")?,
     };
-    // Up to the next scan: what came after that belongs to the next report.
-    let next = cache.scan_times(u32::MAX)?.into_iter().rev().find(|(id, _)| *id > scan.id).map(|(_, at)| at);
-    let belongs = |at: &str| at >= scan.scanned_at.as_str() && next.as_deref().is_none_or(|n| at < n);
-    let mut fixes = cache.fixes(None, 1000)?;
-    fixes.retain(|f| belongs(&f.started_at));
+    // Older versions didn't write down which check something belongs to. Then
+    // it's the last one before it. Not simply the next in the list: the clock is
+    // one of the things this app sets, so it jumps.
+    let scans = cache.scan_times(u32::MAX)?;
+    let by_time = |at: &str| {
+        let before = scans.iter().filter(|(_, scanned)| scanned.as_str() <= at);
+        before.max_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0))).map(|(id, _)| *id)
+    };
+    let mut fixes = cache.fixes(None, u32::MAX)?;
+    fixes.retain(|f| f.details["scan_id"].as_i64().or_else(|| by_time(&f.started_at)) == Some(scan.id));
     let mut rollbacks = cache.snapshots(None, Some("rollback_event"), 1000)?;
-    rollbacks.retain(|r| belongs(&r.created_at));
+    rollbacks.retain(|r| by_time(&r.created_at) == Some(scan.id));
     let findings = cache.findings(&FindingFilter { scan_id: Some(scan.id), ..Default::default() })?;
-    let report = build(Input {
+    let mut report = build(Input {
         scan_id: scan.id,
         scanned_at: &scan.scanned_at,
         scan: &scan.discovery,
@@ -786,16 +900,33 @@ pub fn make(db: &Path, key: &Path, scan_id: Option<i64>) -> Result<(i64, Value),
         fixes,
         rollbacks,
     });
+    for p in report["problems"].as_array_mut().into_iter().flatten() {
+        if gone.iter().any(|id| p["finding_id"] == **id) {
+            p["solved"] = json!(true);
+            p["last_result"] = json!(describe_status("already-gone"));
+        }
+    }
+    judge(&mut report);
     cache.write_report(scan.id, &format!("a5_report v{VERSION}"), &report)?;
     Ok((scan.id, report))
 }
 
-/// Everything the app did so far, newest first, from all checks.
-pub fn history(db: &Path, key: &Path, limit: u32) -> Result<Vec<Value>, String> {
+/// What the app did so far, newest first, from all checks: the latest ones, and
+/// everything that can still be undone. A3 says what that is.
+pub fn history(db: &Path, key: &Path, limit: usize, undoable: &[i64]) -> Result<Vec<Value>, String> {
     let cache = Cache::open(db, key)?;
-    let fixes = cache.fixes(None, limit)?;
-    let rollbacks = cache.snapshots(None, Some("rollback_event"), limit)?;
-    Ok(changes(&fixes, &rollbacks))
+    let mut n = 0;
+    let mut fixes = cache.fixes(None, u32::MAX)?;
+    fixes.retain(|f| {
+        n += usize::from(f.status != "reset");
+        n <= limit || undoable.contains(&f.id)
+    });
+    let rollbacks = cache.snapshots(None, Some("rollback_event"), 50)?;
+    let mut all = changes(&fixes, &rollbacks);
+    for c in &mut all {
+        c["can_undo"] = json!(c["kind"] == "fix" && c["id"].as_i64().is_some_and(|id| undoable.contains(&id)));
+    }
+    Ok(all)
 }
 
 // ---- To send or print ----
@@ -909,7 +1040,7 @@ pub fn to_html(report: &Value, lang: Lang) -> String {
          p {{ margin: .2em 0; }}\nh2, p {{ break-inside: avoid; }}\n</style>\n</head>\n<body>\n<h1>{headline}</h1>\n\
          <p>{}</p>\n<p>{}</p>\n{body}</body>\n</html>\n",
         escape(say(&report["summary"], lang)),
-        local_time(field(report, "scanned_at"))
+        escape(&local_time(field(report, "scanned_at")))
     )
 }
 
@@ -937,7 +1068,7 @@ struct Args {
 }
 
 fn run(args: &Args) -> Result<(), String> {
-    let (_, report) = make(&args.cache_db, &args.cache_key, args.scan_id)?;
+    let (_, report) = make(&args.cache_db, &args.cache_key, args.scan_id, &[])?;
     print!("{}", to_text(&report, args.lang));
     if let Some(path) = &args.html {
         std::fs::write(path, to_html(&report, args.lang))
@@ -1072,7 +1203,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("a5-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (db, key) = (dir.join("c.db"), dir.join("c.key"));
-        assert!(make(&db, &key, None).unwrap_err().contains("no saved scan"));
+        assert!(make(&db, &key, None, &[]).unwrap_err().contains("no saved scan"));
         let mut cache = Cache::open(&db, &key).unwrap();
         let scan = json!({"internet": {"reachable": false}});
         let mut f = finding("internet_unreachable", "critical");
@@ -1084,10 +1215,10 @@ mod tests {
         cache.finish_fix(id, "failed", &json!({"what": "x"})).unwrap();
         let second = cache.write_scan(&scan, None).unwrap();
         // The fix came after the first scan and before the second.
-        let (_, r) = make(&db, &key, Some(first)).unwrap();
+        let (_, r) = make(&db, &key, Some(first), &[]).unwrap();
         assert_eq!((r["status"].as_str(), list(&r["changes"]).len()), (Some("problem"), 1));
         assert_eq!(cache.report(first).unwrap().unwrap(), r);
-        let (latest, r) = make(&db, &key, None).unwrap();
+        let (latest, r) = make(&db, &key, None, &[]).unwrap();
         assert_eq!((latest, list(&r["changes"]).len()), (second, 0));
         drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1140,7 +1271,7 @@ mod tests {
         // The clock is right again, and a new check finds the same problem.
         let new = cache.write_scan(&scan, None).unwrap();
         cache.write_findings(&[f], Some(new)).unwrap();
-        let solved = |scan| make(&db, &key, Some(scan)).unwrap().1["problems"][0]["solved"].clone();
+        let solved = |scan| make(&db, &key, Some(scan), &[]).unwrap().1["problems"][0]["solved"].clone();
         let (old, new) = (solved(old), solved(new));
         drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1176,5 +1307,71 @@ mod tests {
         });
         assert_eq!(r["changes"][0]["kind"], "rollback", "the newest comes first");
         assert_eq!(r["problems"][0]["solved"], false, "the adapter is off again");
+    }
+
+    /// The same through A3, which is how it's done now.
+    #[test]
+    fn a_repair_is_solved_again_when_going_back_is_undone() {
+        let change = |baseline: bool| json!([{"category": "interface_admin_state", "target": "Wi-Fi", "baseline": baseline, "current": !baseline}]);
+        for (status, solved) in [("fixed", false), ("started", false), ("undone", true), ("rolled-back", true)] {
+            let (mut first, mut back) = (fix(1, "interface_disabled", "fixed"), fix(2, "restore-1", status));
+            first.details["changes"] = change(true);
+            back.action = "restore".into();
+            back.details = json!({"changes": change(false), "failed": 1});
+            let r = report(vec![finding("interface_disabled", "warning")], vec![back, first]);
+            assert_eq!(r["problems"][0]["solved"], solved, "{status}");
+            assert!(field(&r["changes"][0]["what"], "en").ends_with("\u{2068}Wi-Fi\u{2069} on or off: off"));
+            if status == "fixed" {
+                assert_eq!(field(&r["changes"][0]["result"], "en"), "Put back: 1. Failed: 1.");
+            }
+        }
+    }
+
+    #[test]
+    fn says_which_value_a_setting_gets() {
+        let address = json!({"mode": "static", "ip_address": "10.0.0.5"});
+        for (category, value, en) in [
+            ("interface_dns", json!(["6.6.6.6", "1.1.1.1"]), "6.6.6.6, 1.1.1.1"),
+            ("interface_dns", json!([]), "automatic, from the router"),
+            ("interface_ip_mode", address, "10.0.0.5"),
+            ("interface_ip_mode", json!({"mode": "dhcp"}), "automatic, from the router"),
+            ("interface_mtu", json!(1400), "1400"),
+            ("hosts_file_entries", Value::Null, "remove 1.2.3.4 x"),
+            ("hosts_file_entries", json!({"line_raw": "1.2.3.4 y"}), "1.2.3.4 y"),
+            ("system_proxy_config", json!({"proxy_enabled": true, "proxy_server": "a:1"}), "a:1"),
+            ("system_proxy_config", json!({"proxy_enabled": false, "proxy_server": "a:1"}), "off"),
+            ("firewall_rule", json!({"enabled": true}), "on"),
+            ("wifi_radio", json!("off"), "off"),
+        ] {
+            let d = json!([{"category": category, "target": "x", "baseline": value,
+                            "current": {"line_raw": "1.2.3.4 x"}}]);
+            let text = describe_changes(&d);
+            let plain = text.en.replace(['\u{2068}', '\u{2069}'], "");
+            assert!(plain.ends_with(&format!(": {en}")), "{category}: {plain}");
+            assert!(text.ar.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c)));
+        }
+    }
+
+    #[test]
+    fn the_history_keeps_what_can_be_undone() {
+        let dir = std::env::temp_dir().join(format!("a5-history-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, key) = (dir.join("c.db"), dir.join("c.key"));
+        let cache = Cache::open(&db, &key).unwrap();
+        for _ in 0..60 {
+            cache.start_fix("x", "x", "flush_dns_cache", "fixed", &json!({})).unwrap();
+        }
+        let all = history(&db, &key, 50, &[3]).unwrap();
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((all.len(), &all[50]["id"], &all[50]["can_undo"]), (51, &json!(3), &json!(true)));
+        assert_eq!((&all[0]["id"], &all[0]["can_undo"]), (&json!(60), &json!(false)));
+    }
+
+    #[test]
+    fn a_damaged_time_cannot_break_the_page() {
+        let mut r = report(vec![], vec![]);
+        r["scanned_at"] = json!("<script>");
+        assert!(!to_html(&r, Lang::En).contains("<script>"));
     }
 }

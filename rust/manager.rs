@@ -6,7 +6,7 @@
 //!   a check:  A1 scans, A2 finds the problems, A5 reports, A3 does the repairs
 //!             that need no question, and A5 updates the report
 //!   a repair: A3 (which uses A4), then A5
-//!   a rollback: A4, then A5
+//!   a rollback: A3 (with what A4 found different), then A5
 //!
 //! Every step of a check works on the same scan number. One job runs at a time.
 //! The window (`app.rs`) sends commands and shows events; the manager has no
@@ -14,9 +14,13 @@
 //!
 //! AI1 and A7 aren't built. AI1 would come after A2, and A7 after everything.
 //!
-//! VERSION: 0.1.0
+//! VERSION: 0.2.0
 //!
 //! CHANGELOG
+//! 0.2.0 -- Every job ends on the screen, also one that crashes. Undo asks first.
+//!          Going back to an earlier check has the safeguards of a repair. A repair
+//!          that was interrupted is mentioned at the start. Links in the app's
+//!          folder are refused.
 //! 0.1.0 -- First version.
 
 // The window loads this file too, and doesn't use all of it.
@@ -31,28 +35,35 @@ mod a5_report;
 #[path = "credential_manager.rs"]
 mod credential_manager;
 
-use a3_fix::a4_rollback::a1_discovery::a6_cache::Cache;
+use a3_fix::a4_rollback::Comparison;
+use a3_fix::a4_rollback::a1_discovery::a6_cache::{Cache, Scan};
 use a3_fix::a4_rollback::a1_discovery::util::Os;
 use a3_fix::a4_rollback::a1_discovery::{self, Skip};
+use a3_fix::a4_rollback::diff::Difference;
 use a3_fix::{Computer, Engine, Progress, Status, Step, a2_rules, a4_rollback};
 pub use a5_report::Lang;
 use a5_report::Text;
 use clap::Parser;
 use credential_manager::{Login, Vault};
 use serde_json::{Value, json};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How long a question waits. No answer means no.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long closing waits for a repair. A stuck tool must not keep it for ever.
+const CLOSE_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// How long the clock waits after a check by itself that failed.
+const PAUSE: Duration = Duration::from_secs(60 * 60);
 /// Checks that run by themselves would otherwise fill the disk over the years.
 const KEEP_SCANS: u32 = 100;
 
@@ -60,6 +71,9 @@ const KEEP_SCANS: u32 = 100;
 pub trait Machine: Send + Sync {
     fn scan(&self, skip: Skip, stage: &dyn Fn(&'static str)) -> Value;
     fn computer(&self) -> Box<dyn Computer>;
+    fn compare(&self, scan: Scan) -> Comparison {
+        a4_rollback::compare(Os::current(), scan)
+    }
 }
 
 pub struct RealMachine;
@@ -84,6 +98,75 @@ pub fn default_folder() -> PathBuf {
     }
 }
 
+/// Every name the app itself opens in its folder.
+const FILES: [&str; 13] = [
+    "network_cache.db",
+    "network_cache.db-journal",
+    "network_cache.key",
+    "network_cache.key.new",
+    "network_cache.lock",
+    "network_cache.start.lock",
+    "credentials.vault",
+    "credentials.key.vault",
+    "credentials.lock",
+    "settings.json",
+    "app.lock",
+    "crash.log",
+    "window",
+];
+
+/// Refuses a folder where a name leads somewhere else. The app often runs with
+/// more rights than the person whose folder this is, so a link prepared there
+/// would let another program overwrite any file. Folders above it may be links.
+pub fn check_folder(folder: &Path) -> Result<(), String> {
+    let refuse = |path: &Path, why: &str| Err(format!("The app doesn't use {}, because {why}.", path.display()));
+    let look = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(about) => Ok(Some(about)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not use {}: {e}", path.display())),
+    };
+    #[cfg(windows)]
+    let is_link = |about: &std::fs::Metadata| {
+        const REPARSE_POINT: u32 = 0x400;
+        about.is_symlink() || std::os::windows::fs::MetadataExt::file_attributes(about) & REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let is_link = std::fs::Metadata::is_symlink;
+    let Some(about_folder) = look(folder)? else { return Ok(()) };
+    if is_link(&about_folder) {
+        return refuse(folder, "it's a link to somewhere else");
+    }
+    for name in FILES {
+        let path = folder.join(name);
+        let Some(about) = look(&path)? else { continue };
+        if is_link(&about) {
+            return refuse(&path, "it's a link to somewhere else");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            unsafe extern "C" {
+                safe fn geteuid() -> u32;
+            }
+            if geteuid() == 0 && about.uid() != 0 && about.uid() != about_folder.uid() {
+                return refuse(&path, "it belongs to another user");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The lock on a value, also after a job crashed while it had it.
+pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether the computer slept during a wait of a minute. Then the network isn't
+/// back yet, and a check right now would find problems that aren't there.
+pub fn just_woke_up(before: SystemTime, after: SystemTime) -> bool {
+    after.duration_since(before).is_ok_and(|passed| passed > Duration::from_secs(90))
+}
+
 /// Shows something in the window. Called from any thread.
 pub type Emit = Box<dyn Fn(Value) + Send + Sync>;
 
@@ -94,6 +177,12 @@ pub struct Manager {
     busy: AtomicBool,
     /// Whether settings may be changing right now, so the app must not be closed.
     changing: AtomicBool,
+    /// The window is gone, so nobody can answer a question any more.
+    closing: AtomicBool,
+    /// Held while the state is read and shown, so an older one never comes last.
+    showing: Mutex<()>,
+    /// Until when no check starts by itself.
+    pause: Mutex<Option<Instant>>,
     /// Where the answer to the open question goes.
     answer: Mutex<Option<Sender<bool>>>,
     /// How the last repair of each problem ended, for what A6 doesn't record,
@@ -115,10 +204,22 @@ pub struct Problem {
 
 impl From<String> for Problem {
     fn from(technical: String) -> Problem {
-        Problem {
-            plain: text("Something went wrong. Nothing else was changed.", "حدث خطأ ما. لم يتغير شيء آخر."),
-            technical,
-        }
+        // In the words of SQLite, which are always English, or the system's numbers.
+        let says = |any: &[&str]| any.iter().any(|s| technical.contains(s));
+        let plain = if says(&["disk is full", "(os error 28)", "(os error 112)"]) {
+            text(
+                "The disk is full, so the app can't save anything. Free some space and try again.",
+                "القرص ممتلئ، لذلك لا يستطيع البرنامج حفظ أي شيء. وفّر بعض المساحة وحاول مرة أخرى.",
+            )
+        } else if says(&["readonly database", "(os error 30)"]) {
+            text(
+                "The app's files can only be read, so it can't save anything. Start it the way you did the first time.",
+                "ملفات البرنامج للقراءة فقط، لذلك لا يستطيع حفظ أي شيء. شغّله بالطريقة التي شغّلته بها أول مرة.",
+            )
+        } else {
+            text("Something went wrong. Nothing else was changed.", "حدث خطأ ما. لم يتغير شيء آخر.")
+        };
+        Problem { plain, technical }
     }
 }
 
@@ -138,6 +239,7 @@ impl Manager {
     /// Opens the app's folder. A cache that can't be read is set aside there.
     pub fn new(folder: &Path, machine: Arc<dyn Machine>, emit: Emit) -> Result<Manager, String> {
         std::fs::create_dir_all(folder).map_err(|e| format!("could not use {}: {e}", folder.display()))?;
+        check_folder(folder)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -149,14 +251,17 @@ impl Manager {
             emit,
             busy: AtomicBool::new(false),
             changing: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            showing: Mutex::new(()),
+            pause: Mutex::new(None),
             answer: Mutex::new(None),
             results: Mutex::new(json!({})),
             notice: Mutex::new(None),
         };
-        let (_, moved) = Cache::open_or_replace(&manager.db(), &manager.key())?;
+        let (cache, moved) = Cache::open_or_replace(&manager.db(), &manager.key())?;
         if let Some(folder) = moved {
             let folder = folder.display();
-            *manager.notice.lock().unwrap() = Some(Text {
+            *locked(&manager.notice) = Some(Text {
                 en: format!(
                     "The saved history was damaged, so the app started a new one. Earlier repairs can't be undone from \
                      here any more. The old files are in {folder}."
@@ -166,6 +271,12 @@ impl Manager {
                      الآن. الملفات القديمة موجودة في \u{2068}{folder}\u{2069}."
                 ),
             });
+        } else if a3_fix::was_cut_off(&cache)? && a3_fix::lock(&manager.db()).is_ok() {
+            // Not cut off if another program is still at it.
+            *locked(&manager.notice) = Some(text(
+                "A repair was interrupted. Open History to undo it, or check again.",
+                "انقطع أحد الإصلاحات قبل أن يكتمل. افتح السجل للتراجع عنه، أو افحص مرة أخرى.",
+            ));
         }
         Ok(manager)
     }
@@ -177,9 +288,11 @@ impl Manager {
         self.folder.join("network_cache.key")
     }
     fn cache(&self) -> Result<Cache, String> {
+        check_folder(&self.folder)?;
         Cache::open(&self.db(), &self.key())
     }
     fn vault(&self) -> Result<Vault, String> {
+        check_folder(&self.folder)?;
         Vault::open(&self.folder.join(credential_manager::DEFAULT_FILE))
     }
 
@@ -196,25 +309,32 @@ impl Manager {
     /// Only one job that changes settings, also across two open windows. Free
     /// again when the returned file is dropped.
     fn start_changing(&self) -> Result<std::fs::File, String> {
+        check_folder(&self.folder)?;
         let lock = a3_fix::lock(&self.db())?;
         self.changing.store(true, Ordering::SeqCst);
+        // Looked at after saying so, and `finish` does it the other way round, so
+        // one of the two always sees the other.
+        if self.closing.load(Ordering::SeqCst) {
+            return Err("the app is closing".into());
+        }
         Ok(lock)
     }
 
-    /// For closing the app: answers an open question with no, and waits until
-    /// no setting is being changed any more.
+    /// For closing the app: answers the open question and any later one with no,
+    /// and waits until no setting is being changed any more. The app has to exit
+    /// right after this.
     pub fn finish(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         self.handle_answer(false);
-        for _ in 0..600 {
-            if !self.changing.load(Ordering::SeqCst) {
-                return;
-            }
+        let end = Instant::now() + CLOSE_LIMIT;
+        while self.changing.load(Ordering::SeqCst) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(200));
         }
+        self.closing.store(false, Ordering::SeqCst);
     }
 
     fn handle_answer(&self, yes: bool) {
-        if let Some(send) = self.answer.lock().unwrap().take() {
+        if let Some(send) = locked(&self.answer).take() {
             let _ = send.send(yes);
         }
     }
@@ -225,6 +345,10 @@ impl Manager {
     /// up data every time.
     pub fn check(&self, quick: bool, by_itself: bool) -> Done {
         let _busy = self.start()?;
+        self.check_now(quick, by_itself)
+    }
+
+    fn check_now(&self, quick: bool, by_itself: bool) -> Done {
         self.show(json!({"type": "check", "stage": "computer"}));
         let skip = Skip {
             traceroute: quick,
@@ -239,18 +363,17 @@ impl Manager {
         let scan = self.scan(skip)?;
 
         self.show(json!({"type": "check", "stage": "rules"}));
+        let (findings, errors) = a2_rules::evaluate(&scan);
         let mut cache = self.cache()?;
         let source = format!("a1_discovery v{} (Rust)", a1_discovery::VERSION);
-        let scan_id = cache.write_scan(&scan, Some(&source))?;
-        let (findings, errors) = a2_rules::evaluate(&scan);
-        cache.write_findings(&findings, Some(scan_id))?;
-        *self.results.lock().unwrap() = json!({});
+        let scan_id = cache.write_check(&scan, Some(&source), &findings)?;
+        *locked(&self.results) = json!({});
         if !errors.is_empty() {
             self.show(json!({"type": "error", "text": text(
                 "Some checks couldn't be judged, so the result may be incomplete.",
                 "تعذر تقييم بعض الفحوصات، لذلك قد تكون النتيجة غير كاملة."), "technical": errors.join("; ")}));
         }
-        a5_report::make(&self.db(), &self.key(), Some(scan_id))?;
+        self.report(scan_id)?;
 
         let harmless: Vec<Value> = a3_fix::findings_of(&cache, scan_id)?
             .into_iter()
@@ -263,10 +386,10 @@ impl Manager {
                 if self.repair(&cache, finding, &|_| false)? == Status::NeedsYes {
                     // Nobody was asked yet, so nobody said no.
                     let id = finding["finding_id"].as_str().unwrap_or_default();
-                    self.results.lock().unwrap()[id] = Value::Null;
+                    locked(&self.results)[id] = Value::Null;
                 }
             }
-            a5_report::make(&self.db(), &self.key(), Some(scan_id))?;
+            self.report(scan_id)?;
         }
         cache.remove_old_scans(KEEP_SCANS)?;
         Ok(())
@@ -294,9 +417,9 @@ impl Manager {
             let scan = machine.scan(skip, &move |stage| drop(stages.send(Message::Stage(stage))));
             let _ = send.send(Message::Finished(scan));
         });
-        let end = std::time::Instant::now() + SCAN_LIMIT;
+        let end = Instant::now() + SCAN_LIMIT;
         loop {
-            match receive.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+            match receive.recv_timeout(end.saturating_duration_since(Instant::now())) {
                 Ok(Message::Stage(stage)) => self.show(json!({"type": "check", "stage": stage})),
                 Ok(Message::Finished(scan)) => return Ok(scan),
                 Err(RecvTimeoutError::Timeout) => return Err(failed("A1 took more than 10 minutes")),
@@ -330,7 +453,7 @@ impl Manager {
             "text": a5_report::describe_status(report.status.name()),
             "technical": report.message,
         });
-        self.results.lock().unwrap()[id.as_str().unwrap_or_default()] = result;
+        locked(&self.results)[id.as_str().unwrap_or_default()] = result;
         Ok(report.status)
     }
 
@@ -348,39 +471,71 @@ impl Manager {
             let computer = self.machine.computer();
             Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {} }.try_again(finding_id)?;
         }
-        let status = self.repair(&cache, finding, &|step| self.ask(step))?;
-        a5_report::make(&self.db(), &self.key(), Some(scan_id))?;
+        let status = self.repair(&cache, finding, &|step| self.ask(step_text(step), false))?;
+        self.report(scan_id)?;
         Ok(status)
     }
 
     /// Shows a question and waits for the answer.
-    fn ask(&self, step: &Step) -> bool {
+    fn ask(&self, question: Text, undo: bool) -> bool {
         let (send, receive) = channel();
-        *self.answer.lock().unwrap() = Some(send);
-        self.show(json!({"type": "question", "text": step_text(step)}));
+        *locked(&self.answer) = Some(send);
+        // Looked at after `answer` is ready: closing does it the other way round.
+        if self.closing.load(Ordering::SeqCst) {
+            *locked(&self.answer) = None;
+            return false;
+        }
+        self.show(json!({"type": "question", "text": question, "undo": undo}));
         let yes = receive.recv_timeout(ANSWER_LIMIT).unwrap_or(false);
-        *self.answer.lock().unwrap() = None;
+        *locked(&self.answer) = None;
         self.show(json!({"type": "question", "text": null}));
         yes
     }
 
     pub fn undo(&self, fix_id: i64) -> Done {
+        self.undo_if(fix_id, &|_| true)
+    }
+
+    /// Undo from the window. The question shows the values that would be set, not
+    /// what the history says was done.
+    fn undo_after_asking(&self, fix_id: i64) -> Done {
+        self.undo_if(fix_id, &|back| {
+            let what = a5_report::describe_changes(&json!(back));
+            let ar = format!("إعادة الإعداد السابق. {}", what.ar);
+            self.ask(Text { en: format!("Put the earlier setting back. {}", what.en), ar }, true)
+        })
+    }
+
+    fn undo_if(&self, fix_id: i64, sure: &dyn Fn(&[Difference]) -> bool) -> Done {
         let _busy = self.start()?;
         let _lock = self.start_changing()?;
         let cache = self.cache()?;
         let computer = self.machine.computer();
         let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {} };
-        engine.undo(Some(fix_id)).map_err(|technical| Problem {
+        let undone = engine.undo_if(Some(fix_id), sure).map_err(|technical| Problem {
             plain: text("This couldn't be undone.", "تعذر التراجع عن هذا."),
             technical,
         })?;
-        *self.results.lock().unwrap() = json!({});
-        self.report_again(&cache)
+        if undone {
+            *locked(&self.results) = json!({});
+            *locked(&self.notice) = None; // It may be about this one.
+            self.report_again(&cache)?;
+        }
+        Ok(())
+    }
+
+    /// Lets A5 write the report on a check again.
+    fn report(&self, scan_id: i64) -> Result<Value, String> {
+        check_folder(&self.folder)?;
+        let results = locked(&self.results).clone();
+        let gone = results.as_object().into_iter().flatten().filter(|(_, r)| r["status"] == "already-gone");
+        let gone: Vec<String> = gone.map(|(id, _)| id.clone()).collect();
+        Ok(a5_report::make(&self.db(), &self.key(), Some(scan_id), &gone)?.1)
     }
 
     fn report_again(&self, cache: &Cache) -> Done {
         if let Some((scan_id, _)) = cache.scan_times(1)?.pop() {
-            a5_report::make(&self.db(), &self.key(), Some(scan_id))?;
+            self.report(scan_id)?;
         }
         Ok(())
     }
@@ -388,17 +543,20 @@ impl Manager {
     /// Compares the settings now with an earlier check, or puts them back.
     pub fn restore(&self, scan_id: i64, put_back: bool) -> Result<Value, Problem> {
         let _busy = self.start()?;
+        let _lock = if put_back { Some(self.start_changing()?) } else { None };
         let cache = self.cache()?;
-        let scan = a4_rollback::baseline(&cache, Some(scan_id))?;
-        let os = Os::current();
-        let result = if put_back {
-            let _lock = self.start_changing()?;
-            let result = a4_rollback::rollback(os, &cache, scan, false);
+        let mut result = self.machine.compare(a4_rollback::baseline(&cache, Some(scan_id))?);
+        if put_back {
+            let computer = self.machine.computer();
+            let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {} };
+            let status = engine.restore(scan_id, &mut result.differences)?;
+            *locked(&self.results) = json!({});
             self.report_again(&cache)?;
-            result
-        } else {
-            a4_rollback::compare(os, scan)
-        };
+            if matches!(status, Status::NeedsAdmin | Status::RolledBack | Status::UndoFailed) {
+                let why: Vec<&str> = result.differences.iter().filter_map(|d| d.message.as_deref()).collect();
+                return Err(Problem { plain: a5_report::describe_status(status.name()), technical: why.join("\n") });
+            }
+        }
         let differences: Vec<Value> = result
             .differences
             .iter()
@@ -430,16 +588,13 @@ impl Manager {
             // Missing if the app was closed in the middle of a check.
             report = match cache.report(scan.id)? {
                 Some(report) => report,
-                None => a5_report::make(&self.db(), &self.key(), Some(scan.id))?.1,
+                None => self.report(scan.id)?,
             };
-            let results = self.results.lock().unwrap();
+            let results = locked(&self.results);
             for p in report["problems"].as_array_mut().into_iter().flatten() {
                 let rule = p["rule_id"].as_str().unwrap_or_default();
                 p["can_fix"] = json!(a3_fix::REPAIRS.contains(&rule));
                 p["result"] = results[p["finding_id"].as_str().unwrap_or_default()].clone();
-                if p["result"]["status"] == "already-gone" {
-                    p["solved"] = json!(true);
-                }
             }
             map = network_map(&scan.discovery);
         }
@@ -454,19 +609,20 @@ impl Manager {
             "busy": self.busy.load(Ordering::SeqCst),
             "admin": self.machine.computer().is_admin(),
             "windows": Os::current() == Os::Windows,
-            "notice": *self.notice.lock().unwrap(),
+            "notice": *locked(&self.notice),
             "settings": self.settings(),
             "report_text": text,
             "report": report,
             "map": map,
             "checks": checks,
-            "history": a5_report::history(&self.db(), &self.key(), 50)?,
+            "history": a5_report::history(&self.db(), &self.key(), 50, &a3_fix::undoable(&cache)?)?,
             "logins": logins,
         }))
     }
 
     pub fn settings(&self) -> Value {
-        let saved = std::fs::read(self.folder.join("settings.json")).ok();
+        let saved = check_folder(&self.folder).ok();
+        let saved = saved.and_then(|()| std::fs::read(self.folder.join("settings.json")).ok());
         let saved: Value = saved.and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default();
         json!({
             "lang": if saved["lang"] == "ar" { "ar" } else { "en" },
@@ -481,9 +637,9 @@ impl Manager {
                 settings[key] = new[key].clone();
             }
         }
-        let path = self.folder.join("settings.json");
-        std::fs::write(&path, settings.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(())
+        check_folder(&self.folder)?;
+        // In one step, so a power cut can't leave half a file.
+        Ok(credential_manager::write_private(&self.folder.join("settings.json"), settings.to_string().as_bytes())?)
     }
 
     /// The latest report, to save or send.
@@ -502,18 +658,43 @@ impl Manager {
             return self.handle_answer(command["yes"] == true);
         }
         let manager = self.clone();
-        std::thread::spawn(move || {
-            if let Err(p) = manager.run(&command) {
-                manager.show(json!({"type": "error", "text": p.plain, "technical": p.technical}));
-            }
-            match manager.state() {
-                Ok(state) => manager.show(state),
-                Err(e) => {
-                    let p = Problem::from(e);
-                    manager.show(json!({"type": "error", "text": p.plain, "technical": p.technical}));
-                }
-            }
-        });
+        std::thread::spawn(move || manager.job(|| manager.run(&command).map(|()| true)));
+    }
+
+    /// For the app's clock, every minute: starts a check if it's time.
+    pub fn check_by_itself(&self) {
+        self.job(|| self.check_if_due());
+    }
+
+    /// Does a job, and lets the window know that it's over however it ends: the
+    /// buttons there wait for that. `work` returns whether it did anything.
+    fn job(&self, work: impl FnOnce() -> Result<bool, Problem>) {
+        match catch_unwind(AssertUnwindSafe(work)) {
+            Ok(Ok(false)) => return,
+            Ok(Ok(true)) => {}
+            Ok(Err(p)) => self.show_problem(p),
+            Err(_) => self.show_problem(Problem {
+                plain: text(
+                    "Something stopped unexpectedly. If it was a repair, open History to undo it.",
+                    "توقف شيء ما بشكل غير متوقع. إذا كان ذلك إصلاحاً، فافتح السجل للتراجع عنه.",
+                ),
+                technical: "the job crashed, see crash.log".into(),
+            }),
+        }
+        let _order = locked(&self.showing);
+        let problem = match catch_unwind(AssertUnwindSafe(|| self.state())) {
+            Ok(Ok(state)) => return self.show(state),
+            Ok(Err(e)) => e,
+            Err(_) => "the saved data couldn't be shown, see crash.log".into(),
+        };
+        self.show_problem(problem.into());
+        if !self.busy.load(Ordering::SeqCst) {
+            self.show(json!({"type": "idle"}));
+        }
+    }
+
+    fn show_problem(&self, p: Problem) {
+        self.show(json!({"type": "error", "text": p.plain, "technical": p.technical}));
     }
 
     fn run(&self, command: &Value) -> Done {
@@ -523,7 +704,7 @@ impl Manager {
             "show" => Ok(()),
             "check" => self.check(command["quick"] == true, false),
             "fix" => self.fix(word("finding_id"), command["again"] == true).map(drop),
-            "undo" => self.undo(number("fix_id")?),
+            "undo" => self.undo_after_asking(number("fix_id")?),
             "restore" => {
                 let result = self.restore(number("scan_id")?, command["put_back"] == true)?;
                 self.show(result);
@@ -531,7 +712,7 @@ impl Manager {
             }
             "settings" => self.change_settings(command),
             "close_notice" => {
-                *self.notice.lock().unwrap() = None;
+                *locked(&self.notice) = None;
                 Ok(())
             }
             "save_login" => {
@@ -549,9 +730,12 @@ impl Manager {
     /// Returns whether it did.
     pub fn check_if_due(&self) -> Result<bool, Problem> {
         let hours = self.settings()["check_every_hours"].as_i64().unwrap_or(0);
-        if hours == 0 || self.busy.load(Ordering::SeqCst) {
+        let paused = locked(&self.pause).is_some_and(|until| Instant::now() < until);
+        if hours == 0 || paused || self.busy.load(Ordering::SeqCst) {
             return Ok(false);
         }
+        // Until this one ends well. One that fails would come back every minute.
+        *locked(&self.pause) = Some(Instant::now() + PAUSE);
         let due = match self.cache()?.scan_times(1)?.pop() {
             None => true,
             Some((_, at)) => chrono::DateTime::parse_from_rfc3339(&at).is_ok_and(|at| {
@@ -560,10 +744,13 @@ impl Manager {
                 age >= chrono::Duration::hours(hours) || age < chrono::Duration::zero()
             }),
         };
-        if due {
-            self.check(false, true)?;
+        // Not if a button was just quicker.
+        let busy = if due { self.start().ok() } else { None };
+        if busy.is_some() {
+            self.check_now(false, true)?;
         }
-        Ok(due)
+        *locked(&self.pause) = None;
+        Ok(busy.is_some())
     }
 }
 
@@ -1311,5 +1498,207 @@ mod tests {
         m.finish();
         assert!(start.elapsed() < Duration::from_secs(5) && !m.changing.load(Ordering::SeqCst));
         assert_eq!(problem(&m.state().unwrap(), "interface_disabled")["solved"], false);
+    }
+
+    // ---- Links, crashes, and the rest of version 0.2.0 ----
+
+    fn quiet(folder: &Path) -> Result<Manager, String> {
+        Manager::new(folder, Arc::new(Pretend::default()), Box::new(|_| {}))
+    }
+
+    /// The app may run as administrator in a folder anyone can write to.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_folder_is_refused() {
+        use std::os::unix::fs::symlink;
+        let base = folder("links");
+        let (app, target) = (base.join("app"), base.join("target"));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(&target, "keep me").unwrap();
+        for name in FILES {
+            let _ = std::fs::remove_dir_all(&app);
+            std::fs::create_dir(&app).unwrap();
+            symlink(&target, app.join(name)).unwrap();
+            assert!(quiet(&app).err().unwrap().contains("a link"), "{name}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep me", "{name}");
+        }
+        // Also while the app is already open.
+        let _ = std::fs::remove_dir_all(&app);
+        let m = quiet(&app).unwrap();
+        m.check(true, false).ok().unwrap();
+        for name in ["network_cache.lock", "settings.json", "credentials.key.vault"] {
+            let _ = std::fs::remove_file(app.join(name));
+            symlink(&target, app.join(name)).unwrap();
+            assert!(m.fix("x", false).is_err_and(|p| p.technical.contains("a link")));
+            assert!(m.run(&json!({"do": "settings", "lang": "ar"})).is_err());
+            assert!(m.run(&json!({"do": "save_login", "device": "x", "password": "x"})).is_err());
+            assert_eq!((m.state().is_err(), m.settings()["lang"].as_str()), (true, Some("en")));
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep me", "{name}");
+            std::fs::remove_file(app.join(name)).unwrap();
+        }
+        symlink(&app, base.join("linked")).unwrap();
+        assert!(quiet(&base.join("linked")).is_err());
+        // The customer's own folder above it may be somewhere else.
+        symlink(&base, base.join("home")).unwrap();
+        assert!(quiet(&base.join("home/app")).is_ok());
+        // As root, another user's file isn't trusted.
+        let settings = app.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        if std::os::unix::fs::chown(&settings, Some(12345), None).is_ok() {
+            assert!(quiet(&app).err().unwrap().contains("another user"));
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Without the saved data there's nothing to show, but the buttons come back.
+    #[test]
+    fn the_buttons_come_back_without_a_state() {
+        let (m, events) = manager("idle", Pretend::default());
+        std::fs::write(m.db(), vec![9; 5000]).unwrap();
+        m.handle(json!({"do": "check"}));
+        wait_for(&events, "error");
+        wait_for(&events, "idle");
+    }
+
+    #[test]
+    fn a_failed_check_by_itself_is_shown_once_an_hour() {
+        let (m, events) = manager("hourly", Pretend { crash: true, ..Default::default() });
+        m.check_by_itself();
+        assert!(events.try_recv().is_err(), "it's switched off, so nothing happens");
+        m.run(&json!({"do": "settings", "check_every_hours": 1})).ok().unwrap();
+        m.check_by_itself();
+        wait_for(&events, "error");
+        assert_eq!(wait_for(&events, "state")["busy"], false);
+        m.check_by_itself();
+        assert!(events.try_recv().is_err(), "not again a minute later");
+        *locked(&m.pause) = Some(Instant::now());
+        m.check_by_itself();
+        wait_for(&events, "error");
+    }
+
+    #[test]
+    fn notices_that_the_computer_slept() {
+        let (start, after) = (SystemTime::now(), |s| SystemTime::now() + Duration::from_secs(s));
+        assert!(!just_woke_up(start, after(61)) && just_woke_up(start, after(3600)));
+        assert!(!just_woke_up(after(3600), start), "the clock was set back");
+    }
+
+    fn adapter_on(m: &Arc<Manager>, events: &Receiver<Value>) -> i64 {
+        m.check(true, false).ok().unwrap();
+        let id = id_of(&m.state().unwrap(), "interface_disabled");
+        m.handle(json!({"do": "fix", "finding_id": id}));
+        wait_for(events, "question");
+        m.handle(json!({"do": "answer", "yes": true}));
+        wait_for(events, "state")["history"][0]["id"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn undo_from_the_window_asks_first() {
+        let (m, events) = manager("ask-undo", Pretend::default());
+        let id = adapter_on(&m, &events);
+        for (yes, status) in [(false, "fixed"), (true, "undone")] {
+            while events.try_recv().is_ok() {}
+            m.handle(json!({"do": "undo", "fix_id": id}));
+            let question = wait_for(&events, "question");
+            assert_eq!(question["undo"], true);
+            let en = question["text"]["en"].as_str().unwrap();
+            assert!(en.contains("Wi-Fi") && en.ends_with("off"), "the value it will get: {en}");
+            m.handle(json!({"do": "answer", "yes": yes}));
+            assert_eq!(wait_for(&events, "state")["history"][0]["status"], status);
+        }
+    }
+
+    #[test]
+    fn says_at_the_start_that_a_repair_was_interrupted() {
+        let (m, _) = manager("cut", Pretend::default());
+        let change = Difference::new("interface_admin_state", "Wi-Fi", json!(true), json!(false));
+        let details = json!({"changes": [change]});
+        let cache = m.cache().unwrap();
+        let id = cache.start_fix("x", "x", "enable_adapter", "started", &details).unwrap();
+        cache.start_fix("x", "x", "sync_clock", "fixed", &json!({"changes": []})).unwrap();
+        let held = a3_fix::lock(&m.db()).unwrap();
+        assert!(quiet(&m.folder).unwrap().notice.lock().unwrap().is_none(), "it's still running");
+        drop(held);
+        let again = quiet(&m.folder).unwrap();
+        assert!(again.notice.lock().unwrap().as_ref().unwrap().en.contains("interrupted"));
+        cache.finish_fix(id, "fixed", &details).unwrap();
+        assert!(quiet(&m.folder).unwrap().notice.lock().unwrap().is_none());
+    }
+
+    /// Closed while the repair is still checking: the question that comes later
+    /// can't be seen any more, and mustn't wait five minutes for an answer.
+    #[test]
+    fn closing_before_the_question_answers_it_too() {
+        let (m, events) = manager("close-early", Pretend::default());
+        m.closing.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        assert!(!m.ask(text("?", "؟"), false) && start.elapsed() < Duration::from_secs(1));
+        assert!(events.try_recv().is_err(), "nothing is shown");
+        assert!(m.start_changing().is_err(), "and no new change starts");
+        m.changing.store(false, Ordering::SeqCst);
+        m.finish();
+        assert!(!m.closing.load(Ordering::SeqCst));
+    }
+
+    /// The pretend computer, on which A4 finds the adapter different.
+    struct Drifted(Arc<AtomicBool>);
+
+    impl Machine for Drifted {
+        fn scan(&self, _: Skip, _: &dyn Fn(&'static str)) -> Value {
+            adapter_off()
+        }
+        fn computer(&self) -> Box<dyn Computer> {
+            Box::new(Pc(self.0.clone(), Default::default()))
+        }
+        fn compare(&self, scan: Scan) -> Comparison {
+            let now = json!(self.0.load(Ordering::SeqCst));
+            let mut differences = vec![];
+            if now == true {
+                differences.push(Difference::new("interface_admin_state", "Wi-Fi", json!(false), now));
+            }
+            Comparison { differences, not_compared: vec![], scan }
+        }
+    }
+
+    #[test]
+    fn going_back_to_an_earlier_check_is_in_the_history_and_can_be_undone() {
+        let on: Arc<AtomicBool> = Default::default();
+        let (m, events) = open(&folder("back"), Drifted(on.clone()));
+        adapter_on(&m, &events);
+        assert_eq!(problem(&m.state().unwrap(), "interface_disabled")["solved"], true);
+        assert_eq!(m.restore(1, false).ok().unwrap()["differences"][0]["can_restore"], true);
+        assert!(on.load(Ordering::SeqCst), "looking changes nothing");
+        let result = m.restore(1, true).ok().unwrap();
+        assert_eq!((&result["differences"][0]["action"], on.load(Ordering::SeqCst)), (&json!("reverted"), false));
+        let state = m.state().unwrap();
+        assert_eq!(problem(&state, "interface_disabled")["solved"], false, "it's off again");
+        let back = &state["history"][0];
+        assert_eq!((&back["status"], &back["can_undo"]), (&json!("fixed"), &json!(true)));
+        m.undo(back["id"].as_i64().unwrap()).ok().unwrap();
+        assert!(on.load(Ordering::SeqCst));
+        assert_eq!(problem(&m.state().unwrap(), "interface_disabled")["solved"], true);
+    }
+
+    #[test]
+    fn a_full_disk_is_said_in_plain_words() {
+        for (technical, en) in [
+            ("database x: database or disk is full", "disk is full"),
+            ("could not write x: There is not enough space on the disk. (os error 112)", "disk is full"),
+            ("database x: attempt to write a readonly database", "only be read"),
+        ] {
+            let p = Problem::from(technical.to_string());
+            assert!(p.plain.en.contains(en) && p.plain.ar != p.plain.en && p.technical == technical);
+        }
+    }
+
+    #[test]
+    fn settings_leave_no_other_files() {
+        let (m, _) = manager("settings-file", Pretend::default());
+        for lang in ["ar", "en", "ar"] {
+            m.run(&json!({"do": "settings", "lang": lang})).ok().unwrap();
+            assert_eq!(m.settings()["lang"], lang);
+        }
+        let names = std::fs::read_dir(&m.folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        assert_eq!(names.filter(|n| n.contains("settings") || n.ends_with(".new")).count(), 1);
     }
 }

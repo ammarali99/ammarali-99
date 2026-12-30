@@ -10,9 +10,13 @@
 //! saving on Linux. Everything else A1 finds is an observation, not a setting.
 //! This computer only: router settings need the Credential Manager first.
 //!
-//! VERSION: 0.6.0
+//! VERSION: 0.7.0
 //!
 //! CHANGELOG
+//! 0.7.0 -- What the earlier scan couldn't read is no longer taken for "nothing
+//!          there" and deleted. Every change is checked before it's made: a saved
+//!          one could have been written by another program. The hosts file is
+//!          copied before it's changed.
 //! 0.6.0 -- What the Fix Engine (A3) needs: `current` reads one setting,
 //!          `change` sets one and checks it, and every change can be reversed
 //!          (put a hosts line back, switch a firewall rule or a Mac's proxy
@@ -38,7 +42,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.6.0";
+pub const VERSION: &str = "0.7.0";
 
 /// The outcome of one change: what was done, or why it failed.
 pub type Outcome = Result<String, String>;
@@ -148,6 +152,14 @@ pub fn current(os: Os, d: &Difference) -> Result<Value, String> {
             or_errors(value, errors)
         }
         "interface_dns" => settings::manual_dns(os, &d.target, d.connection_name.as_deref()).map(|s| json!(s)),
+        "interface_ip_mode" => {
+            let (config, errors) = local::interface_network_config(os);
+            let address = or_errors(config.get(&d.target).map(diff::address), errors)?;
+            if os == Os::MacOs && address["mode"] == "static" && address["gateway"].is_null() {
+                return Err("macOS can't set an address without a router again, so it was left alone".into());
+            }
+            Ok(address)
+        }
         "wifi_radio" => {
             let (state, errors) = wifi::radio_state(os);
             or_errors(Some(state["software"].clone()), errors)
@@ -184,12 +196,23 @@ pub fn current(os: Os, d: &Difference) -> Result<Value, String> {
 
 /// Whether two values of a setting mean the same.
 pub fn same(os: Os, category: &str, a: &Value, b: &Value) -> bool {
-    if category == "system_proxy_config" { diff::same_proxy(os, a, b) } else { a == b }
+    match category {
+        "system_proxy_config" => diff::same_proxy(os, a, b),
+        // An address given by DHCP changes on its own.
+        "interface_ip_mode" if a["mode"] == "dhcp" => b["mode"] == "dhcp",
+        _ => a == b,
+    }
 }
 
 /// Sets one setting to `d.baseline`, then reads it again until it shows. Some
 /// changes take a few seconds.
 pub fn change(os: Os, d: &Difference) -> Outcome {
+    if d.category.starts_with("interface_") {
+        let (list, errors) = a1_discovery::interfaces::interface_status(os);
+        if !list.iter().any(|i| i.name == d.target) {
+            return Err(format!("this computer has no network adapter called {} now. {}", d.target, errors.join("; ")));
+        }
+    }
     let ran = settings::revert(os, d)?;
     let mut problem = String::new();
     for wait in [0, 1, 2, 4] {
@@ -284,12 +307,14 @@ pub mod diff {
             d
         }
 
-        /// Reads back one that was stored in A6.
+        /// Reads back one that was stored in A6. Nothing if it isn't a change this
+        /// app could have made: another program may have written it.
         pub fn from_json(v: &Value) -> Option<Difference> {
-            const CATEGORIES: [&str; 8] = [
+            const CATEGORIES: [&str; 9] = [
                 "interface_admin_state",
                 "interface_mtu",
                 "interface_dns",
+                "interface_ip_mode",
                 "wifi_radio",
                 "hosts_file_entries",
                 "system_proxy_config",
@@ -299,7 +324,57 @@ pub mod diff {
             let category = CATEGORIES.into_iter().find(|c| v["category"] == *c)?;
             let mut d = Difference::new(category, v["target"].as_str()?, v["baseline"].clone(), v["current"].clone());
             d.connection_name = v["connection_name"].as_str().map(str::to_string);
-            Some(d)
+            d.check().ok().map(|()| d)
+        }
+
+        /// Whether this can be done, and undone: both values are ones this setting
+        /// can have.
+        pub fn check(&self) -> Result<(), String> {
+            self.reversed().check_new().and_then(|()| self.check_new())
+        }
+
+        /// Whether the new value is one this setting can have. The texts end up in
+        /// commands and in the hosts file, so they mustn't hold anything else.
+        pub fn check_new(&self) -> Result<(), String> {
+            let fine = |v: &Value| match self.category {
+                "interface_admin_state" => v.is_boolean(),
+                "interface_mtu" => v.as_u64().is_some_and(|mtu| (576..=9000).contains(&mtu)),
+                "interface_dns" => v.as_array().is_some_and(|list| list.iter().all(is_address)),
+                "interface_ip_mode" => match v["mode"].as_str() {
+                    Some("dhcp") => true,
+                    Some("static") => {
+                        let has_router = v["gateway"].is_null() || is_address(&v["gateway"]);
+                        has_router && is_address(&v["ip_address"]) && is_address(&v["subnet_mask"])
+                    }
+                    _ => false,
+                },
+                "wifi_radio" | "wifi_power_management" => v == "on" || v == "off",
+                "hosts_file_entries" => v.is_null() || v["line_raw"].as_str().is_some_and(is_hosts_line),
+                "system_proxy_config" => {
+                    v.as_object().is_some_and(|o| o.values().all(|v| v.as_str().is_none_or(is_one_line)))
+                }
+                "firewall_rule" => {
+                    let name = v["rule"]["name"].as_str().unwrap_or("").trim();
+                    // "all" would be every rule there is.
+                    v["enabled"].is_boolean()
+                        && !name.is_empty()
+                        && is_one_line(name)
+                        && !name.eq_ignore_ascii_case("all")
+                }
+                _ => false,
+            };
+            let connection = self.connection_name.as_deref().is_none_or(|c| is_one_line(c) && !c.starts_with('-'));
+            let same_rule = self.category != "firewall_rule" || self.baseline["rule"] == self.current["rule"];
+            if fine(&self.baseline) && is_one_line(&self.target) && connection && same_rule {
+                Ok(())
+            } else {
+                Err(format!(
+                    "The {} of {} was left alone, because {} isn't a value the app can set.",
+                    self.category.replace('_', " "),
+                    self.target,
+                    self.baseline
+                ))
+            }
         }
 
         fn not_revertible(mut self, why: impl Into<String>) -> Difference {
@@ -307,6 +382,21 @@ pub mod diff {
             self.note = Some(why.into());
             self
         }
+    }
+
+    fn is_one_line(text: &str) -> bool {
+        !text.chars().any(char::is_control)
+    }
+
+    fn is_address(v: &Value) -> bool {
+        v.as_str().is_some_and(|a| a.parse::<std::net::IpAddr>().is_ok())
+    }
+
+    /// One line, "address name [name...]", possibly switched off with a "#".
+    fn is_hosts_line(line: &str) -> bool {
+        let mut words = line.trim().trim_start_matches('#').split_whitespace();
+        let address = words.next().and_then(|ip| ip.split('%').next()).is_some_and(|ip| is_address(&json!(ip)));
+        address && words.next().is_some_and(|name| !name.starts_with('#')) && is_one_line(&line.replace('\t', " "))
     }
 
     /// The settings A4 can compare, as A1 reads them right now.
@@ -326,13 +416,7 @@ pub mod diff {
             let mut unreadable = Vec::new();
             let mut section = |name, (value, errors): (Value, Errors)| {
                 // Messages next to real data are only remarks.
-                let empty = match &value {
-                    Value::Null => true,
-                    Value::Array(a) => a.is_empty(),
-                    Value::Object(o) => o.values().all(Value::is_null),
-                    _ => false,
-                };
-                if empty && !errors.is_empty() {
+                if is_empty(&value) && !errors.is_empty() {
                     unreadable.push((name, errors.join("; ")));
                 }
                 value
@@ -375,6 +459,23 @@ pub mod diff {
         }
     }
 
+    fn is_empty(v: &Value) -> bool {
+        match v {
+            Value::Null => true,
+            Value::Array(a) => a.is_empty(),
+            Value::Object(o) => o.values().all(Value::is_null),
+            _ => false,
+        }
+    }
+
+    /// Whether the saved scan couldn't read this. Then "nothing" isn't what it
+    /// was, and going back to it would delete what the customer has.
+    fn was_unread(baseline: &Value, key: &str) -> bool {
+        let none = json!({});
+        let complained = !is_empty(&baseline[format!("{key}_errors")]);
+        baseline[key].is_null() || baseline[key] == none || (is_empty(&baseline[key]) && complained)
+    }
+
     fn items(v: &Value) -> &[Value] {
         v.as_array().map_or(&[], Vec::as_slice)
     }
@@ -405,12 +506,7 @@ pub mod diff {
             out.push(Difference::new("wifi_power_management", "wifi", was.clone(), now.clone()));
         }
 
-        let had = |key: &str| match &baseline[key] {
-            Value::Array(a) => !a.is_empty(),
-            Value::Object(o) => o.values().any(|v| !v.is_null()),
-            other => !other.is_null(),
-        };
-        let not_compared = [
+        let mut not_compared: Vec<String> = [
             ("network adapters", "interfaces"),
             ("adapter addresses and DNS", "interface_network_config"),
             ("Wi-Fi radio", "wifi_radio_state"),
@@ -419,9 +515,16 @@ pub mod diff {
             ("Wi-Fi power saving", "wifi_power_save"),
         ]
         .into_iter()
-        .filter(|(_, key)| had(key))
+        .filter(|(_, key)| !is_empty(&baseline[*key]))
         .filter_map(|(section, _)| Some(format!("{section}: {}", live.problem(section)?)))
         .collect();
+        for (section, key, now) in
+            [("hosts file", "hosts_file", &live.hosts), ("system proxy", "system_proxy_config", &live.proxy)]
+        {
+            if was_unread(baseline, key) && !is_empty(now) {
+                not_compared.push(format!("{section}: the earlier scan couldn't read it"));
+            }
+        }
         (out, not_compared)
     }
 
@@ -447,6 +550,14 @@ pub mod diff {
         }
     }
 
+    /// How an adapter gets its address, from A1's description of the adapter.
+    pub fn address(config: &Value) -> Value {
+        json!({
+            "mode": config["ip_assignment_mode"], "ip_address": config["ip_address"],
+            "subnet_mask": config["subnet_mask"], "gateway": config["gateway"],
+        })
+    }
+
     fn addresses(os: Os, baseline: &Value, live: &Live, out: &mut Vec<Difference>) {
         for (name, was) in baseline["interface_network_config"].as_object().into_iter().flatten() {
             // Not listed now usually means switched off, which is reported above.
@@ -467,12 +578,6 @@ pub mod diff {
                 add(Difference::new("interface_dns", name, servers(was), servers(now)), no_connection);
             }
 
-            let address = |v: &Value| {
-                json!({
-                    "mode": v["ip_assignment_mode"], "ip_address": v["ip_address"],
-                    "subnet_mask": v["subnet_mask"], "gateway": v["gateway"],
-                })
-            };
             let (was, now) = (address(was), address(now));
             // An address given by DHCP changes on its own; a fixed one doesn't.
             let changed = match was["mode"].as_str() {
@@ -492,10 +597,17 @@ pub mod diff {
     /// Only lines added since the baseline. Lines that were removed aren't put
     /// back: removing one is more likely a repair than a fault.
     fn hosts(baseline: &Value, live: &Live, out: &mut Vec<Difference>) {
+        if was_unread(baseline, "hosts_file") {
+            return;
+        }
         let key = |e: &Value| (e["ip"].clone(), sorted_text(&e["hostnames"]).join(" "));
         let active = |list| items(list).iter().filter(|e| e["active"] == true);
         let known: Vec<_> = active(&baseline["hosts_file"]).map(key).collect();
-        for entry in active(&live.hosts).filter(|e| !known.contains(&key(e))) {
+        // The same line can have been read differently by an older version.
+        let same_line = |e: &Value| {
+            active(&baseline["hosts_file"]).any(|b| b["line_raw"].is_string() && b["line_raw"] == e["line_raw"])
+        };
+        for entry in active(&live.hosts).filter(|e| !known.contains(&key(e)) && !same_line(e)) {
             let names: Vec<&str> = items(&entry["hostnames"]).iter().filter_map(Value::as_str).collect();
             out.push(Difference::new("hosts_file_entries", &names.join(", "), Value::Null, entry.clone()));
         }
@@ -517,7 +629,7 @@ pub mod diff {
     fn proxy(os: Os, baseline: &Value, live: &Live, out: &mut Vec<Difference>) {
         let was = &baseline["system_proxy_config"];
         let now = &live.proxy;
-        if !was.is_object() || live.problem("system proxy").is_some() {
+        if !was.is_object() || was_unread(baseline, "system_proxy_config") || live.problem("system proxy").is_some() {
             return;
         }
         if same_proxy(os, was, now) {
@@ -573,6 +685,13 @@ pub mod diff {
             scan["interface_network_config"]["Wi-Fi"]["dns_servers"] = json!(["1.1.1.1", "8.8.8.8"]);
             scan["hosts_file"][0]["hostnames"] = json!(["a", "b"]);
             assert_eq!(found(Os::Windows, &scan, &live()), []);
+        }
+
+        #[test]
+        fn a_hosts_line_an_older_version_read_differently_is_not_new() {
+            let mut now = live();
+            now.hosts[0]["hostnames"] = json!(["b"]);
+            assert_eq!(found(Os::Windows, &baseline(), &now), []);
         }
 
         #[test]
@@ -648,6 +767,68 @@ pub mod diff {
             }
         }
 
+        /// The key is next to the database, so another program could write a
+        /// "repair" there and wait for somebody to undo it.
+        #[test]
+        fn a_forged_change_is_not_accepted() {
+            let hosts = |line: &str| json!({"line_raw": line});
+            let rule = |name: &str| json!({"rule": {"name": name}, "enabled": true});
+            let fixed = |ip: &str| json!({"mode": "static", "ip_address": ip, "subnet_mask": "255.255.255.0", "gateway": "10.0.0.1"});
+            let read = |category: &str, target: &str, value: &Value| {
+                Difference::from_json(
+                    &json!({"category": category, "target": target, "baseline": value, "current": value}),
+                )
+            };
+            let cases = [
+                ("interface_admin_state", json!(true), vec![json!(1), json!("on"), Value::Null]),
+                ("interface_mtu", json!(1500), vec![json!(575), json!(9001), json!("1500"), json!(-1)]),
+                ("interface_dns", json!(["1.1.1.1", "::1"]), vec![json!(["1.1.1.1 x"]), json!("1.1.1.1"), json!([5])]),
+                ("interface_dns", json!([]), vec![Value::Null]),
+                ("interface_ip_mode", fixed("10.0.0.5"), vec![fixed("dhcp"), json!({"mode": "x"}), Value::Null]),
+                ("wifi_radio", json!("on"), vec![json!(true), json!("maybe")]),
+                (
+                    "hosts_file_entries",
+                    hosts("\t10.0.0.5\ta.example b # why"),
+                    vec![
+                        hosts("1.2.3.4 a\n5.6.7.8 bank.example"),
+                        hosts("1.2.3.4 a\u{0}"),
+                        hosts("1.2.3.4"),
+                        hosts("name 1.2.3.4"),
+                        json!("1.2.3.4 a"),
+                    ],
+                ),
+                (
+                    "system_proxy_config",
+                    json!({"proxy_enabled": true, "proxy_server": "a:1"}),
+                    vec![json!({"proxy_server": "a\r\nb"}), json!("a:1")],
+                ),
+                ("firewall_rule", rule("Block DNS"), vec![rule("all"), rule(" ALL"), rule(""), rule("a\nb")]),
+            ];
+            for (category, good, bad) in &cases {
+                assert!(read(category, "Wi-Fi", good).is_some(), "{category} {good}");
+                assert!(read(category, "Wi-Fi\n", good).is_none(), "{category}");
+                for value in bad {
+                    assert!(read(category, "Wi-Fi", value).is_none(), "{category} {value}");
+                }
+            }
+            // A value that is there now, but can't be set, may be left behind.
+            let jumbo = Difference::new("interface_mtu", "Wi-Fi", json!(1500), json!(9014));
+            assert!(jumbo.check_new().is_ok() && jumbo.check().is_err());
+            let mut d = Difference::new("interface_dns", "Wi-Fi", json!([]), json!([]));
+            d.connection_name = Some("--help".into());
+            assert!(d.check().is_err());
+        }
+
+        #[test]
+        fn what_the_earlier_check_could_not_read_is_mentioned() {
+            let mut scan = baseline();
+            scan["hosts_file"] = json!([]);
+            assert_eq!(found(Os::Windows, &scan, &live()), [("hosts_file_entries", true)], "read, and it was empty");
+            scan["hosts_file_errors"] = json!(["permission denied"]);
+            let (found, not_compared) = differences(Os::Windows, &scan, &live());
+            assert!(found.is_empty() && not_compared[0].starts_with("hosts file: "), "{not_compared:?}");
+        }
+
         #[test]
         fn mac_proxy_that_is_off_equals_one_never_set() {
             let mut scan = baseline();
@@ -671,6 +852,7 @@ pub mod settings {
     use super::a1_discovery::{local, system, wifi};
     use super::diff::Difference;
     use serde_json::Value;
+    use std::io::Write;
 
     type Command = Vec<String>;
 
@@ -704,6 +886,7 @@ pub mod settings {
 
     /// Puts one difference back to its baseline value.
     pub fn revert(os: Os, d: &Difference) -> Outcome {
+        d.check_new()?;
         let was_on = d.baseline == "on" || d.baseline == true;
         let name = &d.target;
         let commands = match d.category {
@@ -852,12 +1035,14 @@ pub mod settings {
         let field = |key: &str| baseline[key].as_str().ok_or_else(|| format!("the baseline has no {key} for {name}"));
         let fixed = match field("mode")? {
             "dhcp" => None,
-            _ => Some((field("ip_address")?, field("subnet_mask")?, field("gateway")?)),
+            _ => Some((field("ip_address")?, field("subnet_mask")?, baseline["gateway"].as_str())),
         };
         Ok(match (os, fixed) {
             (Os::Windows, None) => vec![command!["netsh", "interface", "ip", "set", "address", name, "dhcp"]],
             (Os::Windows, Some((ip, mask, gateway))) => {
-                vec![command!["netsh", "interface", "ip", "set", "address", name, "static", ip, mask, gateway]]
+                let mut command = command!["netsh", "interface", "ip", "set", "address", name, "static", ip, mask];
+                command.extend(gateway.map(str::to_string)); // An adapter can do without a router.
+                vec![command]
             }
             (Os::Linux, _) => {
                 let connection = connection.ok_or_else(|| format!("no nmcli connection name known for {name}"))?;
@@ -865,7 +1050,9 @@ pub mod settings {
                 // otherwise keep it next to the one from DHCP.
                 let (method, addresses, gateway) = match fixed {
                     None => ("auto", String::new(), ""),
-                    Some((ip, mask, gateway)) => ("manual", format!("{ip}/{}", prefix_length(mask)?), gateway),
+                    Some((ip, mask, gateway)) => {
+                        ("manual", format!("{ip}/{}", prefix_length(mask)?), gateway.unwrap_or(""))
+                    }
                 };
                 vec![
                     command![
@@ -885,6 +1072,7 @@ pub mod settings {
             }
             (Os::MacOs, None) => vec![command!["networksetup", "-setdhcp", mac_service(name, connection)?]],
             (Os::MacOs, Some((ip, mask, gateway))) => {
+                let gateway = gateway.ok_or_else(|| format!("macOS needs a router address for {name}"))?;
                 vec![command!["networksetup", "-setmanual", mac_service(name, connection)?, ip, mask, gateway]]
             }
         })
@@ -912,6 +1100,22 @@ pub mod settings {
         }
     }
 
+    /// Changes the hosts file, after a copy of it is safely on the disk: a power cut
+    /// in the middle must not lose it. Written in place, so it keeps its owner and
+    /// permissions.
+    fn write_hosts(path: &str, before: &[u8], after: &[u8]) -> Result<(), String> {
+        let store = |path: &str, bytes: &[u8]| {
+            let write = || -> std::io::Result<()> {
+                let mut file = std::fs::File::create(path)?;
+                file.write_all(bytes)?;
+                file.sync_all()
+            };
+            write().map_err(|e| format!("could not write {path}: {e} -- this needs admin"))
+        };
+        store(&format!("{path}.network-app-backup"), before)?;
+        store(path, after)
+    }
+
     /// Removes one line, matched exactly as A1 read it, and leaves every other
     /// byte of the file as it was.
     fn remove_hosts_line(path: &str, entry: &Value) -> Outcome {
@@ -926,7 +1130,7 @@ pub mod settings {
         if kept.len() == lines.len() {
             return Ok("The line was already gone from the hosts file".into());
         }
-        std::fs::write(path, kept.concat()).map_err(|e| format!("could not write {path}: {e} -- this needs admin"))?;
+        write_hosts(path, &bytes, &kept.concat())?;
         Ok(format!("Removed \"{target}\" from the hosts file"))
     }
 
@@ -934,7 +1138,8 @@ pub mod settings {
     /// are listed twice.
     fn add_hosts_line(path: &str, entry: &Value) -> Outcome {
         let line = entry["line_raw"].as_str().ok_or("this hosts entry has no line to put back")?;
-        let mut bytes = std::fs::read(path).map_err(|e| format!("could not read {path}: {e}"))?;
+        let before = std::fs::read(path).map_err(|e| format!("could not read {path}: {e}"))?;
+        let mut bytes = before.clone();
         let present = |l: &[u8]| String::from_utf8_lossy(l.strip_suffix(b"\r").unwrap_or(l)) == line;
         if bytes.split(|b| *b == b'\n').any(present) {
             return Ok("The line was already in the hosts file".into());
@@ -945,7 +1150,7 @@ pub mod settings {
         }
         bytes.extend(line.as_bytes());
         bytes.extend(end);
-        std::fs::write(path, bytes).map_err(|e| format!("could not write {path}: {e} -- this needs admin"))?;
+        write_hosts(path, &before, &bytes)?;
         Ok(format!("Put \"{line}\" back in the hosts file"))
     }
 
@@ -996,6 +1201,16 @@ pub mod settings {
         use serde_json::json;
 
         #[test]
+        fn a_fixed_address_without_a_router_can_be_put_back() {
+            let fixed = json!({"mode": "static", "ip_address": "10.0.0.5", "subnet_mask": "255.255.255.0"});
+            let windows = address(Os::Windows, "LAN", None, &fixed).unwrap();
+            assert_eq!(windows[0][5..], ["LAN", "static", "10.0.0.5", "255.255.255.0"]);
+            let linux = address(Os::Linux, "eth0", Some("Shop"), &fixed).unwrap();
+            assert_eq!(linux[0][4..], ["ipv4.method", "manual", "ipv4.addresses", "10.0.0.5/24", "ipv4.gateway", ""]);
+            assert!(address(Os::MacOs, "en0", Some("Wi-Fi"), &fixed).is_err());
+        }
+
+        #[test]
         fn masks() {
             assert_eq!(prefix_length("255.255.252.0"), Ok(22));
             assert_eq!(prefix_length("0.0.0.0"), Ok(0));
@@ -1021,6 +1236,14 @@ pub mod settings {
                 restored,
                 b"# caf\xe9\r\n127.0.0.1 localhost\r\n\n1.2.3.4 bad.example\n::1 x\r\n1.2.3.4  bad.example\r\n"
             );
+            // The copy is from just before, and without one nothing is changed.
+            let backup = format!("{path}.network-app-backup");
+            assert_eq!(std::fs::read(&backup).unwrap(), after);
+            std::fs::remove_file(&backup).unwrap();
+            std::fs::create_dir(&backup).unwrap();
+            assert!(remove_hosts_line(path, &entry).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), restored);
+            std::fs::remove_dir(&backup).unwrap();
             std::fs::remove_file(path).unwrap();
         }
     }
@@ -1143,6 +1366,11 @@ pub mod actions {
         }
         let name = rule["name"].as_str().filter(|n| !n.is_empty() && *n != "unnamed rule");
         let name = name.ok_or("This finding doesn't name a firewall rule to switch off.")?;
+        if name.trim().eq_ignore_ascii_case("all") {
+            return Err(
+                "A rule called \"all\" can't be switched off by itself: Windows would take it for every rule.".into()
+            );
+        }
         if name.starts_with("Windows Firewall profile default") {
             return Err(
                 "This is the Windows Firewall's own default setting, not a rule, so there's no rule to switch \
@@ -1173,7 +1401,7 @@ pub mod actions {
                 rule_commands(Os::Windows, &rule, false).unwrap()[0][5..],
                 ["name=Block DNS", "dir=out", "protocol=udp", "new", "enable=no"]
             );
-            for name in ["Windows Firewall profile default (Outbound connections: Block)", "unnamed rule", ""] {
+            for name in ["Windows Firewall profile default (Outbound connections: Block)", "unnamed rule", "", "ALL"] {
                 assert!(rule_commands(Os::Windows, &json!({"name": name}), false).is_err());
             }
             assert!(rule_commands(Os::Windows, &Value::Null, false).is_err());
@@ -1290,6 +1518,29 @@ pub mod windows {
             WlanCloseHandle(handle, null());
             result
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_from_the_router_is_the_same_setting_when_it_changes() {
+        let mode = |mode: &str, ip: &str| json!({"mode": mode, "ip_address": ip});
+        let same = |a: &Value, b: &Value| same(Os::Windows, "interface_ip_mode", a, b);
+        assert!(same(&mode("dhcp", "10.0.0.5"), &mode("dhcp", "10.0.0.6")));
+        assert!(!same(&mode("static", "10.0.0.5"), &mode("static", "10.0.0.6")));
+        assert!(!same(&mode("dhcp", "10.0.0.5"), &mode("static", "10.0.0.5")));
+    }
+
+    /// Nothing is run for an adapter that isn't there, or for a value that isn't one.
+    #[test]
+    fn a_change_that_makes_no_sense_is_refused() {
+        let d = Difference::new("interface_mtu", "no such adapter", json!(1500), json!(1400));
+        assert!(change(Os::current(), &d).unwrap_err().contains("no network adapter called"));
+        let d = Difference::new("hosts_file_entries", "x", json!({"line_raw": "1.2.3.4 a\n5.6.7.8 b"}), Value::Null);
+        assert!(change(Os::current(), &d).unwrap_err().contains("left alone"));
     }
 }
 

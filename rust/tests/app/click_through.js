@@ -61,6 +61,9 @@
       const undo = document.querySelector("#changes button");
       check("the history has it, with Undo", undo && !$("history").hidden);
       undo.click();
+      await until("Undo asks first", () => $("question").open && $("why").hidden, 60);
+      log.push(`  asked: ${$("question").querySelector("p").textContent}`);
+      $("question").querySelector("[value=yes]").click();
       await until("undone", () => !isBusy() && state.history.some((c) => c.status === "undone") && !problem().solved, 150);
       check("no errors", !errors.length, errors.map((e) => e.technical).join("; "));
     }

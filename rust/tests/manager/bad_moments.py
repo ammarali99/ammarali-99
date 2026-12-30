@@ -1,12 +1,14 @@
 """
 Runs the real manager program at bad moments: no network at all, killed in the
-middle, two copies at once, a folder it can't write in, and a very large network.
+middle, two copies at once, a folder it can't write in, a very large network, and
+a planted program with the name of a system tool.
 
-    cargo build --release --bins
+    cargo build --release --bins && cargo build --bins
     sudo python3 tests/manager/bad_moments.py target/release [CASE]
 
 Linux only. It runs in a network of its own (unshare), so nothing on this
-computer is changed.
+computer is changed. The cases that need a pretend tool use the debug build: what
+customers get doesn't take tools from PATH as root, which planted_tool checks.
 """
 import os
 import re
@@ -18,11 +20,21 @@ import time
 from pathlib import Path
 
 PROGRAMS = Path(sys.argv[1]).resolve()
+DEBUG = PROGRAMS.parent / "debug"
 
 
-def manager(data, *args, **more):
-    return subprocess.Popen([PROGRAMS / "manager", "--quick", "--data", data, *args], stdout=subprocess.PIPE,
+def manager(data, *args, programs=PROGRAMS, **more):
+    return subprocess.Popen([programs / "manager", "--quick", "--data", data, *args], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, **more)
+
+
+def pretend(data, name, script):
+    """Puts a pretend tool first in PATH. Returns a file with a line for each use."""
+    uses = data.parent / f"{name}-uses"
+    uses.touch()
+    (data.parent / f"tools/{name}").write_text(f"#!/bin/sh\necho >> {uses}\n{script}\n")
+    (data.parent / f"tools/{name}").chmod(0o755)
+    return uses
 
 
 def done(process, seconds=60):
@@ -84,41 +96,51 @@ def read_only_folder(data):
 def narrow_firewall_rule(data):
     """Rules that stop one address, or only broken packets, don't explain why the
     internet is down. The firewall tool here is a stand-in."""
-    blamed = []
-    for rule in ("0.0.0.0/0            10.9.9.9", "0.0.0.0/0            0.0.0.0/0            ctstate INVALID"):
-        (data.parent / "tools/iptables").write_text(
-            "#!/bin/sh\ncat <<E\nChain OUTPUT (policy ACCEPT)\ntarget     prot opt source               destination\n"
-            f"DROP       all  --  {rule}\nE\n")
-        (data.parent / "tools/iptables").chmod(0o755)
-        code, out = done(manager(data))
+    def lines_about_it(rule):
+        uses = pretend(data, "iptables", "cat <<E\nChain OUTPUT (policy ACCEPT)\ntarget     prot opt source               "
+                                         f"destination\nDROP       all  --  {rule}\nE")
+        code, out = done(manager(data, programs=DEBUG))
         assert code == 0, out
-        blamed += [f"DROP all {rule}: {line.strip()}" for line in out.splitlines() if "firewall" in line.lower() and not line.startswith("Checking")][:1]
+        assert uses.stat().st_size, "the pretend iptables wasn't used"
+        return [f"DROP all {rule}: {line.strip()}" for line in out.splitlines() if "firewall" in line.lower() and not line.startswith("Checking")][:1]
+
+    anyone = "0.0.0.0/0            "
+    blamed = lines_about_it(f"{anyone}10.9.9.9") + lines_about_it(f"{anyone}{anyone}ctstate INVALID")
     assert not blamed, "\n  ".join(blamed)
+    assert lines_about_it(anyone * 2), "a rule that blocks everything should be blamed"
 
 
 def large_network(data):
-    """A /16, as in some larger buildings: 65 thousand addresses must fit in the
-    manager's 10 minutes. Ping is played by a tool that takes its full second."""
+    """A /16, as in some larger buildings: only the part around this computer and
+    the router is searched, and it says so. Ping is played by a tool that takes
+    its full second."""
     ip = lambda *a: subprocess.run(["ip", *a], check=True)
     ip("link", "add", "big", "type", "veth", "peer", "name", "bigpeer")
     ip("addr", "add", "10.5.0.1/16", "dev", "big")
     ip("link", "set", "big", "up")
     ip("link", "set", "bigpeer", "up")
-    ip("route", "add", "default", "via", "10.5.0.2")
-    count = data.parent / "count"
-    (data.parent / "tools/ping").write_text(f"#!/bin/sh\necho >> {count}\nsleep 1\nexit 1\n")
-    (data.parent / "tools/ping").chmod(0o755)
-    process = manager(data, start_new_session=True)
-    try:
-        time.sleep(5)
-        first = count.stat().st_size
-        time.sleep(20)
-        pings = (count.stat().st_size - first) / 20
-    finally:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
-    minutes = 65534 / pings / 60
-    assert minutes < 10, f"{pings:.0f} addresses a second, so {minutes:.0f} minutes"
+    ip("route", "add", "default", "via", "10.5.9.2")
+    uses = pretend(data, "ping", "sleep 1\nexit 1")
+    start = time.monotonic()
+    code, out = done(manager(data, programs=DEBUG), 120)
+    pings = uses.stat().st_size
+    assert code == 0 and "This network is very large" in out, out
+    assert 508 <= pings < 600, f"{pings} pings"
+    print(f"  {pings} pings, {time.monotonic() - start:.0f} s")
+
+
+def planted_tool(data):
+    """The app has admin rights, so a program that somebody put in PATH under the
+    name of a system tool must not run."""
+    uses = [pretend(data, name, "exit 1") for name in ("ip", "ping", "iptables", "nmcli", "id")]
+    code, out = done(manager(data, programs=DEBUG))
+    assert code == 0 and any(u.stat().st_size for u in uses), "the trap doesn't work in the debug build"
+    for u in uses:
+        u.write_text("")
+    code, out = done(manager(data))
+    assert code == 0, out
+    ran = [u.name for u in uses if u.stat().st_size]
+    assert not ran, f"{ran}: ran as root in {PROGRAMS}"
 
 
 def main():
@@ -127,7 +149,7 @@ def main():
         return subprocess.run(["unshare", "-n", "sh", "-c", inside, sys.executable, "-u", *sys.argv]).returncode
     wanted = sys.argv[2] if len(sys.argv) > 3 else None
     failed, usual_path = 0, os.environ["PATH"]
-    for case in [no_network, killed, two_at_once, read_only_folder, narrow_firewall_rule, large_network]:
+    for case in [no_network, killed, two_at_once, read_only_folder, narrow_firewall_rule, large_network, planted_tool]:
         if wanted and case.__name__ != wanted:
             continue
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:

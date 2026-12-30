@@ -11,9 +11,13 @@
 //! copied database, not a computer someone else controls. The Credential
 //! Manager needs the operating system's key store; A6 should move with it.
 //!
-//! VERSION: 0.6.0
+//! VERSION: 0.7.0
 //!
 //! CHANGELOG
+//! 0.7.0 -- Every row is checked when the app starts, so old damage is noticed
+//!          then. A key that isn't text counts as damaged too, and a database that
+//!          is busy, read-only or on a full disk never does. Two programs can start
+//!          a new cache at the same time. A scan is saved together with its findings.
 //! 0.6.0 -- Stores A5's reports, in a new `reports` table. A damaged database can
 //!          be set aside for a new one, and old scans can be removed.
 //! 0.5.0 -- Stores what the Fix Engine (A3) did, in a new `fixes` table.
@@ -28,12 +32,13 @@ use clap::{CommandFactory, Parser};
 use fernet::Fernet;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.6.0";
+pub const VERSION: &str = "0.7.0";
 
 pub const DEFAULT_DB: &str = "network_cache.db";
 pub const DEFAULT_KEY: &str = "network_cache.key";
@@ -128,33 +133,81 @@ fn escape_non_ascii(text: &str) -> String {
     out
 }
 
-/// Reads the key, or creates one that only its owner can read (Windows has no
-/// such file permission).
-fn load_or_create_key(path: &Path, db: &Path) -> Result<String, String> {
+/// What went wrong while opening, and whether the files themselves are to blame.
+struct Fault {
+    text: String,
+    damaged: bool,
+}
+
+/// Whether an error means damage. Everything here can pass by itself or needs
+/// a person, so the files must stay where they are.
+fn is_damage(e: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::*;
+    !matches!(
+        e.sqlite_error_code(),
+        Some(
+            DatabaseBusy
+                | DatabaseLocked
+                | PermissionDenied
+                | AuthorizationForStatementDenied
+                | CannotOpen
+                | ReadOnly
+                | DiskFull
+                | SystemIoFailure
+                | OutOfMemory
+        )
+    )
+}
+
+/// Only one program at a time makes a new cache here or sets one aside. Free
+/// again when the returned file is dropped.
+fn lock_files(db: &Path) -> Result<std::fs::File, String> {
+    let path = db.with_extension("start.lock");
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path);
+    file.and_then(|f| f.lock().map(|()| f)).map_err(|e| format!("could not use {}: {e}", path.display()))
+}
+
+/// The key, or nothing if there's no key yet. An empty file next to no database
+/// is a first start that was cut off.
+fn read_key(path: &Path, db: &Path) -> Result<Option<String>, Fault> {
+    let has_data = std::fs::metadata(db).is_ok_and(|m| m.len() > 0);
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) if bytes.is_empty() && !has_data => return Ok(None),
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !has_data => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Fault {
+                text: format!(
+                    "{} exists but its key file {} is missing, so it can't be read. Put the key back, or delete the \
+                     database to start a new one.",
+                    db.display(),
+                    path.display()
+                ),
+                damaged: true,
+            });
+        }
+        Err(e) => return Err(Fault { text: format!("key file {}: {e}", path.display()), damaged: false }),
+    };
+    let key = String::from_utf8(bytes).ok().map(|k| k.trim().to_string()).filter(|k| Fernet::new(k).is_some());
+    key.map(Some).ok_or_else(|| Fault { text: format!("{} doesn't hold a valid key", path.display()), damaged: true })
+}
+
+/// Makes a key that only its owner can read (Windows has no such file
+/// permission). It gets its name when it's complete, so nobody reads half of it.
+fn create_key(path: &Path) -> Result<String, String> {
     let fail = |e: std::io::Error| format!("key file {}: {e}", path.display());
-    if !path.exists() && std::fs::metadata(db).is_ok_and(|m| m.len() > 0) {
-        return Err(format!(
-            "{} exists but its key file {} is missing, so it can't be read. Put the key back, or delete the database \
-             to start a new one.",
-            db.display(),
-            path.display()
-        ));
-    }
+    let temporary = path.with_extension("key.new");
+    let _ = std::fs::remove_file(&temporary); // From a start that was cut off.
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    match options.open(path) {
-        Ok(mut file) => {
-            let key = Fernet::generate_key();
-            file.write_all(key.as_bytes()).map_err(fail)?;
-            Ok(key)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::read_to_string(path).map(|k| k.trim().to_string()).map_err(fail)
-        }
-        Err(e) => Err(fail(e)),
-    }
+    let mut file = options.open(&temporary).map_err(fail)?;
+    let key = Fernet::generate_key();
+    file.write_all(key.as_bytes()).and_then(|()| file.sync_all()).map_err(fail)?;
+    drop(file);
+    std::fs::rename(&temporary, path).map_err(fail)?;
+    Ok(key)
 }
 
 pub struct Scan {
@@ -199,17 +252,51 @@ pub struct FindingFilter<'a> {
     pub finding_id: Option<&'a str>,
 }
 
+/// The readable fields, in the order of `PLAIN`, and the encrypted rest.
+type FindingRow<'a> = ([&'a str; 6], Vec<u8>);
+
+fn insert_scan(conn: &Connection, source_version: Option<&str>, payload: &[u8]) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO scans (scanned_at, source_version, payload) VALUES (?1, ?2, ?3)",
+        params![now_utc(), source_version, payload],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn insert_findings(conn: &Connection, scan_id: Option<i64>, rows: &[FindingRow]) -> rusqlite::Result<()> {
+    for (plain, payload) in rows {
+        let [finding_id, rule_id, category, severity, fix, detected_at] = plain;
+        conn.execute(
+            "INSERT INTO findings (scan_id, finding_id, rule_id, category, severity, fix_classification,
+             detected_at, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![scan_id, finding_id, rule_id, category, severity, fix, detected_at, payload],
+        )?;
+    }
+    Ok(())
+}
+
 pub struct Cache {
     conn: Connection,
     fernet: Fernet,
     db: PathBuf,
     key: PathBuf,
+    /// Set when reading shows that the files themselves are the problem.
+    damaged: Cell<bool>,
 }
 
 impl Cache {
     pub fn open(db: &Path, key: &Path) -> Result<Cache, String> {
-        let fernet = Fernet::new(&load_or_create_key(key, db)?)
-            .ok_or_else(|| format!("{} doesn't hold a valid key", key.display()))?;
+        // Looked at again below, once no other program is making one.
+        let _lock = if matches!(read_key(key, db), Ok(None)) { Some(lock_files(db)?) } else { None };
+        Cache::open_files(db, key).map_err(|fault| fault.text)
+    }
+
+    fn open_files(db: &Path, key: &Path) -> Result<Cache, Fault> {
+        let key_text = match read_key(key, db)? {
+            Some(text) => text,
+            None => create_key(key).map_err(|text| Fault { text, damaged: false })?,
+        };
+        let fernet = Fernet::new(&key_text).expect("read_key only returns valid keys");
         let connect = || -> rusqlite::Result<Connection> {
             let conn = Connection::open(db)?;
             conn.busy_timeout(Duration::from_secs(5))?;
@@ -225,11 +312,13 @@ impl Cache {
             conn.execute_batch(INDEXES)?;
             Ok(conn)
         };
-        let conn = connect().map_err(|e| format!("database {}: {e}", db.display()))?;
-        Ok(Cache { conn, fernet, db: db.into(), key: key.into() })
+        let fault = |e| Fault { damaged: is_damage(&e), text: format!("database {}: {e}", db.display()) };
+        let conn = connect().map_err(fault)?;
+        Ok(Cache { conn, fernet, db: db.into(), key: key.into(), damaged: Cell::new(false) })
     }
 
     fn fail(&self, e: rusqlite::Error) -> String {
+        self.damaged.set(self.damaged.get() || is_damage(&e));
         format!("database {}: {e}", self.db.display())
     }
 
@@ -240,6 +329,7 @@ impl Cache {
     fn decrypt(&self, blob: &[u8]) -> Result<Value, String> {
         let text = std::str::from_utf8(blob).ok().and_then(|token| self.fernet.decrypt(token).ok());
         text.and_then(|t| serde_json::from_slice(&t).ok()).ok_or_else(|| {
+            self.damaged.set(true);
             format!(
                 "Could not decrypt a row in {} with the key at {} -- wrong key file, or the database was tampered with.",
                 self.db.display(),
@@ -250,13 +340,7 @@ impl Cache {
 
     /// Stores one A1 scan and returns its id.
     pub fn write_scan(&self, discovery: &Value, source_version: Option<&str>) -> Result<i64, String> {
-        self.conn
-            .execute(
-                "INSERT INTO scans (scanned_at, source_version, payload) VALUES (?1, ?2, ?3)",
-                params![now_utc(), source_version, self.encrypt(discovery)],
-            )
-            .map_err(|e| self.fail(e))?;
-        Ok(self.conn.last_insert_rowid())
+        insert_scan(&self.conn, source_version, &self.encrypt(discovery)).map_err(|e| self.fail(e))
     }
 
     fn read_scan(&self, row: (i64, String, Option<String>, Vec<u8>)) -> Result<Scan, String> {
@@ -292,6 +376,37 @@ impl Cache {
 
     /// Stores A2 findings, all or none, and returns how many.
     pub fn write_findings(&mut self, findings: &[Value], scan_id: Option<i64>) -> Result<usize, String> {
+        let rows = self.finding_rows(findings)?;
+        let mut store = || -> rusqlite::Result<()> {
+            let tx = self.conn.transaction()?;
+            insert_findings(&tx, scan_id, &rows)?;
+            tx.commit()
+        };
+        store().map_err(|e| format!("database {}: {e}", self.db.display()))?;
+        Ok(rows.len())
+    }
+
+    /// Stores a scan together with what A2 found in it, both or neither: a scan
+    /// without its findings would look like a healthy network.
+    pub fn write_check(
+        &mut self,
+        discovery: &Value,
+        source_version: Option<&str>,
+        findings: &[Value],
+    ) -> Result<i64, String> {
+        let (scan, rows) = (self.encrypt(discovery), self.finding_rows(findings)?);
+        let mut store = || -> rusqlite::Result<i64> {
+            let tx = self.conn.transaction()?;
+            let id = insert_scan(&tx, source_version, &scan)?;
+            insert_findings(&tx, Some(id), &rows)?;
+            tx.commit()?;
+            Ok(id)
+        };
+        store().map_err(|e| format!("database {}: {e}", self.db.display()))
+    }
+
+    /// Splits findings into their readable and their encrypted part.
+    fn finding_rows<'a>(&self, findings: &'a [Value]) -> Result<Vec<FindingRow<'a>>, String> {
         let mut rows = Vec::new();
         for f in findings {
             let missing: Vec<&str> = PLAIN.into_iter().filter(|k| !f[*k].is_string()).collect();
@@ -302,20 +417,7 @@ impl Cache {
                 SENSITIVE.map(|k| (k.to_string(), f[k].clone())).into_iter().collect();
             rows.push((PLAIN.map(|k| f[k].as_str().unwrap_or_default()), self.encrypt(&Value::Object(sensitive))));
         }
-        let mut store = || -> rusqlite::Result<()> {
-            let tx = self.conn.transaction()?;
-            for (plain, payload) in &rows {
-                let [finding_id, rule_id, category, severity, fix, detected_at] = plain;
-                tx.execute(
-                    "INSERT INTO findings (scan_id, finding_id, rule_id, category, severity, fix_classification,
-                     detected_at, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![scan_id, finding_id, rule_id, category, severity, fix, detected_at, payload],
-                )?;
-            }
-            tx.commit()
-        };
-        store().map_err(|e| format!("database {}: {e}", self.db.display()))?;
-        Ok(rows.len())
+        Ok(rows)
     }
 
     /// Newest first, each with the fields A2 gave it plus `id` and `scan_id`.
@@ -505,16 +607,21 @@ impl Cache {
         remove().map_err(|e| format!("database {}: {e}", self.db.display()))
     }
 
-    /// Whether everything in the database can still be read.
+    /// Whether everything in the database can still be read, the way the app does.
     fn check(&self) -> Result<(), String> {
         let answer = self.query("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))?;
         if answer.first().is_none_or(|a| a != "ok") {
+            self.damaged.set(true);
             return Err(format!("the database is damaged: {}", answer.join("; ")));
         }
-        // One row of each: they all use the same key.
-        self.scans(1)?;
-        self.fixes(None, 1)?;
-        self.snapshots(None, None, 1).map(drop)
+        // One at a time, because scans are large.
+        for (id, _) in self.scan_times(u32::MAX)? {
+            self.scan(id)?;
+            self.report(id)?;
+        }
+        self.findings(&FindingFilter::default())?;
+        self.fixes(None, u32::MAX)?;
+        self.snapshots(None, None, u32::MAX).map(drop)
     }
 
     /// Opens the cache. One that can't be read is moved to a folder of its own,
@@ -523,44 +630,27 @@ impl Cache {
     /// A database that is only busy, or that this user may not open, is not
     /// damaged: that's an error, and nothing is moved.
     pub fn open_or_replace(db: &Path, key: &Path) -> Result<(Cache, Option<PathBuf>), String> {
-        let problem = match Cache::open(db, key).and_then(|c| c.check().map(|()| c)) {
+        let _lock = lock_files(db)?;
+        let opened = Cache::open_files(db, key).and_then(|cache| match cache.check() {
+            Ok(()) => Ok(cache),
+            Err(text) => Err(Fault { text, damaged: cache.damaged.get() }),
+        });
+        let problem = match opened {
             Ok(cache) => return Ok((cache, None)),
-            Err(e) => e,
+            Err(fault) if !fault.damaged => return Err(fault.text),
+            Err(fault) => fault.text,
         };
-        if !is_damaged(db, key) {
-            return Err(problem);
-        }
         let folder = db.with_file_name(format!("damaged-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S%3f")));
         let fail = |e: std::io::Error| format!("{problem}; and it couldn't be moved to {}: {e}", folder.display());
-        std::fs::create_dir_all(&folder).map_err(fail)?;
+        std::fs::create_dir(&folder).map_err(fail)?;
         let journal = PathBuf::from(format!("{}-journal", db.display()));
         for file in [db, key, &journal] {
             if let (true, Some(name)) = (file.exists(), file.file_name()) {
                 std::fs::rename(file, folder.join(name)).map_err(fail)?;
             }
         }
-        Ok((Cache::open(db, key)?, Some(folder)))
+        Ok((Cache::open_files(db, key).map_err(|fault| fault.text)?, Some(folder)))
     }
-}
-
-/// Whether the files themselves are the problem, so that trying again can't help.
-fn is_damaged(db: &Path, key: &Path) -> bool {
-    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
-    let Ok(key_text) = std::fs::read_to_string(key) else { return !key.exists() && db.exists() };
-    let Some(fernet) = Fernet::new(key_text.trim()) else { return true };
-    let read = || -> rusqlite::Result<bool> {
-        let conn = Connection::open(db)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        let healthy: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-        let mut readable = healthy == "ok";
-        for table in ["scans", "fixes", "snapshots"] {
-            let sql = format!("SELECT payload FROM {table} ORDER BY id DESC LIMIT 1");
-            let row: Option<Vec<u8>> = conn.query_row(&sql, [], |r| r.get(0)).optional()?;
-            readable &= row.is_none_or(|p| std::str::from_utf8(&p).is_ok_and(|t| fernet.decrypt(t).is_ok()));
-        }
-        Ok(!readable)
-    };
-    read().unwrap_or_else(|e| matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)))
 }
 
 /// Writes one row of each kind to a new database, reads them back, and checks
@@ -574,8 +664,9 @@ pub fn selftest(db: &Path, key: &Path) -> Result<(), String> {
         ));
     }
     let result = selftest_in(db, key);
-    let _ = std::fs::remove_file(db);
-    let _ = std::fs::remove_file(key);
+    for file in [db, key, &db.with_extension("start.lock")] {
+        let _ = std::fs::remove_file(file);
+    }
     result
 }
 
@@ -1046,5 +1137,30 @@ mod tests {
         assert!(Cache::open_or_replace(&db, &key).unwrap().1.is_none());
         // A folder where the database should be.
         assert!(Cache::open_or_replace(&t.0, &key).is_err() && t.0.exists());
+    }
+
+    /// A disk that is full or a file that is read-only gets better by itself.
+    #[test]
+    fn only_damage_is_called_damage() {
+        let error = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        for code in [3, 5, 6, 8, 10, 13, 14] {
+            assert!(!is_damage(&error(code)), "{code}");
+        }
+        for code in [11, 26] {
+            assert!(is_damage(&error(code)), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_scan_is_never_saved_without_its_findings() {
+        let t = Temp::new("both");
+        let (db, key) = t.paths();
+        let mut cache = Cache::open(&db, &key).unwrap();
+        let id = cache.write_check(&json!({"a": 1}), Some("v"), &[finding()]).unwrap();
+        let filter = FindingFilter { scan_id: Some(id), ..Default::default() };
+        assert_eq!((cache.scans(9).unwrap().len(), cache.findings(&filter).unwrap().len()), (1, 1));
+        cache.conn.execute_batch("DROP TABLE findings").unwrap();
+        assert!(cache.write_check(&json!({}), None, &[finding()]).is_err());
+        assert_eq!(cache.scans(9).unwrap().len(), 1);
     }
 }

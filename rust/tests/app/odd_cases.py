@@ -159,6 +159,28 @@ def two_first_starts(data):
     return not failed, "\n".join(failed) or "ok     5 times two copies at once"
 
 
+def nothing_to_show(data):
+    """The saved data can't be read while the app is open."""
+    return result(start(data, """
+    await until("the first screen", () => state, 20);
+    state = null; waiting = true; stage = "rules";
+    receive({ type: "idle" });
+    check("the Check button works", $("check").innerText.trim() && !$("check").disabled, $("check").outerHTML);
+    check("every button has a name", [...document.querySelectorAll("#home button")].every((b) => b.hidden || b.textContent.trim()));
+    check("and there's a headline", $("status").querySelector("h1").innerText.trim() && $("stages").hidden);
+    """))
+
+
+def second_copy(data):
+    """Only one window at a time: the second copy says so and ends."""
+    first = start(data, 'await until("the first screen", () => state, 20); await new Promise((r) => setTimeout(r, 9000)); check("still there", true);')
+    time.sleep(3)
+    second = subprocess.run([PROGRAMS / "network_app", "--no-admin", "--data", data], capture_output=True, text=True, timeout=30)
+    ok, text = result(first)
+    says = "already open" in second.stderr and "مفتوح" in second.stderr and second.returncode != 0
+    return ok and says, f"{text}\n{'ok    ' if says else 'FAILED'} the second one says: {second.stderr.strip()[-200:]}"
+
+
 def killed_repair(data):
     data.mkdir(exist_ok=True)
     ip = lambda *a: subprocess.run(["ip", "link", *a], check=True, capture_output=True, text=True).stdout
@@ -182,7 +204,10 @@ def killed_repair(data):
     await until("the first screen", () => state, 20);
     document.querySelector("[data-tab=history]").click();
     check("it says the repair was cut off", $("changes").innerText.includes("Interrupted"), $("changes").innerText);
+    check("and at the top", $("notes").innerText.includes("interrupted"), $("notes").innerText);
     $("changes").querySelector("button").click();
+    await until("Undo asks first", () => $("question").open, 30);
+    $("question").querySelector("[value=yes]").click();
     await until("undone", () => !isBusy() && state.history[0].status === "undone", 60);
     check("no errors", !errors.length, JSON.stringify(errors));
     """))
@@ -195,7 +220,7 @@ def main():
         return subprocess.run(["unshare", "-n", "sh", "-c", inside, sys.executable, "-u", *sys.argv]).returncode
     wanted = sys.argv[2] if len(sys.argv) > 3 else None
     failed, usual_path = 0, os.environ["PATH"]
-    for case in [hostile_names, damaged_history, two_first_starts, killed_repair, failing_check_by_itself]:
+    for case in [hostile_names, damaged_history, two_first_starts, nothing_to_show, second_copy, killed_repair, failing_check_by_itself]:
         if wanted and case.__name__ != wanted:
             continue
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:

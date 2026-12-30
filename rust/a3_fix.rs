@@ -18,9 +18,13 @@
 //! Every fix can be undone later. This computer only: router settings need the
 //! Credential Manager first.
 //!
-//! VERSION: 0.2.0
+//! VERSION: 0.3.0
 //!
 //! CHANGELOG
+//! 0.3.0 -- "Go back to an earlier check" works through A3, so it has the same way
+//!          back as a fix. Saved changes are checked before they are undone. A DNS
+//!          change that was cut off halfway can be undone. The circuit breaker
+//!          copes with a clock that was wrong. Each fix notes its scan.
 //! 0.2.0 -- For the app window: a question carries the whole step, progress and
 //!          results say what they are about, and missing rights have a result of
 //!          their own ("needs-admin").
@@ -39,7 +43,7 @@ pub mod a4_rollback;
 pub mod a2_rules;
 
 use a2_rules::{FIX_AUTO, FIX_NONE, INFO, SEVERITIES};
-use a4_rollback::a1_discovery::a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix};
+use a4_rollback::a1_discovery::a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix, now_utc};
 use a4_rollback::a1_discovery::util::Os;
 use a4_rollback::diff::Difference;
 use a4_rollback::{Outcome, actions, same};
@@ -49,7 +53,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;
@@ -661,6 +665,8 @@ impl Status {
 pub const STARTED: &str = "started";
 const UNDONE: &str = "undone";
 pub const RESET: &str = "reset";
+/// The action name of going back to an earlier check.
+const RESTORE: &str = "restore";
 /// Fixes whose changes may still be in place.
 const IN_PLACE: [&str; 4] = ["fixed", "unconfirmed", "undo-failed", STARTED];
 
@@ -774,7 +780,10 @@ impl Engine<'_> {
         let past = self.cache.fixes(Some(id), 200)?;
         let since_reset = past.iter().take_while(|f| f.status != RESET).filter(|f| f.action == action);
         let start = chrono::Utc::now() - chrono::Duration::hours(WINDOW_HOURS);
-        let start = start.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let (start, now) = (start.format("%Y-%m-%dT%H:%M:%S").to_string(), now_utc());
+        // A time in the future comes from a clock that was wrong, then or now, so
+        // it says nothing about today. Setting the clock ends at such a time.
+        let recent = |at: &String| *at > start && *at <= now;
         let again = format!("To allow it again: --try-again {id}");
         let mut tries = 0;
         for f in since_reset {
@@ -782,7 +791,8 @@ impl Engine<'_> {
                 return Ok(Some(format!("stopped, because last time it made the connection worse. {again}")));
             }
             // One that a person undid isn't a loop.
-            tries += usize::from(f.status != UNDONE && f.started_at > start);
+            let counts = recent(&f.started_at) && f.finished_at.as_ref().is_none_or(recent);
+            tries += usize::from(f.status != UNDONE && counts);
         }
         Ok((tries >= MAX_TRIES).then(|| {
             format!(
@@ -790,6 +800,11 @@ impl Engine<'_> {
                  coming back. Something else is causing it. {again}"
             )
         }))
+    }
+
+    /// The check a fix belongs to. Times can't tell: the clock may be set meanwhile.
+    fn latest_scan(&self) -> Result<Option<i64>, String> {
+        Ok(self.cache.scan_times(1)?.pop().map(|(id, _)| id))
     }
 
     /// Lets a stopped fix run again.
@@ -801,8 +816,13 @@ impl Engine<'_> {
     /// Does one step, and puts it back if it does harm or no good.
     fn run(&self, finding: &Value, step: &Step) -> Result<(Status, String), String> {
         let pc = self.pc;
+        // Nothing is changed that couldn't be undone later.
+        for d in step.changes() {
+            d.check()?;
+        }
         let mut details = json!({
             "problem": finding["summary"], "target": finding["target"], "what": step.what, "changes": step.changes(),
+            "scan_id": self.latest_scan()?,
         });
         // Neither of these can touch the connection.
         let harmless = matches!(step.work, Work::OneOff(OneOff::FlushDns | OneOff::SyncClock));
@@ -916,7 +936,13 @@ impl Engine<'_> {
 
     /// Undoes an earlier fix, or without an id the latest one that can be.
     pub fn undo(&self, id: Option<i64>) -> Result<String, String> {
-        let past = self.cache.fixes(None, 1000)?;
+        self.undo_if(id, &|_| true).map(|_| "Undone: the earlier setting is back.".into())
+    }
+
+    /// The same, but shows first which values would be set, and asks. Returns
+    /// whether it was undone.
+    pub fn undo_if(&self, id: Option<i64>, sure: &dyn Fn(&[Difference]) -> bool) -> Result<bool, String> {
+        let past = self.cache.fixes(None, u32::MAX)?;
         let fix = match id {
             Some(id) => past.iter().find(|f| f.id == id).ok_or_else(|| format!("There is no fix number {id}."))?,
             None => past.iter().find(|f| can_undo(f)).ok_or("There is no fix to undo.")?,
@@ -932,7 +958,14 @@ impl Engine<'_> {
         for d in &changes {
             let now = self.pc.current(d)?;
             let is = |v: &Value| same(self.pc.os(), d.category, &now, v);
-            if !is(&d.baseline) && !is(&d.current) {
+            // Windows takes DNS servers one by one, so a change that was cut off
+            // leaves the first of them.
+            let cut_off = d.category == "interface_dns" && [STARTED, "undo-failed"].contains(&fix.status.as_str());
+            let part_of = |v: &Value| {
+                let (now, all) = (strings(&now), strings(v));
+                cut_off && !now.is_empty() && all.starts_with(&now)
+            };
+            if ![&d.baseline, &d.current].into_iter().any(|v| is(v) || part_of(v)) {
                 return Err(format!(
                     "The {} of {} was changed again after this fix, so it was left alone.",
                     d.category.replace('_', " "),
@@ -940,11 +973,90 @@ impl Engine<'_> {
                 ));
             }
         }
+        let back: Vec<Difference> = changes.iter().rev().map(Difference::reversed).collect();
+        if !sure(&back) {
+            return Ok(false);
+        }
         let result = self.put_back(&changes);
         let status = if result.is_ok() { UNDONE } else { Status::UndoFailed.name() };
         self.cache.finish_fix(fix.id, status, &fix.details)?;
         result.map_err(|e| format!("Fix {} couldn't be undone: {e}", fix.id))?;
-        Ok(format!("Undone: {}.", text(&fix.details, "what")))
+        Ok(true)
+    }
+
+    /// Puts back the settings that differ from an earlier check, as A4 found them,
+    /// with the safeguards of a fix: the way back is saved first, a worse
+    /// connection is noticed, and it can be undone. Marks how each one ended.
+    pub fn restore(&self, scan_id: i64, differences: &mut [Difference]) -> Result<Status, String> {
+        let pc = self.pc;
+        let own_setting = |d: &Difference| pc.os() == Os::Windows && d.category == "system_proxy_config";
+        if !pc.is_admin() && differences.iter().any(|d| d.revertible && !own_setting(d)) {
+            return Ok(Status::NeedsAdmin);
+        }
+        let end = |d: &mut Difference, outcome: Outcome| {
+            d.action = Some(if outcome.is_ok() { "reverted" } else { "failed" });
+            d.message = Some(outcome.unwrap_or_else(|e| e));
+        };
+        let mut wanted = Vec::new();
+        for d in differences.iter_mut() {
+            d.action = Some("skipped-not-revertible");
+            if !d.revertible {
+                continue;
+            }
+            // As it is now, read the way undo reads it.
+            match pc.current(d).and_then(|now| {
+                d.current = now;
+                d.check()
+            }) {
+                Err(e) => end(d, Err(e)),
+                Ok(()) if same(pc.os(), d.category, &d.current, &d.baseline) => end(d, Ok("already so".into())),
+                Ok(()) => wanted.push(d),
+            }
+        }
+        if wanted.is_empty() {
+            let failed = differences.iter().any(|d| d.action == Some("failed"));
+            return Ok(if failed { Status::Failed } else { Status::AlreadyGone });
+        }
+
+        let before = pc.connection();
+        let mut details = json!({
+            "what": format!("Put {} setting(s) back as they were in check {scan_id}", wanted.len()),
+            "changes": wanted, "scan_id": self.latest_scan()?,
+        });
+        let id = self
+            .cache
+            .start_fix(&format!("{RESTORE}-{scan_id}"), RESTORE, RESTORE, STARTED, &details)
+            .map_err(|e| format!("Nothing was changed, because the way back couldn't be saved first: {e}"))?;
+        let (mut done, mut messages, mut undo_failed) = (Vec::new(), Vec::new(), false);
+        for d in &mut wanted {
+            let outcome = pc.change(d);
+            messages.push(outcome.clone().unwrap_or_else(|e| e));
+            // One that failed may have been done in part.
+            if outcome.is_ok() || self.put_back(std::slice::from_ref(d)).is_err() {
+                undo_failed |= outcome.is_err();
+                done.push(d.clone());
+            }
+            end(d, outcome);
+        }
+        let mut status = match (done.is_empty(), undo_failed) {
+            (true, _) => Status::Failed,
+            (_, true) => Status::UndoFailed,
+            _ => Status::Fixed,
+        };
+        if !done.is_empty() && self.settle(before) < before {
+            let back = self.put_back(&done);
+            status = if back.is_ok() { Status::RolledBack } else { Status::UndoFailed };
+            let why = format!("this made the connection worse. {}", back.err().unwrap_or("Put back.".into()));
+            wanted.iter_mut().filter(|d| d.action == Some("reverted")).for_each(|d| end(d, Err(why.clone())));
+            messages.push(why);
+        }
+        details["failed"] = json!(wanted.iter().filter(|d| d.action == Some("failed")).count());
+        details["changes"] = json!(done);
+        details["message"] = json!(messages.join("\n"));
+        if let Err(e) = self.cache.finish_fix(id, status.name(), &details) {
+            (self.say)(Progress::Note(&format!("The result couldn't be saved: {e}")));
+        }
+        Ok(status)
     }
 }
 
@@ -953,8 +1065,40 @@ pub fn can_undo(fix: &Fix) -> bool {
     IN_PLACE.contains(&fix.status.as_str()) && !changes_of(fix).is_empty()
 }
 
+/// The numbers of the fixes that can be undone, newest first.
+pub fn undoable(cache: &Cache) -> Result<Vec<i64>, String> {
+    Ok(cache.fixes(None, u32::MAX)?.iter().filter(|f| can_undo(f)).map(|f| f.id).collect())
+}
+
+/// Whether the last change of settings was cut off, by a crash or a power cut.
+pub fn was_cut_off(cache: &Cache) -> Result<bool, String> {
+    let past = cache.fixes(None, u32::MAX)?;
+    let last = past.iter().find(|f| f.details["changes"].as_array().is_some_and(|c| !c.is_empty()));
+    Ok(last.is_some_and(|f| f.status == STARTED && can_undo(f)))
+}
+
+/// What a fix changed. Nothing if any of it isn't what that fix does: another
+/// program may have written it.
 fn changes_of(fix: &Fix) -> Vec<Difference> {
-    fix.details["changes"].as_array().into_iter().flatten().filter_map(Difference::from_json).collect()
+    let category = match fix.action.as_str() {
+        "switch_dns" => "interface_dns",
+        "wifi_on" => "wifi_radio",
+        "enable_adapter" => "interface_admin_state",
+        "remove_hosts_line" => "hosts_file_entries",
+        "firewall_rule_off" => "firewall_rule",
+        "proxy_off" => "system_proxy_config",
+        "lower_mtu" => "interface_mtu",
+        "wifi_power_saving_off" => "wifi_power_management",
+        _ => "",
+    };
+    let read = |v: &Value| {
+        let d = Difference::from_json(v)?;
+        // A4 finds no differences in firewall rules.
+        let fits = if fix.action == RESTORE { d.category != "firewall_rule" } else { d.category == category };
+        fits.then_some(d)
+    };
+    let changes: Option<Vec<_>> = fix.details["changes"].as_array().into_iter().flatten().map(read).collect();
+    changes.unwrap_or_default()
 }
 
 /// What has to work first comes first: no use testing DNS with Wi-Fi off.
@@ -1060,7 +1204,9 @@ fn print_steps(steps: &[&str]) {
 pub fn lock(db: &std::path::Path) -> Result<std::fs::File, String> {
     let path = db.with_extension("lock");
     let fail = |e: &dyn std::fmt::Display| format!("could not use {}: {e}", path.display());
-    let file = std::fs::File::create(&path).map_err(|e| fail(&e))?;
+    // Never emptied: if the name leads to another file, that one stays as it is.
+    let options = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path);
+    let file = options.map_err(|e| fail(&e))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err("Another fix is running. Wait until it has finished.".into()),
@@ -1590,5 +1736,136 @@ mod tests {
             assert!(e.fix(&finding("interface_disabled", "Wi-Fi", "guided-fix")).is_err());
             assert_eq!(pc.log.borrow().len(), before, "without a way back nothing is changed");
         });
+    }
+
+    fn dns_change(baseline: Value, current: Value) -> Value {
+        json!({"changes": [Difference::new("interface_dns", "Wi-Fi", baseline, current)]})
+    }
+
+    /// Windows needs a command for each server. Cut off after the first, the
+    /// setting is neither the old nor the new one.
+    #[test]
+    fn a_dns_change_cut_off_halfway_can_be_undone() {
+        with_cache("half", |cache| {
+            let pc = Fake::new(&[("interface_dns", "Wi-Fi", json!(["1.1.1.1"]))], json!({}));
+            let e = engine(&pc, cache, true);
+            let details = dns_change(json!(["1.1.1.1", "8.8.8.8"]), json!([]));
+            let done = cache.start_fix("x", "x", "switch_dns", "fixed", &details).unwrap();
+            assert!(e.undo(Some(done)).unwrap_err().contains("changed again"), "it was finished, so somebody else did");
+            for status in [STARTED, "undo-failed"] {
+                pc.settings.borrow_mut().insert(("interface_dns".into(), "Wi-Fi".into()), json!(["1.1.1.1"]));
+                let id = cache.start_fix("x", "x", "switch_dns", status, &details).unwrap();
+                e.undo(Some(id)).unwrap();
+                assert_eq!(pc.get("interface_dns", "Wi-Fi"), json!([]));
+            }
+            pc.settings.borrow_mut().insert(("interface_dns".into(), "Wi-Fi".into()), json!(["9.9.9.9"]));
+            let id = cache.start_fix("x", "x", "switch_dns", STARTED, &details).unwrap();
+            assert!(e.undo(Some(id)).is_err());
+        });
+    }
+
+    #[test]
+    fn a_forged_repair_cannot_be_undone() {
+        with_cache("forged", |cache| {
+            let on = Difference::new(ADAPTER.0, ADAPTER.1, json!(true), json!(false));
+            let good = dns_change(json!(["1.1.1.1"]), json!([]));
+            for (action, details) in [
+                ("switch_dns", json!({"changes": [on]})),
+                ("enable_adapter", good.clone()),
+                ("sync_clock", good.clone()),
+                ("switch_dns", dns_change(json!(["1.1.1.1"]), json!(["6.6.6.6 & x"]))),
+                ("switch_dns", json!({"changes": [good["changes"][0], {"category": "x"}]})),
+            ] {
+                cache.start_fix("x", "x", action, "fixed", &details).unwrap();
+            }
+            assert_eq!(undoable(cache).unwrap(), [0i64; 0]);
+            let good = cache.start_fix("x", "x", "switch_dns", "fixed", &good).unwrap();
+            assert_eq!(undoable(cache).unwrap(), [good]);
+        });
+    }
+
+    #[test]
+    fn undo_can_ask_first() {
+        with_cache("sure", |cache| {
+            let pc = adapter_off();
+            let e = engine(&pc, cache, true);
+            e.fix(&finding("interface_disabled", "Wi-Fi", "guided-fix")).unwrap();
+            let asked = Cell::new(false);
+            let no = |back: &[Difference]| {
+                asked.set(back[0].baseline == false && back[0].target == "Wi-Fi");
+                false
+            };
+            assert!(!e.undo_if(None, &no).unwrap() && asked.get(), "it's shown the value that would be set");
+            assert_eq!((pc.get(ADAPTER.0, ADAPTER.1), statuses(cache)), (json!(true), vec!["fixed".to_string()]));
+        });
+    }
+
+    fn two_differences() -> Vec<Difference> {
+        vec![
+            Difference::new(ADAPTER.0, ADAPTER.1, json!(true), Value::Null),
+            Difference::new("interface_mtu", "Wi-Fi", json!(1500), Value::Null),
+        ]
+    }
+
+    #[test]
+    fn going_back_to_an_earlier_check_can_be_undone() {
+        with_cache("restore", |cache| {
+            let scan = cache.write_scan(&json!({}), None).unwrap();
+            let mut pc = adapter_off();
+            pc.settings.borrow_mut().insert(("interface_mtu".into(), "Wi-Fi".into()), json!(1400));
+            let mut list = two_differences();
+            list.push(Difference::new("interface_dns", "gone", json!([]), Value::Null));
+            assert_eq!(engine(&pc, cache, true).restore(scan, &mut list).unwrap(), Status::Fixed);
+            assert_eq!(list.iter().map(|d| d.action.unwrap()).collect::<Vec<_>>(), ["reverted", "reverted", "failed"]);
+            let row = cache.fixes(None, 1).unwrap().pop().unwrap();
+            assert_eq!((row.action.as_str(), &row.details["scan_id"]), ("restore", &json!(scan)));
+            engine(&pc, cache, true).undo(None).unwrap();
+            assert_eq!((pc.get(ADAPTER.0, ADAPTER.1), pc.get("interface_mtu", "Wi-Fi")), (json!(false), json!(1400)));
+
+            // It cuts the connection, so everything is put back.
+            pc.connection = Box::new(|pc| match pc.get("interface_mtu", "Wi-Fi") == 1500 {
+                true => Connection::Nothing,
+                false => Connection::Internet,
+            });
+            let mut list = two_differences();
+            assert_eq!(engine(&pc, cache, true).restore(scan, &mut list).unwrap(), Status::RolledBack);
+            assert_eq!((pc.get(ADAPTER.0, ADAPTER.1), pc.get("interface_mtu", "Wi-Fi")), (json!(false), json!(1400)));
+            assert!(list.iter().all(|d| d.action == Some("failed")));
+
+            pc.refuse.set(true);
+            assert_eq!(engine(&pc, cache, true).restore(scan, &mut two_differences()).unwrap(), Status::Failed);
+            pc.admin = false;
+            assert_eq!(engine(&pc, cache, true).restore(scan, &mut two_differences()).unwrap(), Status::NeedsAdmin);
+            assert_eq!(statuses(cache), ["failed", "rolled-back", "undone"]);
+        });
+    }
+
+    #[test]
+    fn going_back_that_was_cut_off_can_be_undone() {
+        with_cache("restore-cut", |cache| {
+            let mut dies = adapter_off();
+            dies.settings.borrow_mut().insert(("interface_mtu".into(), "Wi-Fi".into()), json!(1400));
+            dies.connection = Box::new(|pc| {
+                assert!(pc.get("interface_mtu", "Wi-Fi") == 1400, "the power goes");
+                Connection::Internet
+            });
+            let restore = || engine(&dies, cache, true).restore(1, &mut two_differences());
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(restore)).is_err());
+            assert!(was_cut_off(cache).unwrap());
+            engine(&dies, cache, true).undo(None).unwrap();
+            assert_eq!(dies.get("interface_mtu", "Wi-Fi"), 1400);
+            assert!(!was_cut_off(cache).unwrap());
+        });
+    }
+
+    #[test]
+    fn the_lock_leaves_what_it_finds() {
+        let db = std::env::temp_dir().join(format!("a3-lock-{}.db", std::process::id()));
+        std::fs::write(db.with_extension("lock"), "keep me").unwrap();
+        let held = lock(&db).unwrap();
+        assert!(lock(&db).is_err());
+        drop(held);
+        assert_eq!(std::fs::read(db.with_extension("lock")).unwrap(), b"keep me");
+        std::fs::remove_file(db.with_extension("lock")).unwrap();
     }
 }

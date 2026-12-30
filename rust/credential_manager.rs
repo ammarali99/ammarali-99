@@ -9,9 +9,11 @@
 //! and macOS the key file is only readable by its owner; using their key stores
 //! (Secret Service, Keychain) is still to do.
 //!
-//! VERSION: 0.1.0
+//! VERSION: 0.2.0
 //!
 //! CHANGELOG
+//! 0.2.0 -- Logins saved at the same moment are all kept, and two first starts
+//!          at once make one key.
 //! 0.1.0 -- First version. Nothing uses the logins yet: repairs on a router are
 //!          still to be built.
 
@@ -25,7 +27,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 pub const DEFAULT_FILE: &str = "credentials.vault";
 
@@ -54,27 +56,44 @@ fn key_path(file: &Path) -> PathBuf {
     file.with_extension("key.vault")
 }
 
+/// Only one program at a time changes the files. Free again when the returned
+/// file is dropped.
+fn lock_files(file: &Path) -> Result<std::fs::File, String> {
+    let path = file.with_extension("lock");
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path);
+    lock.and_then(|f| f.lock().map(|()| f)).map_err(|e| format!("could not use {}: {e}", path.display()))
+}
+
 /// Writes a file only its owner can read. In one step, so that a power cut
 /// can't leave half a file.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("could not write {}: {e}", path.display());
-    let temporary = path.with_extension("new.vault");
+    // A name nobody can prepare a link at.
+    let name = getrandom::u64().map_err(|e| e.to_string())?;
+    let temporary = path.with_extension(format!("{name:016x}.new"));
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&temporary).map_err(fail)?;
-    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(fail)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    std::fs::rename(&temporary, path).map_err(fail)
+    written.and_then(|()| std::fs::rename(&temporary, path)).map_err(|e| {
+        let _ = std::fs::remove_file(&temporary);
+        fail(e)
+    })
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))
 }
 
 impl Vault {
     /// Opens the logins, or starts an empty list. One that can't be read is an
     /// error and stays as it is: it's never replaced by an empty one.
     pub fn open(file: &Path) -> Result<Vault, String> {
+        let _lock = lock_files(file)?;
         let key_file = key_path(file);
-        let read = |path: &Path| std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()));
         let key = if key_file.exists() {
             String::from_utf8(system_lock::unlock(&read(&key_file)?)?).map_err(|_| "the key isn't valid".to_string())?
         } else if file.exists() {
@@ -84,23 +103,33 @@ impl Vault {
             write_private(&key_file, &system_lock::lock(key.as_bytes())?)?;
             key
         };
-        let fernet = Fernet::new(&key).ok_or("the key isn't valid")?;
-        let logins = if file.exists() {
-            let token = String::from_utf8(read(file)?).unwrap_or_default();
-            let plain = fernet.decrypt(&token).map_err(|_| format!("{} can't be decrypted", file.display()))?;
-            serde_json::from_slice(&plain).map_err(|e| format!("{} isn't valid: {e}", file.display()))?
-        } else {
-            vec![]
-        };
-        Ok(Vault { file: file.into(), fernet, logins })
+        let mut vault =
+            Vault { file: file.into(), fernet: Fernet::new(&key).ok_or("the key isn't valid")?, logins: vec![] };
+        vault.logins = vault.saved()?;
+        Ok(vault)
     }
 
-    /// Stores the new list first, and only then uses it.
-    fn replace(&mut self, logins: Vec<Login>) -> Result<(), String> {
+    /// The logins in the file now.
+    fn saved(&self) -> Result<Vec<Login>, String> {
+        let file = &self.file;
+        if !file.exists() {
+            return Ok(vec![]);
+        }
+        let token = String::from_utf8(read(file)?).unwrap_or_default();
+        let plain = self.fernet.decrypt(&token).map_err(|_| format!("{} can't be decrypted", file.display()))?;
+        serde_json::from_slice(&plain).map_err(|e| format!("{} isn't valid: {e}", file.display()))
+    }
+
+    /// Changes the list as it is in the file now, because another window may
+    /// have changed it since. Stores the new list first, and only then uses it.
+    fn change<T>(&mut self, change: impl FnOnce(&mut Vec<Login>) -> T) -> Result<T, String> {
+        let _lock = lock_files(&self.file)?;
+        let mut logins = self.saved()?;
+        let result = change(&mut logins);
         let plain = serde_json::to_vec(&logins).map_err(|e| e.to_string())?;
         write_private(&self.file, self.fernet.encrypt(&plain).as_bytes())?;
         self.logins = logins;
-        Ok(())
+        Ok(result)
     }
 
     /// Which devices have a login, and its username. Never the password.
@@ -117,20 +146,19 @@ impl Vault {
         if login.device.trim().is_empty() || login.password.is_empty() {
             return Err("a device and a password are needed".into());
         }
-        let mut logins = self.logins.clone();
-        logins.retain(|l| l.device != login.device);
-        logins.push(login);
-        self.replace(logins)
+        self.change(|logins| {
+            logins.retain(|l| l.device != login.device);
+            logins.push(login);
+        })
     }
 
     /// Returns whether there was one.
     pub fn remove(&mut self, device: &str) -> Result<bool, String> {
-        let kept: Vec<Login> = self.logins.iter().filter(|l| l.device != device).cloned().collect();
-        let removed = kept.len() < self.logins.len();
-        if removed {
-            self.replace(kept)?;
-        }
-        Ok(removed)
+        self.change(|logins| {
+            let before = logins.len();
+            logins.retain(|l| l.device != device);
+            logins.len() < before
+        })
     }
 }
 

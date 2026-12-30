@@ -8,9 +8,11 @@
 //! way to tell "wrong" from "unusual": for example nothing judges MTU, link
 //! speed or NAT type, because odd values there are often fine.
 //!
-//! VERSION: 0.11.0
+//! VERSION: 0.12.0
 //!
 //! CHANGELOG
+//! 0.12.0 -- A redirect in the hosts file is also found when it's in capitals, and
+//!           impossible signal numbers no longer stop the Wi-Fi rule.
 //! 0.11.0 -- A router that ignores pings is only worth a note when the internet
 //!           works: the connection goes through it, so it can't be unreachable.
 //!           A firewall rule is no longer called critical because of it either.
@@ -34,7 +36,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.11.0";
+pub const VERSION: &str = "0.12.0";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";
@@ -574,7 +576,7 @@ fn hosts_file_hijack(scan: &Value) -> Findings {
             continue;
         }
         let hosts = list(&entry["hostnames"]).iter().filter_map(Value::as_str);
-        for host in hosts.filter(|h| WATCHED_HOSTS.contains(h)) {
+        for host in WATCHED_HOSTS.iter().filter(|w| hosts.clone().any(|h| h.eq_ignore_ascii_case(w))) {
             out.push(finding(
                 "hosts_file_hijack",
                 "security",
@@ -694,7 +696,7 @@ fn wifi_weak_signal(scan: &Value) -> Findings {
     let (signal, noise) = (&wifi["signal_dbm"], &wifi["noise_dbm"]);
     // Whole numbers stay whole in the message.
     let ratio = match (signal.as_i64(), noise.as_i64(), signal.as_f64(), noise.as_f64()) {
-        (Some(s), Some(n), ..) => json!(s - n),
+        (Some(s), Some(n), ..) => json!(s.saturating_sub(n)),
         (.., Some(s), Some(n)) => json!(s - n),
         _ => return vec![],
     };

@@ -200,7 +200,7 @@ dialog .row { justify-content: end; margin-block-start: 18px; }
 <dialog id="question">
   <h2 data-word="ask"></h2>
   <p></p>
-  <p class="soft" data-word="ask_why"></p>
+  <p class="soft" id="why" data-word="ask_why"></p>
   <div class="row"><button data-word="no" value="no"></button><button data-word="yes" class="main" value="yes"></button></div>
 </dialog>
 <div id="toast" role="status" hidden></div>
@@ -308,13 +308,20 @@ function receive(event) {
       stage = repairing = null;
     }
     lang = event.settings.lang === "ar" ? 1 : 0;
+  } else if (event.type === "idle") {
+    // The job is over, but its result can't be read.
+    waiting = false;
+    stage = repairing = null;
+    if (state) {
+      state.busy = false;
+    }
   } else if (event.type === "check") {
     stage = event.stage;
     waiting = true;
   } else if (event.type === "repair") {
     repairing = event;
   } else if (event.type === "question") {
-    return question(event.text);
+    return question(event);
   } else if (event.type === "error") {
     errors.push(event);
     scrollTo(0, 0);
@@ -326,12 +333,13 @@ function receive(event) {
   draw();
 }
 
-function question(text) {
+function question(event) {
   const box = $("question");
-  if (!text) {
+  if (!event.text) {
     return box.close();
   }
-  box.querySelector("p").textContent = say(text);
+  box.querySelector("p").textContent = say(event.text);
+  $("why").hidden = event.undo;
   box.returnValue = "";
   if (!box.open) {
     box.showModal();
@@ -345,10 +353,9 @@ function toast(text) {
   toast.timer = setTimeout(() => { $("toast").hidden = true; }, 6000);
 }
 
+/** Also works before there is a state, or without one: the words and the
+    buttons must always be there. */
 function draw() {
-  if (!state) {
-    return;
-  }
   document.documentElement.lang = lang ? "ar" : "en";
   document.documentElement.dir = lang ? "rtl" : "ltr";
   for (const node of document.querySelectorAll("[data-word]")) {
@@ -362,18 +369,20 @@ function draw() {
   drawNotes();
   drawStatus();
   drawProblems();
-  drawMap();
-  drawHistory();
-  drawSettings();
+  if (state) {
+    drawMap();
+    drawHistory();
+    drawSettings();
+  }
 }
 
 function drawNotes() {
   const notes = [];
-  if (state.windows && !state.admin) {
+  if (state && state.windows && !state.admin) {
     notes.push(el("div", { class: "note row" }, el("p", {}, word("admin")),
       el("button", { class: "push", id: "become_admin", disabled: isBusy(), click: () => send({ do: "become_admin" }) }, word("become_admin"))));
   }
-  if (state.notice) {
+  if (state && state.notice) {
     notes.push(el("div", { class: "note row" }, el("p", {}, say(state.notice)),
       el("button", { class: "push", click: () => send({ do: "close_notice" }) }, word("close"))));
   }
@@ -385,7 +394,7 @@ function drawNotes() {
 }
 
 function drawStatus() {
-  const box = $("status"), report = state.report, checking = stage !== null;
+  const box = $("status"), report = state && state.report, checking = stage !== null;
   const kind = checking || repairing || !report ? "start" : report.status;
   box.className = `card is-${kind} ${isBusy() ? "busy" : ""}`;
   box.querySelector(".mark").replaceChildren(icon(kind));
@@ -429,7 +438,7 @@ function problemCard(p) {
 }
 
 function drawProblems() {
-  const all = state.report ? state.report.problems : [];
+  const all = state && state.report ? state.report.problems : [];
   const checking = stage !== null;
   $("problems").replaceChildren(...all.filter((p) => p.severity !== "info").sort((a, b) => a.solved - b.solved).map(problemCard));
   const info = all.filter((p) => p.severity === "info");
@@ -605,6 +614,7 @@ document.addEventListener("keydown", (e) => {
   }
 });
 document.addEventListener("contextmenu", (e) => e.target.closest("input, pre") || e.preventDefault());
+draw();
 send({ do: "show" });
 </script>
 </body>

@@ -1,0 +1,14 @@
+Chain INPUT (policy DROP 12 packets, 960 bytes)
+ pkts bytes target     prot opt in     out     source               destination         
+    3   180 DROP       17   --  *      *       0.0.0.0/0            0.0.0.0/0            udp dpt:53
+    0     0 REJECT     tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:443 reject-with icmp-port-unreachable
+    0     0 DROP       tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:8080
+  41K   30M ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0           
+
+Chain FORWARD (policy ACCEPT 0 packets, 0 bytes)
+ pkts bytes target     prot opt in     out     source               destination         
+
+Chain OUTPUT (policy ACCEPT 35120 packets, 5211K bytes)
+ pkts bytes target     prot opt in     out     source               destination         
+    0     0 DROP       1    --  *      *       0.0.0.0/0            0.0.0.0/0           
+    0     0 DROP       0    --  *      *       0.0.0.0/0            0.0.0.0/0           

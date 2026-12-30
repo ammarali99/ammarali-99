@@ -9,9 +9,12 @@
 //! with events. This file only passes them on, and does what needs a window:
 //! asking Windows for administrator rights, and choosing where to save a report.
 //!
-//! VERSION: 0.1.0
+//! VERSION: 0.2.0
 //!
 //! CHANGELOG
+//! 0.2.0 -- One copy at a time. The window can't stay on "One moment" any more.
+//!          Undo asks first. No check right after sleep. Settings for WebView2
+//!          from outside are ignored.
 //! 0.1.0 -- First version.
 
 // Without this, Windows opens a black console window next to the app.
@@ -21,12 +24,14 @@
 mod manager;
 
 use clap::Parser;
-use manager::{Emit, Manager, RealMachine, default_folder};
+use manager::{Emit, Manager, RealMachine, check_folder, default_folder, just_woke_up, locked};
 use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
@@ -34,7 +39,7 @@ use tao::window::{Window, WindowBuilder};
 use wry::http::{Request, Response};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 const PAGE: &str = include_str!("app.html");
 
@@ -116,6 +121,9 @@ fn open_window(
                 let _ = to_window.send_event(Message::Command(command));
             }
         });
+    // F5 would load the page again and lose an open question.
+    #[cfg(windows)]
+    let view = wry::WebViewBuilderExtWindows::with_browser_accelerator_keys(view, false);
     #[cfg(not(target_os = "linux"))]
     let view = view.build(&window);
     #[cfg(target_os = "linux")]
@@ -142,7 +150,8 @@ fn save_report(window: &Window, manager: &Manager) -> Result<Option<PathBuf>, St
 
 /// A message for when there's no window to show it in.
 fn fatal(what: &str) {
-    let text = format!("Network App couldn't start.\nلم يتمكن البرنامج من البدء.\n\n{what}");
+    let start = "Network App couldn't start.\nلم يتمكن البرنامج من البدء.\n\n";
+    let text = if what == ALREADY_OPEN { what.to_string() } else { format!("{start}{what}") };
     eprintln!("{text}");
     #[cfg(windows)]
     {
@@ -187,26 +196,54 @@ mod windows {
     }
 }
 
+const ALREADY_OPEN: &str = "The app is already open. Look for its window.\nالبرنامج مفتوح بالفعل. ابحث عن نافذته.";
+
+/// Makes this the only copy of the app until the returned file is dropped. The
+/// other one may be closing right now, to start again as administrator.
+fn only_copy(folder: &Path, patience: Duration) -> Result<File, String> {
+    let path = folder.join("app.lock");
+    let fail = |e: std::io::Error| format!("could not use {}: {e}", path.display());
+    std::fs::create_dir_all(folder).map_err(fail)?;
+    check_folder(folder)?;
+    let file = OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(fail)?;
+    let end = Instant::now() + patience;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::Error(e)) => return Err(fail(e)),
+            Err(TryLockError::WouldBlock) if Instant::now() > end => return Err(ALREADY_OPEN.into()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// Settings of WebView2 that any program of this user can prepare, such as
+/// another browser to load. The app has more rights than those programs.
+fn browser_settings(names: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    names.filter(|n| n.to_string_lossy().to_uppercase().starts_with("WEBVIEW2_")).collect()
+}
+
 /// Keeps the reason of a crash, because nobody sees a console.
 fn log_crashes(folder: &Path) {
-    let file = folder.join("crash.log");
+    let (folder, file) = (folder.to_path_buf(), folder.join("crash.log"));
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         use std::io::Write;
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(&file);
-        let _ =
-            log.and_then(|mut f| writeln!(f, "{} v{VERSION} {info}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")));
+        let log = check_folder(&folder)
+            .and_then(|()| OpenOptions::new().create(true).append(true).open(&file).map_err(|e| e.to_string()));
+        let _ = log.map(|mut f| writeln!(f, "{} v{VERSION} {info}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")));
         usual(info);
     }));
 }
 
 fn run(args: Args) -> Result<(), String> {
     let folder = args.data.clone().unwrap_or_else(default_folder);
+    let _only = only_copy(&folder, Duration::from_secs(5))?;
     let events = EventLoopBuilder::<Message>::with_user_event().build();
     let proxy = events.create_proxy();
     let to_window = std::sync::Mutex::new(proxy.clone());
     let emit: Emit = Box::new(move |event| {
-        let _ = to_window.lock().unwrap().send_event(Message::Show(event));
+        let _ = locked(&to_window).send_event(Message::Show(event));
     });
     let manager = Arc::new(Manager::new(&folder, Arc::new(RealMachine), emit)?);
     log_crashes(&folder);
@@ -224,9 +261,10 @@ fn run(args: Args) -> Result<(), String> {
     let clock = manager.clone();
     std::thread::spawn(move || {
         loop {
+            let before = SystemTime::now();
             std::thread::sleep(Duration::from_secs(60));
-            if matches!(clock.check_if_due(), Ok(true)) {
-                clock.handle(json!({"do": "show"}));
+            if !just_woke_up(before, SystemTime::now()) {
+                clock.check_by_itself();
             }
         }
     });
@@ -295,6 +333,10 @@ fn run(args: Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    for name in browser_settings(std::env::vars_os().map(|(name, _)| name)) {
+        // SAFETY: nothing else runs yet that could read them at the same time.
+        unsafe { std::env::remove_var(name) };
+    }
     let args = Args::parse();
     #[cfg(windows)]
     if !args.no_admin && args.data.is_none() && !windows::is_admin() && windows::start_as_admin() {
@@ -306,5 +348,30 @@ fn main() -> ExitCode {
             fatal(&e);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_browser_settings_are_removed() {
+        let names = ["WEBVIEW2_USER_DATA_FOLDER", "WebView2_Browser_Executable_Folder", "PATH", "MY_WEBVIEW2_X"];
+        assert_eq!(browser_settings(names.map(OsString::from).into_iter()), names[..2]);
+    }
+
+    #[test]
+    fn a_second_copy_waits_and_then_gives_up() {
+        let folder = std::env::temp_dir().join(format!("app-{}", std::process::id()));
+        let first = only_copy(&folder, Duration::ZERO).unwrap();
+        assert_eq!(only_copy(&folder, Duration::from_millis(300)).unwrap_err(), ALREADY_OPEN);
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(first);
+        });
+        assert!(only_copy(&folder, Duration::from_secs(5)).is_ok());
+        closes.join().unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
