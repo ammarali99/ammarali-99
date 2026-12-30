@@ -1,0 +1,299 @@
+//! The Credential Manager: keeps router and device logins on this computer.
+//!
+//! Only the Fix Engine (A3) is meant to read a password. Logins are not stored
+//! in A6, so they can't end up in a report or in anything A7 sends.
+//!
+//! All logins are encrypted together in one file. The key to it is in a second
+//! file, which on Windows is itself locked to this Windows account by Windows
+//! (DPAPI), so copying both files to another computer gives nothing. On Linux
+//! and macOS the key file is only readable by its owner; using their key stores
+//! (Secret Service, Keychain) is still to do.
+//!
+//! VERSION: 0.1.0
+//!
+//! CHANGELOG
+//! 0.1.0 -- First version. Nothing uses the logins yet: repairs on a router are
+//!          still to be built.
+
+// Other parts of the app load this file too, and none of them uses all of it.
+#![allow(dead_code)]
+
+use clap::{CommandFactory, Parser};
+use fernet::Fernet;
+use serde::{Deserialize, Serialize};
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+pub const VERSION: &str = "0.1.0";
+
+pub const DEFAULT_FILE: &str = "credentials.vault";
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Login {
+    /// The device's address, such as 192.168.1.1.
+    pub device: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// So that a password never ends up in a message by accident.
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Login({}, {}, password hidden)", self.device, self.username)
+    }
+}
+
+pub struct Vault {
+    file: PathBuf,
+    fernet: Fernet,
+    logins: Vec<Login>,
+}
+
+fn key_path(file: &Path) -> PathBuf {
+    file.with_extension("key.vault")
+}
+
+/// Writes a file only its owner can read. In one step, so that a power cut
+/// can't leave half a file.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("could not write {}: {e}", path.display());
+    let temporary = path.with_extension("new.vault");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&temporary).map_err(fail)?;
+    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(fail)?;
+    drop(file);
+    std::fs::rename(&temporary, path).map_err(fail)
+}
+
+impl Vault {
+    /// Opens the logins, or starts an empty list. One that can't be read is an
+    /// error and stays as it is: it's never replaced by an empty one.
+    pub fn open(file: &Path) -> Result<Vault, String> {
+        let key_file = key_path(file);
+        let read = |path: &Path| std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()));
+        let key = if key_file.exists() {
+            String::from_utf8(system_lock::unlock(&read(&key_file)?)?).map_err(|_| "the key isn't valid".to_string())?
+        } else if file.exists() {
+            return Err(format!("{} exists but its key {} is missing", file.display(), key_file.display()));
+        } else {
+            let key = Fernet::generate_key();
+            write_private(&key_file, &system_lock::lock(key.as_bytes())?)?;
+            key
+        };
+        let fernet = Fernet::new(&key).ok_or("the key isn't valid")?;
+        let logins = if file.exists() {
+            let token = String::from_utf8(read(file)?).unwrap_or_default();
+            let plain = fernet.decrypt(&token).map_err(|_| format!("{} can't be decrypted", file.display()))?;
+            serde_json::from_slice(&plain).map_err(|e| format!("{} isn't valid: {e}", file.display()))?
+        } else {
+            vec![]
+        };
+        Ok(Vault { file: file.into(), fernet, logins })
+    }
+
+    /// Stores the new list first, and only then uses it.
+    fn replace(&mut self, logins: Vec<Login>) -> Result<(), String> {
+        let plain = serde_json::to_vec(&logins).map_err(|e| e.to_string())?;
+        write_private(&self.file, self.fernet.encrypt(&plain).as_bytes())?;
+        self.logins = logins;
+        Ok(())
+    }
+
+    /// Which devices have a login, and its username. Never the password.
+    pub fn list(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.logins.iter().map(|l| (l.device.as_str(), l.username.as_str()))
+    }
+
+    pub fn get(&self, device: &str) -> Option<&Login> {
+        self.logins.iter().find(|l| l.device == device)
+    }
+
+    /// Stores a login, in place of the device's earlier one.
+    pub fn set(&mut self, login: Login) -> Result<(), String> {
+        if login.device.trim().is_empty() || login.password.is_empty() {
+            return Err("a device and a password are needed".into());
+        }
+        let mut logins = self.logins.clone();
+        logins.retain(|l| l.device != login.device);
+        logins.push(login);
+        self.replace(logins)
+    }
+
+    /// Returns whether there was one.
+    pub fn remove(&mut self, device: &str) -> Result<bool, String> {
+        let kept: Vec<Login> = self.logins.iter().filter(|l| l.device != device).cloned().collect();
+        let removed = kept.len() < self.logins.len();
+        if removed {
+            self.replace(kept)?;
+        }
+        Ok(removed)
+    }
+}
+
+/// Windows encrypts the key for this account. Elsewhere it's stored as it is,
+/// in a file only its owner can read.
+mod system_lock {
+    #[cfg(not(windows))]
+    pub fn lock(key: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(key.to_vec())
+    }
+
+    #[cfg(not(windows))]
+    pub fn unlock(stored: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(stored.to_vec())
+    }
+
+    #[cfg(windows)]
+    pub fn lock(key: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi(key, true)
+    }
+
+    #[cfg(windows)]
+    pub fn unlock(stored: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi(stored, false)
+    }
+
+    #[cfg(windows)]
+    fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        };
+        let len = u32::try_from(data.len()).map_err(|_| "the key is too long")?;
+        let input = CRYPT_INTEGER_BLOB { cbData: len, pbData: data.as_ptr().cast_mut() };
+        let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
+        // SAFETY: `input` describes `data`, which both calls only read. On success
+        // Windows points `output` at memory of its own, which is copied and then
+        // freed the way the documentation asks.
+        unsafe {
+            let ok = if protect {
+                CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+            } else {
+                CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+            };
+            if ok == 0 {
+                let why = std::io::Error::last_os_error();
+                return Err(format!("Windows couldn't unlock the logins. Another account may have saved them: {why}"));
+            }
+            let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            LocalFree(output.pbData.cast());
+            Ok(result)
+        }
+    }
+}
+
+// ---- The program: options and printing ----
+
+/// Offline Credential Manager: keeps device logins encrypted on this computer
+#[derive(Parser)]
+#[command(name = "credential_manager", version = VERSION)]
+struct Args {
+    /// List the devices with a login. Never shows a password
+    #[arg(long)]
+    list: bool,
+    /// Save a login for this device. The password is read from the keyboard, so it isn't left in the command history
+    #[arg(long, value_name = "DEVICE")]
+    set: Option<String>,
+    /// The username for --set
+    #[arg(long, value_name = "NAME", default_value = "admin")]
+    username: String,
+    /// Remove a device's login
+    #[arg(long, value_name = "DEVICE")]
+    remove: Option<String>,
+    /// The file the logins are in
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_FILE)]
+    file: PathBuf,
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    if !(args.list || args.set.is_some() || args.remove.is_some()) {
+        let _ = Args::command().print_help();
+        return Ok(());
+    }
+    let mut vault = Vault::open(&args.file)?;
+    if let Some(device) = &args.set {
+        if std::io::stdin().is_terminal() {
+            print!("Password for {device} (it will be visible while you type): ");
+            let _ = std::io::stdout().flush();
+        }
+        let mut password = String::new();
+        std::io::stdin().read_line(&mut password).map_err(|e| e.to_string())?;
+        let password = password.trim_end_matches(['\r', '\n']).to_string();
+        vault.set(Login { device: device.clone(), username: args.username.clone(), password })?;
+        println!("Saved the login for {device}.");
+    }
+    if let Some(device) = &args.remove {
+        println!("{}", if vault.remove(device)? { "Removed." } else { "There was no login for that device." });
+    }
+    if args.list {
+        for (device, username) in vault.list() {
+            println!("{device}  {username}");
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run(&Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login(device: &str, password: &str) -> Login {
+        Login { device: device.into(), username: "admin".into(), password: password.into() }
+    }
+
+    #[test]
+    fn keeps_logins_and_hides_them() {
+        let dir = std::env::temp_dir().join(format!("credentials-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(DEFAULT_FILE);
+        let secret = "CANARY-pass-كلمة";
+        let mut vault = Vault::open(&file).unwrap();
+        vault.set(login("192.168.1.1", "old")).unwrap();
+        vault.set(login("192.168.1.1", secret)).unwrap();
+        vault.set(login("192.168.1.2", "x")).unwrap();
+        assert!(vault.set(login("192.168.1.3", "")).is_err());
+
+        let mut vault = Vault::open(&file).unwrap();
+        assert_eq!(vault.get("192.168.1.1").unwrap().password, secret);
+        assert_eq!(vault.list().count(), 2);
+        assert!(!format!("{:?}", vault.get("192.168.1.1")).contains("CANARY"));
+        for f in std::fs::read_dir(&dir).unwrap() {
+            let bytes = std::fs::read(f.unwrap().path()).unwrap();
+            assert!(!bytes.windows(6).any(|w| w == b"CANARY"));
+        }
+        assert!(vault.remove("192.168.1.2").unwrap() && !vault.remove("192.168.1.2").unwrap());
+        assert_eq!(Vault::open(&file).unwrap().list().count(), 1);
+
+        // Damaged or without its key, it's reported and left alone.
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "nonsense").unwrap();
+        assert!(Vault::open(&file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"nonsense");
+        std::fs::write(&file, good).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(key_path(&file)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        #[cfg(windows)]
+        assert!(Fernet::new(&String::from_utf8_lossy(&std::fs::read(key_path(&file)).unwrap())).is_none());
+        std::fs::remove_file(key_path(&file)).unwrap();
+        assert!(Vault::open(&file).is_err_and(|e| e.contains("missing")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

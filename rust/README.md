@@ -3,25 +3,60 @@
 The app moved from Python to Rust one module at a time, so customers get programs with nothing to install. Everything
 that existed in Python is done, and new modules are written here directly. The Python files in the folder above are kept as the reference the tests compare with.
 
-Each engine is one file, and that file is a complete program:
+Customers start one program, `network_app`: a window that holds all the engines. Each engine is one file, and that file
+is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.17.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
-| A2 Rule Engine | `a2_rules.rs` v0.10.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py` |
-| A3 Fix Engine | `a3_fix.rs` v0.1.1 | New, no Python version. See below |
+| A1 Discovery | `a1_discovery.rs` v0.18.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
+| A2 Rule Engine | `a2_rules.rs` v0.11.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py` |
+| A3 Fix Engine | `a3_fix.rs` v0.2.0 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.6.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A6 Encrypted Cache | `a6_cache.rs` v0.5.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus a table for fixes |
+| A5 Report Generator | `a5_report.rs` v0.1.0 | New. Explains everything in plain English and Arabic |
+| A6 Encrypted Cache | `a6_cache.rs` v0.6.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes and reports |
+| Credential Manager | `credential_manager.rs` v0.1.0 | New. Keeps router logins. Nothing uses them yet |
+| Manager | `manager.rs` v0.1.0 | New. Starts each engine when it's its turn |
+| App window | `app.rs` + `app.html` v0.1.0 | New. What the customer sees |
 
-Three things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
-`Cargo.toml`, which lists the libraries; and the tests. Engines that need another one load its file instead of copying
-it: A1 and A2 use A6 to save, A4 uses A1 and A6, and A3 uses them all. So keep the five files together.
+Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
+`data/app.ico` and `build.rs`, the program's icon; `Cargo.toml`, which lists the libraries; and the tests. Engines that
+need another one load its file instead of copying it, so keep all the files together.
 
-A5, A7, the Credential Manager, the app screen, the cloud backend and AI1 aren't started.
+A7, the cloud backend and AI1 aren't started.
+
+## How the engines work together
+
+All data between engines goes through A6: each engine reads what it needs there and saves its results there. Two links are
+direct: A3 tells A4 to change a setting and gets the result back, and the Credential Manager gives a password only to A3.
+
+The engines don't watch the cache. The manager calls one, it does its job, saves and returns, and the next one starts:
+
+1. **A check:** A1 scans. A2 finds the problems. A5 writes the report. A3 does the two repairs that need no question, and
+   A5 updates the report. Every step works on the same scan number.
+2. **A repair** (Fix or Undo): A3, which uses A4, then A5.
+3. **Going back to an earlier check:** A4, then A5.
+
+One job runs at a time. A scan that crashes or takes over 10 minutes ends with a message, and the app keeps running. A
+cache that can't be read is moved to a folder of its own and a new one is started, with a message. Closing the window in
+the middle of a repair waits until the repair is finished. Only the newest 100 checks are kept; what was changed is kept
+for good, because undo needs it.
+
+The window shows `app.html` with the browser part of the system: WebView2 on Windows (part of Windows 11 and most Windows
+10 computers), WebKit elsewhere. Nothing is loaded from the internet and no port is opened. Names found on the network are
+shown as text only, and no script but the app's own can run.
+
+The app's files are in `%LOCALAPPDATA%\Network App`, `~/.local/share/network-app` or
+`~/Library/Application Support/Network App`. On Windows it asks for administrator rights when it starts; without them it
+still checks, but most repairs don't work.
 
 ## Use
 
-    cargo build --release
+    cargo build --release                     # on Linux: apt install libwebkit2gtk-4.1-dev first
+    target/release/network_app                # the app
+    target/release/manager --quick            # the same check without the window (--lang ar for Arabic)
+
+One engine at a time:
+
     target/release/a1_discovery --cache       # scan and save
     target/release/a2_rules --cache           # judge the latest saved scan
     target/release/a4_rollback --diff         # what changed since the latest saved scan
@@ -29,9 +64,10 @@ A5, A7, the Credential Manager, the app screen, the cloud backend and AI1 aren't
     target/release/a3_fix --list              # the problems, and how each can be fixed
     target/release/a3_fix --fix 1             # fix number 1 in that list (or --fix-all, or --auto)
     target/release/a3_fix --undo              # take back the latest fix (--history lists them)
+    target/release/a5_report --lang ar        # the report (--html FILE for a page to send or print)
     target/release/a6_cache --list-findings   # what's saved
 
-The options are the same as the Python versions'; `--help` lists them. On Windows, put the five `.exe` files next to
+The options are the same as the Python versions'; `--help` lists them. On Windows, put the engines' `.exe` files next to
 `run_scan_rust.bat` and double-click that. Some checks, and nearly every change A4 makes, need Administrator or root.
 
 ## How A3 fixes things
@@ -111,6 +147,8 @@ the npm package `oui-data` 2.1.89.
 - A firewall rule for incoming or forwarded traffic was blamed for DNS or internet failures, which only a rule for
   outgoing traffic can cause. So was a rule that blocks only HTTP/3 (UDP 443).
 - A proxy set on a Mac was never recognised.
+- A router that ignores pings was called a critical problem even with working internet. Many do that on purpose, so it's
+  now only a note then.
 
 ### A4
 
@@ -147,7 +185,15 @@ with a reason. `compare_live.py` runs both versions of A1 on the machine you're 
 runs it on Windows, Linux and macOS for every pull request. `tests/a3/real_change.py` does the same for A3: it breaks
 something for real, then checks the fix, a second run, and the undo.
 
+`tests/app/click_through.py` opens the real window and uses it like a person, including a repair and its undo. GitHub runs
+it on all three systems. It needs `cargo build --features self-test`, which is never in what customers get.
+
 ## Known gaps
+
+- The Arabic texts haven't been read by a native speaker yet.
+- A computer without WebView2 gets a message, but the app can't install it. An installer should bring it along.
+- The programs aren't signed, so Windows warns about them.
+- Logins are locked to the Windows account. On Linux and macOS their key is only a private file.
 
 - **English Windows only.** The Windows checks read tool output such as "Subnet Mask", which other languages
   translate. Same as the Python version.
@@ -162,7 +208,7 @@ something for real, then checks the fix, a second run, and the undo.
 - A4 can switch firewall rules off on Windows only, and can turn a Mac's proxy off but not on.
 - A4 covers this computer only. Router settings need the Credential Manager first.
 - The Wi-Fi radio switch hasn't been tried on a real Windows computer with Wi-Fi yet. Test it carefully.
-- The cache key sits in a file next to the database.
+- The cache key sits in a file next to the database, also on Windows.
 
 ## Dependencies
 
@@ -170,4 +216,4 @@ Python's standard library covered most of this; Rust's is smaller, so the module
 into the program, so there is still nothing to install: `clap` (options), `serde`/`serde_json` (JSON), `regex`,
 `roxmltree` (UPnP replies), `ureq` (HTTP), `socket2` and `dns-lookup` (network sockets and names), `mac_address`,
 `getrandom`, `sha2` (finding ids), `chrono` (times), `rusqlite` with `fernet` (the encrypted cache), and on Windows
-`winreg` and `windows-sys` (settings that have no command).
+`winreg` and `windows-sys` (settings that have no command). The window uses `wry` and `tao`, and `rfd` for the save dialog.

@@ -31,6 +31,9 @@ jobs:
         with:
           python-version: "3.13"
       - run: rustup update stable && rustup default stable
+      - name: Install what the window needs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev
       - run: pip install cryptography
       - run: cargo test --locked
       - run: cargo build --release --locked && cargo build --locked --bins --examples
@@ -80,10 +83,68 @@ jobs:
         with:
           name: network-app-${{ runner.os }}
           path: |
+            rust/target/release/network_app*
             rust/target/release/a1_discovery*
             rust/target/release/a2_rules*
             rust/target/release/a3_fix*
             rust/target/release/a4_rollback*
+            rust/target/release/a5_report*
             rust/target/release/a6_cache*
+            rust/target/release/manager*
+            rust/target/release/credential_manager*
             !rust/target/release/*.d
             !rust/target/release/*.pdb
+
+  # Opens the real window and clicks through it. A job of its own, so that it
+  # runs at the same time as the tests above.
+  window:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          # Built with the other Windows compiler, as the download is.
+          - os: windows-latest
+            target: x86_64-pc-windows-gnu
+          - os: ubuntu-latest
+          - os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: rustup update stable && rustup default stable
+      - name: Install what the window needs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev xvfb
+      - name: Build
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            rustup target add ${{ matrix.target }}
+            cargo build --locked --release --bin network_app --features self-test --target ${{ matrix.target }}
+            mkdir -p out
+            cp target/${{ matrix.target }}/release/network_app.exe out/
+            find target/${{ matrix.target }} -path '*x64/WebView2Loader.dll' -exec cp {} out/ \;
+          else
+            cargo build --locked --release --bin network_app --features self-test
+            mkdir -p out && cp target/release/network_app* out/
+          fi
+      - name: Use the window like a person
+        timeout-minutes: 12
+        run: |
+          start=
+          [ "$RUNNER_OS" != Linux ] || start="sudo xvfb-run -a"
+          [ "$RUNNER_OS" != macOS ] || start=sudo
+          $start "$(command -v python)" -u tests/app/click_through.py out --change-this-computer 2>&1 | tee window.txt
+      - name: Show the results
+        if: always()
+        run: |
+          [ -f window.txt ] || exit 0
+          text=$(tail -c 6000 window.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::notice title=$RUNNER_OS ${{ matrix.target }} window::$text"

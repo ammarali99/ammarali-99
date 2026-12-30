@@ -18,19 +18,25 @@
 //! Every fix can be undone later. This computer only: router settings need the
 //! Credential Manager first.
 //!
-//! VERSION: 0.1.1
+//! VERSION: 0.2.0
 //!
 //! CHANGELOG
+//! 0.2.0 -- For the app window: a question carries the whole step, progress and
+//!          results say what they are about, and missing rights have a result of
+//!          their own ("needs-admin").
 //! 0.1.1 -- Clearer results: a step that didn't help is no longer marked "fixed"
 //!          when the next one did, and a long error stays on one line.
 //! 0.1.0 -- First version.
 
+// Other parts of the app load this file too, and none of them uses all of it.
+#![allow(dead_code)]
+
 #[path = "a4_rollback.rs"]
-mod a4_rollback;
+pub mod a4_rollback;
 // A2 loads A6 for its own program; A3 only uses its rules.
 #[allow(clippy::duplicate_mod)]
 #[path = "a2_rules.rs"]
-mod a2_rules;
+pub mod a2_rules;
 
 use a2_rules::{FIX_AUTO, FIX_NONE, INFO, SEVERITIES};
 use a4_rollback::a1_discovery::a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix};
@@ -43,7 +49,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.1.1";
+pub const VERSION: &str = "0.2.0";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;
@@ -362,7 +368,7 @@ impl Step {
         matches!(self.work, Work::Settings(_)) || finding["fix_classification"] != FIX_AUTO
     }
 
-    fn changes(&self) -> &[Difference] {
+    pub fn changes(&self) -> &[Difference] {
         match &self.work {
             Work::Settings(changes) => changes,
             Work::OneOff(_) => &[],
@@ -525,6 +531,23 @@ fn needs_address(network: &Value) -> Option<&str> {
     adapters.filter(real).find(|i| !by_hand(i)).and_then(|i| i["name"].as_str())
 }
 
+/// Problems with a repair of their own in `plan`. For the others there are only
+/// steps for a person.
+pub const REPAIRS: [&str; 12] = [
+    "dns_not_resolving",
+    "dns_not_configured",
+    "interface_dns_missing",
+    "clock_not_synced",
+    "gateway_not_found",
+    "wifi_radio_software_off",
+    "interface_disabled",
+    "hosts_file_hijack",
+    "firewall_blocking_connectivity",
+    "proxy_configured",
+    "pmtu_blackhole",
+    "wifi_power_saving_enabled",
+];
+
 /// Steps for a person, for what A3 can't do or what didn't help.
 pub fn guide(rule: &str) -> &'static [&'static str] {
     match rule {
@@ -605,6 +628,8 @@ pub enum Status {
     Failed,
     /// Something went wrong and a setting could not be put back.
     UndoFailed,
+    /// Only an administrator may do it, so nothing was changed.
+    NeedsAdmin,
 }
 
 impl Status {
@@ -622,21 +647,44 @@ impl Status {
             Status::RolledBack => "rolled-back",
             Status::Failed => "failed",
             Status::UndoFailed => "undo-failed",
+            Status::NeedsAdmin => "needs-admin",
         }
     }
 
     fn is_bad(self) -> bool {
         use Status::*;
-        matches!(self, Stopped | NoHelp | RolledBack | Failed | UndoFailed)
+        matches!(self, NeedsAdmin | Stopped | NoHelp | RolledBack | Failed | UndoFailed)
     }
 }
 
 /// Written before a change starts. Still there afterwards if A3 was cut off.
-const STARTED: &str = "started";
+pub const STARTED: &str = "started";
 const UNDONE: &str = "undone";
-const RESET: &str = "reset";
+pub const RESET: &str = "reset";
 /// Fixes whose changes may still be in place.
 const IN_PLACE: [&str; 4] = ["fixed", "unconfirmed", "undo-failed", STARTED];
+
+/// What the engine is doing right now.
+pub enum Progress<'a> {
+    Checking,
+    Doing(&'a Step),
+    /// For the connection to come back (true) or come up (false).
+    Waiting(bool),
+    /// Something the person should know about.
+    Note(&'a str),
+}
+
+impl std::fmt::Display for Progress<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Progress::Checking => f.write_str("Checking whether the problem is still there..."),
+            Progress::Doing(step) => write!(f, "{}...", step.what),
+            Progress::Waiting(true) => f.write_str("Waiting for the connection to come back..."),
+            Progress::Waiting(false) => f.write_str("Waiting for the connection to come up..."),
+            Progress::Note(text) => write!(f, "! {text}"),
+        }
+    }
+}
 
 pub struct Report {
     pub status: Status,
@@ -648,10 +696,9 @@ pub struct Report {
 pub struct Engine<'a> {
     pub pc: &'a dyn Computer,
     pub cache: &'a Cache,
-    /// Asks a yes/no question. Always "no" when there's nobody to ask.
-    pub ask: &'a dyn Fn(&str) -> bool,
-    /// Shows progress.
-    pub say: &'a dyn Fn(&str),
+    /// Asks whether a step may be done. Always "no" when there's nobody to ask.
+    pub ask: &'a dyn Fn(&Step) -> bool,
+    pub say: &'a dyn Fn(Progress),
 }
 
 impl Engine<'_> {
@@ -663,7 +710,7 @@ impl Engine<'_> {
             let message = "This can't be fixed from this computer, so nothing was changed.";
             return report(Status::NotFixable, message.into(), steps_for_person);
         }
-        (self.say)("Checking whether the problem is still there...");
+        (self.say)(Progress::Checking);
         let findings = match self.pc.check(finding) {
             Check::Gone => {
                 return report(
@@ -703,9 +750,9 @@ impl Engine<'_> {
             if !own_setting && !self.pc.is_admin() {
                 let how = if self.pc.os() == Os::Windows { "Run it as Administrator" } else { "Run it with sudo" };
                 messages.push(format!("{} needs more rights. {how} and try again. Nothing was changed.", step.what));
-                return report(Status::Failed, messages.join("\n"), &[]);
+                return report(Status::NeedsAdmin, messages.join("\n"), &[]);
             }
-            if step.needs_yes(finding) && !(self.ask)(&format!("{}?", step.what)) {
+            if step.needs_yes(finding) && !(self.ask)(step) {
                 messages.push(format!("{}: only with your yes.", step.what));
                 return report(Status::NeedsYes, messages.join("\n"), &[]);
             }
@@ -764,7 +811,7 @@ impl Engine<'_> {
             .cache
             .start_fix(text(finding, "finding_id"), text(finding, "rule_id"), step.action, STARTED, &details)
             .map_err(|e| format!("Nothing was changed, because the way back couldn't be saved first: {e}"))?;
-        (self.say)(&format!("{}...", step.what));
+        (self.say)(Progress::Doing(step));
 
         let done = match &step.work {
             Work::OneOff(action) => pc.one_off(self.cache, action),
@@ -818,7 +865,7 @@ impl Engine<'_> {
         details["ran"] = json!(done.unwrap_or_else(|e| e));
         details["message"] = json!(message);
         if let Err(e) = self.cache.finish_fix(id, status.name(), &details) {
-            (self.say)(&format!("! The result couldn't be saved: {e}"));
+            (self.say)(Progress::Note(&format!("The result couldn't be saved: {e}")));
         }
         Ok((status, message))
     }
@@ -834,8 +881,7 @@ impl Engine<'_> {
                 break;
             }
             if wait == 0 {
-                let what = if before == Connection::Internet { "come back" } else { "come up" };
-                (self.say)(&format!("Waiting for the connection to {what}..."));
+                (self.say)(Progress::Waiting(before == Connection::Internet));
             }
         }
         now
@@ -871,12 +917,11 @@ impl Engine<'_> {
     /// Undoes an earlier fix, or without an id the latest one that can be.
     pub fn undo(&self, id: Option<i64>) -> Result<String, String> {
         let past = self.cache.fixes(None, 1000)?;
-        let can_undo = |f: &&Fix| IN_PLACE.contains(&f.status.as_str()) && !changes_of(f).is_empty();
         let fix = match id {
             Some(id) => past.iter().find(|f| f.id == id).ok_or_else(|| format!("There is no fix number {id}."))?,
-            None => past.iter().find(can_undo).ok_or("There is no fix to undo.")?,
+            None => past.iter().find(|f| can_undo(f)).ok_or("There is no fix to undo.")?,
         };
-        if !can_undo(&fix) {
+        if !can_undo(fix) {
             return Err(format!(
                 "Fix {} left no changed settings behind ({}), so there's nothing to undo.",
                 fix.id, fix.status
@@ -903,6 +948,11 @@ impl Engine<'_> {
     }
 }
 
+/// Whether an earlier fix left settings behind that can be put back.
+pub fn can_undo(fix: &Fix) -> bool {
+    IN_PLACE.contains(&fix.status.as_str()) && !changes_of(fix).is_empty()
+}
+
 fn changes_of(fix: &Fix) -> Vec<Difference> {
     fix.details["changes"].as_array().into_iter().flatten().filter_map(Difference::from_json).collect()
 }
@@ -920,8 +970,14 @@ const ORDER: [&str; 7] = [
 
 /// The latest scan's findings, each once, most urgent first.
 fn findings(cache: &Cache) -> Result<Vec<Value>, String> {
-    let scan = cache.scans(1)?.pop().ok_or("There is no saved scan yet. Run A1 and then A2 with --cache first.")?;
-    let mut found = cache.findings(&FindingFilter { scan_id: Some(scan.id), ..Default::default() })?;
+    let latest = cache.scan_times(1)?.pop();
+    let (scan, _) = latest.ok_or("There is no saved scan yet. Run A1 and then A2 with --cache first.")?;
+    findings_of(cache, scan)
+}
+
+/// One scan's findings, each once, most urgent first.
+pub fn findings_of(cache: &Cache, scan_id: i64) -> Result<Vec<Value>, String> {
+    let mut found = cache.findings(&FindingFilter { scan_id: Some(scan_id), ..Default::default() })?;
     found.reverse(); // Oldest first, which is A2's order.
     let mut seen = std::collections::HashSet::new();
     found.retain(|f| seen.insert(text(f, "finding_id").to_string()));
@@ -1001,7 +1057,7 @@ fn print_steps(steps: &[&str]) {
 }
 
 /// Only one A3 at a time: a double click must not run a fix twice.
-fn lock(db: &std::path::Path) -> Result<std::fs::File, String> {
+pub fn lock(db: &std::path::Path) -> Result<std::fs::File, String> {
     let path = db.with_extension("lock");
     let fail = |e: &dyn std::fmt::Display| format!("could not use {}: {e}", path.display());
     let file = std::fs::File::create(&path).map_err(|e| fail(&e))?;
@@ -1022,7 +1078,7 @@ fn run(args: &Args) -> Result<bool, String> {
     let cache = Cache::open(&args.cache_db, &args.cache_key)?;
     let _lock = if fixing || args.undo.is_some() { Some(lock(&args.cache_db)?) } else { None };
     let pc = this_computer::ThisComputer(Os::current());
-    let ask = |question: &str| !args.auto && (args.yes || ask_person(question));
+    let ask = |step: &Step| !args.auto && (args.yes || ask_person(&format!("{}?", step.what)));
     let engine = Engine { pc: &pc, cache: &cache, ask: &ask, say: &|line| println!("  {line}") };
 
     let cut_off = cache.fixes(None, 50)?.into_iter().find(|f| f.status == STARTED);
@@ -1346,7 +1402,7 @@ mod tests {
             let mut pc = adapter_off();
             let f = finding("interface_disabled", "Wi-Fi", "guided-fix");
             pc.admin = false;
-            assert_eq!(engine(&pc, cache, true).fix(&f).unwrap().status, Status::Failed);
+            assert_eq!(engine(&pc, cache, true).fix(&f).unwrap().status, Status::NeedsAdmin);
             assert!(statuses(cache).is_empty(), "missing rights don't count as a try");
             pc.admin = true;
             pc.refuse.set(true);
@@ -1404,6 +1460,16 @@ mod tests {
         assert!(undecided("dns_not_resolving", &fine).is_none());
         assert!(undecided("clock_not_synced", &json!({"clock_drift": {"synchronized": null}})).is_some());
         assert!(undecided("pmtu_blackhole", &json!({"pmtu_check": {"sizes_tested": []}})).is_some());
+    }
+
+    #[test]
+    fn repairs_are_the_rules_plan_knows() {
+        let source = include_str!("a3_fix.rs");
+        let plan = &source[source.find("pub fn plan(").unwrap()..source.find("/// Servers to use instead").unwrap()];
+        for rule in REPAIRS {
+            assert!(plan.contains(&format!("\"{rule}\" =>")), "{rule}");
+        }
+        assert_eq!(plan.matches("\n        \"").count(), REPAIRS.len());
     }
 
     /// Every guided problem either gets a fix or tells the person what to do.

@@ -8,9 +8,11 @@
 //! way to tell "wrong" from "unusual": for example nothing judges MTU, link
 //! speed or NAT type, because odd values there are often fine.
 //!
-//! VERSION: 0.10.0
+//! VERSION: 0.11.0
 //!
 //! CHANGELOG
+//! 0.11.0 -- A router that ignores pings is only worth a note when the internet
+//!           works: the connection goes through it, so it can't be unreachable.
 //! 0.10.0 -- First Rust version, with the same 27 rules. Firewall rules that
 //!           only affect incoming or forwarded traffic, or only HTTP/3, are no
 //!           longer blamed for a failure they can't cause. A Mac's proxy is
@@ -31,7 +33,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.10.0";
+pub const VERSION: &str = "0.11.0";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";
@@ -237,8 +239,13 @@ fn gateway_latency(scan: &Value) -> Findings {
     };
     let loss = latency["loss_percent"].as_f64().unwrap_or(0.0);
     if loss == 100.0 {
-        let summary = format!("The router ({target}) did not answer any of {} pings.", latency["sent"]);
-        add("gateway_unreachable", CRITICAL, summary, FIX_GUIDED);
+        let mut summary = format!("The router ({target}) did not answer any of {} pings.", latency["sent"]);
+        // Many routers ignore ping on purpose.
+        let works = Internet::of(scan) == Internet::Working;
+        if works {
+            summary += " The internet works, so this router just ignores pings.";
+        }
+        add("gateway_unreachable", if works { INFO } else { CRITICAL }, summary, FIX_GUIDED);
     } else if loss >= 20.0 {
         let summary = format!(
             "Losing {}% of pings to the router -- possible interference or cabling issue.",

@@ -4,9 +4,12 @@
 //! the same keys in the same order, so A2 reads either version's export.
 //! It finds and reports; deciding what's wrong is A2's job.
 //!
-//! VERSION: 0.17.0
+//! VERSION: 0.18.0
 //!
 //! CHANGELOG
+//! 0.18.0 -- For the app window: `run_discovery` reports which stage it's in,
+//!           and Windows tools no longer flash a black window when the program
+//!           that runs them has none.
 //! 0.17.0 -- The vendor table is now the full IEEE list instead of 17 entries
 //!           (3 of which were wrong). DNS servers listed below two or more IPv6
 //!           ones on Windows are no longer missed. Saving to the cache goes
@@ -29,7 +32,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use util::{Errors, Os};
 
-pub const VERSION: &str = "0.17.0";
+pub const VERSION: &str = "0.18.0";
 
 /// Which optional steps to leave out.
 #[derive(Default, Clone, Copy)]
@@ -54,6 +57,9 @@ fn warn(errors: &Errors) {
     }
 }
 
+/// The stages of a scan, in order. Names for a progress display.
+pub const STAGES: [&str; 6] = ["computer", "devices", "wifi", "internet", "firewall", "router"];
+
 /// Unwraps a (result, errors) pair after printing the errors.
 fn shown<T>((data, errors): (T, Errors)) -> (T, Errors) {
     warn(&errors);
@@ -70,8 +76,10 @@ fn show(v: &Value) -> String {
 }
 
 /// Runs the whole scan, printing progress as it goes, and returns the
-/// results in the shape A2 and A6 expect.
-pub fn run_discovery(os: Os, skip: Skip) -> Value {
+/// results in the shape A2 and A6 expect. `stage` is called with each of
+/// `STAGES` as it starts.
+pub fn run_discovery(os: Os, skip: Skip, stage: &dyn Fn(&'static str)) -> Value {
+    stage("computer");
     println!("Detecting local network...");
     let (local_ip, net) = local::local_ip_and_subnet(os);
     let gateway = local::default_gateway(os, local_ip);
@@ -156,6 +164,7 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
     println!("Reading system proxy configuration...");
     let (proxy, proxy_errors) = shown(system::proxy_config(os));
 
+    stage("devices");
     println!("\nPinging subnet (this can take a bit)...");
     let arp_before = lan::arp_table(os);
     // With no network at all the only address left is this machine's own
@@ -221,6 +230,7 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
         pool["used"], pool["total_usable"], pool["percent_used"]
     );
 
+    stage("wifi");
     let (mut networks, mut wifi_errors, mut advice) = (vec![], vec![], json!({}));
     if !skip.wifi {
         println!("\nScanning Wi-Fi networks...");
@@ -256,6 +266,7 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
         println!("  {:<15} services={}", show(&d["ip"]), d["services"]);
     }
 
+    stage("internet");
     let mut internet = json!({"reachable": null, "checks": []});
     let mut dns_resolution = json!({"servers_tested": [], "any_working": null});
     if !skip.internet {
@@ -347,6 +358,7 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
         }
     }
 
+    stage("firewall");
     let (mut rules, mut firewall_errors) = (vec![], vec![]);
     if !skip.firewall {
         println!("\nChecking local firewall rules for DNS/HTTP/HTTPS/DHCP/ICMP blocks...");
@@ -361,6 +373,7 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
         }
     }
 
+    stage("router");
     let (mut router, mut router_errors) = (json!({}), vec![]);
     let (mut upnp, mut upnp_errors) = (vec![], vec![]);
     if !skip.upnp {
@@ -584,7 +597,9 @@ pub mod util {
 
     /// Runs an OS tool, capturing its output, and stops it after `timeout_secs`.
     pub fn run(argv: &[&str], timeout_secs: f64) -> Result<Output, CmdError> {
-        let mut child = Command::new(argv[0])
+        let mut command = Command::new(argv[0]);
+        no_window(&mut command);
+        let mut child = command
             .args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -627,6 +642,22 @@ pub mod util {
         };
         Ok(Output { ok: status.success(), stdout: finish(stdout), stderr: finish(stderr) })
     }
+
+    /// Without this, Windows opens a black window for every tool that a program
+    /// with no console runs. With a console the tool has to share it, because
+    /// `decode_raw` relies on both using the same code page.
+    #[cfg(windows)]
+    fn no_window(command: &mut Command) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // SAFETY: takes nothing and only returns a number.
+        if unsafe { windows_sys::Win32::System::Console::GetConsoleOutputCP() } == 0 {
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn no_window(_: &mut Command) {}
 
     type Drain = (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>);
 
@@ -4340,6 +4371,7 @@ fn main() -> ExitCode {
             throughput: args.no_throughput,
             nat_type: args.no_nat_type,
         },
+        &|_| {},
     );
     let text = to_ascii_json(&results);
     let mut saved = true;

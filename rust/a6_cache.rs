@@ -11,9 +11,11 @@
 //! copied database, not a computer someone else controls. The Credential
 //! Manager needs the operating system's key store; A6 should move with it.
 //!
-//! VERSION: 0.5.0
+//! VERSION: 0.6.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- Stores A5's reports, in a new `reports` table. A damaged database can
+//!          be set aside for a new one, and old scans can be removed.
 //! 0.5.0 -- Stores what the Fix Engine (A3) did, in a new `fixes` table.
 //!          Databases from older versions get the table when they're opened.
 //! 0.4.0 -- First Rust version. Also opens databases made by v0.2.0, and
@@ -31,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 
 pub const DEFAULT_DB: &str = "network_cache.db";
 pub const DEFAULT_KEY: &str = "network_cache.key";
@@ -75,6 +77,12 @@ CREATE TABLE IF NOT EXISTS fixes (
     rule_id TEXT NOT NULL,
     action TEXT NOT NULL,
     status TEXT NOT NULL,
+    payload BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reports (
+    scan_id INTEGER PRIMARY KEY REFERENCES scans(id),
+    created_at TEXT NOT NULL,
+    source_version TEXT,
     payload BLOB NOT NULL
 );
 ";
@@ -458,6 +466,103 @@ impl Cache {
     }
 }
 
+impl Cache {
+    /// Stores the report on a scan, in place of an earlier one.
+    pub fn write_report(&self, scan_id: i64, source_version: &str, report: &Value) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO reports (scan_id, created_at, source_version, payload) VALUES (?1, ?2, ?3, ?4)",
+                params![scan_id, now_utc(), source_version, self.encrypt(report)],
+            )
+            .map(drop)
+            .map_err(|e| self.fail(e))
+    }
+
+    pub fn report(&self, scan_id: i64) -> Result<Option<Value>, String> {
+        let sql = "SELECT payload FROM reports WHERE scan_id = ?1";
+        let row = self.query(sql, [scan_id], |r| r.get::<_, Vec<u8>>(0))?.pop();
+        row.map(|payload| self.decrypt(&payload)).transpose()
+    }
+
+    /// Number and time of the latest scans, newest first, without reading them.
+    pub fn scan_times(&self, limit: u32) -> Result<Vec<(i64, String)>, String> {
+        self.query("SELECT id, scanned_at FROM scans ORDER BY id DESC LIMIT ?1", [limit], |r| r.try_into())
+    }
+
+    /// Removes all but the newest `keep` scans, with their findings and reports.
+    /// What A3 and A4 did is always kept: undo needs it.
+    pub fn remove_old_scans(&mut self, keep: u32) -> Result<usize, String> {
+        let old = "(SELECT id FROM scans ORDER BY id DESC LIMIT -1 OFFSET ?1)";
+        let mut remove = || -> rusqlite::Result<usize> {
+            let tx = self.conn.transaction()?;
+            tx.execute(&format!("DELETE FROM reports WHERE scan_id IN {old}"), [keep])?;
+            tx.execute(&format!("DELETE FROM findings WHERE scan_id IN {old}"), [keep])?;
+            tx.execute(&format!("UPDATE snapshots SET source_scan_id = NULL WHERE source_scan_id IN {old}"), [keep])?;
+            let removed = tx.execute(&format!("DELETE FROM scans WHERE id IN {old}"), [keep])?;
+            tx.commit()?;
+            Ok(removed)
+        };
+        remove().map_err(|e| format!("database {}: {e}", self.db.display()))
+    }
+
+    /// Whether everything in the database can still be read.
+    fn check(&self) -> Result<(), String> {
+        let answer = self.query("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))?;
+        if answer.first().is_none_or(|a| a != "ok") {
+            return Err(format!("the database is damaged: {}", answer.join("; ")));
+        }
+        // One row of each: they all use the same key.
+        self.scans(1)?;
+        self.fixes(None, 1)?;
+        self.snapshots(None, None, 1).map(drop)
+    }
+
+    /// Opens the cache. One that can't be read is moved to a folder of its own,
+    /// never deleted, and a new one takes its place. Returns that folder too.
+    ///
+    /// A database that is only busy, or that this user may not open, is not
+    /// damaged: that's an error, and nothing is moved.
+    pub fn open_or_replace(db: &Path, key: &Path) -> Result<(Cache, Option<PathBuf>), String> {
+        let problem = match Cache::open(db, key).and_then(|c| c.check().map(|()| c)) {
+            Ok(cache) => return Ok((cache, None)),
+            Err(e) => e,
+        };
+        if !is_damaged(db, key) {
+            return Err(problem);
+        }
+        let folder = db.with_file_name(format!("damaged-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S%3f")));
+        let fail = |e: std::io::Error| format!("{problem}; and it couldn't be moved to {}: {e}", folder.display());
+        std::fs::create_dir_all(&folder).map_err(fail)?;
+        let journal = PathBuf::from(format!("{}-journal", db.display()));
+        for file in [db, key, &journal] {
+            if let (true, Some(name)) = (file.exists(), file.file_name()) {
+                std::fs::rename(file, folder.join(name)).map_err(fail)?;
+            }
+        }
+        Ok((Cache::open(db, key)?, Some(folder)))
+    }
+}
+
+/// Whether the files themselves are the problem, so that trying again can't help.
+fn is_damaged(db: &Path, key: &Path) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    let Ok(key_text) = std::fs::read_to_string(key) else { return !key.exists() && db.exists() };
+    let Some(fernet) = Fernet::new(key_text.trim()) else { return true };
+    let read = || -> rusqlite::Result<bool> {
+        let conn = Connection::open(db)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let healthy: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        let mut readable = healthy == "ok";
+        for table in ["scans", "fixes", "snapshots"] {
+            let sql = format!("SELECT payload FROM {table} ORDER BY id DESC LIMIT 1");
+            let row: Option<Vec<u8>> = conn.query_row(&sql, [], |r| r.get(0)).optional()?;
+            readable &= row.is_none_or(|p| std::str::from_utf8(&p).is_ok_and(|t| fernet.decrypt(t).is_ok()));
+        }
+        Ok(!readable)
+    };
+    read().unwrap_or_else(|e| matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)))
+}
+
 /// Writes one row of each kind to a new database, reads them back, and checks
 /// that nothing private can be found in the file itself.
 pub fn selftest(db: &Path, key: &Path) -> Result<(), String> {
@@ -488,12 +593,18 @@ fn selftest_in(db: &Path, key: &Path) -> Result<(), String> {
     let snapshot_id = cache.write_snapshot("selftest", "selftest", &state, Some(SECRET), Some(scan_id))?;
     let fix_id = cache.start_fix("selftest_finding", "selftest_rule", "selftest", "started", &json!({}))?;
     cache.finish_fix(fix_id, "fixed", &state)?;
+    cache.write_report(scan_id, "selftest", &json!({}))?;
+    cache.write_report(scan_id, "selftest", &state)?;
 
     let scan = cache.scan(scan_id)?.ok_or("the scan wasn't found again")?;
     let found = cache.findings(&FindingFilter { scan_id: Some(scan_id), ..Default::default() })?;
     let snapshot = cache.snapshot(snapshot_id)?.ok_or("the snapshot wasn't found again")?;
     let fix = cache.fixes(Some("selftest_finding"), 1)?.pop().ok_or("the fix wasn't found again")?;
+    let report = cache.report(scan_id)?.ok_or("the report wasn't found again")?;
     drop(cache);
+    if report != state {
+        return Err("the report came back different".into());
+    }
     if scan.discovery["canary"] != SECRET {
         return Err("the scan came back different".into());
     }
