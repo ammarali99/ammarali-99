@@ -18,6 +18,7 @@
 //!          then. A key that isn't text counts as damaged too, and a database that
 //!          is busy, read-only or on a full disk never does. Two programs can start
 //!          a new cache at the same time. A scan is saved together with its findings.
+//!          SQLite's journal is emptied, not deleted, which fails less on Windows.
 //! 0.6.0 -- Stores A5's reports, in a new `reports` table. A damaged database can
 //!          be set aside for a new one, and old scans can be removed.
 //! 0.5.0 -- Stores what the Fix Engine (A3) did, in a new `fixes` table.
@@ -210,6 +211,17 @@ fn create_key(path: &Path) -> Result<String, String> {
     Ok(key)
 }
 
+/// Every connection to the database is made here, so that all of them keep the
+/// journal in the same way: emptied, not deleted. On Windows a delete goes wrong
+/// while another program, such as a virus scanner, looks at the file, and what
+/// was just saved is undone again.
+pub fn connect(db: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(db)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.query_row("PRAGMA journal_mode = TRUNCATE", [], |_| Ok(()))?;
+    Ok(conn)
+}
+
 pub struct Scan {
     pub id: i64,
     pub scanned_at: String,
@@ -297,9 +309,8 @@ impl Cache {
             None => create_key(key).map_err(|text| Fault { text, damaged: false })?,
         };
         let fernet = Fernet::new(&key_text).expect("read_key only returns valid keys");
-        let connect = || -> rusqlite::Result<Connection> {
-            let conn = Connection::open(db)?;
-            conn.busy_timeout(Duration::from_secs(5))?;
+        let prepare = || -> rusqlite::Result<Connection> {
+            let conn = connect(db)?;
             conn.pragma_update(None, "foreign_keys", true)?;
             conn.execute_batch(TABLES)?;
             // Added in v0.3.0; a database from v0.2.0 doesn't have it yet.
@@ -313,7 +324,7 @@ impl Cache {
             Ok(conn)
         };
         let fault = |e| Fault { damaged: is_damage(&e), text: format!("database {}: {e}", db.display()) };
-        let conn = connect().map_err(fault)?;
+        let conn = prepare().map_err(fault)?;
         Ok(Cache { conn, fernet, db: db.into(), key: key.into(), damaged: Cell::new(false) })
     }
 
@@ -646,9 +657,18 @@ impl Cache {
         let journal = PathBuf::from(format!("{}-journal", db.display()));
         for file in [db, key, &journal] {
             if let (true, Some(name)) = (file.exists(), file.file_name()) {
-                std::fs::rename(file, folder.join(name)).map_err(fail)?;
+                // On Windows a virus scanner can hold a file for a moment.
+                let mut tries = 0;
+                while let Err(e) = std::fs::rename(file, folder.join(name)) {
+                    tries += 1;
+                    if tries > 20 {
+                        return Err(fail(e));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         }
+        let _ = std::fs::write(folder.join("why.txt"), &problem);
         Ok((Cache::open_files(db, key).map_err(|fault| fault.text)?, Some(folder)))
     }
 }
@@ -928,7 +948,7 @@ mod tests {
         let t = Temp::new("old");
         let (db, key) = t.paths();
         std::fs::write(&key, Fernet::generate_key()).unwrap();
-        let old = Connection::open(&db).unwrap();
+        let old = connect(&db).unwrap();
         old.execute_batch(&TABLES.replace("    source_scan_id INTEGER REFERENCES scans(id),\n", "")).unwrap();
         drop(old);
         let cache = Cache::open(&db, &key).unwrap();
@@ -1020,7 +1040,7 @@ mod tests {
                 fill(&mut Cache::open(&db, &key).unwrap());
                 let id = if table == "reports" { "scan_id" } else { "id" };
                 let damage = format!("UPDATE {table} SET payload = zeroblob(100) WHERE {id} = {row}");
-                assert_eq!(Connection::open(&db).unwrap().execute(&damage, []).unwrap(), 1);
+                assert_eq!(connect(&db).unwrap().execute(&damage, []).unwrap(), 1);
                 let (cache, _) = Cache::open_or_replace(&db, &key).unwrap();
                 if read_all(&cache).is_err() {
                     blocked.push(format!("{table} {row}"));
@@ -1063,7 +1083,7 @@ mod tests {
         let (db, key) = t.paths();
         fill(&mut Cache::open(&db, &key).unwrap());
         for missing in ["reports", "fixes"] {
-            Connection::open(&db).unwrap().execute_batch(&format!("DROP TABLE {missing}")).unwrap();
+            connect(&db).unwrap().execute_batch(&format!("DROP TABLE {missing}")).unwrap();
             let (cache, moved) = Cache::open_or_replace(&db, &key).unwrap();
             assert!(moved.is_none() && cache.scans(9).unwrap().len() == 2);
             let latest = cache.scans(1).unwrap()[0].id;
@@ -1130,7 +1150,7 @@ mod tests {
         let t = Temp::new("busy");
         let (db, key) = t.paths();
         fill(&mut Cache::open(&db, &key).unwrap());
-        let other = Connection::open(&db).unwrap();
+        let other = connect(&db).unwrap();
         other.execute_batch("BEGIN EXCLUSIVE").unwrap();
         assert!(Cache::open_or_replace(&db, &key).err().unwrap().contains("locked"));
         other.execute_batch("COMMIT").unwrap();

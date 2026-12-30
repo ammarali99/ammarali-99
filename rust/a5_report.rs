@@ -1267,7 +1267,7 @@ mod tests {
         cache.start_fix("interface_disabled", "interface_disabled", "enable_adapter", "fixed", &json!({})).unwrap();
         let sql = "UPDATE scans SET scanned_at = '2031-01-01T10:00:00.000000+00:00';
                    UPDATE fixes SET started_at = '2031-01-01T10:01:00.000000+00:00';";
-        rusqlite::Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+        super::a6_cache::connect(&db).unwrap().execute_batch(sql).unwrap();
         // The clock is right again, and a new check finds the same problem.
         let new = cache.write_scan(&scan, None).unwrap();
         cache.write_findings(&[f], Some(new)).unwrap();

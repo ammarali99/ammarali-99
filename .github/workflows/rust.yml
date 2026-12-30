@@ -35,7 +35,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev
       - run: pip install cryptography
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast 2>&1 | tee cargo_all.txt
       - run: cargo build --release --locked && cargo build --locked --bins --examples
       # The same input through both versions, for all systems.
       - name: Compare A2 and A6 with the Python versions
@@ -77,7 +77,8 @@ jobs:
       - name: Show the results
         if: always()
         run: |
-          for f in a1 a2 a4 a6 garbage moments real_change a3_real live; do
+          ! [ -f cargo_all.txt ] || grep -aE -A3 'FAILED|^test result|panicked|^error' cargo_all.txt > cargo.txt || true
+          for f in cargo a1 a2 a4 a6 garbage moments real_change a3_real live; do
             [ -f $f.txt ] || continue
             # A notice holds one line, with these characters escaped.
             text=$(tail -c 6000 $f.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
@@ -156,5 +157,6 @@ jobs:
         if: always()
         run: |
           [ -f window.txt ] || exit 0
-          text=$(cat window.txt odd.txt 2>/dev/null | tail -c 6000 | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          touch odd.txt
+          text=$(cat window.txt odd.txt | tail -c 6000 | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::notice title=$RUNNER_OS ${{ matrix.target }} window::$text"

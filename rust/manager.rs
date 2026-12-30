@@ -1393,7 +1393,11 @@ mod tests {
                 let all: Vec<_> = (0..4).map(|_| s.spawn(open)).collect();
                 all.into_iter().filter_map(|t| t.join().unwrap().err()).collect()
             });
-            assert!(failed.is_empty(), "round {round}: {failed:?}");
+            let why = std::fs::read_dir(&folder)
+                .unwrap()
+                .flatten()
+                .find_map(|d| std::fs::read_to_string(d.path().join("why.txt")).ok());
+            assert!(failed.is_empty(), "round {round}: {failed:?} {why:?}");
         }
     }
 
@@ -1481,7 +1485,8 @@ mod tests {
         let cache = m.cache().unwrap();
         cache.start_fix("x", "x", "x", "fixed", &json!({})).unwrap();
         let sql = "UPDATE fixes SET payload = zeroblob(9) WHERE id = 1";
-        assert_eq!(rusqlite::Connection::open(m.db()).unwrap().execute(sql, []).unwrap(), 1);
+        assert_eq!(a3_fix::a4_rollback::a1_discovery::a6_cache::connect(&m.db()).unwrap().execute(sql, []).unwrap(), 1);
+        drop(cache); // Windows doesn't move a file that's open.
         let again = Manager::new(&m.folder, Arc::new(Pretend::default()), Box::new(|_| {})).unwrap();
         assert!(again.notice.lock().unwrap().is_some() || again.state().is_ok(), "{:?}", again.state().err());
     }

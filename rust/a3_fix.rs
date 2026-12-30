@@ -1426,6 +1426,7 @@ mod tests {
     /// Runs `test` with a fresh cache and removes it afterwards.
     fn with_cache(name: &str, test: impl FnOnce(&Cache)) {
         let dir = std::env::temp_dir().join(format!("a3-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cache = Cache::open(&dir.join("c.db"), &dir.join("c.key")).unwrap();
         test(&cache);
@@ -1648,7 +1649,7 @@ mod tests {
         let db = std::env::temp_dir().join(format!("a3-{}-{name}/c.db", std::process::id()));
         let sql = "UPDATE fixes SET started_at = strftime('%Y-%m-%dT%H:%M:%S', ?1, (id * 7) || ' days'),
                                     finished_at = strftime('%Y-%m-%dT%H:%M:%S', ?2, (id * 7) || ' days')";
-        rusqlite::Connection::open(db).unwrap().execute(sql, [started, finished]).unwrap();
+        super::a4_rollback::a1_discovery::a6_cache::connect(&db).unwrap().execute(sql, [started, finished]).unwrap();
     }
 
     /// Repairs from weeks apart, while the clock was some years ahead.
@@ -1679,7 +1680,10 @@ mod tests {
             set_times("battery", "2031-01-01", "2036-01-01");
             let db = std::env::temp_dir().join(format!("a3-{}-battery/c.db", std::process::id()));
             let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-            rusqlite::Connection::open(db).unwrap().execute("UPDATE fixes SET started_at = ?1", [now]).unwrap();
+            super::a4_rollback::a1_discovery::a6_cache::connect(&db)
+                .unwrap()
+                .execute("UPDATE fixes SET started_at = ?1", [now])
+                .unwrap();
             let mut pc = Fake::new(&[], json!({}));
             pc.broken = Box::new(|pc| pc.log.borrow().is_empty());
             let report =
@@ -1734,7 +1738,10 @@ mod tests {
             e.undo(None).unwrap();
             assert_eq!((pc.get(ADAPTER.0, ADAPTER.1), statuses(cache)), (json!(false), vec!["undone".to_string()]));
             let db = std::env::temp_dir().join(format!("a3-{}-undo/c.db", std::process::id()));
-            rusqlite::Connection::open(db).unwrap().execute_batch("DROP TABLE fixes").unwrap();
+            super::a4_rollback::a1_discovery::a6_cache::connect(&db)
+                .unwrap()
+                .execute_batch("DROP TABLE fixes")
+                .unwrap();
             let before = pc.log.borrow().len();
             assert!(e.fix(&finding("interface_disabled", "Wi-Fi", "guided-fix")).is_err());
             assert_eq!(pc.log.borrow().len(), before, "without a way back nothing is changed");
