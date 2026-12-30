@@ -1070,11 +1070,14 @@ pub fn undoable(cache: &Cache) -> Result<Vec<i64>, String> {
     Ok(cache.fixes(None, u32::MAX)?.iter().filter(|f| can_undo(f)).map(|f| f.id).collect())
 }
 
-/// Whether the last change of settings was cut off, by a crash or a power cut.
+/// Whether the last change of settings was cut off, by a crash or a power cut,
+/// and there was no new check since.
 pub fn was_cut_off(cache: &Cache) -> Result<bool, String> {
+    let newest = cache.scan_times(1)?.first().map(|(id, _)| *id);
     let past = cache.fixes(None, u32::MAX)?;
     let last = past.iter().find(|f| f.details["changes"].as_array().is_some_and(|c| !c.is_empty()));
-    Ok(last.is_some_and(|f| f.status == STARTED && can_undo(f)))
+    let checked_since = |f: &Fix| f.details["scan_id"].as_i64().is_some_and(|scan| newest.is_some_and(|n| n > scan));
+    Ok(last.is_some_and(|f| f.status == STARTED && can_undo(f) && !checked_since(f)))
 }
 
 /// What a fix changed. Nothing if any of it isn't what that fix does: another

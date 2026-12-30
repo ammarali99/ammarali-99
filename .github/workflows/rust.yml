@@ -47,6 +47,10 @@ jobs:
         run: |
           python tests/a1/compare.py | tee a1.txt
           python tests/a4/compare.py | tee a4.txt
+          python tests/a1/garbage.py | tee garbage.txt
+      - name: Bad moments
+        if: runner.os == 'Linux'
+        run: sudo "$(command -v python)" -u tests/manager/bad_moments.py target/release 2>&1 | tee moments.txt
       # For real, on this system.
       - name: Change real settings and let A4 put them back
         if: success() || failure()
@@ -73,7 +77,7 @@ jobs:
       - name: Show the results
         if: always()
         run: |
-          for f in a1 a2 a4 a6 real_change a3_real live; do
+          for f in a1 a2 a4 a6 garbage moments real_change a3_real live; do
             [ -f $f.txt ] || continue
             # A notice holds one line, with these characters escaped.
             text=$(tail -c 6000 $f.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
@@ -142,9 +146,15 @@ jobs:
           [ "$RUNNER_OS" != Linux ] || start="sudo xvfb-run -a"
           [ "$RUNNER_OS" != macOS ] || start=sudo
           $start "$(command -v python)" -u tests/app/click_through.py out --change-this-computer 2>&1 | tee window.txt
+      - name: Odd cases
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        run: |
+          cargo build --locked --bins --features self-test
+          sudo xvfb-run -a "$(command -v python)" -u tests/app/odd_cases.py target/debug 2>&1 | tee odd.txt
       - name: Show the results
         if: always()
         run: |
           [ -f window.txt ] || exit 0
-          text=$(tail -c 6000 window.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          text=$(cat window.txt odd.txt 2>/dev/null | tail -c 6000 | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::notice title=$RUNNER_OS ${{ matrix.target }} window::$text"

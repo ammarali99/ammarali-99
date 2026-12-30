@@ -8,15 +8,15 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.18.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
-| A2 Rule Engine | `a2_rules.rs` v0.11.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py` |
-| A3 Fix Engine | `a3_fix.rs` v0.2.0 | New, no Python version. See below |
-| A4 Snapshot/Rollback | `a4_rollback.rs` v0.6.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A5 Report Generator | `a5_report.rs` v0.1.0 | New. Explains everything in plain English and Arabic |
-| A6 Encrypted Cache | `a6_cache.rs` v0.6.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes and reports |
-| Credential Manager | `credential_manager.rs` v0.1.0 | New. Keeps router logins. Nothing uses them yet |
-| Manager | `manager.rs` v0.1.0 | New. Starts each engine when it's its turn |
-| App window | `app.rs` + `app.html` v0.1.0 | New. What the customer sees |
+| A1 Discovery | `a1_discovery.rs` v0.19.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
+| A2 Rule Engine | `a2_rules.rs` v0.12.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py` |
+| A3 Fix Engine | `a3_fix.rs` v0.3.0 | New, no Python version. See below |
+| A4 Snapshot/Rollback | `a4_rollback.rs` v0.7.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
+| A5 Report Generator | `a5_report.rs` v0.2.0 | New. Explains everything in plain English and Arabic |
+| A6 Encrypted Cache | `a6_cache.rs` v0.7.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes and reports |
+| Credential Manager | `credential_manager.rs` v0.2.0 | New. Keeps router logins. Nothing uses them yet |
+| Manager | `manager.rs` v0.2.0 | New. Starts each engine when it's its turn |
+| App window | `app.rs` + `app.html` v0.2.0 | New. What the customer sees |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `Cargo.toml`, which lists the libraries; and the tests. Engines that
@@ -34,16 +34,22 @@ The engines don't watch the cache. The manager calls one, it does its job, saves
 1. **A check:** A1 scans. A2 finds the problems. A5 writes the report. A3 does the two repairs that need no question, and
    A5 updates the report. Every step works on the same scan number.
 2. **A repair** (Fix or Undo): A3, which uses A4, then A5.
-3. **Going back to an earlier check:** A4, then A5.
+3. **Going back to an earlier check:** A3, which uses A4, then A5. It can be undone, and it's put back if the connection
+   got worse. Settings the earlier check couldn't read are left alone.
 
-One job runs at a time. A scan that crashes or takes over 10 minutes ends with a message, and the app keeps running. A
-cache that can't be read is moved to a folder of its own and a new one is started, with a message. Closing the window in
-the middle of a repair waits until the repair is finished. Only the newest 100 checks are kept; what was changed is kept
+One job runs at a time, and one copy of the app. A job that crashes or a scan that takes over 10 minutes ends with a
+message, and the app keeps running. Every saved row is read at the start; a cache that's damaged is moved to a folder of
+its own and a new one is started, with a message. Closing the window in the middle of a repair waits until the repair is
+finished, for 10 minutes at most. After a repair that was cut off, the next start says so. Only the newest 100 checks are kept; what was changed is kept
 for good, because undo needs it.
 
 The window shows `app.html` with the browser part of the system: WebView2 on Windows (part of Windows 11 and most Windows
 10 computers), WebKit elsewhere. Nothing is loaded from the internet and no port is opened. Names found on the network are
 shown as text only, and no script but the app's own can run.
+
+The app runs with administrator rights, so it trusts little: tools are started only from the system's own folders, links
+in the app's folder are refused, saved changes are checked again before they're put back, and what devices on the network
+send has a size and time limit.
 
 The app's files are in `%LOCALAPPDATA%\Network App`, `~/.local/share/network-app` or
 `~/Library/Application Support/Network App`. On Windows it asks for administrator rights when it starts; without them it
@@ -95,9 +101,11 @@ change and read it back, then check the connection and the problem again. If the
 help, the settings are put back without being asked. If saving fails, nothing is changed.
 
 **Circuit breaker.** The same fix for the same problem stops after 3 times in 24 hours. One that made the connection
-worse stops at once. `--try-again` allows it again. Fixes that a person undid don't count.
+worse stops at once. `--try-again` allows it again. Fixes that a person undid don't count, nor do ones
+dated in the future by a wrong clock.
 
-**Undo** goes back to the settings from just before that fix, and touches nothing else. If someone changed the setting
+**Undo** goes back to the settings from just before that fix, and touches nothing else. The window asks first and shows
+the values. If someone changed the setting
 again since, it's left alone. A fix that was cut off (power, crash) can be undone too.
 
 **Internet use.** A3 makes no checks of its own. It runs A1's again to see if a fix worked, and asks 1.1.1.1 and 8.8.8.8
@@ -129,12 +137,17 @@ only in Rust.
 
 **Linux**
 - `192.168.1.5` could match another adapter's `192.168.1.50`.
+- A firewall rule for one address, adapter, program or kind of packet was blamed for the whole outage.
+- An nft chain for incoming traffic was taken for one for outgoing traffic.
 
 **All systems**
 - The NAT check used two separate sockets, which get different ports behind any router, so nearly every
   router looked "symmetric".
 - A captive portal that redirects to its login page is now detected from the redirect itself.
 - A slow traceroute keeps the hops it found instead of losing them all.
+- Words after `#` in the hosts file were taken for names.
+- A network larger than a /20 took hours. Now only the parts around this computer and its router are searched, and the
+  scan says so.
 - With no network connected, the machine no longer "finds" 254 devices that are all itself.
 
 Devices are also checked for names and open ports at the same time instead of one by one.
@@ -147,6 +160,7 @@ the npm package `oui-data` 2.1.89.
 - A firewall rule for incoming or forwarded traffic was blamed for DNS or internet failures, which only a rule for
   outgoing traffic can cause. So was a rule that blocks only HTTP/3 (UDP 443).
 - A proxy set on a Mac was never recognised.
+- A redirect in the hosts file written in capitals was missed.
 - A router that ignores pings was called a critical problem even with working internet. Many do that on purpose, so it's
   now only a note then, and a firewall rule isn't blamed for it.
 
@@ -159,7 +173,8 @@ the npm package `oui-data` 2.1.89.
 - On Linux, going back to DHCP left the fixed address in place next to the new one.
 - Switching off a firewall rule switched off every rule with the same name. It's now narrowed by direction and
   protocol, checked afterwards, recorded in the cache, and the message says how to undo it.
-- Removing a line from the hosts file could change the file's other line endings or characters.
+- Removing a line from the hosts file could change the file's other line endings or characters. A copy,
+  `hosts.network-app-backup`, is now saved next to it first.
 - A DNS server that doesn't answer right now can be put back. Windows refused it.
 - The Windows proxy is put back to "none" if there was none, and open programs are told about it.
 
@@ -181,6 +196,11 @@ the npm package `oui-data` 2.1.89.
 Each `compare.py` gives the Python and Rust versions the same input and fails on any difference that isn't listed in it
 with a reason. `compare_live.py` runs both versions of A1 on the machine you're on.
 
+`tests/a1/garbage.py` gives A1 cut-off and scrambled tool output. `tests/manager/bad_moments.py` (Linux, as root, with
+`cargo build --release --bins && cargo build --bins` done) kills a check, starts two at once, takes the network away and
+tries a very large one. `tests/app/odd_cases.py` opens the window with damaged data, twice at once, and after a repair
+that was killed.
+
 `tests/a4/real_change.py` changes real settings and has A4 put them back. It's for throwaway machines: GitHub
 runs it on Windows, Linux and macOS for every pull request. `tests/a3/real_change.py` does the same for A3: it breaks
 something for real, then checks the fix, a second run, and the undo.
@@ -198,7 +218,6 @@ it on all three systems. It needs `cargo build --features self-test`, which is n
 - **English Windows only.** The Windows checks read tool output such as "Subnet Mask", which other languages
   translate. Same as the Python version.
 - `wmic` (link speed, drivers) is missing from newer Windows 11 versions; those two checks then say so.
-- Large networks (a /16) take a very long time to sweep.
 - SNMP isn't built.
 - A4 puts DNS servers back as fixed ones, even if DHCP had supplied them: a scan doesn't record which it was. The
   servers are the same.
@@ -208,7 +227,8 @@ it on all three systems. It needs `cargo build --features self-test`, which is n
 - A4 can switch firewall rules off on Windows only, and can turn a Mac's proxy off but not on.
 - A4 covers this computer only. Router settings need the Credential Manager first.
 - The Wi-Fi radio switch hasn't been tried on a real Windows computer with Wi-Fi yet. Test it carefully.
-- The cache key sits in a file next to the database, also on Windows.
+- The cache key sits in a file next to the database, also on Windows, so another program of the same user could read or
+  change it. An installer could use a folder only administrators can write to.
 
 ## Dependencies
 

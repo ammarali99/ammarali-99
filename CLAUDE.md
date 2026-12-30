@@ -142,22 +142,24 @@ in `rust/`, one file per engine:
 
 | File | Version | What it is |
 |---|---|---|
-| `a1_discovery.rs` | 0.18.0 | A1 |
-| `a2_rules.rs` | 0.11.0 | A2, 27 rules |
-| `a3_fix.rs` | 0.2.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one |
-| `a4_rollback.rs` | 0.6.0 | A4 |
-| `a5_report.rs` | 0.1.0 | A5, English and Arabic |
-| `a6_cache.rs` | 0.6.0 | A6 |
-| `credential_manager.rs` | 0.1.0 | Encrypted router logins. Nothing uses them yet |
-| `manager.rs` | 0.1.0 | Starts each engine in order |
-| `app.rs` + `app.html` | 0.1.0 | The app window (WebView2 on Windows) |
+| `a1_discovery.rs` | 0.19.0 | A1 |
+| `a2_rules.rs` | 0.12.0 | A2, 27 rules |
+| `a3_fix.rs` | 0.3.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one |
+| `a4_rollback.rs` | 0.7.0 | A4 |
+| `a5_report.rs` | 0.2.0 | A5, English and Arabic |
+| `a6_cache.rs` | 0.7.0 | A6 |
+| `credential_manager.rs` | 0.2.0 | Encrypted router logins. Nothing uses them yet |
+| `manager.rs` | 0.2.0 | Starts each engine in order |
+| `app.rs` + `app.html` | 0.2.0 | The app window (WebView2 on Windows) |
 
 `rust/README.md` says how to run, build and test them, which problem gets which
 fix, what differs from Python and why, and the known gaps. The Python files stay
 only as the reference the parity tests compare with, so make changes in Rust.
 GitHub tests every pull request on Windows, Linux and macOS, including real
 setting changes that A4 has to put back, and clicks through the real app window.
-Not yet run on Ammar's own PC and router. The Arabic texts still need a native
+After the build, an architect, a tester and a security reviewer went over the
+whole app (2026-12-30) and what they found was fixed; the small things left are
+under "Known gaps" there. Not yet run on Ammar's own PC and router. The Arabic texts still need a native
 reader's check. Python to Rust was Ammar's decision (2026-12-29).
 
 The rest of this section describes the Python versions. The behaviour is the
@@ -1135,6 +1137,9 @@ A7 and AI1 are not started yet.
   something works until it's been run against real devices. The engines were
   built one at a time; the app around them was built in one go at Ammar's
   request (2026-12-30).
+- **Robust first** (Ammar, 2026-12-30): an architect plans, a builder codes, a
+  tester writes and runs tests, and a security reviewer checks. Fix and test
+  again until everything passes.
 - **Ammar can read code but isn't a professional coder.** Explain what code
   does clearly, without being condescending, and without assuming deep
   Python/networking-library familiarity.

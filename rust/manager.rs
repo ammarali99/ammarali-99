@@ -1612,8 +1612,9 @@ mod tests {
     fn says_at_the_start_that_a_repair_was_interrupted() {
         let (m, _) = manager("cut", Pretend::default());
         let change = Difference::new("interface_admin_state", "Wi-Fi", json!(true), json!(false));
-        let details = json!({"changes": [change]});
         let cache = m.cache().unwrap();
+        let scan = cache.write_scan(&json!({}), None).unwrap();
+        let details = json!({"changes": [change], "scan_id": scan});
         let id = cache.start_fix("x", "x", "enable_adapter", "started", &details).unwrap();
         cache.start_fix("x", "x", "sync_clock", "fixed", &json!({"changes": []})).unwrap();
         let held = a3_fix::lock(&m.db()).unwrap();
@@ -1621,6 +1622,8 @@ mod tests {
         drop(held);
         let again = quiet(&m.folder).unwrap();
         assert!(again.notice.lock().unwrap().as_ref().unwrap().en.contains("interrupted"));
+        cache.write_scan(&json!({}), None).unwrap();
+        assert!(quiet(&m.folder).unwrap().notice.lock().unwrap().is_none(), "not again after a new check");
         cache.finish_fix(id, "fixed", &details).unwrap();
         assert!(quiet(&m.folder).unwrap().notice.lock().unwrap().is_none());
     }
