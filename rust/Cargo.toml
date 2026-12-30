@@ -1,10 +1,26 @@
 [package]
 name = "network-app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Offline network diagnostic and self-healing app"
 publish = false
 autobins = false
+build = "build.rs"
+default-run = "network_app"
+
+[features]
+default = ["window"]
+# The app's window. Without it the engines build on a Linux machine that has no
+# WebKitGTK: cargo build --no-default-features
+window = ["dep:rfd", "dep:tao", "dep:wry"]
+# Lets a test script click through the window. Never in what customers get.
+self-test = ["window"]
+
+# What customers start. It holds all the engines.
+[[bin]]
+name = "network_app"
+path = "app.rs"
+required-features = ["window"]
 
 # One engine, one file. Each file is a program of its own, and the engines
 # that need another one load its file.
@@ -25,24 +41,39 @@ name = "a4_rollback"
 path = "a4_rollback.rs"
 
 [[bin]]
+name = "a5_report"
+path = "a5_report.rs"
+
+[[bin]]
 name = "a6_cache"
 path = "a6_cache.rs"
 
+[[bin]]
+name = "credential_manager"
+path = "credential_manager.rs"
+
+[[bin]]
+name = "manager"
+path = "manager.rs"
+
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["now"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive"] }
 dns-lookup = "4.0"
 fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto"] }
 getrandom = "0.3"
 mac_address = "1.2"
 regex = "1.13"
+rfd = { version = "0.18", default-features = false, features = ["gtk3"], optional = true }
 roxmltree = "0.21"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
+tao = { version = "0.38", optional = true }
 ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
+wry = { version = "0.58", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
@@ -51,9 +82,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_Globalization",
     "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinInet",
+    "Win32_Security_Cryptography",
     "Win32_System_Console",
+    "Win32_System_SystemInformation",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
 
 [profile.release]
 lto = "thin"

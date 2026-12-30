@@ -124,6 +124,27 @@ def comparable(finding):
 BROKEN = {"gateway": "1.1.1.1", "dns_servers": ["x"], "internet": {"reachable": False}}
 
 
+def expect_note(finding, scan):
+    """Rust: a silent router is only a note when the internet works."""
+    if finding["rule_id"] == "gateway_unreachable" and scan.get("internet", {}).get("reachable") is True:
+        note = " The internet works, so this router just ignores pings."
+        return {**finding, "severity": "info", "summary": finding["summary"] + note}
+    return finding
+
+
+def expect_firewall(finding, scan):
+    """Rust: nor does it make a firewall rule worth a warning. None if Rust reports nothing."""
+    silent = "the router isn't responding to pings"
+    if finding["rule_id"] != "firewall_blocking_connectivity" or not finding["summary"].endswith(silent + "."):
+        return finding
+    if scan.get("internet", {}).get("reachable") is not True:
+        return finding
+    dns_broken = (scan.get("dns_resolution") or {}).get("any_working") is False
+    if finding["evidence"]["firewall_rule"]["service"] == "ALL" and dns_broken:
+        return {**finding, "summary": finding["summary"].replace(silent, "DNS isn't resolving")}
+    return None
+
+
 def blocked(**rule):
     return {**BROKEN, "firewall_rules": [{"name": "r", "protocol": "tcp", **rule}]}
 
@@ -151,7 +172,8 @@ def main():
         for f in expected:
             key = (f["rule_id"], f["severity"])
             seen[key] = seen.get(key, 0) + 1
-        expected = [comparable(f) for f in json.loads(json.dumps(expected))]
+        expected = [expect_note(comparable(f), data) for f in json.loads(json.dumps(expected))]
+        expected = [f for f in (expect_firewall(f, data) for f in expected) if f]
         actual = [comparable(f) for f in result["findings"]]
         if expected != actual or result["errors"]:
             failed += 1

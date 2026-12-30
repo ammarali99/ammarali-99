@@ -1,0 +1,1377 @@
+//! Module A5: the Report Generator.
+//!
+//! Turns what the other engines saved into a short report a customer can read,
+//! in English and in Arabic: is the network all right, what's wrong, what that
+//! means, what to do, and what this app changed.
+//!
+//! It reads the scan (A1), the problems (A2), the fixes and undos (A3) and the
+//! rollbacks (A4) from A6, and saves the report there. It never talks to the
+//! other engines, and uses no internet: every text is a template in this file.
+//!
+//! VERSION: 0.2.0
+//!
+//! CHANGELOG
+//! 0.2.0 -- What was done is described from the changes themselves. A repair
+//!          belongs to its check by number, not by time. A repair that was put
+//!          back to an earlier check isn't "solved", and a problem that went away
+//!          is, in the headline too. The history keeps everything Undo can reach.
+//! 0.1.0 -- First version.
+
+// Other parts of the app load this file too, and none of them uses all of it.
+#![allow(dead_code)]
+
+#[path = "a6_cache.rs"]
+mod a6_cache;
+
+use a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix, Snapshot};
+use clap::{Parser, ValueEnum};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+pub const VERSION: &str = "0.2.0";
+
+/// The same text in both languages.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Text {
+    pub en: String,
+    pub ar: String,
+}
+
+fn t(en: impl Into<String>, ar: impl Into<String>) -> Text {
+    Text { en: en.into(), ar: ar.into() }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, ValueEnum)]
+pub enum Lang {
+    En,
+    Ar,
+}
+
+/// A name or number inside a sentence, marked so that it keeps its own
+/// direction: without this "192.168.1.1" can come out backwards in Arabic.
+fn own(v: &Value) -> String {
+    let text = match v {
+        Value::Null => "?".to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    // Names come from other devices, so they may hold marks of their own.
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{200E}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .collect();
+    format!("\u{2068}{clean}\u{2069}")
+}
+
+fn list(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
+
+// ---- The texts ----
+
+/// How one kind of problem is explained.
+pub struct Explained {
+    pub title: Text,
+    /// What it means for the customer.
+    pub meaning: Text,
+    /// What a person can do, in order.
+    pub steps: Vec<Text>,
+}
+
+fn restart_router() -> Text {
+    t(
+        "Unplug the router for 30 seconds, plug it back in, and wait 2 minutes.",
+        "افصل الراوتر عن الكهرباء لمدة 30 ثانية، ثم أعد تشغيله وانتظر دقيقتين.",
+    )
+}
+
+/// Explains one of A2's findings in plain words.
+pub fn explain(finding: &Value) -> Explained {
+    let target = own(&finding["target"]);
+    let evidence = &finding["evidence"];
+    let (title, meaning, steps) = match field(finding, "rule_id") {
+        "wifi_radio_software_off" => (
+            t("Wi-Fi is switched off", "الواي فاي مطفأ"),
+            t(
+                "Wi-Fi is turned off on this computer, so it can't join any wireless network.",
+                "الواي فاي مطفأ في هذا الكمبيوتر، لذلك لا يمكنه الاتصال بأي شبكة لاسلكية.",
+            ),
+            vec![
+                t("Turn off Airplane mode.", "أطفئ وضع الطيران."),
+                t(
+                    "Press the Wi-Fi key on the keyboard, often Fn with a key that shows an antenna.",
+                    "اضغط زر الواي فاي في لوحة المفاتيح، وغالباً يكون Fn مع زر عليه رسم هوائي.",
+                ),
+            ],
+        ),
+        "wifi_radio_hardware_off" => (
+            t("Wi-Fi is off by a switch on the computer", "الواي فاي مطفأ من مفتاح في الكمبيوتر"),
+            t(
+                "A physical switch or button on this computer turned Wi-Fi off. No program can turn it back on.",
+                "يوجد مفتاح أو زر في الكمبيوتر نفسه أطفأ الواي فاي، ولا يمكن لأي برنامج تشغيله.",
+            ),
+            vec![t(
+                "Look for a small Wi-Fi switch on the side or front of the computer and turn it on.",
+                "ابحث عن مفتاح واي فاي صغير على جانب الكمبيوتر أو في مقدمته وشغّله.",
+            )],
+        ),
+        "interface_disabled" => (
+            t(format!("Network adapter {target} is turned off"), format!("كرت الشبكة {target} مطفأ")),
+            t(
+                "This computer can't use this connection until the adapter is turned on again.",
+                "لا يمكن للكمبيوتر استخدام هذا الاتصال حتى يتم تشغيل الكرت من جديد.",
+            ),
+            vec![t(
+                "Open the system's network settings and turn the adapter on.",
+                "افتح إعدادات الشبكة في النظام وشغّل الكرت.",
+            )],
+        ),
+        "interface_not_connected" => (
+            t(format!("Nothing is connected to {target}"), format!("لا يوجد اتصال على {target}")),
+            t(
+                "This adapter is on, but there's no cable in it or no Wi-Fi network chosen. That's normal if you don't \
+                 use it.",
+                "هذا الكرت يعمل، لكن لا يوجد كيبل موصول به أو لم يتم اختيار شبكة واي فاي. هذا طبيعي إذا كنت لا تستخدمه.",
+            ),
+            vec![
+                t(
+                    "For a cable: push both ends in until they click, then try another cable or another port on the \
+                     router.",
+                    "إذا كان كيبلاً: ثبّت الطرفين جيداً حتى تسمع صوت التثبيت، ثم جرّب كيبلاً آخر أو منفذاً آخر في الراوتر.",
+                ),
+                t(
+                    "For Wi-Fi: choose your network from the list and connect.",
+                    "إذا كان واي فاي: اختر شبكتك من القائمة واتصل بها.",
+                ),
+            ],
+        ),
+        "gateway_not_found" => (
+            t("No router was found", "لم يتم العثور على الراوتر"),
+            t(
+                "This computer isn't getting an address from a router, so it can't reach the internet.",
+                "هذا الكمبيوتر لا يحصل على عنوان من الراوتر، لذلك لا يمكنه الوصول إلى الإنترنت.",
+            ),
+            vec![
+                t(
+                    "Check that the router has power and its lights are on.",
+                    "تأكد أن الراوتر موصول بالكهرباء وأن أضواءه تعمل.",
+                ),
+                t(
+                    "Check the cable, or that you're connected to your own Wi-Fi.",
+                    "تأكد من الكيبل، أو من أنك متصل بشبكة الواي فاي الخاصة بك.",
+                ),
+                restart_router(),
+            ],
+        ),
+        "gateway_unreachable" if finding["severity"] == "info" => (
+            t("The router ignores test messages", "الراوتر يتجاهل رسائل الاختبار"),
+            t(
+                "Many routers do this on purpose. Your internet works, so there's nothing to do.",
+                "تفعل ذلك أجهزة راوتر كثيرة عمداً. الإنترنت يعمل عندك، فلا داعي لفعل أي شيء.",
+            ),
+            vec![],
+        ),
+        "gateway_unreachable" => (
+            t("The router doesn't answer", "الراوتر لا يستجيب"),
+            t(
+                "The router didn't answer any test message. It may be off, frozen, or no longer connected to this \
+                 computer.",
+                "لم يستجب الراوتر لأي رسالة اختبار. قد يكون مطفأً أو متوقفاً عن العمل، أو لم يعد متصلاً بهذا الكمبيوتر.",
+            ),
+            vec![
+                t(
+                    "Check that the router has power and its lights are on.",
+                    "تأكد أن الراوتر موصول بالكهرباء وأن أضواءه تعمل.",
+                ),
+                restart_router(),
+            ],
+        ),
+        "gateway_packet_loss" => {
+            let loss = own(&evidence["gateway_latency"]["loss_percent"]);
+            (
+                t("The connection to the router is unstable", "الاتصال بالراوتر غير مستقر"),
+                t(
+                    format!(
+                        "{loss}% of the test messages to the router got lost. Pages may load slowly and calls may cut \
+                         out."
+                    ),
+                    format!("ضاع {loss}% من رسائل الاختبار إلى الراوتر. قد تفتح الصفحات ببطء وقد تنقطع المكالمات."),
+                ),
+                vec![
+                    t(
+                        "On Wi-Fi: move closer to the router, away from microwaves and thick walls.",
+                        "على الواي فاي: اقترب من الراوتر وابتعد عن المايكروويف والجدران السميكة.",
+                    ),
+                    t(
+                        "On a cable: try another cable or another port on the router.",
+                        "على الكيبل: جرّب كيبلاً آخر أو منفذاً آخر في الراوتر.",
+                    ),
+                ],
+            )
+        }
+        "gateway_high_latency" => (
+            t("The router answers slowly", "الراوتر يستجيب ببطء"),
+            t(
+                "Messages to your own router take longer than normal. The router may be busy, or the Wi-Fi signal weak.",
+                "الرسائل إلى الراوتر تستغرق وقتاً أطول من الطبيعي. قد يكون الراوتر مشغولاً أو إشارة الواي فاي ضعيفة.",
+            ),
+            vec![t("Move closer to the router, or use a cable.", "اقترب من الراوتر أو استخدم كيبلاً."), restart_router()],
+        ),
+        "gateway_high_jitter" => (
+            t("The connection isn't steady", "الاتصال غير ثابت"),
+            t(
+                "The time messages take to the router keeps changing. Voice and video calls may sound choppy.",
+                "الوقت الذي تستغرقه الرسائل إلى الراوتر يتغير باستمرار. قد يتقطع الصوت والصورة في المكالمات.",
+            ),
+            vec![t("Move closer to the router, or use a cable.", "اقترب من الراوتر أو استخدم كيبلاً.")],
+        ),
+        "internet_unreachable" => {
+            let router_answers = evidence["gateway_latency"]["received"].as_f64().is_some_and(|n| n > 0.0);
+            let meaning = if router_answers {
+                t(
+                    "Your router works, but it has no internet. The cause is most likely the line or your internet \
+                     provider.",
+                    "الراوتر يعمل، لكن لا يصله إنترنت. السبب غالباً في الخط أو عند شركة الإنترنت.",
+                )
+            } else {
+                t(
+                    "Neither the internet nor the router could be reached. The cause is most likely inside your own \
+                     network.",
+                    "لا يمكن الوصول إلى الإنترنت ولا إلى الراوتر. السبب غالباً داخل شبكتك.",
+                )
+            };
+            (
+                t("There is no internet", "لا يوجد إنترنت"),
+                meaning,
+                vec![
+                    t(
+                        "Look at the router or fibre box: a red light, or a dark PON or Internet light, means the line \
+                         is down.",
+                        "انظر إلى الراوتر أو جهاز الفايبر: الضوء الأحمر، أو انطفاء ضوء PON أو Internet، يعني أن الخط مقطوع.",
+                    ),
+                    restart_router(),
+                    t(
+                        "If it's still down, call your internet provider and say that the router works but has no \
+                         internet.",
+                        "إذا بقي مقطوعاً، اتصل بشركة الإنترنت وأخبرهم أن الراوتر يعمل لكن بدون إنترنت.",
+                    ),
+                ],
+            )
+        }
+        "ip_pool_near_exhaustion" => (
+            t("The network is almost full", "الشبكة شبه ممتلئة"),
+            t(
+                "Nearly every address on this network is in use. New phones and computers may not be able to connect.",
+                "معظم العناوين في هذه الشبكة مستخدمة. قد لا تتمكن هواتف أو أجهزة جديدة من الاتصال.",
+            ),
+            vec![
+                t("Disconnect devices that aren't used.", "افصل الأجهزة غير المستخدمة."),
+                t(
+                    "In the router's page, make the DHCP range larger or the lease time shorter.",
+                    "من صفحة إعدادات الراوتر، وسّع نطاق DHCP أو قلّل مدة الحجز (Lease Time).",
+                ),
+            ],
+        ),
+        "upnp_sanity_note" => (
+            t("A note about the router", "ملاحظة عن الراوتر"),
+            t(
+                "The router reported something unusual about itself. This often means a second router or a fibre box \
+                 sits in front of it, which is common and usually harmless.",
+                "أرسل الراوتر معلومة غير معتادة عن نفسه. هذا يعني غالباً وجود راوتر ثانٍ أو جهاز فايبر قبله، وهو أمر شائع \
+                 وغير ضار عادةً.",
+            ),
+            vec![],
+        ),
+        "telnet_open" => (
+            t(format!("Device {target} accepts unsafe logins"), format!("الجهاز {target} فيه منفذ غير آمن")),
+            t(
+                "This device accepts Telnet, an old way to log in that sends passwords unprotected. Anyone on your \
+                 network could read them.",
+                "هذا الجهاز يقبل Telnet، وهي طريقة دخول قديمة ترسل كلمات المرور بدون حماية. يمكن لأي شخص في شبكتك قراءتها.",
+            ),
+            vec![t(
+                "In that device's own settings page, turn Telnet off. Use SSH or HTTPS instead if it has them.",
+                "من صفحة إعدادات ذلك الجهاز، أطفئ Telnet واستخدم SSH أو HTTPS إن وُجد.",
+            )],
+        ),
+        "wifi_channel_recommendation" => {
+            let channel = own(&evidence["channel_recommendation"]["recommended_channel"]);
+            (
+                t(
+                    format!("Best Wi-Fi channel for {target}: {channel}"),
+                    format!("أفضل قناة واي فاي لتردد {target}: {channel}"),
+                ),
+                t(
+                    "This channel is the least crowded near you. Only worth changing if your Wi-Fi is slow.",
+                    "هذه القناة هي الأقل ازدحاماً حولك. لا داعي للتغيير إلا إذا كان الواي فاي بطيئاً.",
+                ),
+                vec![t(
+                    format!("In the router's Wi-Fi settings, set the channel to {channel}."),
+                    format!("من إعدادات الواي فاي في الراوتر، اختر القناة {channel}."),
+                )],
+            )
+        }
+        "dns_not_configured" | "interface_dns_missing" => (
+            t("The address book for websites (DNS) is missing", "خدمة أسماء المواقع (DNS) غير مضبوطة"),
+            t(
+                "This computer doesn't know whom to ask where a website is, so websites won't open by name.",
+                "هذا الكمبيوتر لا يعرف أين يسأل عن عناوين المواقع، لذلك لن تفتح المواقع بأسمائها.",
+            ),
+            vec![
+                restart_router(),
+                t(
+                    "If it's still broken, tell your internet provider that DNS isn't working.",
+                    "إذا استمرت المشكلة، أخبر شركة الإنترنت أن DNS لا يعمل.",
+                ),
+            ],
+        ),
+        "dns_not_resolving" => (
+            t("Websites can't be found by name", "لا يمكن العثور على المواقع بأسمائها"),
+            t(
+                "The internet itself works, but the service that turns names into addresses (DNS) doesn't answer. It \
+                 looks as if the internet is down.",
+                "الإنترنت نفسه يعمل، لكن خدمة تحويل الأسماء إلى عناوين (DNS) لا تستجيب، فيبدو وكأن الإنترنت مقطوع.",
+            ),
+            vec![
+                restart_router(),
+                t(
+                    "If it's still broken, tell your internet provider that DNS isn't working.",
+                    "إذا استمرت المشكلة، أخبر شركة الإنترنت أن DNS لا يعمل.",
+                ),
+            ],
+        ),
+        "firewall_blocking_connectivity" => (
+            t("A firewall rule is blocking the connection", "قاعدة في جدار الحماية تمنع الاتصال"),
+            t(
+                format!("The rule {target} on this computer blocks traffic that the connection needs."),
+                format!("القاعدة {target} في هذا الكمبيوتر تمنع بيانات يحتاجها الاتصال."),
+            ),
+            vec![t(
+                "Open the firewall's settings, look for the rule named above, and switch it off if you don't know it.",
+                "افتح إعدادات جدار الحماية وابحث عن القاعدة المذكورة أعلاه، وأطفئها إذا كنت لا تعرفها.",
+            )],
+        ),
+        "rogue_dhcp_servers" => (
+            t("Two devices act as the main router", "جهازان يعملان كراوتر رئيسي"),
+            t(
+                "More than one device hands out addresses on this network. Connections can drop at random.",
+                "أكثر من جهاز يوزع العناوين في هذه الشبكة. قد ينقطع الاتصال بشكل عشوائي.",
+            ),
+            vec![
+                t(
+                    "Look for a second router or access point that was added to the network.",
+                    "ابحث عن راوتر ثانٍ أو أكسس بوينت تمت إضافته إلى الشبكة.",
+                ),
+                t(
+                    "Unplug it, or turn off DHCP in its settings page. Only the main router should have it on.",
+                    "افصله، أو أطفئ DHCP من صفحة إعداداته. يجب أن يعمل DHCP في الراوتر الرئيسي فقط.",
+                ),
+            ],
+        ),
+        "duplicate_ip" => (
+            t(format!("Two devices share the address {target}"), format!("جهازان يستخدمان نفس العنوان {target}")),
+            t(
+                "When two devices use one address, one or both lose their connection now and then.",
+                "عندما يستخدم جهازان عنواناً واحداً، ينقطع الاتصال عن أحدهما أو كليهما من حين لآخر.",
+            ),
+            vec![t(
+                "Restart both devices. If one has a fixed address, set it to automatic (DHCP).",
+                "أعد تشغيل الجهازين. إذا كان لأحدهما عنوان ثابت، اجعله تلقائياً (DHCP).",
+            )],
+        ),
+        "multiple_default_routes" => (
+            t("Two connections are used at once", "يوجد اتصالان يعملان معاً"),
+            t(
+                "This computer has two ways to the internet, for example cable and Wi-Fi, and may switch between them.",
+                "لدى هذا الكمبيوتر طريقان إلى الإنترنت، مثل الكيبل والواي فاي، وقد ينتقل بينهما.",
+            ),
+            vec![t(
+                "If the connection is unreliable, turn off the one you don't need.",
+                "إذا كان الاتصال غير مستقر، أطفئ الاتصال الذي لا تحتاجه.",
+            )],
+        ),
+        "hosts_file_hijack" => (
+            t("Something redirects websites on this computer", "هناك ما يحوّل المواقع في هذا الكمبيوتر"),
+            t(
+                format!("A system file sends {target} to a wrong address. Harmful programs sometimes do this."),
+                format!("ملف في النظام يرسل {target} إلى عنوان خاطئ. بعض البرامج الضارة تفعل ذلك."),
+            ),
+            vec![t(
+                "Scan the computer for viruses, because something changed its hosts file.",
+                "افحص الكمبيوتر من الفيروسات، لأن شيئاً ما غيّر ملف hosts.",
+            )],
+        ),
+        "proxy_configured" => (
+            t("A proxy is turned on", "البروكسي مفعّل"),
+            t(
+                "Websites are opened through another computer (a proxy). If that computer is gone, websites stop \
+                 opening.",
+                "تُفتح المواقع عن طريق كمبيوتر آخر (بروكسي). إذا توقف ذلك الكمبيوتر، تتوقف المواقع عن الفتح.",
+            ),
+            vec![t(
+                "Turn the proxy off in the system's network settings, unless your work needs it.",
+                "أطفئ البروكسي من إعدادات الشبكة في النظام، إلا إذا كان عملك يحتاجه.",
+            )],
+        ),
+        "vpn_active" => (
+            t("A VPN is on", "يوجد VPN يعمل"),
+            t(
+                "Your traffic goes through a VPN. If websites don't open, the VPN may be the reason.",
+                "يمر اتصالك عبر VPN. إذا لم تفتح المواقع فقد يكون هو السبب.",
+            ),
+            vec![t("Turn the VPN off and try again.", "أطفئ الـ VPN ثم حاول مرة أخرى.")],
+        ),
+        "pmtu_blackhole" => (
+            t("Large messages get lost on the way", "البيانات الكبيرة تضيع في الطريق"),
+            t(
+                "Small pages open, but larger ones or uploads may hang. Sending smaller packets usually solves it.",
+                "تفتح الصفحات الصغيرة، لكن الكبيرة أو رفع الملفات قد يتوقف. إرسال حزم أصغر يحل المشكلة عادةً.",
+            ),
+            vec![t(
+                "In the router's internet (WAN) settings, set the MTU to 1452 or 1400.",
+                "من إعدادات الإنترنت (WAN) في الراوتر، اجعل قيمة MTU تساوي 1452 أو 1400.",
+            )],
+        ),
+        "captive_portal" => (
+            t("This network wants you to sign in first", "هذه الشبكة تطلب تسجيل الدخول أولاً"),
+            t(
+                "The network shows a sign-in page before it lets you online. That's common in hotels, cafes, and with \
+                 some internet providers.",
+                "تعرض الشبكة صفحة تسجيل دخول قبل السماح بالإنترنت. هذا شائع في الفنادق والمقاهي وعند بعض شركات الإنترنت.",
+            ),
+            vec![t(
+                "Open a web browser, go to http://neverssl.com and sign in on the page that appears.",
+                "افتح المتصفح وادخل إلى http://neverssl.com ثم سجّل الدخول في الصفحة التي تظهر.",
+            )],
+        ),
+        "wifi_weak_signal" => (
+            t("The Wi-Fi signal is weak", "إشارة الواي فاي ضعيفة"),
+            t(
+                "The signal is barely stronger than the noise around it, so the connection is slow or drops.",
+                "الإشارة أقوى بقليل فقط من التشويش حولها، لذلك يكون الاتصال بطيئاً أو ينقطع.",
+            ),
+            vec![t(
+                "Move closer to the router, or place the router higher and in the open.",
+                "اقترب من الراوتر، أو ضعه في مكان أعلى ومكشوف.",
+            )],
+        ),
+        "wifi_power_saving_enabled" => (
+            t("Wi-Fi power saving causes drops", "توفير طاقة الواي فاي يسبب انقطاعاً"),
+            t(
+                "This computer puts its Wi-Fi to sleep to save power, and the connection suffers from it.",
+                "يُدخل هذا الكمبيوتر الواي فاي في وضع السكون لتوفير الطاقة، وهذا يؤثر على الاتصال.",
+            ),
+            vec![t(
+                "Turn Wi-Fi power saving off in the system's power settings.",
+                "أطفئ توفير طاقة الواي فاي من إعدادات الطاقة في النظام.",
+            )],
+        ),
+        "wps_enabled" => (
+            t("Your Wi-Fi has WPS turned on", "ميزة WPS مفعّلة في شبكتك"),
+            t(
+                "WPS is an easy way to join your Wi-Fi, but also an easy way for a stranger to break in.",
+                "WPS طريقة سهلة للاتصال بشبكتك، لكنها تسهّل أيضاً على الغرباء اختراقها.",
+            ),
+            vec![t("In the router's Wi-Fi settings, turn WPS off.", "من إعدادات الواي فاي في الراوتر، أطفئ WPS.")],
+        ),
+        "clock_not_synced" => (
+            t("This computer's clock may be wrong", "ساعة هذا الكمبيوتر قد تكون خاطئة"),
+            t(
+                "The clock isn't checked against the internet. With a wrong time, safe websites and banking pages \
+                 refuse to open.",
+                "لا تتم مقارنة الساعة مع الإنترنت. إذا كان الوقت خاطئاً، ترفض المواقع الآمنة وصفحات البنوك أن تفتح.",
+            ),
+            vec![t(
+                "Open the date and time settings and turn on setting the time automatically.",
+                "افتح إعدادات التاريخ والوقت وفعّل ضبط الوقت تلقائياً.",
+            )],
+        ),
+        "throughput_critically_low" => {
+            let speed = own(&evidence["throughput"]["mbps"]);
+            (
+                t("The internet is extremely slow", "الإنترنت بطيء جداً"),
+                t(
+                    format!("The measured download speed was only {speed} Mbps. That's too slow for almost anything."),
+                    format!("كانت سرعة التحميل المقاسة {speed} ميغابت فقط، وهي بطيئة جداً لأي استخدام تقريباً."),
+                ),
+                vec![
+                    t(
+                        "Pause large downloads and updates on all devices, then check again.",
+                        "أوقف التحميلات والتحديثات الكبيرة في كل الأجهزة ثم افحص مرة أخرى.",
+                    ),
+                    restart_router(),
+                    t(
+                        "If it stays slow, tell your internet provider the measured speed.",
+                        "إذا بقي بطيئاً، أخبر شركة الإنترنت بالسرعة المقاسة.",
+                    ),
+                ],
+            )
+        }
+        // A newer rule than this file knows. Better A2's own words than nothing.
+        _ => (
+            t(field(finding, "summary"), field(finding, "summary")),
+            t("There is no simpler explanation for this one yet.", "لا يوجد شرح أبسط لهذه المشكلة حتى الآن."),
+            vec![],
+        ),
+    };
+    Explained { title, meaning, steps }
+}
+
+/// What a repair does, told from the settings it changes. `what` is A3's own
+/// English text, only used for a repair this file doesn't know.
+pub fn describe_action(action: &str, what: &str, changes: &Value) -> Text {
+    let first = &list(changes).first().cloned().unwrap_or_default();
+    let target = own(&first["target"]);
+    let joined = |values: Vec<&Value>| {
+        let names: Vec<String> = values.into_iter().map(own).collect();
+        (names.join(", "), names.join("، "))
+    };
+    match action {
+        "flush_dns_cache" => t("Clear the remembered website addresses", "مسح عناوين المواقع المحفوظة"),
+        "switch_dns" => {
+            let (en, ar) = joined(list(&first["baseline"]).iter().collect());
+            t(format!("Use other DNS servers on {target}: {en}"), format!("استخدام خوادم DNS أخرى على {target}: {ar}"))
+        }
+        "sync_clock" => t("Set this computer's clock from the internet", "ضبط ساعة الكمبيوتر من الإنترنت"),
+        "renew_address" => t("Ask the router for a new address", "طلب عنوان جديد من الراوتر"),
+        "wifi_on" => t("Turn Wi-Fi on", "تشغيل الواي فاي"),
+        "enable_adapter" => t(format!("Turn on the network adapter {target}"), format!("تشغيل كرت الشبكة {target}")),
+        "remove_hosts_line" => {
+            let (en, ar) = joined(list(changes).iter().map(|c| &c["current"]["line_raw"]).collect());
+            t(format!("Remove {en} from this computer's hosts file"), format!("حذف {ar} من ملف hosts في هذا الكمبيوتر"))
+        }
+        "firewall_rule_off" => t(
+            format!("Switch off (not delete) the firewall rule {target}"),
+            format!("إيقاف (وليس حذف) قاعدة جدار الحماية {target}"),
+        ),
+        "proxy_off" => t("Turn off the proxy (its address stays saved)", "إيقاف البروكسي (يبقى عنوانه محفوظاً)"),
+        "lower_mtu" => {
+            let mtu = own(&first["baseline"]);
+            t(
+                format!("Send smaller packets on {target} (MTU {mtu})"),
+                format!("إرسال حزم أصغر على {target} (MTU {mtu})"),
+            )
+        }
+        "wifi_power_saving_off" => t("Turn off Wi-Fi power saving", "إيقاف توفير طاقة الواي فاي"),
+        "restore" => {
+            let what = describe_changes(changes);
+            t(format!("Go back to an earlier check. {}", what.en), format!("العودة إلى فحص سابق. {}", what.ar))
+        }
+        _ => {
+            let what = own(&json!(what));
+            t(what.clone(), what)
+        }
+    }
+}
+
+/// What each setting becomes, for asking before an undo.
+pub fn describe_changes(changes: &Value) -> Text {
+    let each: Vec<Text> = list(changes)
+        .iter()
+        .map(|d| {
+            let (name, value) = (describe_setting(field(d, "category"), field(d, "target")), describe_value(d));
+            t(format!("{}: {}", name.en, value.en), format!("{}: {}", name.ar, value.ar))
+        })
+        .collect();
+    let join = |pick: fn(&Text) -> &str, mark| each.iter().map(pick).collect::<Vec<_>>().join(mark);
+    t(join(|x| &x.en, "; "), join(|x| &x.ar, "؛ "))
+}
+
+/// The new value of one change, as A4 stores it.
+fn describe_value(d: &Value) -> Text {
+    let v = &d["baseline"];
+    let on = |on: bool| if on { t("on", "مشغّل") } else { t("off", "مطفأ") };
+    let automatic = || t("automatic, from the router", "تلقائي من الراوتر");
+    let plain = |v: &Value| t(own(v), own(v));
+    match field(d, "category") {
+        "interface_dns" if list(v).is_empty() => automatic(),
+        "interface_dns" => {
+            let servers: Vec<String> = list(v).iter().map(own).collect();
+            t(servers.join(", "), servers.join("، "))
+        }
+        "interface_ip_mode" if v["mode"] == "dhcp" => automatic(),
+        "interface_ip_mode" => plain(&v["ip_address"]),
+        "hosts_file_entries" if v.is_null() => {
+            let line = own(&d["current"]["line_raw"]);
+            t(format!("remove {line}"), format!("حذف {line}"))
+        }
+        "hosts_file_entries" => plain(&v["line_raw"]),
+        "system_proxy_config" => {
+            match ["proxy_server", "HTTPProxy", "HTTPSProxy"].iter().find(|k| v[**k].is_string()) {
+                Some(key) if v["proxy_enabled"] == true || v["HTTPEnable"] == "1" || v["HTTPSEnable"] == "1" => {
+                    plain(&v[*key])
+                }
+                _ => on(v["proxy_enabled"] == true),
+            }
+        }
+        "firewall_rule" => on(v["enabled"] == true),
+        "interface_mtu" => plain(v),
+        _ => on(v == "on" || v == true),
+    }
+}
+
+/// How a repair ended. `status` is A3's name for it.
+pub fn describe_status(status: &str) -> Text {
+    match status {
+        "fixed" => t("Done, and the problem is gone.", "تم، والمشكلة اختفت."),
+        "already-gone" => {
+            t("The problem isn't there any more, so nothing was changed.", "المشكلة لم تعد موجودة، فلم يتغير شيء.")
+        }
+        "needs-yes" => t("Nothing was changed, because you didn't agree.", "لم يتغير شيء لأنك لم توافق."),
+        "manual" => t(
+            "The app can't do this one by itself. Nothing was changed. Follow the steps below.",
+            "لا يستطيع البرنامج حل هذه المشكلة بنفسه. لم يتغير شيء. اتبع الخطوات أدناه.",
+        ),
+        "not-fixable" => t(
+            "This can't be fixed from this computer. Nothing was changed.",
+            "لا يمكن إصلاح هذا من هذا الكمبيوتر. لم يتغير شيء.",
+        ),
+        "stopped" => t(
+            "Stopped, because this repair was tried before and didn't last. Something else is causing the problem.",
+            "تم الإيقاف، لأن هذا الإصلاح جُرّب من قبل ولم يدم. هناك سبب آخر للمشكلة.",
+        ),
+        "unconfirmed" => {
+            t("Done, but the app can't check whether it helped.", "تم، لكن البرنامج لا يستطيع التأكد من أنه أفاد.")
+        }
+        "no-help" => {
+            t("It didn't help, so everything was put back as it was.", "لم يفد ذلك، فتمت إعادة كل شيء كما كان.")
+        }
+        "rolled-back" => t(
+            "It made the connection worse, so everything was put back as it was.",
+            "جعل ذلك الاتصال أسوأ، فتمت إعادة كل شيء كما كان.",
+        ),
+        "failed" => t("It didn't work.", "لم ينجح ذلك."),
+        "undo-failed" => t(
+            "Something went wrong, and a setting could not be put back. Try Undo again.",
+            "حدث خطأ ولم نتمكن من إعادة أحد الإعدادات. حاول التراجع مرة أخرى.",
+        ),
+        "needs-admin" => {
+            t("This needs administrator rights. Nothing was changed.", "هذا يحتاج صلاحيات المسؤول. لم يتغير شيء.")
+        }
+        "undone" => t("Undone. The earlier setting is back.", "تم التراجع، وعاد الإعداد السابق."),
+        "started" => t("Interrupted before it finished. You can undo it.", "انقطع قبل أن يكتمل. يمكنك التراجع عنه."),
+        other => t(other, other),
+    }
+}
+
+/// A kind of setting, as A4 names it.
+pub fn describe_setting(category: &str, target: &str) -> Text {
+    let name = own(&json!(target));
+    match category {
+        "interface_admin_state" => t(format!("Adapter {name} on or off"), format!("تشغيل أو إطفاء الكرت {name}")),
+        "interface_mtu" => t(format!("Packet size (MTU) of {name}"), format!("حجم الحزم (MTU) في {name}")),
+        "interface_dns" => t(format!("DNS servers of {name}"), format!("خوادم DNS في {name}")),
+        "interface_ip_mode" => t(format!("Address of {name}"), format!("عنوان {name}")),
+        "wifi_radio" => t("Wi-Fi on or off", "تشغيل أو إطفاء الواي فاي"),
+        "wifi_power_management" => t("Wi-Fi power saving", "توفير طاقة الواي فاي"),
+        "hosts_file_entries" => t("A line in the hosts file", "سطر في ملف hosts"),
+        "system_proxy_config" => t("Proxy", "البروكسي"),
+        "firewall_rule" => t(format!("Firewall rule {name}"), format!("قاعدة جدار الحماية {name}")),
+        other => t(format!("{} {name}", other.replace('_', " ")), format!("{} {name}", other.replace('_', " "))),
+    }
+}
+
+// ---- The report ----
+
+/// Everything a report is made of.
+pub struct Input<'a> {
+    pub scan_id: i64,
+    pub scanned_at: &'a str,
+    pub scan: &'a Value,
+    /// A2's findings for this scan, newest first, as A6 returns them.
+    pub findings: Vec<Value>,
+    /// What was done after this scan and before the next one, newest first.
+    pub fixes: Vec<Fix>,
+    pub rollbacks: Vec<Snapshot>,
+}
+
+const SEVERITIES: [&str; 3] = ["critical", "warning", "info"];
+
+/// Builds the report. Uses nothing but its input, so the same input always
+/// gives the same report.
+pub fn build(mut input: Input) -> Value {
+    // Oldest first is A2's order. The same problem is reported once.
+    input.findings.reverse();
+    let mut seen = std::collections::HashSet::new();
+    input.findings.retain(|f| seen.insert(field(f, "finding_id").to_string()));
+    input.findings.sort_by_key(|f| SEVERITIES.iter().position(|s| f["severity"] == *s));
+
+    let problems: Vec<Value> = input.findings.iter().map(|f| problem(f, &input.fixes, &input.rollbacks)).collect();
+    let scan = input.scan;
+    let wifi = scan["wifi_connection"]["ssid"].as_str().filter(|s| !s.is_empty());
+    let mut report = json!({
+        "report_version": VERSION,
+        "scan_id": input.scan_id,
+        "scanned_at": input.scanned_at,
+        "status": null,
+        "headline": null,
+        "summary": null,
+        "problems": problems,
+        "changes": changes(&input.fixes, &input.rollbacks),
+        "facts": {
+            "local_ip": scan["local_ip"],
+            "router": scan["gateway"],
+            "internet": scan["internet"]["reachable"],
+            "dns_working": scan["dns_resolution"]["any_working"],
+            "devices": list(&scan["devices"]).len(),
+            "wifi": wifi,
+            "download_mbps": scan["throughput"]["mbps"],
+        },
+    });
+    judge(&mut report);
+    report
+}
+
+/// Says how things are, from the problems in the report.
+fn judge(report: &mut Value) {
+    let count = |test: &dyn Fn(&Value) -> bool| list(&report["problems"]).iter().filter(|p| test(p)).count();
+    let open = |severity: &str| count(&|p| p["severity"] == severity && p["solved"] == false);
+    let (critical, warning) = (open("critical"), open("warning"));
+    let solved = count(&|p| p["solved"] == true && p["severity"] != "info");
+    let status = match (critical, warning) {
+        (0, 0) => "good",
+        (0, _) => "attention",
+        _ => "problem",
+    };
+    let summary = summary(report["facts"]["internet"].as_bool(), critical + warning, solved);
+    report["status"] = json!(status);
+    report["headline"] = json!(headline(status));
+    report["summary"] = json!(summary);
+}
+
+fn changes(fixes: &[Fix], rollbacks: &[Snapshot]) -> Vec<Value> {
+    let mut all: Vec<Value> = fixes.iter().filter(|f| f.status != "reset").map(change).collect();
+    all.extend(rollbacks.iter().filter(|r| r.state["dry_run"] != true).map(rollback));
+    all.sort_by(|a, b| field(b, "when").cmp(field(a, "when")));
+    all
+}
+
+fn headline(status: &str) -> Text {
+    match status {
+        "good" => t("Your network looks good", "شبكتك تعمل بشكل جيد"),
+        "attention" => t("Your network needs some attention", "شبكتك تحتاج إلى بعض الانتباه"),
+        _ => t("Your network has a problem", "توجد مشكلة في شبكتك"),
+    }
+}
+
+fn summary(internet: Option<bool>, open: usize, solved: usize) -> Text {
+    let mut text = match internet {
+        Some(true) => t("The internet works.", "الإنترنت يعمل."),
+        Some(false) => t("There was no internet during this check.", "لم يكن هناك إنترنت أثناء هذا الفحص."),
+        None => t("The internet wasn't checked.", "لم يتم فحص الإنترنت."),
+    };
+    let mut add = |en: String, ar: String| {
+        text.en += &format!(" {en}");
+        text.ar += &format!(" {ar}");
+    };
+    match open {
+        0 => add("No open problems.".into(), "لا توجد مشاكل مفتوحة.".into()),
+        1 => add("1 problem is open.".into(), "توجد مشكلة واحدة مفتوحة.".into()),
+        2 => add("2 problems are open.".into(), "توجد مشكلتان مفتوحتان.".into()),
+        n @ 3..=10 => add(format!("{n} problems are open."), format!("توجد {n} مشاكل مفتوحة.")),
+        n => add(format!("{n} problems are open."), format!("توجد {n} مشكلة مفتوحة.")),
+    }
+    match solved {
+        0 => {}
+        1 => add("1 was solved.".into(), "تم حل مشكلة واحدة.".into()),
+        2 => add("2 were solved.".into(), "تم حل مشكلتين.".into()),
+        n @ 3..=10 => add(format!("{n} were solved."), format!("تم حل {n} مشاكل.")),
+        n => add(format!("{n} were solved."), format!("تم حل {n} مشكلة.")),
+    }
+    text
+}
+
+/// Whether going back to an earlier check changed a repaired setting again.
+fn taken_back(fix: &Fix, fixes: &[Fix], rollbacks: &[Snapshot]) -> bool {
+    // Rollbacks from before A3 made them were events of their own.
+    let events = rollbacks.iter().filter(|r| r.created_at > fix.started_at);
+    let events = events.flat_map(|r| list(&r.state["differences"])).filter(|d| d["action"] == "reverted");
+    let in_place =
+        |f: &&Fix| f.id > fix.id && f.action == "restore" && !["undone", "failed", "rolled-back"].contains(&&*f.status);
+    let later: Vec<&Value> =
+        events.chain(fixes.iter().filter(in_place).flat_map(|f| list(&f.details["changes"]))).collect();
+    list(&fix.details["changes"]).iter().any(|c| {
+        later.iter().any(|d| ["category", "target"].iter().all(|k| d[k] == c[k]) && d["baseline"] != c["baseline"])
+    })
+}
+
+fn problem(finding: &Value, fixes: &[Fix], rollbacks: &[Snapshot]) -> Value {
+    let Explained { title, meaning, steps } = explain(finding);
+    let last = fixes.iter().find(|f| f.finding_id == field(finding, "finding_id") && f.status != "reset");
+    let back = last.is_some_and(|f| f.status == "fixed" && taken_back(f, fixes, rollbacks));
+    json!({
+        "finding_id": finding["finding_id"],
+        "rule_id": finding["rule_id"],
+        "severity": finding["severity"],
+        "fix_classification": finding["fix_classification"],
+        "title": title,
+        "meaning": meaning,
+        "steps": steps,
+        "solved": last.is_some_and(|f| f.status == "fixed") && !back,
+        "last_result": if back {
+            Some(t("It was repaired, but then the earlier setting was put back.", "تم إصلاحها، ثم أُعيد الإعداد السابق."))
+        } else {
+            last.map(|f| describe_status(&f.status))
+        },
+        // For a technician. In English only, as the engines write it.
+        "technical": finding["summary"],
+    })
+}
+
+fn change(fix: &Fix) -> Value {
+    let undoable = ["fixed", "unconfirmed", "undo-failed", "started"].contains(&fix.status.as_str());
+    let result = match (fix.action.as_str(), fix.status.as_str()) {
+        ("restore", "fixed") => put_back(list(&fix.details["changes"]).len(), &fix.details["failed"]),
+        (_, status) => describe_status(status),
+    };
+    json!({
+        "kind": "fix",
+        "id": fix.id,
+        "when": fix.started_at,
+        "what": describe_action(&fix.action, field(&fix.details, "what"), &fix.details["changes"]),
+        "result": result,
+        "status": fix.status,
+        // As in A3: a repair that changed no setting leaves nothing to undo.
+        "can_undo": undoable && !list(&fix.details["changes"]).is_empty(),
+        "technical": fix.details["message"],
+    })
+}
+
+fn put_back(back: usize, failed: &Value) -> Text {
+    let failed = failed.as_u64().unwrap_or(0);
+    t(format!("Put back: {back}. Failed: {failed}."), format!("تمت إعادة: {back}. فشل: {failed}."))
+}
+
+fn rollback(event: &Snapshot) -> Value {
+    let differences = list(&event.state["differences"]);
+    let count = |action: &str| differences.iter().filter(|d| d["action"] == action).count();
+    let (back, failed) = (count("reverted"), count("failed"));
+    let settings: Vec<Text> = differences
+        .iter()
+        .filter(|d| d["action"] == "reverted")
+        .map(|d| describe_setting(field(d, "category"), field(d, "target")))
+        .collect();
+    json!({
+        "kind": "rollback",
+        "id": event.id,
+        "when": event.created_at,
+        "what": t("Settings put back to an earlier check", "إعادة الإعدادات إلى فحص سابق"),
+        "result": put_back(back, &json!(failed)),
+        "status": if failed > 0 { "failed" } else { "done" },
+        "settings": settings,
+        "can_undo": false,
+        "technical": event.reason,
+    })
+}
+
+/// Makes the report on a scan, or on the latest one, and saves it in A6.
+/// Returns it with the scan's number. `gone` are the findings that weren't there
+/// any more when somebody wanted to repair them: nothing in A6 says so.
+pub fn make(db: &Path, key: &Path, scan_id: Option<i64>, gone: &[String]) -> Result<(i64, Value), String> {
+    let cache = Cache::open(db, key)?;
+    let scan = match scan_id {
+        Some(id) => cache.scan(id)?.ok_or_else(|| format!("There is no scan number {id}."))?,
+        None => cache.scans(1)?.pop().ok_or("There is no saved scan yet. Run A1 and then A2 with --cache first.")?,
+    };
+    // Older versions didn't write down which check something belongs to. Then
+    // it's the last one before it. Not simply the next in the list: the clock is
+    // one of the things this app sets, so it jumps.
+    let scans = cache.scan_times(u32::MAX)?;
+    let by_time = |at: &str| {
+        let before = scans.iter().filter(|(_, scanned)| scanned.as_str() <= at);
+        before.max_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0))).map(|(id, _)| *id)
+    };
+    let mut fixes = cache.fixes(None, u32::MAX)?;
+    fixes.retain(|f| f.details["scan_id"].as_i64().or_else(|| by_time(&f.started_at)) == Some(scan.id));
+    let mut rollbacks = cache.snapshots(None, Some("rollback_event"), 1000)?;
+    rollbacks.retain(|r| by_time(&r.created_at) == Some(scan.id));
+    let findings = cache.findings(&FindingFilter { scan_id: Some(scan.id), ..Default::default() })?;
+    let mut report = build(Input {
+        scan_id: scan.id,
+        scanned_at: &scan.scanned_at,
+        scan: &scan.discovery,
+        findings,
+        fixes,
+        rollbacks,
+    });
+    for p in report["problems"].as_array_mut().into_iter().flatten() {
+        if gone.iter().any(|id| p["finding_id"] == **id) {
+            p["solved"] = json!(true);
+            p["last_result"] = json!(describe_status("already-gone"));
+        }
+    }
+    judge(&mut report);
+    cache.write_report(scan.id, &format!("a5_report v{VERSION}"), &report)?;
+    Ok((scan.id, report))
+}
+
+/// What the app did so far, newest first, from all checks: the latest ones, and
+/// everything that can still be undone. A3 says what that is.
+pub fn history(db: &Path, key: &Path, limit: usize, undoable: &[i64]) -> Result<Vec<Value>, String> {
+    let cache = Cache::open(db, key)?;
+    let mut n = 0;
+    let mut fixes = cache.fixes(None, u32::MAX)?;
+    fixes.retain(|f| {
+        n += usize::from(f.status != "reset");
+        n <= limit || undoable.contains(&f.id)
+    });
+    let rollbacks = cache.snapshots(None, Some("rollback_event"), 50)?;
+    let mut all = changes(&fixes, &rollbacks);
+    for c in &mut all {
+        c["can_undo"] = json!(c["kind"] == "fix" && c["id"].as_i64().is_some_and(|id| undoable.contains(&id)));
+    }
+    Ok(all)
+}
+
+// ---- To send or print ----
+
+fn say(text: &Value, lang: Lang) -> &str {
+    field(text, if lang == Lang::Ar { "ar" } else { "en" })
+}
+
+/// A stored time in this computer's own time zone.
+fn local_time(at: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(at) {
+        Ok(time) => time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
+        Err(_) => at.into(),
+    }
+}
+
+/// The parts of a report in reading order, as (heading, lines).
+fn sections(report: &Value, lang: Lang) -> Vec<(String, Vec<String>)> {
+    let pick = |en: &'static str, ar: &'static str| if lang == Lang::Ar { ar } else { en };
+    let mut out = Vec::new();
+    let mut group = |heading: &str, solved: bool, info: bool| {
+        for p in list(&report["problems"]) {
+            if (p["severity"] == "info") != info || (p["solved"] == true) != solved {
+                continue;
+            }
+            let mut lines = vec![say(&p["meaning"], lang).to_string()];
+            lines.extend((!p["last_result"].is_null()).then(|| say(&p["last_result"], lang).to_string()));
+            if !solved {
+                lines.extend(list(&p["steps"]).iter().enumerate().map(|(i, s)| format!("{}. {}", i + 1, say(s, lang))));
+            }
+            out.push((format!("{heading}: {}", say(&p["title"], lang)), lines));
+        }
+    };
+    group(pick("Problem", "مشكلة"), false, false);
+    group(pick("Solved", "تم الحل"), true, false);
+    group(pick("Solved", "تم الحل"), true, true);
+    group(pick("Good to know", "للعلم"), false, true);
+
+    let changes: Vec<String> = list(&report["changes"])
+        .iter()
+        .map(|c| format!("{}  {}: {}", local_time(field(c, "when")), say(&c["what"], lang), say(&c["result"], lang)))
+        .collect();
+    if !changes.is_empty() {
+        out.push((pick("What this app did", "ما قام به البرنامج").into(), changes));
+    }
+    let facts = &report["facts"];
+    let yes_no = |v: &Value| match v.as_bool() {
+        Some(true) => pick("yes", "نعم").to_string(),
+        Some(false) => pick("no", "لا").to_string(),
+        None => pick("not checked", "لم يُفحص").to_string(),
+    };
+    let mut lines = vec![
+        format!("{}: {}", pick("Internet works", "الإنترنت يعمل"), yes_no(&facts["internet"])),
+        format!(
+            "{}: {}",
+            pick("Router", "الراوتر"),
+            facts["router"].as_str().unwrap_or(pick("not found", "غير موجود"))
+        ),
+        format!("{}: {}", pick("Devices found", "الأجهزة الموجودة"), facts["devices"]),
+    ];
+    if let Some(speed) = facts["download_mbps"].as_f64() {
+        lines.push(format!("{}: {speed} Mbps", pick("Download speed", "سرعة التحميل")));
+    }
+    out.push((pick("This network", "هذه الشبكة").into(), lines));
+    out
+}
+
+/// The report as plain text, for a message.
+pub fn to_text(report: &Value, lang: Lang) -> String {
+    let mut out = format!(
+        "{}\n{}\n{}\n",
+        say(&report["headline"], lang),
+        say(&report["summary"], lang),
+        local_time(field(report, "scanned_at"))
+    );
+    for (heading, lines) in sections(report, lang) {
+        out += &format!("\n{heading}\n");
+        for line in lines {
+            out += &format!("  {line}\n");
+        }
+    }
+    out
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The report as one web page that opens anywhere and prints well.
+pub fn to_html(report: &Value, lang: Lang) -> String {
+    let (code, direction) = if lang == Lang::Ar { ("ar", "rtl") } else { ("en", "ltr") };
+    let headline = escape(say(&report["headline"], lang));
+    let mut body = String::new();
+    for (heading, lines) in sections(report, lang) {
+        body += &format!("<h2>{}</h2>\n", escape(&heading));
+        for line in lines {
+            body += &format!("<p>{}</p>\n", escape(&line));
+        }
+    }
+    let color = match field(report, "status") {
+        "good" => "#1a7f4b",
+        "attention" => "#a35c00",
+        _ => "#b3261e",
+    };
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"{code}\" dir=\"{direction}\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width\">\n<title>{headline}</title>\n<style>\n\
+         body {{ font: 16px/1.6 \"Segoe UI\", Tahoma, \"Noto Sans Arabic\", sans-serif; max-width: 44em; margin: 2em auto; \
+         padding: 0 1em; color: #1c2024; }}\n\
+         h1 {{ color: {color}; margin-bottom: 0; }}\nh2 {{ font-size: 1.1em; margin: 1.6em 0 .2em; }}\n\
+         p {{ margin: .2em 0; }}\nh2, p {{ break-inside: avoid; }}\n</style>\n</head>\n<body>\n<h1>{headline}</h1>\n\
+         <p>{}</p>\n<p>{}</p>\n{body}</body>\n</html>\n",
+        escape(say(&report["summary"], lang)),
+        escape(&local_time(field(report, "scanned_at")))
+    )
+}
+
+// ---- The program: options and printing ----
+
+/// Offline Report Generator (Module A5): explains the latest check in plain words, in English or Arabic
+#[derive(Parser)]
+#[command(name = "a5_report", version = VERSION)]
+struct Args {
+    /// The report's language
+    #[arg(long, value_enum, default_value = "en")]
+    lang: Lang,
+    /// Report on this scan instead of the latest
+    #[arg(long, value_name = "ID")]
+    scan_id: Option<i64>,
+    /// Also save it as a web page
+    #[arg(long, value_name = "PATH")]
+    html: Option<PathBuf>,
+    /// Cache database path
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_DB)]
+    cache_db: PathBuf,
+    /// Cache key file path
+    #[arg(long, value_name = "PATH", default_value = DEFAULT_KEY)]
+    cache_key: PathBuf,
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    let (_, report) = make(&args.cache_db, &args.cache_key, args.scan_id, &[])?;
+    print!("{}", to_text(&report, args.lang));
+    if let Some(path) = &args.html {
+        std::fs::write(path, to_html(&report, args.lang))
+            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        println!("\nSaved as {}", path.display());
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run(&Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(rule: &str, severity: &str) -> Value {
+        json!({"finding_id": rule, "rule_id": rule, "target": "Wi-Fi", "severity": severity, "summary": "A2's words",
+               "fix_classification": "guided-fix", "evidence": {}})
+    }
+
+    fn fix(id: i64, finding: &str, status: &str) -> Fix {
+        Fix {
+            id,
+            started_at: format!("2026-12-30T10:0{id}:00+00:00"),
+            finished_at: None,
+            finding_id: finding.into(),
+            rule_id: finding.into(),
+            action: "enable_adapter".into(),
+            status: status.into(),
+            details: json!({"what": "Turn on the network adapter 'Wi-Fi'",
+                            "changes": [{"target": "Wi-Fi", "baseline": true, "current": false}]}),
+        }
+    }
+
+    fn report(findings: Vec<Value>, fixes: Vec<Fix>) -> Value {
+        let scan = json!({"internet": {"reachable": true}, "devices": [{}, {}], "gateway": "192.168.1.1"});
+        let at = "2026-12-30T10:00:00+00:00";
+        build(Input { scan_id: 1, scanned_at: at, scan: &scan, findings, fixes, rollbacks: vec![] })
+    }
+
+    /// The names of A2's rules, read from its code.
+    fn rules() -> Vec<String> {
+        let source = include_str!("a2_rules.rs");
+        let source = &source[..source.find("// ---- The program").unwrap()];
+        let mut rules = vec!["wifi_radio_software_off".to_string(), "wifi_radio_hardware_off".to_string()];
+        let name = regex::Regex::new(r#"(?:finding\(\s*|add\(|\(|=> \{?\s*\()"([a-z]+(?:_[a-z]+)+)","#).unwrap();
+        rules.extend(name.captures_iter(source).map(|c| c[1].to_string()));
+        rules.sort();
+        rules.dedup();
+        rules
+    }
+
+    #[test]
+    fn every_rule_is_explained_in_both_languages() {
+        let rules = rules();
+        assert!(rules.len() >= 29, "{rules:?}");
+        for rule in rules {
+            let e = explain(&finding(&rule, "warning"));
+            assert_ne!(e.title.en, "A2's words", "{rule} has no explanation");
+            for text in [&e.title, &e.meaning].into_iter().chain(&e.steps) {
+                assert!(!text.en.is_empty(), "{rule}");
+                assert!(text.ar.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c)), "{rule}: {}", text.ar);
+            }
+        }
+    }
+
+    #[test]
+    fn every_repair_and_result_of_a3_has_a_text() {
+        let source = include_str!("a3_fix.rs");
+        let action = regex::Regex::new(r#"(?:one_off\(|step\(|action: )"([a-z_]+)""#).unwrap();
+        let mut n = 0;
+        for c in action.captures_iter(&source[..source.find("mod tests").unwrap()]) {
+            n += 1;
+            assert_ne!(describe_action(&c[1], "x", &json!([])).ar, "x", "{}", &c[1]);
+        }
+        assert!(n >= 11, "{n}");
+        let status = regex::Regex::new(r#"Status::\w+ => "([a-z-]+)""#).unwrap();
+        for c in status.captures_iter(source) {
+            assert_ne!(describe_status(&c[1]).en, &c[1]);
+        }
+    }
+
+    #[test]
+    fn says_how_things_are() {
+        let r = report(vec![finding("vpn_active", "info")], vec![]);
+        assert_eq!((r["status"].as_str(), r["facts"]["devices"].as_u64()), (Some("good"), Some(2)));
+        let r = report(vec![finding("vpn_active", "info"), finding("interface_disabled", "warning")], vec![]);
+        assert_eq!(r["status"], "attention");
+        assert_eq!(r["problems"][0]["rule_id"], "interface_disabled", "the most urgent comes first");
+        assert!(field(&r["summary"], "en").contains("1 problem is open"));
+        assert_eq!(report(vec![finding("internet_unreachable", "critical")], vec![])["status"], "problem");
+    }
+
+    #[test]
+    fn the_last_thing_done_counts() {
+        let broken = || vec![finding("interface_disabled", "warning"), finding("interface_disabled", "warning")];
+        let r = report(broken(), vec![fix(1, "interface_disabled", "fixed")]);
+        assert_eq!(r["problems"].as_array().unwrap().len(), 1, "the same problem only once");
+        assert_eq!((r["status"].as_str(), &r["problems"][0]["solved"]), (Some("good"), &json!(true)));
+        assert_eq!(r["changes"][0]["can_undo"], true);
+        let undone = vec![fix(2, "interface_disabled", "undone"), fix(1, "interface_disabled", "fixed")];
+        let r = report(broken(), undone);
+        assert_eq!(r["status"], "attention", "an undone fix leaves the problem open");
+        assert_eq!(r["changes"][0]["can_undo"], false);
+        assert_eq!(r["changes"][0]["id"], 2, "newest first");
+    }
+
+    #[test]
+    fn names_from_the_network_cannot_break_the_page() {
+        let mut f = finding("telnet_open", "warning");
+        f["target"] = json!("<script>\u{202E}x</script>");
+        let r = report(vec![f], vec![]);
+        for lang in [Lang::En, Lang::Ar] {
+            let page = to_html(&r, lang);
+            assert!(!page.contains("<script>") && page.contains("&lt;script&gt;x"), "{page}");
+            assert!(!page.contains('\u{202E}'));
+            assert!(to_text(&r, lang).lines().count() > 5);
+        }
+        assert!(to_html(&r, Lang::Ar).contains("dir=\"rtl\""));
+    }
+
+    #[test]
+    fn reads_and_saves_in_the_cache() {
+        let dir = std::env::temp_dir().join(format!("a5-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, key) = (dir.join("c.db"), dir.join("c.key"));
+        assert!(make(&db, &key, None, &[]).unwrap_err().contains("no saved scan"));
+        let mut cache = Cache::open(&db, &key).unwrap();
+        let scan = json!({"internet": {"reachable": false}});
+        let mut f = finding("internet_unreachable", "critical");
+        f["category"] = json!("wan");
+        f["detected_at"] = json!("2026-12-30T10:00:00+00:00");
+        let first = cache.write_scan(&scan, None).unwrap();
+        cache.write_findings(&[f], Some(first)).unwrap();
+        let id = cache.start_fix("internet_unreachable", "internet_unreachable", "x", "started", &json!({})).unwrap();
+        cache.finish_fix(id, "failed", &json!({"what": "x"})).unwrap();
+        let second = cache.write_scan(&scan, None).unwrap();
+        // The fix came after the first scan and before the second.
+        let (_, r) = make(&db, &key, Some(first), &[]).unwrap();
+        assert_eq!((r["status"].as_str(), list(&r["changes"]).len()), (Some("problem"), 1));
+        assert_eq!(cache.report(first).unwrap().unwrap(), r);
+        let (latest, r) = make(&db, &key, None, &[]).unwrap();
+        assert_eq!((latest, list(&r["changes"]).len()), (second, 0));
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Direction marks and line breaks in a name could make a question or report
+    /// say something else than what's done.
+    #[test]
+    fn a_repair_is_described_with_clean_names() {
+        let odd = "Wi\u{202E}-F\u{2066}i\n\u{0}<b>";
+        let mut f = fix(1, "interface_disabled", "fixed");
+        f.details = json!({"what": format!("Turn on the network adapter '{odd}'"),
+                           "changes": [{"target": odd, "baseline": [odd], "current": {"line_raw": odd}}]});
+        let r = report(vec![], vec![f]);
+        for lang in [Lang::En, Lang::Ar] {
+            let page = to_html(&r, lang);
+            assert!(!page.contains("<b>"));
+            assert!(!page.contains(['\u{202E}', '\u{2066}', '\u{0}']), "{lang:?}: {page:?}");
+        }
+        for action in ["switch_dns", "remove_hosts_line", "firewall_rule_off", "lower_mtu", "enable_adapter"] {
+            let ar = describe_action(
+                action,
+                odd,
+                &json!([{"target": odd, "baseline": [odd], "current": {"line_raw": odd}}]),
+            )
+            .ar;
+            assert!(
+                !ar.contains(['\u{202E}', '\n']) && ar.matches('\u{2068}').count() == ar.matches('\u{2069}').count()
+            );
+        }
+    }
+
+    /// The clock is one of the things this app sets, so it jumps.
+    #[test]
+    fn a_clock_that_was_set_back_does_not_mix_up_checks() {
+        let dir = std::env::temp_dir().join(format!("a5-clock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, key) = (dir.join("c.db"), dir.join("c.key"));
+        let mut cache = Cache::open(&db, &key).unwrap();
+        let mut f = finding("interface_disabled", "warning");
+        f["category"] = json!("interface");
+        f["detected_at"] = json!("x");
+        let scan = json!({"internet": {"reachable": true}});
+        let old = cache.write_scan(&scan, None).unwrap();
+        cache.write_findings(std::slice::from_ref(&f), Some(old)).unwrap();
+        cache.start_fix("interface_disabled", "interface_disabled", "enable_adapter", "fixed", &json!({})).unwrap();
+        let sql = "UPDATE scans SET scanned_at = '2031-01-01T10:00:00.000000+00:00';
+                   UPDATE fixes SET started_at = '2031-01-01T10:01:00.000000+00:00';";
+        super::a6_cache::connect(&db).unwrap().execute_batch(sql).unwrap();
+        // The clock is right again, and a new check finds the same problem.
+        let new = cache.write_scan(&scan, None).unwrap();
+        cache.write_findings(&[f], Some(new)).unwrap();
+        let solved = |scan| make(&db, &key, Some(scan), &[]).unwrap().1["problems"][0]["solved"].clone();
+        let (old, new) = (solved(old), solved(new));
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+        // The repair belongs to the first check. In the second one the problem
+        // is back, and nothing was done about it yet.
+        assert_eq!((old, new), (json!(true), json!(false)), "solved in the (first, second) check");
+    }
+
+    /// "Go back to an earlier check" can bring a repaired problem back.
+    #[test]
+    fn a_repair_that_was_rolled_back_is_not_solved() {
+        let scan = json!({"internet": {"reachable": false}});
+        let event = Snapshot {
+            id: 1,
+            created_at: "2026-12-30T10:05:00+00:00".into(),
+            target: "rollback".into(),
+            snapshot_type: "rollback_event".into(),
+            restored_at: None,
+            source_scan_id: Some(1),
+            state: json!({"dry_run": false, "differences": [{"category": "interface_admin_state", "target": "Wi-Fi",
+                          "baseline": false, "current": true, "action": "reverted"}]}),
+            reason: None,
+        };
+        let mut f = fix(1, "interface_disabled", "fixed");
+        f.details["changes"][0]["category"] = json!("interface_admin_state");
+        let r = build(Input {
+            scan_id: 1,
+            scanned_at: "2026-12-30T10:00:00+00:00",
+            scan: &scan,
+            findings: vec![finding("interface_disabled", "warning")],
+            fixes: vec![f],
+            rollbacks: vec![event],
+        });
+        assert_eq!(r["changes"][0]["kind"], "rollback", "the newest comes first");
+        assert_eq!(r["problems"][0]["solved"], false, "the adapter is off again");
+    }
+
+    /// The same through A3, which is how it's done now.
+    #[test]
+    fn a_repair_is_solved_again_when_going_back_is_undone() {
+        let change = |baseline: bool| json!([{"category": "interface_admin_state", "target": "Wi-Fi", "baseline": baseline, "current": !baseline}]);
+        for (status, solved) in [("fixed", false), ("started", false), ("undone", true), ("rolled-back", true)] {
+            let (mut first, mut back) = (fix(1, "interface_disabled", "fixed"), fix(2, "restore-1", status));
+            first.details["changes"] = change(true);
+            back.action = "restore".into();
+            back.details = json!({"changes": change(false), "failed": 1});
+            let r = report(vec![finding("interface_disabled", "warning")], vec![back, first]);
+            assert_eq!(r["problems"][0]["solved"], solved, "{status}");
+            assert!(field(&r["changes"][0]["what"], "en").ends_with("\u{2068}Wi-Fi\u{2069} on or off: off"));
+            if status == "fixed" {
+                assert_eq!(field(&r["changes"][0]["result"], "en"), "Put back: 1. Failed: 1.");
+            }
+        }
+    }
+
+    #[test]
+    fn says_which_value_a_setting_gets() {
+        let address = json!({"mode": "static", "ip_address": "10.0.0.5"});
+        for (category, value, en) in [
+            ("interface_dns", json!(["6.6.6.6", "1.1.1.1"]), "6.6.6.6, 1.1.1.1"),
+            ("interface_dns", json!([]), "automatic, from the router"),
+            ("interface_ip_mode", address, "10.0.0.5"),
+            ("interface_ip_mode", json!({"mode": "dhcp"}), "automatic, from the router"),
+            ("interface_mtu", json!(1400), "1400"),
+            ("hosts_file_entries", Value::Null, "remove 1.2.3.4 x"),
+            ("hosts_file_entries", json!({"line_raw": "1.2.3.4 y"}), "1.2.3.4 y"),
+            ("system_proxy_config", json!({"proxy_enabled": true, "proxy_server": "a:1"}), "a:1"),
+            ("system_proxy_config", json!({"proxy_enabled": false, "proxy_server": "a:1"}), "off"),
+            ("firewall_rule", json!({"enabled": true}), "on"),
+            ("wifi_radio", json!("off"), "off"),
+        ] {
+            let d = json!([{"category": category, "target": "x", "baseline": value,
+                            "current": {"line_raw": "1.2.3.4 x"}}]);
+            let text = describe_changes(&d);
+            let plain = text.en.replace(['\u{2068}', '\u{2069}'], "");
+            assert!(plain.ends_with(&format!(": {en}")), "{category}: {plain}");
+            assert!(text.ar.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c)));
+        }
+    }
+
+    #[test]
+    fn the_history_keeps_what_can_be_undone() {
+        let dir = std::env::temp_dir().join(format!("a5-history-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, key) = (dir.join("c.db"), dir.join("c.key"));
+        let cache = Cache::open(&db, &key).unwrap();
+        for _ in 0..60 {
+            cache.start_fix("x", "x", "flush_dns_cache", "fixed", &json!({})).unwrap();
+        }
+        let all = history(&db, &key, 50, &[3]).unwrap();
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((all.len(), &all[50]["id"], &all[50]["can_undo"]), (51, &json!(3), &json!(true)));
+        assert_eq!((&all[0]["id"], &all[0]["can_undo"]), (&json!(60), &json!(false)));
+    }
+
+    #[test]
+    fn a_damaged_time_cannot_break_the_page() {
+        let mut r = report(vec![], vec![]);
+        r["scanned_at"] = json!("<script>");
+        assert!(!to_html(&r, Lang::En).contains("<script>"));
+    }
+}

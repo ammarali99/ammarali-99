@@ -4,9 +4,22 @@
 //! the same keys in the same order, so A2 reads either version's export.
 //! It finds and reports; deciding what's wrong is A2's job.
 //!
-//! VERSION: 0.17.0
+//! VERSION: 0.19.0
 //!
 //! CHANGELOG
+//! 0.19.0 -- Safer on networks with hostile or broken devices, and never endless:
+//!           a network larger than a /20 is searched only around this computer
+//!           and its router, tools are only started from the system's own
+//!           folders, a tool's leftover helper isn't waited for, and what other
+//!           devices send has limits. UPnP is only read from the device that
+//!           answered. Remarks in the hosts file are no longer names, a cut-off
+//!           address is no longer a gateway, and a Linux firewall rule for one
+//!           address, adapter or kind of packet no longer counts as a block.
+//! 0.18.0 -- For the app window: `run_discovery` reports which stage it's in,
+//!           and Windows tools no longer flash a black window when the program
+//!           that runs them has none.
+//!           Docker's firewall chains on Linux are no longer taken for rules on
+//!           this computer's own traffic.
 //! 0.17.0 -- The vendor table is now the full IEEE list instead of 17 entries
 //!           (3 of which were wrong). DNS servers listed below two or more IPv6
 //!           ones on Windows are no longer missed. Saving to the cache goes
@@ -27,9 +40,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 use util::{Errors, Os};
 
-pub const VERSION: &str = "0.17.0";
+pub const VERSION: &str = "0.19.0";
 
 /// Which optional steps to leave out.
 #[derive(Default, Clone, Copy)]
@@ -54,6 +68,9 @@ fn warn(errors: &Errors) {
     }
 }
 
+/// The stages of a scan, in order. Names for a progress display.
+pub const STAGES: [&str; 6] = ["computer", "devices", "wifi", "internet", "firewall", "router"];
+
 /// Unwraps a (result, errors) pair after printing the errors.
 fn shown<T>((data, errors): (T, Errors)) -> (T, Errors) {
     warn(&errors);
@@ -70,8 +87,10 @@ fn show(v: &Value) -> String {
 }
 
 /// Runs the whole scan, printing progress as it goes, and returns the
-/// results in the shape A2 and A6 expect.
-pub fn run_discovery(os: Os, skip: Skip) -> Value {
+/// results in the shape A2 and A6 expect. `stage` is called with each of
+/// `STAGES` as it starts.
+pub fn run_discovery(os: Os, skip: Skip, stage: &dyn Fn(&'static str)) -> Value {
+    stage("computer");
     println!("Detecting local network...");
     let (local_ip, net) = local::local_ip_and_subnet(os);
     let gateway = local::default_gateway(os, local_ip);
@@ -156,6 +175,7 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
     println!("Reading system proxy configuration...");
     let (proxy, proxy_errors) = shown(system::proxy_config(os));
 
+    stage("devices");
     println!("\nPinging subnet (this can take a bit)...");
     let arp_before = lan::arp_table(os);
     // With no network at all the only address left is this machine's own
@@ -164,7 +184,12 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
     if offline {
         println!("  ! This machine isn't connected to any network, so there are no devices to look for.");
     }
-    let alive = if offline { Default::default() } else { probes::ping_sweep(os, &net.hosts()) };
+    let router_ip = gateway.as_deref().and_then(|g| g.parse().ok());
+    let unsearched = net.unsearched(local_ip);
+    if let Some(note) = unsearched {
+        println!("  ! {note}");
+    }
+    let alive = probes::ping_sweep(os, &net.sweep_hosts(local_ip, router_ip));
 
     println!("Reading ARP table...");
     let arp = lan::arp_table(os);
@@ -191,6 +216,8 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
         arp.keys().copied().filter(|ip| !offline && net.is_host(*ip)).chain(alive.iter().copied()).collect();
     let ips: Vec<_> = ips.into_iter().collect();
     println!("Found {} device(s). Gathering details...\n", ips.len());
+    // With DNS down every name takes seconds, too long for thousands of devices.
+    let names_until = Instant::now() + Duration::from_secs(120);
     let devices: Vec<Value> = util::parallel_map(&ips, 32, |ip| {
         let mac = arp.get(ip).map(String::as_str);
         let ports = if skip.ports { vec![] } else { probes::open_ports(*ip) };
@@ -199,7 +226,7 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
             "ip": ip,
             "mac": mac,
             "vendor": lan::vendor(mac),
-            "hostname": lan::hostname(*ip),
+            "hostname": if Instant::now() < names_until { lan::hostname(*ip) } else { None },
             "responded_to_ping": alive.contains(ip),
             "open_ports": ports,
             "role_guess": lan::guess_role(is_gateway, &ports),
@@ -215,12 +242,16 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
             show(&d["role_guess"])
         );
     }
-    let pool = local::pool_usage(net, devices.len());
+    let mut pool = local::pool_usage(net, devices.len());
+    if let Some(note) = unsearched {
+        pool["note"] = json!(note);
+    }
     println!(
         "\nIP pool usage: {}/{} ({}%) -- across the scanned subnet, not necessarily the router's actual DHCP range",
         pool["used"], pool["total_usable"], pool["percent_used"]
     );
 
+    stage("wifi");
     let (mut networks, mut wifi_errors, mut advice) = (vec![], vec![], json!({}));
     if !skip.wifi {
         println!("\nScanning Wi-Fi networks...");
@@ -256,6 +287,7 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
         println!("  {:<15} services={}", show(&d["ip"]), d["services"]);
     }
 
+    stage("internet");
     let mut internet = json!({"reachable": null, "checks": []});
     let mut dns_resolution = json!({"servers_tested": [], "any_working": null});
     if !skip.internet {
@@ -347,6 +379,7 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
         }
     }
 
+    stage("firewall");
     let (mut rules, mut firewall_errors) = (vec![], vec![]);
     if !skip.firewall {
         println!("\nChecking local firewall rules for DNS/HTTP/HTTPS/DHCP/ICMP blocks...");
@@ -361,11 +394,12 @@ pub fn run_discovery(os: Os, skip: Skip) -> Value {
         }
     }
 
+    stage("router");
     let (mut router, mut router_errors) = (json!({}), vec![]);
     let (mut upnp, mut upnp_errors) = (vec![], vec![]);
     if !skip.upnp {
         println!("\nChecking router via UPnP (no credentials needed)...");
-        (router, router_errors) = shown(lan::upnp_gateway());
+        (router, router_errors) = shown(lan::upnp_gateway(router_ip));
         for (label, key) in [
             ("External IP", "external_ip"),
             ("Connection", "connection_status"),
@@ -482,7 +516,9 @@ fn print_errors(result: &Value) {
 /// running OS tools with a timeout, and regex/number shortcuts.
 pub mod util {
     use std::io::Read;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::{Receiver, channel};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -525,6 +561,12 @@ pub mod util {
     /// First capture group of the first match.
     pub fn cap(re: &regex::Regex, text: &str) -> Option<String> {
         Some(re.captures(text)?.get(1)?.as_str().to_string())
+    }
+
+    /// Like `cap`, but only for a whole IPv4 address. A tool that was cut off can
+    /// leave "192.".
+    pub fn cap_ip(re: &regex::Regex, text: &str) -> Option<String> {
+        cap_num::<std::net::Ipv4Addr>(re, text).map(|ip| ip.to_string())
     }
 
     pub fn cap_num<T: std::str::FromStr>(re: &regex::Regex, text: &str) -> Option<T> {
@@ -582,9 +624,57 @@ pub mod util {
         }
     }
 
+    /// Windows' own folder of tools. Asked from Windows itself, because anyone
+    /// can change the SystemRoot variable.
+    #[cfg(windows)]
+    pub fn system_folder() -> PathBuf {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = [0u16; 260];
+        // SAFETY: gets a valid buffer and its real length.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        match buf.get(..len) {
+            Some(path) if len > 0 => std::ffi::OsString::from_wide(path).into(),
+            _ => r"C:\Windows\System32".into(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn system_folder() -> PathBuf {
+        r"C:\Windows\System32".into()
+    }
+
+    /// A tool to run, or None if it isn't installed. The app has admin rights,
+    /// so a tool may only come from the system's own folders. In PATH or next to
+    /// the app, somebody else could have put a program with the same name.
+    #[cfg(windows)]
+    fn tool(name: &str) -> Option<Command> {
+        let folder = if name == "wmic" { system_folder().join("wbem") } else { system_folder() };
+        let path = folder.join(format!("{name}.exe"));
+        path.is_file().then(|| Command::new(path))
+    }
+
+    #[cfg(unix)]
+    fn tool(name: &str) -> Option<Command> {
+        unsafe extern "C" {
+            safe fn geteuid() -> u32;
+        }
+        // The tests put pretend tools in PATH. What customers get is built
+        // without either of these, so there it can't be switched on.
+        const FOR_TESTS: bool = cfg!(any(debug_assertions, feature = "self-test"));
+        let mut command = Command::new(name);
+        if !FOR_TESTS && geteuid() == 0 {
+            command.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+        }
+        Some(command)
+    }
+
     /// Runs an OS tool, capturing its output, and stops it after `timeout_secs`.
+    /// Every program that any engine starts goes through here.
     pub fn run(argv: &[&str], timeout_secs: f64) -> Result<Output, CmdError> {
-        let mut child = Command::new(argv[0])
+        let mut command = tool(argv[0]).ok_or(CmdError::NotFound)?;
+        no_window(&mut command);
+        let mut child = command
             .args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -621,19 +711,41 @@ pub mod util {
                 Err(e) => return Err(CmdError::Other(e.to_string())),
             }
         };
-        let finish = |(buf, thread): Drain| {
-            let _ = thread.join();
+        // A helper that the tool left running can keep the pipes open, so this
+        // has the same time limit. What the tool itself printed has arrived.
+        let until = deadline.max(Instant::now() + Duration::from_millis(200));
+        let finish = |(buf, closed): Drain| {
+            let _ = closed.recv_timeout(until.saturating_duration_since(Instant::now()));
             decode(&buf.lock().unwrap())
         };
         Ok(Output { ok: status.success(), stdout: finish(stdout), stderr: finish(stderr) })
     }
 
-    type Drain = (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>);
+    /// Without this, Windows opens a black window for every tool that a program
+    /// with no console runs. With a console the tool has to share it, because
+    /// `decode_raw` relies on both using the same code page.
+    #[cfg(windows)]
+    fn no_window(command: &mut Command) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // SAFETY: takes nothing and only returns a number.
+        if unsafe { windows_sys::Win32::System::Console::GetConsoleOutputCP() } == 0 {
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn no_window(_: &mut Command) {}
+
+    /// What was read so far, and a channel that ends with the pipe.
+    type Drain = (Arc<Mutex<Vec<u8>>>, Receiver<()>);
 
     fn drain(mut pipe: impl Read + Send + 'static) -> Drain {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let sink = buf.clone();
-        let thread = std::thread::spawn(move || {
+        let (open, closed) = channel();
+        std::thread::spawn(move || {
+            let _open: std::sync::mpsc::Sender<()> = open;
             let mut chunk = [0u8; 8192];
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 {
@@ -642,7 +754,7 @@ pub mod util {
                 sink.lock().unwrap().extend_from_slice(&chunk[..n]);
             }
         });
-        (buf, thread)
+        (buf, closed)
     }
 
     /// Runs a tool and returns its stdout, or records why it couldn't and
@@ -740,6 +852,121 @@ pub mod util {
         getrandom::fill(&mut buf).expect("the OS random source is available");
         buf
     }
+
+    /// Broken input for the tests. The same seed always gives the same input, so
+    /// a failure can be repeated.
+    #[cfg(test)]
+    pub mod broken {
+        pub struct Random(pub u64);
+
+        impl Random {
+            /// A number below `limit` (xorshift).
+            pub fn below(&mut self, limit: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 16) as usize % limit.max(1)
+            }
+
+            pub fn bytes(&mut self, len: usize) -> Vec<u8> {
+                (0..len).map(|_| self.below(256) as u8).collect()
+            }
+
+            /// `good` with a few things wrong: cut off, flipped, doubled, taken out or put in.
+            pub fn damage(&mut self, good: &[u8]) -> Vec<u8> {
+                const ODD: [&[u8]; 12] = [
+                    b":",
+                    b"\n",
+                    b"\0",
+                    b"\xff\xfe",
+                    b"99999999999999999999999",
+                    b"-1",
+                    b"\xe2\x80\xae",
+                    b" : \n : ",
+                    b"\xc0\x0c",
+                    b"\xff\xff\xff\xff",
+                    "\u{634}\u{628}\u{643}\u{629}".as_bytes(),
+                    b"NaN inf 1e999",
+                ];
+                let mut data = good.to_vec();
+                for _ in 0..=self.below(4) {
+                    let at = self.below(data.len() + 1);
+                    let end = (at + self.below(40)).min(data.len());
+                    match self.below(5) {
+                        0 => data.truncate(at),
+                        1 if at < data.len() => data[at] = self.below(256) as u8,
+                        2 => drop(data.drain(at..end)),
+                        3 => {
+                            let piece = data[at..end].to_vec();
+                            data.splice(at..at, piece);
+                        }
+                        _ => drop(data.splice(at..at, ODD[self.below(ODD.len())].iter().copied())),
+                    }
+                }
+                data
+            }
+
+            /// Gives `test` many damaged versions of each text.
+            pub fn texts(&mut self, rounds: usize, good: &[&str], test: impl Fn(&str)) {
+                for text in good {
+                    test(text);
+                    for _ in 0..rounds {
+                        test(&String::from_utf8_lossy(&self.damage(text.as_bytes())));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Some tools leave a helper running that keeps their output open.
+        #[test]
+        #[cfg(unix)]
+        fn a_tool_that_leaves_a_helper_behind_is_not_waited_for() {
+            let start = Instant::now();
+            let out = run(&["sh", "-c", "sleep 3 & echo hello"], 1.0).ok().unwrap();
+            assert!(out.ok && out.stdout.contains("hello"));
+            let took = start.elapsed().as_secs_f64();
+            assert!(took < 2.0, "waited {took:.1} s for a helper, with a time limit of 1 s");
+        }
+
+        #[test]
+        fn only_whole_addresses() {
+            let re = re!(r"via (\d[\d.]+)");
+            for (text, ip) in
+                [("via 192.168.1.1 dev", Some("192.168.1.1")), ("via 192.", None), ("via 1.2.3.999", None)]
+            {
+                assert_eq!(cap_ip(re, text).as_deref(), ip, "{text}");
+            }
+        }
+
+        #[test]
+        fn a_missing_tool_is_not_installed() {
+            assert!(matches!(run(&["no-such-tool-here"], 1.0), Err(CmdError::NotFound)));
+        }
+
+        /// A program next to the app or in PATH must not be taken for a tool.
+        #[test]
+        #[cfg(windows)]
+        fn windows_tools_come_from_the_system_folder() {
+            assert!(system_folder().join("ipconfig.exe").is_file());
+            assert!(run(&["ipconfig"], 20.0).is_ok_and(|o| o.ok));
+            // In PATH on every Windows, but not in System32.
+            assert!(matches!(run(&["explorer"], 1.0), Err(CmdError::NotFound)));
+        }
+
+        #[test]
+        fn numbers_that_make_no_sense() {
+            for (text, number) in [("", None), ("NaN", None), ("inf", None), ("1e999", None), (" -42.0 ", Some(-42))] {
+                assert_eq!(to_int(text), number, "{text:?}");
+            }
+            assert_eq!(to_int("99999999999999999999999"), Some(i64::MAX));
+            assert!(round_to(f64::NAN, 1).is_nan() && round_to(f64::INFINITY, 1).is_infinite());
+        }
+    }
 }
 
 /// This machine's own addressing: IP, subnet, gateway, DNS servers,
@@ -748,6 +975,7 @@ pub mod local {
     use super::util::*;
     use serde::Serialize;
     use serde_json::{Map, Value, json};
+    use std::collections::BTreeSet;
     use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
     /// An IPv4 network such as 192.168.1.0/24.
@@ -784,6 +1012,37 @@ pub mod local {
         pub fn hosts(&self) -> Vec<Ipv4Addr> {
             let last = self.base | !Self::mask(self.prefix);
             (self.base..=last).map(Ipv4Addr::from).filter(|ip| self.is_host(*ip)).collect()
+        }
+
+        /// The addresses to ping. A /16 has 65 thousand, which would take longer
+        /// than a check may, so a network larger than a /20 is only searched
+        /// around this computer and its router.
+        pub fn sweep_hosts(&self, local_ip: Ipv4Addr, gateway: Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+            if local_ip.is_loopback() || local_ip.is_link_local() {
+                return vec![];
+            }
+            if self.prefix >= 20 {
+                return self.hosts();
+            }
+            let around = [Some(local_ip), gateway].into_iter().flatten().flat_map(|ip| Net::containing(ip, 24).hosts());
+            around.filter(|ip| self.is_host(*ip)).collect::<BTreeSet<_>>().into_iter().collect()
+        }
+
+        /// What to say if `sweep_hosts` leaves something out.
+        pub fn unsearched(&self, local_ip: Ipv4Addr) -> Option<&'static str> {
+            if local_ip.is_loopback() {
+                None
+            } else if local_ip.is_link_local() {
+                Some(
+                    "This computer gave itself an address because no router gave it one, so the network wasn't \
+                     searched. Only devices it already knew are listed.",
+                )
+            } else {
+                (self.prefix < 20).then_some(
+                    "This network is very large, so only the part around this computer and its router was searched. \
+                     There can be more devices than the ones listed.",
+                )
+            }
         }
     }
 
@@ -892,8 +1151,8 @@ pub mod local {
                 let ours = blocks.iter().filter(|b| mentions_ip(b, local_ip));
                 ours.chain(blocks.iter()).find_map(|b| windows_gateway(b))
             }
-            Os::Linux => cap(re!(r"default via (\d[\d.]+)"), &run_quiet(&["ip", "route", "show", "default"], 10.0)?),
-            Os::MacOs => cap(re!(r"gateway:\s*(\d[\d.]+)"), &run_quiet(&["route", "-n", "get", "default"], 10.0)?),
+            Os::Linux => cap_ip(re!(r"default via (\d[\d.]+)"), &run_quiet(&["ip", "route", "show", "default"], 10.0)?),
+            Os::MacOs => cap_ip(re!(r"gateway:\s*(\d[\d.]+)"), &run_quiet(&["route", "-n", "get", "default"], 10.0)?),
         }
     }
 
@@ -948,7 +1207,8 @@ pub mod local {
         }
         let mut unique = Vec::new();
         for s in servers {
-            if !unique.contains(&s) {
+            let is_address = s.split('%').next().is_some_and(|ip| ip.parse::<IpAddr>().is_ok());
+            if is_address && !unique.contains(&s) {
                 unique.push(s);
             }
         }
@@ -960,7 +1220,7 @@ pub mod local {
     /// since A1's DNS test and A4's DNS fix are both IPv4.
     fn windows_dns_line(line: &str, in_block: bool, servers: &mut Vec<String>) -> bool {
         if line.starts_with("DNS Servers") {
-            servers.extend(cap(re!(r":\s*([\d.]+)\s*$"), line));
+            servers.extend(cap_ip(re!(r":\s*([\d.]+)\s*$"), line));
             return true;
         }
         let address = line.split('%').next().unwrap_or("").parse::<IpAddr>();
@@ -1122,13 +1382,13 @@ pub mod local {
                 for (device, service) in macos_hardware_ports() {
                     let ask = |flag| run(&["networksetup", flag, &service], 10.0).map(|o| o.stdout).unwrap_or_default();
                     let info = ask("-getinfo");
-                    let Some(ip) = cap(re!(r"IP address:\s*(\d[\d.]*)"), &info) else { continue };
+                    let Some(ip) = cap_ip(re!(r"IP address:\s*(\d[\d.]*)"), &info) else { continue };
                     let entry = NetConfig {
                         // Only shows DNS typed in by hand, not DHCP-provided.
                         dns_servers: ask("-getdnsservers")
                             .lines()
                             .map(str::trim)
-                            .filter(|l| re!(r"^\d{1,3}(\.\d{1,3}){3}$").is_match(l))
+                            .filter(|l| l.parse::<Ipv4Addr>().is_ok())
                             .map(str::to_string)
                             .collect(),
                         ip_assignment_mode: if info.contains("DHCP Configuration") {
@@ -1141,8 +1401,8 @@ pub mod local {
                             Mode::Unknown
                         },
                         ip_address: Some(ip),
-                        subnet_mask: cap(re!(r"Subnet mask:\s*(\d[\d.]*)"), &info),
-                        gateway: cap(re!(r"Router:\s*(\d[\d.]*)"), &info),
+                        subnet_mask: cap_ip(re!(r"Subnet mask:\s*(\d[\d.]*)"), &info),
+                        gateway: cap_ip(re!(r"Router:\s*(\d[\d.]*)"), &info),
                         connection_name: Some(service.clone()),
                     };
                     config.insert(device, json!(entry));
@@ -1186,12 +1446,12 @@ pub mod local {
             in_gateway_block = line.starts_with("Default Gateway");
             if let Some(answer) = cap(re!(r"DHCP Enabled[.\s]*:\s*(Yes|No)"), line) {
                 entry.ip_assignment_mode = if answer == "Yes" { Mode::Dhcp } else { Mode::Static };
-            } else if let Some(ip) = cap(re!(r"IPv4 Address[.\s]*:\s*([\d.]+)"), line) {
+            } else if let Some(ip) = cap_ip(re!(r"IPv4 Address[.\s]*:\s*([\d.]+)"), line) {
                 entry.ip_address = Some(ip);
-            } else if let Some(mask) = cap(re!(r"Subnet Mask[.\s]*:\s*([\d.]+)"), line) {
+            } else if let Some(mask) = cap_ip(re!(r"Subnet Mask[.\s]*:\s*([\d.]+)"), line) {
                 entry.subnet_mask = Some(mask);
             } else if in_gateway_block {
-                entry.gateway = cap(re!(r"Default Gateway[.\s]*:\s*(\d{1,3}(?:\.\d{1,3}){3})\s*$"), line);
+                entry.gateway = cap_ip(re!(r"Default Gateway[.\s]*:\s*([\d.]+)\s*$"), line);
             }
         }
         adapters.into_iter().map(|(name, cfg)| (name, json!(cfg))).collect()
@@ -1221,14 +1481,15 @@ pub mod local {
             let Some(out) = run_or_report(&argv, 10.0, &label, "nmcli not installed", errors) else { continue };
             let mut entry = NetConfig::default();
             for line in out.lines() {
-                if let Some(dns) = cap(re!(r"^IP4\.DNS\[\d+\]:(.+)"), line) {
-                    entry.dns_servers.push(dns.trim().to_string());
-                } else if let Some(c) = re!(r"^IP4\.ADDRESS\[\d+\]:([\d.]+)/(\d+)").captures(line) {
-                    entry.ip_address = Some(c[1].to_string());
-                    let mask = Net::mask(c[2].parse().unwrap_or(24).min(32));
+                if let Some(dns) = cap_ip(re!(r"^IP4\.DNS\[\d+\]:\s*([\d.]+)\s*$"), line) {
+                    entry.dns_servers.push(dns);
+                } else if let Some(ip) = cap_ip(re!(r"^IP4\.ADDRESS\[\d+\]:([\d.]+)/\d+"), line) {
+                    entry.ip_address = Some(ip);
+                    let prefix = cap_num(re!(r"/(\d+)"), line).unwrap_or(24);
+                    let mask = Net::mask(prefix.min(32));
                     entry.subnet_mask = Some(Ipv4Addr::from(mask).to_string());
-                } else if let Some(gw) = cap(re!(r"^IP4\.GATEWAY:(.+)"), line) {
-                    entry.gateway = Some(gw.trim().to_string()).filter(|g| !g.is_empty());
+                } else if let Some(gw) = cap_ip(re!(r"^IP4\.GATEWAY:\s*([\d.]+)\s*$"), line) {
+                    entry.gateway = Some(gw);
                 } else if let Some(name) = cap(re!(r"^GENERAL\.CONNECTION:(.+)"), line) {
                     entry.connection_name = Some(name.trim().to_string());
                 }
@@ -1245,6 +1506,7 @@ pub mod local {
 
     #[cfg(test)]
     mod tests {
+        use super::super::util::broken::Random;
         use super::*;
 
         #[test]
@@ -1280,6 +1542,43 @@ pub mod local {
             let out = "Ethernet adapter Ethernet:\n   DNS Servers . . . . . . . . . . . : fe80::1%4\n        fe80::2%4\n        \
                    192.168.1.1\n        8.8.8.8\n   NetBIOS over Tcpip. . . . . . . . : Enabled\n";
             assert_eq!(parse_windows_network_config(out)["Ethernet"]["dns_servers"], json!(["192.168.1.1", "8.8.8.8"]));
+        }
+
+        #[test]
+        fn large_and_useless_networks_are_not_searched_whole() {
+            let ip = |text: &str| text.parse::<Ipv4Addr>().unwrap();
+            let sweep = |me: &str, prefix, router: Option<&str>| {
+                Net::containing(ip(me), prefix).sweep_hosts(ip(me), router.map(ip))
+            };
+            assert_eq!(sweep("192.168.1.5", 24, None).len(), 254);
+            assert_eq!(sweep("10.5.0.1", 20, Some("10.5.0.2")).len(), 4094);
+            assert_eq!(sweep("10.5.0.1", 16, Some("10.5.0.2")).len(), 254);
+            let two = sweep("10.5.7.1", 8, Some("10.9.0.1"));
+            assert!(two.len() == 508 && two.contains(&ip("10.9.0.1")) && two.contains(&ip("10.5.7.254")));
+            // A router outside the network, as with some VPNs.
+            assert_eq!(sweep("10.5.7.1", 16, Some("172.16.0.1")).len(), 254);
+            assert!(sweep("169.254.7.1", 16, None).is_empty() && sweep("127.0.0.1", 8, None).is_empty());
+            let note = |me: &str, prefix| Net::containing(ip(me), prefix).unsearched(ip(me));
+            assert!(note("10.5.0.1", 16).is_some() && note("169.254.7.1", 16).is_some());
+            assert!(note("10.5.0.1", 20).is_none() && note("127.0.0.1", 8).is_none());
+        }
+
+        #[test]
+        fn damaged_ipconfig_output() {
+            let good = include_str!("tests/a1/fixtures/windows/ipconfig _all.txt");
+            let ip = Ipv4Addr::new(192, 168, 1, 5);
+            Random(1).texts(400, &[good], |text| {
+                for (name, config) in parse_windows_network_config(text) {
+                    assert!(!name.is_empty() && config["dns_servers"].is_array(), "{text}");
+                }
+                for block in unindented_blocks(text) {
+                    // The router must never be anything but an address.
+                    let gateway = windows_gateway(&block);
+                    assert!(gateway.is_none_or(|g| g.parse::<Ipv4Addr>().is_ok()), "{text}");
+                    mentions_ip(&block, ip);
+                }
+                block_with_ip(text, ip);
+            });
         }
     }
 }
@@ -2038,6 +2337,20 @@ pub mod wifi {
             assert_eq!(freq_to_channel("5955"), Some(1));
             assert_eq!(freq_to_channel("900"), None);
         }
+
+        #[test]
+        fn odd_channels_and_escapes() {
+            let nets: Vec<Value> = [i64::MIN, -1, 0, 1, 14, 15, 35, 36, i64::MAX]
+                .iter()
+                .flat_map(|c| [i64::MIN, 0, i64::MAX].map(|s| json!({"channel": c, "signal": s})))
+                .collect();
+            let advice = suggest_channel(&nets);
+            assert!([1, 6, 11].iter().any(|c| advice["2.4ghz"]["recommended_channel"] == *c));
+            for odd in [r"", r"\\", r"\\:", r":::", r"\:\:\:", "شبكة\\:1:2:3"] {
+                assert!(!split_nmcli(odd).is_empty());
+            }
+            assert_eq!(freq_to_channel("1e300"), None);
+        }
     }
 }
 
@@ -2045,7 +2358,7 @@ pub mod wifi {
 pub mod lan {
     use super::probes::dns_query;
     use super::util::*;
-    use roxmltree::{Document, Node};
+    use roxmltree::{Document, Node, ParsingOptions};
     use serde_json::{Map, Value, json};
     use socket2::{Domain, Protocol, Socket, Type};
     use std::collections::{BTreeMap, BTreeSet};
@@ -2167,18 +2480,26 @@ pub mod lan {
         })
     }
 
-    /// Collects datagrams until `window` has passed.
+    /// Collects datagrams until `window` has passed, or until there are so many
+    /// that somebody must be flooding the network.
     fn listen(socket: &UdpSocket, window: Duration) -> Vec<(Vec<u8>, SocketAddr)> {
         let deadline = Instant::now() + window;
         let mut received = Vec::new();
+        let mut bytes = 0;
         let mut buf = vec![0u8; 9000];
-        while let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        while received.len() < 1000
+            && bytes < 2_000_000
+            && let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+        {
             // Windows refuses a zero timeout, so keep it at a millisecond.
             if socket.set_read_timeout(Some(left.max(Duration::from_millis(1)))).is_err() {
                 break;
             }
             match socket.recv_from(&mut buf) {
-                Ok((len, from)) => received.push((buf[..len].to_vec(), from)),
+                Ok((len, from)) => {
+                    bytes += len;
+                    received.push((buf[..len].to_vec(), from));
+                }
                 Err(e) => match e.kind() {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => break,
                     // Windows reports an earlier send's ICMP error, or an
@@ -2205,8 +2526,12 @@ pub mod lan {
     const UPNP_NS: &str = "urn:schemas-upnp-org:device-1-0";
     const LAN_TIMEOUT: Duration = Duration::from_secs(3);
 
-    /// Asks the LAN "who speaks UPnP?" and returns the description addresses.
-    fn ssdp_locations(target: &str) -> Vec<String> {
+    /// For one whole UPnP check, however many devices answer.
+    const UPNP_TIME: Duration = Duration::from_secs(15);
+
+    /// Asks the LAN "who speaks UPnP?" and returns who answered, with the address
+    /// of its description.
+    fn ssdp_locations(target: &str) -> Vec<(Ipv4Addr, String)> {
         let request = format!(
             "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {target}\r\n\r\n"
         );
@@ -2214,25 +2539,58 @@ pub mod lan {
         if socket.send_to(request.as_bytes(), "239.255.255.250:1900").is_err() {
             return vec![];
         }
-        let mut locations = Vec::new();
-        for (data, _) in listen(&socket, LAN_TIMEOUT) {
-            let text = String::from_utf8_lossy(&data);
-            if let Some(url) = cap(re!(r"(?im)^LOCATION:\s*(\S+)"), &text)
-                && !locations.contains(&url)
-            {
-                locations.push(url);
+        read_ssdp(&listen(&socket, LAN_TIMEOUT))
+    }
+
+    /// Anyone on the network can answer, so a device may only point to itself:
+    /// otherwise it could have this computer open any address it likes. At most
+    /// 32 answers count, 2 from each device.
+    fn read_ssdp(packets: &[(Vec<u8>, SocketAddr)]) -> Vec<(Ipv4Addr, String)> {
+        let mut locations: Vec<(Ipv4Addr, String)> = Vec::new();
+        for (data, from) in packets {
+            let text = String::from_utf8_lossy(data);
+            let Some(url) = cap(re!(r"(?im)^LOCATION:\s*(\S+)"), &text) else { continue };
+            let Some(ip) = lan_host(&url).filter(|ip| IpAddr::V4(*ip) == from.ip()) else { continue };
+            let from_it = locations.iter().filter(|(other, _)| *other == ip);
+            if locations.len() < 32 && from_it.clone().count() < 2 && !from_it.clone().any(|(_, known)| *known == url) {
+                locations.push((ip, url));
             }
         }
         locations
     }
 
-    /// For devices on the LAN, so never through a proxy.
-    fn lan_agent() -> ureq::Agent {
-        ureq::Agent::config_builder().timeout_global(Some(LAN_TIMEOUT)).proxy(None).build().new_agent()
+    /// The device in an address like "http://192.168.1.1:5000/desc.xml". None if
+    /// it's anything but plain HTTP to an IPv4 address, which is all UPnP uses.
+    fn lan_host(url: &str) -> Option<Ipv4Addr> {
+        let uri: ureq::http::Uri = url.parse().ok()?;
+        (uri.scheme_str() == Some("http")).then_some(())?;
+        uri.host()?.parse().ok()
     }
 
-    fn fetch_text(url: &str) -> Option<String> {
-        lan_agent().get(url).call().ok()?.body_mut().read_to_string().ok()
+    /// For devices on the LAN, so never through a proxy, and never on to another
+    /// address. None if the time is up.
+    fn lan_agent(until: Instant) -> Option<ureq::Agent> {
+        let left = until.checked_duration_since(Instant::now())?.min(LAN_TIMEOUT);
+        let config = ureq::Agent::config_builder().timeout_global(Some(left)).max_redirects(0).proxy(None);
+        Some(config.build().new_agent())
+    }
+
+    /// A reply's text. Real ones are a few KB.
+    fn short_text(mut reply: ureq::http::Response<ureq::Body>) -> Option<String> {
+        reply.body_mut().with_config().limit(128 * 1024).lossy_utf8(true).read_to_string().ok()
+    }
+
+    fn fetch_text(url: &str, until: Instant) -> Option<String> {
+        short_text(lan_agent(until)?.get(url).call().ok()?)
+    }
+
+    /// Reads XML from a device. A small file with thousands of namespaces would
+    /// take gigabytes of memory, so one that's nothing like a real one is refused.
+    fn parse_xml(text: &str) -> Option<Document<'_>> {
+        if text.matches("xmlns").count() > 100 {
+            return None;
+        }
+        Document::parse_with_options(text, ParsingOptions { nodes_limit: 5000, ..Default::default() }).ok()
     }
 
     fn child_text(node: Node, name: &str) -> Option<String> {
@@ -2247,7 +2605,7 @@ pub mod lan {
     }
 
     /// (control URL, service type) of the first service whose type contains one
-    /// of `wanted`, however deeply it's nested.
+    /// of `wanted`, however deeply it's nested. It has to be on the same device.
     fn find_service(doc: &Document, base: &str, wanted: &[&str]) -> Option<(String, String)> {
         doc.descendants().filter(|n| n.has_tag_name((UPNP_NS, "service"))).find_map(|service| {
             let kind = child_text(service, "serviceType")?;
@@ -2255,33 +2613,28 @@ pub mod lan {
                 return None;
             }
             let control = child_text(service, "controlURL").filter(|c| !c.is_empty())?;
-            let url = if control.starts_with("http") {
-                control
-            } else {
-                format!("{base}/{}", control.trim_start_matches('/'))
-            };
-            Some((url, kind))
+            let url =
+                if control.contains("://") { control } else { format!("{base}/{}", control.trim_start_matches('/')) };
+            (lan_host(&url)? == lan_host(base)?).then_some((url, kind))
         })
     }
 
     /// Calls a UPnP action and returns the values in its reply by name.
-    fn soap_call(service: &(String, String), action: &str) -> Option<BTreeMap<String, String>> {
+    fn soap_call(service: &(String, String), action: &str, until: Instant) -> Option<BTreeMap<String, String>> {
         let (url, kind) = service;
         let body = format!(
             "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
          s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>\
          <u:{action} xmlns:u=\"{kind}\"></u:{action}></s:Body></s:Envelope>"
         );
-        let reply = lan_agent()
+        let reply = lan_agent(until)?
             .post(url)
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
             .header("SOAPAction", format!("\"{kind}#{action}\""))
             .send(body)
-            .ok()?
-            .body_mut()
-            .read_to_string()
             .ok()?;
-        let doc = Document::parse(&reply).ok()?;
+        let reply = short_text(reply)?;
+        let doc = parse_xml(&reply)?;
         let leaves = doc.descendants().filter(|n| n.is_element() && !n.children().any(|c| c.is_element()));
         Some(
             leaves
@@ -2294,14 +2647,15 @@ pub mod lan {
     /// Asks the router for its internet-side address, status and traffic over
     /// UPnP, which needs no router password. It doesn't offer the DHCP client
     /// list or range; those sit behind the router's own login.
-    pub fn upnp_gateway() -> (Value, Errors) {
+    pub fn upnp_gateway(router: Option<Ipv4Addr>) -> (Value, Errors) {
         let mut errors = Errors::new();
-        let info = query_gateway(&mut errors).unwrap_or_default();
+        let info = query_gateway(router, &mut errors).unwrap_or_default();
         (Value::Object(info), errors)
     }
 
-    fn query_gateway(errors: &mut Errors) -> Option<Map<String, Value>> {
-        let locations = ssdp_locations("urn:schemas-upnp-org:device:InternetGatewayDevice:1");
+    fn query_gateway(router: Option<Ipv4Addr>, errors: &mut Errors) -> Option<Map<String, Value>> {
+        let until = Instant::now() + UPNP_TIME;
+        let mut locations = ssdp_locations("urn:schemas-upnp-org:device:InternetGatewayDevice:1");
         if locations.is_empty() {
             errors.push(
                 "No UPnP Internet Gateway Device responded to SSDP discovery (some routers have UPnP turned off by \
@@ -2310,9 +2664,16 @@ pub mod lan {
             );
             return None;
         }
-        let described = locations.iter().find_map(|url| {
-            let xml = fetch_text(url)?;
-            Document::parse(&xml).ok()?;
+        // Another device could make up a story about the internet connection. A
+        // router with several addresses can also end up here, so it's no alarm.
+        locations.retain(|(ip, _)| router.is_none_or(|r| r == *ip));
+        if locations.is_empty() {
+            errors.push("Only devices other than the router answered over UPnP, so they weren't asked".into());
+            return None;
+        }
+        let described = locations.iter().find_map(|(_, url)| {
+            let xml = fetch_text(url, until)?;
+            parse_xml(&xml)?;
             Some((base_url(url)?, xml))
         });
         let Some((base, xml)) = described else {
@@ -2322,7 +2683,7 @@ pub mod lan {
             ));
             return None;
         };
-        let doc = Document::parse(&xml).ok()?;
+        let doc = parse_xml(&xml)?;
         let Some(wan) = find_service(&doc, &base, &["WANIPConnection", "WANPPPConnection"]) else {
             errors.push("No WANIPConnection/WANPPPConnection service found in the UPnP device description".into());
             return None;
@@ -2331,11 +2692,11 @@ pub mod lan {
         info.insert("control_url".into(), json!(wan.0));
         info.insert("service_type".into(), json!(wan.1));
 
-        match soap_call(&wan, "GetExternalIPAddress").and_then(|r| r.get("NewExternalIPAddress").cloned()) {
+        match soap_call(&wan, "GetExternalIPAddress", until).and_then(|r| r.get("NewExternalIPAddress").cloned()) {
             Some(ip) => drop(info.insert("external_ip".into(), json!(ip))),
             None => errors.push("GetExternalIPAddress did not return a usable response".into()),
         }
-        match soap_call(&wan, "GetStatusInfo") {
+        match soap_call(&wan, "GetStatusInfo", until) {
             Some(status) if !status.is_empty() => {
                 info.insert("connection_status".into(), json!(status.get("NewConnectionStatus")));
                 info.insert("uptime_seconds".into(), json!(status.get("NewUptime")));
@@ -2349,7 +2710,7 @@ pub mod lan {
                 ("GetTotalBytesSent", "NewTotalBytesSent", "total_bytes_sent"),
                 ("GetTotalBytesReceived", "NewTotalBytesReceived", "total_bytes_received"),
             ] {
-                if let Some(value) = soap_call(&traffic, action).and_then(|r| r.get(field).cloned()) {
+                if let Some(value) = soap_call(&traffic, action, until).and_then(|r| r.get(field).cloned()) {
                     info.insert(key.into(), json!(value));
                 }
             }
@@ -2417,19 +2778,19 @@ pub mod lan {
 
     /// Every UPnP device on the LAN: TVs, printers, media boxes, routers.
     pub fn upnp_devices() -> (Vec<Value>, Errors) {
+        let until = Instant::now() + UPNP_TIME;
         let locations = ssdp_locations("ssdp:all");
         if locations.is_empty() {
             return (vec![], vec!["No SSDP devices responded (some routers/devices have UPnP off by default)".into()]);
         }
-        let describe = |url: &String| -> Option<Value> {
-            let xml = fetch_text(url)?;
-            let doc = Document::parse(&xml).ok()?;
+        let describe = |(ip, url): &(Ipv4Addr, String)| -> Option<Value> {
+            let xml = fetch_text(url, until)?;
+            let doc = parse_xml(&xml)?;
             let device = doc.root_element().children().find(|c| c.has_tag_name((UPNP_NS, "device")));
             let field = |name| device.and_then(|d| child_text(d, name));
-            let uri: ureq::http::Uri = url.parse().ok()?;
             Some(json!({
                 "location": url,
-                "ip": uri.host(),
+                "ip": ip,
                 "device_type": field("deviceType"),
                 "friendly_name": field("friendlyName"),
                 "manufacturer": field("manufacturer"),
@@ -2452,6 +2813,7 @@ pub mod lan {
     /// with the position just after it in the packet.
     fn dns_name(data: &[u8], offset: usize) -> (String, usize) {
         let mut labels: Vec<String> = Vec::new();
+        let mut size = 0;
         let mut pos = offset;
         let mut after = None;
         // The limit stops a malicious packet from sending us round in circles.
@@ -2468,6 +2830,11 @@ pub mod lan {
                 pos = (len & 0x3F) << 8 | usize::from(low);
                 continue;
             }
+            // Longer names than this don't exist.
+            size += 1 + len;
+            if size > 255 {
+                break;
+            }
             let label = &data[pos + 1..data.len().min(pos + 1 + len)];
             labels.push(String::from_utf8_lossy(label).into_owned());
             pos += 1 + len;
@@ -2480,6 +2847,16 @@ pub mod lan {
         names: BTreeSet<String>,
         services: BTreeSet<String>,
         txt: Map<String, Value>,
+    }
+
+    /// Far more than a real device has. Without a limit, one that keeps making up
+    /// names could fill the memory and the report.
+    const MOST_NAMES: usize = 50;
+
+    fn add_name(names: &mut BTreeSet<String>, name: String) {
+        if names.len() < MOST_NAMES && !name.is_empty() {
+            names.insert(name);
+        }
     }
 
     /// Adds what one mDNS packet says to `found`. None if it's too short to be
@@ -2500,17 +2877,14 @@ pub mod lan {
             let Some(value) = data.get(start..start + len) else { break };
             match kind {
                 1 if len == 4 => {
-                    found.names.insert(format!("A:{}.{}.{}.{}", value[0], value[1], value[2], value[3]));
+                    add_name(&mut found.names, format!("A:{}.{}.{}.{}", value[0], value[1], value[2], value[3]));
                 }
-                12 => {
-                    let target = dns_name(data, start).0;
-                    if !target.is_empty() {
-                        found.services.insert(target);
-                    }
-                }
+                12 => add_name(&mut found.services, dns_name(data, start).0),
                 16 => {
                     let mut rest = value;
-                    while let Some((&len, tail)) = rest.split_first() {
+                    while found.txt.len() < MOST_NAMES
+                        && let Some((&len, tail)) = rest.split_first()
+                    {
                         let Some(item) = tail.get(..usize::from(len)) else { break };
                         rest = &tail[usize::from(len)..];
                         let item = String::from_utf8_lossy(item);
@@ -2521,9 +2895,7 @@ pub mod lan {
                         }
                     }
                 }
-                33 if !name.is_empty() => {
-                    found.names.insert(name);
-                }
+                33 => add_name(&mut found.names, name),
                 _ => {}
             }
             pos = start + len;
@@ -2554,11 +2926,14 @@ pub mod lan {
         let mut by_ip: BTreeMap<IpAddr, MdnsAnswers> = BTreeMap::new();
         for (data, from) in listen(&socket, LAN_TIMEOUT) {
             if read_mdns(&data, by_ip.entry(from.ip()).or_default()).is_none() {
-                errors.push(format!(
+                let error = format!(
                     "received an mDNS response from {} but couldn't parse its records (malformed/truncated packet) -- \
                  reporting the IP only",
                     from.ip()
-                ));
+                );
+                if !errors.contains(&error) {
+                    errors.push(error);
+                }
             }
         }
         if by_ip.is_empty() {
@@ -2668,6 +3043,7 @@ pub mod lan {
 
     #[cfg(test)]
     mod tests {
+        use super::super::util::broken::Random;
         use super::*;
 
         #[test]
@@ -2747,6 +3123,214 @@ pub mod lan {
             packet.extend([0, 54, 4, 10, 0, 0, 1, 255]);
             assert_eq!(dhcp_offer_server(&packet, 7, sender), Some(IpAddr::from([10, 0, 0, 1])));
             assert_eq!(dhcp_offer_server(&packet, 8, sender), None);
+        }
+
+        /// Anyone on the network can send these packets.
+        #[test]
+        fn hostile_packets() {
+            let mut random = Random(2);
+            let sender = IpAddr::from([192, 168, 1, 1]);
+            let mut offer = dhcp_discover(7);
+            offer[0] = 2;
+            offer.truncate(240);
+            offer.extend([53, 1, 2, 54, 4, 10, 0, 0, 1, 255]);
+            let mdns = b"\0\0\x84\0\0\x01\0\x02\0\0\0\0\x04_ipp\x04_tcp\x05local\0\0\x0c\0\x01\xc0\x0c\0\x0c\0\x01\0\0\0\x3c\0\x0a\
+                \x07Printer\xc0\x0c\xc0\x0c\0\x10\0\x01\0\0\0\x3c\0\x06\x05ty=HP";
+            for round in 0..3000 {
+                let noise = random.below(600);
+                let noise = random.bytes(noise);
+                for packet in [noise, random.damage(mdns)] {
+                    let mut found = MdnsAnswers::default();
+                    assert_eq!(read_mdns(&packet, &mut found).is_some(), packet.len() >= 12);
+                    for at in [0, 12, packet.len(), packet.len() + 1, usize::MAX / 2] {
+                        assert!(dns_name(&packet, at).0.len() <= 128 * 192 * 3);
+                    }
+                }
+                let packet = random.damage(&offer);
+                let server = dhcp_offer_server(&packet, 7, sender);
+                assert!(round > 0 || server.is_none() || server.unwrap().is_ipv4());
+            }
+            // Names that point at themselves, at each other, and past the end.
+            for loops in [&b"\xc0\x00"[..], b"\xc0\x02\xc0\x00", b"\x01a\xc0\x00", b"\xff\xff", b"\xc0", b"\x3f"] {
+                assert!(dns_name(loops, 0).0.len() < 1000);
+            }
+            // Many records that each follow a long loop must not take long.
+            let mut packet = vec![0, 0, 0x84, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 63];
+            packet.extend([b'a'; 63]);
+            packet.extend([0xc0, 12]);
+            while packet.len() < 9000 {
+                packet.extend([0xc0, 12, 0, 12, 0, 1, 0, 0, 0, 1, 0, 2, 0xc0, 12]);
+            }
+            let start = Instant::now();
+            read_mdns(&packet, &mut MdnsAnswers::default());
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+
+        #[test]
+        fn malformed_upnp_descriptions() {
+            let good = format!(
+                "<?xml version=\"1.0\"?><root xmlns=\"{UPNP_NS}\"><device><friendlyName>Ro&amp;uter</friendlyName>\
+                 <serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+                 <controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>"
+            );
+            let read = |xml: &str| -> Option<(String, String)> {
+                let doc = parse_xml(xml)?;
+                find_service(&doc, "http://192.168.1.1", &["WANIPConnection"])
+            };
+            assert_eq!(read(&good).unwrap().0, "http://192.168.1.1/ctl/IPConn");
+            Random(3).texts(2000, &[&good], |xml| drop(read(xml)));
+            let empty = good.replace("/ctl/IPConn", "");
+            assert_eq!(read(&empty), None, "a service without an address can't be asked");
+            // Entities that grow without end ("billion laughs").
+            let bomb = "<!DOCTYPE x [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\"><!ENTITY c \
+                        \"&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;\"><!ENTITY d \"&d;&c;&c;&c;\">]>";
+            assert_eq!(read(&good.replace("<?xml version=\"1.0\"?>", bomb).replace("&amp;", "&d;")), None);
+            for url in ["", "http://", "192.168.1.1", "http://[::1", "\u{202E}", "http://a b/"] {
+                assert_eq!(base_url(url), None, "{url:?}");
+            }
+        }
+
+        /// 1.4 MB of this took 3 GB of memory.
+        #[test]
+        fn xml_made_to_waste_memory_is_refused() {
+            let start = Instant::now();
+            let names: String = (0..3000).map(|i| format!("<a xmlns:n{i}=\"u\">")).collect();
+            assert!(parse_xml(&format!("{names}{}", "</a>".repeat(3000))).is_none());
+            assert!(parse_xml(&format!("<r>{}</r>", "<a/>".repeat(6000))).is_none());
+            assert!(parse_xml(&format!("<r>{}</r>", "<a/>".repeat(4000))).is_some());
+            assert!(parse_xml(&format!("{}{}", "<a>".repeat(4000), "</a>".repeat(4000))).is_some());
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+
+        #[test]
+        fn a_upnp_device_can_only_point_to_itself() {
+            let answer = |from: [u8; 4], url: &str| {
+                let text = format!("HTTP/1.1 200 OK\r\nLocation: {url}\r\nST: x\r\n\r\n");
+                (text.into_bytes(), SocketAddr::from((from, 1900)))
+            };
+            let router = [192, 168, 1, 1];
+            for (url, fine) in [
+                ("http://192.168.1.1:5000/desc.xml", true),
+                ("http://192.168.1.2/desc.xml", false),
+                ("https://192.168.1.1/desc.xml", false),
+                ("http://router.lan/desc.xml", false),
+                ("http://192.168.1.1@192.168.1.2/", false),
+                ("http://127.0.0.1/", false),
+                ("file:///etc/passwd", false),
+                ("/desc.xml", false),
+            ] {
+                assert_eq!(read_ssdp(&[answer(router, url)]).len(), usize::from(fine), "{url}");
+            }
+            let mut packets: Vec<_> = (0..9).map(|i| answer(router, &format!("http://192.168.1.1/{i}"))).collect();
+            packets.insert(0, packets[0].clone());
+            assert_eq!(read_ssdp(&packets).iter().map(|l| &l.1[19..]).collect::<Vec<_>>(), ["0", "1"]);
+            packets.extend((0..99).map(|i| answer([10, 0, 0, i], &format!("http://10.0.0.{i}/"))));
+            assert_eq!(read_ssdp(&packets).len(), 32);
+
+            for (control, fine) in [
+                ("/ctl", true),
+                ("ctl", true),
+                ("//10.0.0.9/ctl", true), // stays on the router: http://192.168.1.1/10.0.0.9/ctl
+                ("http://192.168.1.1:80/ctl", true),
+                ("http://10.0.0.9/ctl", false),
+                ("https://192.168.1.1/ctl", false),
+                ("http://example.com/ctl", false),
+            ] {
+                let xml = format!(
+                    "<root xmlns=\"{UPNP_NS}\"><service><serviceType>WANIPConnection</serviceType>\
+                     <controlURL>{control}</controlURL></service></root>"
+                );
+                let service = find_service(&parse_xml(&xml).unwrap(), "http://192.168.1.1:5000", &["WANIPConnection"]);
+                assert_eq!(service.is_some(), fine, "{control}");
+                assert!(service.is_none_or(|(url, _)| lan_host(&url) == Some(router.into())));
+            }
+        }
+
+        #[test]
+        fn a_device_that_redirects_or_never_stops_talking() {
+            use std::io::{Read, Write};
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for stream in server.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut buf = [0; 2000];
+                    let len = stream.read(&mut buf).unwrap();
+                    let page = String::from_utf8_lossy(&buf[..len]).split(' ').nth(1).unwrap_or("").to_string();
+                    let reply = match page.as_str() {
+                        "/redirect" => "HTTP/1.1 302 Found\r\nLocation: /good\r\nContent-Length: 0\r\n\r\n".into(),
+                        "/large" => format!("HTTP/1.1 200 OK\r\n\r\n{}", "x".repeat(200_000)),
+                        _ => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into(),
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            let until = Instant::now() + UPNP_TIME;
+            assert_eq!(fetch_text(&format!("{base}/good"), until).as_deref(), Some("ok"));
+            assert_eq!(fetch_text(&format!("{base}/redirect"), until).as_deref(), Some(""), "not followed");
+            assert_eq!(fetch_text(&format!("{base}/large"), until), None);
+            assert_eq!(fetch_text(&format!("{base}/good"), Instant::now() - Duration::from_millis(1)), None);
+        }
+
+        #[test]
+        fn a_flood_ends_the_listening() {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = socket.local_addr().unwrap();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            // Checked after the flood has been stopped, or a failure would never end.
+            let (count, took) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = sender.send_to(&[0; 20], to);
+                    }
+                });
+                let start = Instant::now();
+                let count = listen(&socket, Duration::from_secs(30)).len();
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                (count, start.elapsed())
+            });
+            assert_eq!(count, 1000);
+            assert!(took < Duration::from_secs(20), "{took:?}");
+        }
+
+        #[test]
+        fn a_device_with_endless_names() {
+            let mut found = MdnsAnswers::default();
+            for i in 0..200u8 {
+                let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+                packet.extend([0, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 10, 0, 0, i]);
+                packet.extend([0, 0, 12, 0, 1, 0, 0, 0, 9, 0, 3, 1, i, 0]);
+                packet.extend([0, 0, 16, 0, 1, 0, 0, 0, 9, 0, 5, 4, b'a', b'0' + i % 10, b'a' + i / 10, b'=']);
+                read_mdns(&packet, &mut found).unwrap();
+            }
+            assert_eq!((found.names.len(), found.services.len(), found.txt.len()), (50, 50, 50));
+            let long: Vec<u8> = (0..20).flat_map(|_| [&[30u8][..], &[b'x'; 30]].concat()).collect();
+            assert!(dns_name(&long, 0).0.len() <= 255);
+        }
+
+        #[test]
+        fn damaged_arp_output() {
+            let windows = include_str!("tests/a1/fixtures/windows/arp -a.txt");
+            let mac = include_str!("tests/a1/fixtures/macos/arp -an.txt");
+            Random(4).texts(400, &[windows, mac], |text| {
+                for mac in parse_arp_a(text).values() {
+                    assert!(mac.len() == 17 && !vendor(Some(mac)).is_empty(), "{mac} from {text}");
+                }
+            });
+            for mac in ["", ":", "C8", "ZZ:ZZ:ZZ:ZZ:ZZ:ZZ", "\u{634}\u{628}\u{643}\u{629}\u{634}\u{628}\u{643}"] {
+                assert_eq!(vendor(Some(mac)), "Unknown");
+            }
+        }
+
+        #[test]
+        fn nonsense_from_the_router_makes_sane_notes() {
+            for uptime in ["", "-5", "1e9", "99999999999999999999999", "18446744073709551615", " 5 "] {
+                for ip in ["", "0.0.0.0", "::", "fe80::1", "not an address", "\u{202E}1.1.1.1"] {
+                    let info = json!({"external_ip": ip, "uptime_seconds": uptime, "total_bytes_sent": null});
+                    assert!(sanity_notes(info.as_object().unwrap()).iter().all(|n| !n.contains("NaN")));
+                }
+            }
         }
 
         #[test]
@@ -3228,6 +3812,7 @@ filters ICMP outright -- both look identical from ping's output alone.";
 
     #[cfg(test)]
     mod tests {
+        use super::super::util::broken::Random;
         use super::*;
 
         fn hop(hop: u32, ip: Option<&str>, rtts: &[f64]) -> Hop {
@@ -3298,6 +3883,56 @@ filters ICMP outright -- both look identical from ping's output alone.";
             assert_eq!(suspect_blackhole(&[ok, (1472, true, false), (1500, false, true)]), Some(false));
             assert_eq!(suspect_blackhole(&[ok, (1472, false, true), (1500, false, true)]), None);
             assert_eq!(suspect_blackhole(&[(1400, false, false), (1500, false, false)]), None);
+            assert_eq!(suspect_blackhole(&[]), None);
+        }
+
+        #[test]
+        fn hostile_replies() {
+            let mut random = Random(5);
+            let (_, id) = stun_request();
+            let mut stun = vec![0x01, 0x01, 0, 24, 0x21, 0x12, 0xA4, 0x42];
+            stun.extend(id);
+            stun.extend([0x80, 0x22, 0, 5, b'x', b'y', b'z', b'x', b'y', 0, 0, 0]);
+            stun.extend([0x00, 0x20, 0, 8, 0, 1, 1, 2, 3, 4, 5, 6]);
+            assert!(stun_reply(&stun, &id).is_some());
+            let dns = [0xAB, 0xCD, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0];
+            for _ in 0..3000 {
+                let mut packet = random.damage(&stun);
+                stun_reply(&packet, &id);
+                // Past the header check, with every length possible.
+                packet.resize(20 + random.below(40), 0xFF);
+                packet[..20].copy_from_slice(&stun[..20]);
+                packet[2..4].copy_from_slice(&[0xFF, 0xFF]);
+                stun_reply(&packet, &id);
+                let packet = random.damage(&dns);
+                assert!(dns_reply(&packet, 0xABCD).is_none() || packet.len() >= 12);
+                assert_eq!(dns_reply(&packet[..packet.len().min(11)], 0xABCD), None);
+            }
+            // An error, or a question sent back, is not a working DNS server.
+            assert_eq!(dns_reply(&[0xAB, 0xCD, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0], 0xABCD), Some((3, 0)));
+        }
+
+        #[test]
+        fn damaged_traces_and_proxies() {
+            let good = [
+                include_str!("tests/a1/fixtures/linux/traceroute -n -m 15 192.168.1.1.txt"),
+                " 1?: [LOCALHOST]  pmtu 1500\n 1:  192.0.2.1   0.177ms \n 2:  no reply\n",
+                "  1    <1 ms     1 ms     2 ms  192.168.1.1 \n  2     *        *        *     Request timed out.\n",
+            ];
+            Random(6).texts(400, &good, |text| {
+                for tool in ["traceroute", "tracert", "tracepath"] {
+                    assert!(parse_trace(tool, text).iter().all(|h| h.ip.is_some() || h.rtts_ms.is_empty()));
+                }
+            });
+            for server in ["", ";", "=", "http=", "http=;https=", "://", "a b", "\u{202E}:1", "http=http://x:1"] {
+                let config = json!({"proxy_enabled": true, "proxy_server": server});
+                for scheme in ["http", "https"] {
+                    http_agent(Duration::from_secs(1), proxy_for(scheme, &config));
+                }
+            }
+            for odd in [json!(null), json!([]), json!("x"), json!({"proxy_enabled": 1, "http_proxy": 5})] {
+                assert_eq!(proxy_for("http", &odd), None);
+            }
         }
     }
 }
@@ -3575,8 +4210,7 @@ pub mod system {
 
     pub fn hosts_path(os: Os) -> String {
         if os == Os::Windows {
-            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-            format!(r"{root}\System32\drivers\etc\hosts")
+            format!(r"{}\drivers\etc\hosts", system_folder().display())
         } else {
             "/etc/hosts".into()
         }
@@ -3610,11 +4244,12 @@ pub mod system {
         text.lines()
             .filter_map(|line| {
                 let trimmed = line.trim();
-                let mut words = trimmed.trim_start_matches('#').split_whitespace();
+                // What follows another "#" is a remark.
+                let mut words = trimmed.trim_start_matches('#').split('#').next()?.split_whitespace();
                 let ip = words.next()?;
                 // A zone ("fe80::1%lo0") is valid here but not part of the IP.
                 ip.split('%').next()?.parse::<IpAddr>().ok()?;
-                let hostnames: Vec<String> = words.filter(|w| !w.starts_with('#')).map(str::to_string).collect();
+                let hostnames: Vec<String> = words.map(str::to_string).collect();
                 (!hostnames.is_empty()).then(|| HostsEntry {
                     ip: ip.to_string(),
                     hostnames,
@@ -3905,6 +4540,7 @@ pub mod system {
 
     #[cfg(test)]
     mod tests {
+        use super::super::util::broken::Random;
         use super::*;
 
         #[test]
@@ -3914,8 +4550,31 @@ pub mod system {
             let entries = parse_hosts(text);
             assert_eq!(entries.len(), 3);
             assert!(entries[0].active && !entries[1].active);
-            assert_eq!(entries[1].hostnames, ["ads.example", "old"]);
+            assert_eq!(entries[1].hostnames, ["ads.example"]);
             assert_eq!(entries[1].line_raw, "#0.0.0.0 ads.example # old");
+        }
+
+        /// What's written after a "#" is a remark, not a name.
+        #[test]
+        fn a_remark_in_the_hosts_file_is_not_a_name() {
+            let entries = parse_hosts("10.0.0.5 intranet # moved here from example.com\n10.0.0.6 a#b\n");
+            assert_eq!(entries[0].hostnames, ["intranet"]);
+            assert_eq!(entries[1].hostnames, ["a"]);
+            // A line that's switched off still counts as one, as before.
+            let off = parse_hosts("## 1.2.3.4 name # why\n# 1.2.3.4 # name\n");
+            assert!(off.len() == 1 && !off[0].active && off[0].hostnames == ["name"]);
+        }
+
+        #[test]
+        fn damaged_system_output() {
+            let hosts = "127.0.0.1 localhost\r\n#0.0.0.0 ads.example # old\n::1 ip6 \u{634}\nfe80::1%lo0 x\n";
+            let ipconfig = include_str!("tests/a1/fixtures/windows/ipconfig _all.txt");
+            let cache = include_str!("tests/a1/fixtures/windows/ipconfig _displaydns.txt");
+            Random(7).texts(400, &[hosts, ipconfig, cache], |text| {
+                assert!(parse_hosts(text).iter().all(|e| !e.hostnames.is_empty() && text.contains(&e.line_raw)));
+                assert!(parse_ipconfig_extra(text).adapters.iter().all(|(name, _)| !name.is_empty()), "{text}");
+                assert!(parse_dns_cache(text).iter().all(|e| e["name"].is_string()));
+            });
         }
 
         #[test]
@@ -4090,6 +4749,14 @@ pub mod firewall {
         None
     }
 
+    /// Whether a Linux rule only stops some traffic, such as that of one address,
+    /// adapter or program. A rule like that doesn't explain an outage. `usual`
+    /// matches the conditions that don't narrow a rule in a way that matters;
+    /// anything left over does.
+    fn is_narrow(conditions: &str, usual: &regex::Regex) -> bool {
+        !usual.replace_all(conditions, "").trim().is_empty()
+    }
+
     /// The curated service for a single port on a Linux/macOS rule line.
     fn single_port(re: &regex::Regex, line: &str, protocol: &str) -> Option<(u16, &'static str)> {
         service_for(&cap(re, line)?, protocol)
@@ -4098,7 +4765,8 @@ pub mod firewall {
     /// None means "couldn't read the rules" (so try nft); an empty list means
     /// "read them, nothing relevant".
     fn iptables_rules(errors: &mut Errors) -> Option<Vec<Rule>> {
-        let Some(out) = run_or_report(&["iptables", "-L", "-n"], 10.0, "iptables -L", "iptables not installed", errors)
+        let Some(out) =
+            run_or_report(&["iptables", "-L", "-n", "-v"], 10.0, "iptables -L", "iptables not installed", errors)
         else {
             let last = errors.last().map(|e| e.to_lowercase()).unwrap_or_default();
             if last.contains("permission denied") || last.contains("not running") {
@@ -4106,16 +4774,27 @@ pub mod firewall {
             }
             return None;
         };
+        Some(parse_iptables(&out))
+    }
+
+    fn parse_iptables(out: &str) -> Vec<Rule> {
         let direction = |chain: &str| match chain {
             "INPUT" => "in".to_string(),
             "OUTPUT" => "out".to_string(),
             "FORWARD" => "forward".to_string(),
+            // Docker's own chains only see traffic to its containers.
+            docker if docker.starts_with("DOCKER") => "forward".to_string(),
+            // The chains of ufw, Ubuntu's firewall.
+            ufw if ufw.starts_with("ufw") && ufw.contains("input") => "in".to_string(),
+            ufw if ufw.starts_with("ufw") && ufw.contains("forward") => "forward".to_string(),
             other => other.to_string(),
         };
         let mut rules = Vec::new();
         let mut chain = String::new();
+        // Which columns there are depends on the version and options.
+        let mut columns = vec!["target", "prot", "opt", "source", "destination"];
         for line in out.lines() {
-            if let Some(c) = re!(r"^Chain (\S+)(?:\s*\(policy (\w+)\))?").captures(line) {
+            if let Some(c) = re!(r"^Chain (\S+)(?:\s*\(policy (\w+))?").captures(line) {
                 chain = c[1].to_string();
                 let policy = c.get(2).map_or("", |m| m.as_str());
                 if matches!(policy, "DROP" | "REJECT") && matches!(chain.as_str(), "INPUT" | "OUTPUT") {
@@ -4130,8 +4809,33 @@ pub mod firewall {
                 }
                 continue;
             }
-            let mut words = line.split_whitespace();
-            let (Some(target @ ("DROP" | "REJECT")), Some(protocol)) = (words.next(), words.next()) else { continue };
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if words.contains(&"destination") && words.contains(&"target") {
+                columns = words;
+                continue;
+            }
+            let column = |name: &str| words.get(columns.iter().position(|c| *c == name)?).copied();
+            let (Some(target @ ("DROP" | "REJECT")), Some(protocol)) = (column("target"), column("prot")) else {
+                continue;
+            };
+            let everyone = |name| matches!(column(name), Some("0.0.0.0/0" | "::/0" | "anywhere"));
+            let any_adapter = |name| matches!(column(name), None | Some("*" | "any"));
+            let conditions = words.get(columns.len()..).unwrap_or_default().join(" ");
+            let conditions = re!(r"/\*.*?\*/").replace_all(&conditions, "");
+            // The states and flags here are those of a new connection.
+            let usual = re!(concat!(
+                r"\b(?:reject-with \S+|dpt:\d+|spt:6[78]|(?:ct)?state \S*\bNEW\b\S*|flags:0x17/0x02",
+                r"|icmp-?type (?:8|255)(?: code 0)?|tcp|udp|icmp)\b"
+            ));
+            let every_packet = column("opt") == Some("--") && !is_narrow(&conditions, usual);
+            if !(everyone("source")
+                && everyone("destination")
+                && any_adapter("in")
+                && any_adapter("out")
+                && every_packet)
+            {
+                continue;
+            }
             // Some systems print protocol numbers instead of names.
             let protocol = match protocol {
                 "0" => "all",
@@ -4145,7 +4849,7 @@ pub mod firewall {
             let (port, service) = match protocol {
                 _ if icmp => (None, "ICMP"),
                 "all" => (None, "ALL"),
-                _ => match single_port(re!(r"dpt:(\d+)"), line, protocol) {
+                _ => match single_port(re!(r"dpt:(\d+)"), &conditions, protocol) {
                     Some((port, service)) => (Some(port), service),
                     None => continue,
                 },
@@ -4159,7 +4863,7 @@ pub mod firewall {
                 action: target.to_lowercase(),
             });
         }
-        Some(rules)
+        rules
     }
 
     /// Shared by nft and pf: classifies one line that is known to block.
@@ -4185,21 +4889,46 @@ pub mod firewall {
             }
             return None;
         };
-        let rule = |line: &str| {
-            let action = cap(re!(r"(?i)\b(drop|reject)\b"), line)?;
+        Some(parse_nft(&out))
+    }
+
+    fn parse_nft(out: &str) -> Vec<Rule> {
+        // What the present chain filters, if it says so.
+        let mut hook: Option<String> = None;
+        let mut rules = Vec::new();
+        for full in out.lines().map(str::trim) {
+            let line = &*re!(r#"comment "[^"]*""#).replace_all(full, "");
+            if line.starts_with("chain ") {
+                hook = None;
+            }
+            hook = cap(re!(r"\bhook (\w+)"), line).or(hook);
+            let Some(action) = cap(re!(r"(?i)\b(drop|reject)\b"), line) else { continue };
+            let usual = re!(concat!(
+                r"(?i)\btype \w+ hook \w+ priority [^;]+;|\bpolicy drop;|\bcounter(?: packets \d+ bytes \d+)?",
+                r#"|\blog(?: prefix "[^"]*"| (?:level|flags|group) \w+)*|\breject(?: with .*)?|\bdrop\b"#,
+                r"|\b(?:tcp|udp|th) dport \d+|\btcp flags syn / \S+|\bct state (?:\{[^}]*\bnew\b[^}]*\}|\S*\bnew\b\S*)",
+                r"|\bmeta (?:l4proto|nfproto) [\w-]+|\bip protocol [\w-]+|\bicmp(?:v6|x)? type echo-request|# handle \d+"
+            ));
             let icmp = re!(r"(?i)\bicmpx?(v6)?\b").is_match(line);
-            let (protocol, port, service) = classify_line(line, icmp, re!(r"dport\s+(\d+)"))?;
+            let Some((protocol, port, service)) = classify_line(line, icmp, re!(r"dport\s+(\d+)")) else { continue };
+            if is_narrow(line, usual) {
+                continue;
+            }
             let has_drop = re!(r"(?i)\bdrop\b").is_match(line);
-            Some(Rule {
-                name: line.to_string(),
-                direction: None,
+            rules.push(Rule {
+                name: full.to_string(),
+                direction: hook.as_deref().map(|h| match h {
+                    "input" | "prerouting" | "ingress" => "in".into(),
+                    "output" | "postrouting" => "out".into(),
+                    other => other.to_string(),
+                }),
                 protocol,
                 port,
                 service: service.into(),
                 action: if has_drop { "drop".into() } else { action.to_lowercase() },
-            })
-        };
-        Some(out.lines().map(str::trim).filter_map(rule).collect())
+            });
+        }
+        rules
     }
 
     fn pf_rules(errors: &mut Errors) -> Vec<Rule> {
@@ -4262,6 +4991,95 @@ pub mod firewall {
             assert_eq!(any.service, "ALL");
             assert_eq!(windows(&[("Direction", "Out"), ("Protocol", "Any"), ("RemoteIP", "203.0.113.9/32")]), None);
             assert_eq!(windows(&[("Direction", "In"), ("Protocol", "Any")]), None);
+        }
+
+        /// The present way and the older one, without packet counts.
+        #[test]
+        fn narrow_iptables_rules_are_left_out() {
+            let list = |rule: &str| {
+                parse_iptables(&format!(
+                    "Chain OUTPUT (policy ACCEPT 0 packets, 0 bytes)\n pkts bytes target     prot opt in     out     \
+                     source               destination         \n    0     0 {rule}\n"
+                ))
+            };
+            for (rule, service) in [
+                ("DROP 0 -- * * 0.0.0.0/0 0.0.0.0/0", Some("ALL")),
+                ("DROP all -- * * 0.0.0.0/0 0.0.0.0/0 /* limit: 10.0.0.1 */", Some("ALL")),
+                ("REJECT 6 -- * * 0.0.0.0/0 0.0.0.0/0 ctstate NEW tcp dpt:443 reject-with tcp-reset", Some("HTTPS")),
+                ("DROP 6 -- * * 0.0.0.0/0 0.0.0.0/0 tcp dpt:443 flags:0x17/0x02", Some("HTTPS")),
+                ("DROP 17 -- * * 0.0.0.0/0 0.0.0.0/0 udp spt:68 dpt:67", Some("DHCP (server)")),
+                ("DROP 17 -- * * 0.0.0.0/0 0.0.0.0/0 udp dpt:53 /* no dpt:443 */", Some("DNS")),
+                ("DROP 1 -- * * 0.0.0.0/0 0.0.0.0/0 icmptype 8", Some("ICMP")),
+                ("DROP 1 -- * * 0.0.0.0/0 0.0.0.0/0 icmptype 13", None),
+                ("DROP 0 -- * docker0 0.0.0.0/0 0.0.0.0/0", None),
+                ("DROP 0 -- eth1 * 0.0.0.0/0 0.0.0.0/0", None),
+                ("DROP 0 -- * * 10.0.0.0/8 0.0.0.0/0", None),
+                ("DROP 0 -- * * 0.0.0.0/0 !10.0.0.1", None),
+                ("DROP 0 -f * * 0.0.0.0/0 0.0.0.0/0", None),
+                ("DROP 0 -- * * 0.0.0.0/0 0.0.0.0/0 ctstate INVALID", None),
+                ("DROP 0 -- * * 0.0.0.0/0 0.0.0.0/0 state INVALID", None),
+                ("DROP 6 -- * * 0.0.0.0/0 0.0.0.0/0 tcp dpt:443 owner UID match 1000", None),
+                ("DROP 6 -- * * 0.0.0.0/0 0.0.0.0/0 tcp dpt:443 limit: avg 5/min burst 5", None),
+                ("DROP 17 -- * * 0.0.0.0/0 0.0.0.0/0 udp spt:5353 dpt:53", None),
+                ("DROP 0 --", None),
+            ] {
+                let found = list(rule);
+                assert_eq!(found.first().map(|r| r.service.as_str()), service, "{rule}");
+            }
+            let blocked = parse_iptables("Chain OUTPUT (policy DROP 3 packets, 200 bytes)\n");
+            assert_eq!(blocked[0].name, "OUTPUT chain default policy: DROP");
+            let older = "Chain OUTPUT (policy ACCEPT)\ntarget     prot opt source               destination\n";
+            assert_eq!(parse_iptables(&format!("{older}DROP all -- 0.0.0.0/0 0.0.0.0/0\n")).len(), 1);
+            assert_eq!(parse_iptables(&format!("{older}DROP all -- 0.0.0.0/0 10.9.9.9\n")).len(), 0);
+        }
+
+        #[test]
+        fn narrow_nft_rules_are_left_out() {
+            let list = |rule: &str| {
+                parse_nft(&format!(
+                    "table ip filter {{\n\tchain OUTPUT {{\n\t\ttype filter hook output priority filter; policy \
+                     accept;\n\t\t{rule}\n\t}}\n}}\n"
+                ))
+            };
+            for (rule, service) in [
+                ("drop", Some("ALL")),
+                ("counter packets 5 bytes 300 drop comment \"limit 10.0.0.1\" # handle 4", Some("ALL")),
+                ("ip protocol tcp ct state new tcp dport 443 counter packets 0 bytes 0 reject", Some("HTTPS")),
+                ("tcp flags syn / fin,syn,rst,ack tcp dport 443 counter packets 0 bytes 0 drop", Some("HTTPS")),
+                ("meta l4proto udp udp dport 53 log prefix \"no dns\" drop", Some("DNS")),
+                ("ip protocol icmp icmp type echo-request counter packets 0 bytes 0 drop", Some("ICMP")),
+                ("ct state { invalid, new } reject with icmpx type admin-prohibited", Some("ICMP")),
+                ("accept comment \"don't drop\"", None),
+                ("ip daddr 10.9.9.9 drop", None),
+                ("ip daddr != 10.0.0.1 counter packets 0 bytes 0 drop", None),
+                ("ct state invalid counter packets 0 bytes 0 drop", None),
+                ("ct state vmap { invalid : drop, established : accept }", None),
+                ("oifname \"lo\" udp dport 53 counter packets 0 bytes 0 drop", None),
+                ("tcp dport 443 skuid 1000 counter packets 0 bytes 0 drop", None),
+                ("tcp dport 443 limit rate 5/minute burst 5 packets counter packets 0 bytes 0 drop", None),
+            ] {
+                let found = list(rule);
+                assert_eq!(found.first().map(|r| r.service.as_str()), service, "{rule}");
+                assert!(found.iter().all(|r| r.direction.as_deref() == Some("out")), "{rule}");
+            }
+            // The usual setup of a computer that lets nothing in.
+            let policy =
+                parse_nft("chain input {\ntype filter hook input priority 0; policy drop;\n}\nchain x {\ndrop\n}");
+            let directions: Vec<_> = policy.iter().map(|r| (r.service.as_str(), r.direction.as_deref())).collect();
+            assert_eq!(directions, [("ALL", Some("in")), ("ALL", None)]);
+        }
+
+        #[test]
+        fn odd_port_lists_and_lines() {
+            for field in ["-", "1-", "-53", "60-50", "53-53-53", ",,", "99999", "0-70000", "\u{663}"] {
+                assert!(!port_matches(field, 53), "{field}");
+            }
+            assert!(port_matches(" 1 - 65535 ,x", 53));
+            let re = re!(r"dport\s+(\d+)");
+            for line in ["", "udp", "udp dport 99999999999", "tcp dport", "\u{634}"] {
+                classify_line(line, false, re);
+            }
+            assert_eq!(windows_rule(&HashMap::new()), None);
         }
     }
 }
@@ -4340,6 +5158,7 @@ fn main() -> ExitCode {
             throughput: args.no_throughput,
             nat_type: args.no_nat_type,
         },
+        &|_| {},
     );
     let text = to_ascii_json(&results);
     let mut saved = true;

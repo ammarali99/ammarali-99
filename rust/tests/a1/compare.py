@@ -34,6 +34,8 @@ FIXED = {
     ("windows", "dns_cache.0.0.ttl"): "same",
     ("linux", "ip_assignment_mode"): "192.168.1.5 also matched another adapter's 192.168.1.50",
     ("linux-nft", "ipv6.0.stack_type"): "left empty when the IPv6 tool failed",
+    **{("linux-nft", f"firewall.0.{i}.direction"): "read from the chain, so a computer that lets nothing in isn't taken "
+                                                   "for one that lets nothing out" for i in range(3)},
     ("macos", "interfaces"): "ifconfig has no blank lines between adapters, so none were found",
     ("macos", "vpn"): "follows from finding no interfaces",
     ("macos", "link_info"): "same",

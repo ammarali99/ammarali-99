@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<!-- The app's screen. app.rs builds it into the program and passes messages
+     between it and the manager. Texts about the network come from A5; the words
+     of the screen itself are in WORDS below, in English and Arabic. -->
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Network App</title>
+<style>
+:root {
+  --page: #eef2f0; --card: #fff; --ink: #17302a; --soft: #5a6d67; --line: #d8e0dd; --main: #0b5d50; --on-main: #fff;
+  --tint: #e2efeb; --good: #1a7f4b; --good-tint: #e3f3ea; --warn: #8f5200; --warn-tint: #fdf0db; --bad: #b3261e;
+  --bad-tint: #fbe6e4;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #101816; --card: #1a2522; --ink: #e6efec; --soft: #9db0aa; --line: #2f3e39; --main: #57c2ab;
+    --on-main: #06251f; --tint: #203832; --good: #6fd19b; --good-tint: #17352a; --warn: #f0b45c; --warn-tint: #3a2c14;
+    --bad: #ff9a91; --bad-tint: #42201d;
+  }
+}
+* { box-sizing: border-box; }
+html { color-scheme: light dark; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.6 "Segoe UI", Tahoma, "Noto Sans Arabic",
+  "Noto Sans", system-ui, sans-serif; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--line); background: var(--card); border-radius: 10px; padding: 8px 16px;
+  min-height: 40px; }
+button:hover { border-color: var(--main); }
+button:disabled { opacity: .5; cursor: default; }
+button.main { background: var(--main); border-color: var(--main); color: var(--on-main); font-weight: 600; }
+button.plain { background: none; border-color: transparent; color: var(--main); padding-inline: 8px; }
+:focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+header { position: sticky; top: 0; z-index: 2; background: var(--card); border-bottom: 1px solid var(--line); }
+header > div, main { max-width: 1000px; margin: auto; padding-inline: 20px; }
+header > div { display: flex; align-items: center; gap: 4px; min-height: 60px; }
+header strong { font-size: 17px; margin-inline-end: auto; white-space: nowrap; }
+nav { display: flex; }
+nav button { border: 0; border-radius: 0; background: none; min-height: 60px; padding: 0 14px; color: var(--soft);
+  border-block: 3px solid transparent; }
+nav button[aria-current=page] { color: var(--ink); font-weight: 600; border-block-end-color: var(--main); }
+main { padding-block: 20px 48px; display: grid; gap: 16px; }
+[hidden] { display: none !important; }
+section { display: grid; gap: 16px; min-width: 0; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px; min-width: 0; }
+h1 { font-size: 25px; line-height: 1.3; margin: 0; }
+h2 { font-size: 17px; margin: 0; }
+h3 { font-size: 16px; margin: 0; }
+p { margin: 0; overflow-wrap: anywhere; }
+.soft { color: var(--soft); }
+.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.push { margin-inline-start: auto; }
+
+/* How things are */
+#status { display: grid; grid-template-columns: auto 1fr; gap: 6px 20px; align-items: center; }
+#status .mark { width: 68px; height: 68px; border-radius: 50%; display: grid; place-items: center; background: var(--tint);
+  color: var(--main); }
+#status .mark svg { width: 36px; height: 36px; }
+#status.is-good .mark { background: var(--good-tint); color: var(--good); }
+#status.is-attention .mark { background: var(--warn-tint); color: var(--warn); }
+#status.is-problem .mark { background: var(--bad-tint); color: var(--bad); }
+#status .actions { grid-column: 1 / -1; margin-block-start: 12px; }
+.busy .mark { animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .busy .mark { animation: none; } }
+#stages { grid-column: 1 / -1; list-style: none; display: flex; flex-wrap: wrap; gap: 8px; padding: 0; margin: 12px 0 0; }
+#stages li { padding: 3px 12px; border-radius: 99px; background: var(--page); color: var(--soft); }
+#stages li.done { background: var(--good-tint); color: var(--good); }
+#stages li.now { background: var(--main); color: var(--on-main); font-weight: 600; }
+
+/* Problems */
+.problem { border-inline-start: 5px solid var(--warn); display: grid; gap: 8px; }
+.problem.critical { border-inline-start-color: var(--bad); }
+.problem.solved { border-inline-start-color: var(--good); }
+.problem.info { border-inline-start-color: var(--line); }
+.tag { font-size: 13px; font-weight: 600; padding: 1px 10px; border-radius: 99px; background: var(--warn-tint);
+  color: var(--warn); }
+.critical .tag { background: var(--bad-tint); color: var(--bad); }
+.solved .tag { background: var(--good-tint); color: var(--good); }
+.info:not(.solved) .tag { display: none; }
+.result { background: var(--page); border-radius: 10px; padding: 8px 12px; }
+ol { margin: 0; padding-inline-start: 22px; }
+details > summary { cursor: pointer; color: var(--main); }
+details.group > summary { font-weight: 600; }
+details.group[open] > summary { margin-block-end: 12px; }
+.technical { font: 13px/1.5 Consolas, "Courier New", monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--soft); margin: 6px 0 0; text-align: left; }
+.stack { display: grid; gap: 12px; }
+
+/* The map */
+#map svg { width: 100%; height: auto; display: block; max-height: 560px; }
+#map text { font: 13px "Segoe UI", Tahoma, "Noto Sans Arabic", "Noto Sans", sans-serif; fill: var(--ink);
+  text-anchor: middle; paint-order: stroke; stroke: var(--card); stroke-width: 5px; stroke-linejoin: round; }
+#map .sub { fill: var(--soft); font-size: 12px; }
+#map .link { stroke: var(--main); stroke-width: 2; fill: none; opacity: .55; }
+#map .link.broken { stroke: var(--bad); stroke-dasharray: 7 6; opacity: 1; stroke-width: 3; }
+#map .link.unknown { stroke: var(--soft); stroke-dasharray: 3 5; }
+#map .node circle { fill: var(--tint); stroke: var(--main); stroke-width: 1.5; }
+#map .node.this circle { fill: var(--main); }
+#map .node.bad circle { fill: var(--bad-tint); stroke: var(--bad); }
+#map .node path { fill: none; stroke: var(--main); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+#map .node.this path { stroke: var(--on-main); }
+#map .node.bad path { stroke: var(--bad); }
+#map .node[role=button] { cursor: pointer; }
+#map .node.chosen circle { stroke-width: 4; }
+#device { border-block-start: 1px solid var(--line); margin-block-start: 12px; padding-block-start: 12px; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 16px; margin: 0; }
+dt { color: var(--soft); }
+dd { margin: 0; overflow-wrap: anywhere; }
+
+.item { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; padding-block: 12px;
+  border-block-start: 1px solid var(--line); }
+.item:first-child { border: 0; padding-block-start: 0; }
+#changes { margin-block-start: 14px; }
+.item > div { flex: 1 1 300px; min-width: 0; }
+label { display: grid; gap: 4px; }
+input, select { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px;
+  min-height: 40px; min-width: 0; }
+form.row label { flex: 1 1 160px; }
+form.row { align-items: end; }
+.note { border-radius: 14px; padding: 14px 18px; background: var(--warn-tint); color: var(--ink); }
+.note.bad { background: var(--bad-tint); }
+dialog { border: 1px solid var(--line); border-radius: 16px; padding: 24px; max-width: 520px; width: calc(100% - 32px);
+  background: var(--card); color: var(--ink); }
+dialog::backdrop { background: #0007; }
+dialog .row { justify-content: end; margin-block-start: 18px; }
+#toast { position: fixed; inset-block-end: 20px; inset-inline: 20px; margin: auto; width: fit-content; max-width: 90%;
+  background: var(--ink); color: var(--page); padding: 10px 18px; border-radius: 10px; }
+</style>
+</head>
+<body>
+<header><div>
+  <strong>Network App</strong>
+  <nav>
+    <button data-tab="home" data-word="home" aria-current="page"></button>
+    <button data-tab="history" data-word="history"></button>
+    <button data-tab="settings" data-word="settings"></button>
+  </nav>
+  <button id="language" class="plain"></button>
+</div></header>
+<main>
+  <div id="notes" class="stack" hidden></div>
+
+  <section id="home">
+    <div id="status" class="card" role="status">
+      <div class="mark"></div>
+      <div><h1></h1><p class="soft"></p></div>
+      <ol id="stages" hidden></ol>
+      <div class="row actions">
+        <button id="check" class="main" data-word="check"></button>
+        <button id="quick" data-word="quick"></button>
+        <span class="push row">
+          <button id="copy" class="plain" data-word="copy"></button>
+          <button id="save" class="plain" data-word="save"></button>
+        </span>
+      </div>
+    </div>
+    <div id="problems" class="stack"></div>
+    <div id="map" class="card" hidden>
+      <div class="row"><h2 data-word="map"></h2><span id="count" class="soft"></span></div>
+      <div id="drawing"></div>
+      <div id="device" hidden></div>
+    </div>
+    <details id="info" class="card group" hidden><summary></summary><div class="stack"></div></details>
+  </section>
+
+  <section id="history" hidden>
+    <div class="card"><h2 data-word="changes"></h2><p class="soft" data-word="changes_why"></p><div id="changes"></div></div>
+    <div class="card stack">
+      <div><h2 data-word="restore"></h2><p class="soft" data-word="restore_why"></p></div>
+      <div class="row"><select id="checks" data-label="restore"></select><button id="compare" data-word="compare"></button></div>
+      <div id="differences"></div>
+    </div>
+  </section>
+
+  <section id="settings" hidden>
+    <div class="card stack">
+      <h2 data-word="auto"></h2>
+      <p class="soft" data-word="auto_why"></p>
+      <select id="every" data-label="auto"></select>
+    </div>
+    <div class="card stack">
+      <div><h2 data-word="logins"></h2><p class="soft" data-word="logins_why"></p></div>
+      <div id="logins"></div>
+      <form id="login" class="row">
+        <label><span data-word="address"></span><input name="device" required dir="ltr" autocomplete="off"></label>
+        <label><span data-word="username"></span><input name="username" dir="ltr" autocomplete="off" value="admin"></label>
+        <label><span data-word="password"></span><input name="password" type="password" required dir="ltr"
+          autocomplete="new-password"></label>
+        <button data-word="save_login"></button>
+      </form>
+    </div>
+    <div class="card stack">
+      <h2 data-word="privacy"></h2>
+      <p class="soft" data-word="privacy_text"></p>
+    </div>
+  </section>
+</main>
+<dialog id="question">
+  <h2 data-word="ask"></h2>
+  <p></p>
+  <p class="soft" id="why" data-word="ask_why"></p>
+  <div class="row"><button data-word="no" value="no"></button><button data-word="yes" class="main" value="yes"></button></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+
+<script nonce="NONCE">
+"use strict";
+const WORDS = {
+  home: ["Home", "الرئيسية"], history: ["History", "السجل"], settings: ["Settings", "الإعدادات"],
+  check: ["Check my network", "افحص شبكتي"], quick: ["Quick check", "فحص سريع"],
+  again: ["Check again", "افحص مرة أخرى"],
+  copy: ["Copy report", "نسخ التقرير"], save: ["Save report", "حفظ التقرير"],
+  copied: ["Copied. You can paste it in a message.", "تم النسخ. يمكنك لصقه في رسالة."], saved: ["Saved: ", "تم الحفظ: "],
+  welcome: ["Let's check your network", "لنفحص شبكتك"],
+  welcome_text: ["The app looks at this computer, your router and your internet, and explains what it finds. It asks before it changes a setting.",
+    "يفحص البرنامج هذا الكمبيوتر والراوتر والإنترنت، ويشرح لك ما يجده. ولا يغيّر أي إعداد قبل أن يسألك."],
+  checking: ["Checking your network", "جارٍ فحص شبكتك"],
+  checking_text: ["This usually takes 1 to 3 minutes. You can keep using the computer.", "يستغرق هذا عادةً من دقيقة إلى 3 دقائق. يمكنك متابعة استخدام الكمبيوتر."],
+  repairing: ["Repairing", "جارٍ الإصلاح"], working: ["One moment", "لحظة من فضلك"],
+  last_check: ["Checked: ", "وقت الفحص: "],
+  computer: ["This computer", "هذا الكمبيوتر"], devices: ["Devices", "الأجهزة"], wifi: ["Wi-Fi", "الواي فاي"],
+  internet: ["Internet", "الإنترنت"], firewall: ["Firewall", "جدار الحماية"], router: ["Router", "الراوتر"],
+  rules: ["Finding problems", "تحديد المشاكل"], repairs: ["Safe repairs", "إصلاحات آمنة"],
+  critical: ["Problem", "مشكلة"], warning: ["Needs attention", "يحتاج انتباهاً"], solved: ["Solved", "تم الحل"], info: ["", ""],
+  fix: ["Fix", "إصلاح"], try_again: ["Try anyway", "حاول رغم ذلك"], steps: ["What you can do", "ما يمكنك فعله"],
+  technical: ["Technical details", "تفاصيل تقنية"], good_to_know: ["Good to know", "للعلم"],
+  map: ["Your network", "شبكتك"], found: ["devices found", "عدد الأجهزة"], this_computer: ["This computer", "هذا الكمبيوتر"],
+  no_router: ["No router", "لا يوجد راوتر"], unknown: ["Unknown device", "جهاز غير معروف"], second: ["Second router", "راوتر ثانٍ"],
+  more: ["more", "أخرى"], address: ["Address", "العنوان"], maker: ["Maker", "الشركة المصنعة"], name: ["Name", "الاسم"],
+  hardware: ["Hardware address", "العنوان الفيزيائي (MAC)"], ports: ["Open ports", "المنافذ المفتوحة"],
+  changes: ["What this app did", "ما قام به البرنامج"],
+  changes_why: ["Every repair is listed here. Undo puts the earlier setting back.", "كل إصلاح مسجل هنا. زر التراجع يعيد الإعداد السابق."],
+  nothing: ["Nothing yet.", "لا شيء حتى الآن."], undo: ["Undo", "تراجع"],
+  restore: ["Go back to an earlier check", "العودة إلى فحص سابق"],
+  restore_why: ["Compares this computer's network settings with an earlier check. Nothing changes until you agree.",
+    "يقارن إعدادات الشبكة في هذا الكمبيوتر مع فحص سابق. لا يتغير شيء حتى توافق."],
+  compare: ["Compare", "قارن"], same: ["Nothing is different.", "لا يوجد أي اختلاف."],
+  put_back: ["Put these settings back", "أعد هذه الإعدادات"], reverted: ["Put back", "تمت الإعادة"], failed: ["Failed", "فشل"],
+  cannot: ["Can't be put back by the app", "لا يستطيع البرنامج إعادته"], then: ["Then: ", "سابقاً: "], now: ["Now: ", "الآن: "],
+  unread: ["Some settings couldn't be read, so they weren't compared.", "تعذرت قراءة بعض الإعدادات، فلم تتم مقارنتها."],
+  auto: ["Check by itself", "الفحص التلقائي"],
+  auto_why: ["Works while the app is open. It leaves out the download test, to save data.", "يعمل ما دام البرنامج مفتوحاً، بدون اختبار سرعة التحميل لتوفير البيانات."],
+  every: { 0: ["Off", "متوقف"], 1: ["Every hour", "كل ساعة"], 6: ["Every 6 hours", "كل 6 ساعات"], 24: ["Every day", "كل يوم"] },
+  logins: ["Router logins", "بيانات دخول الراوتر"],
+  logins_why: ["Kept encrypted on this computer only. They are for repairs on the router itself, which this version can't do yet, so you can leave this empty.",
+    "تُحفظ مشفرة على هذا الكمبيوتر فقط. وهي مخصصة لإصلاح الراوتر نفسه، وهذا غير متوفر في هذه النسخة بعد، لذلك يمكنك تركها فارغة."],
+  username: ["Username", "اسم المستخدم"], password: ["Password", "كلمة المرور"], save_login: ["Save", "حفظ"],
+  remove: ["Remove", "حذف"], logins_bad: ["The saved logins can't be read.", "تعذرت قراءة بيانات الدخول المحفوظة."],
+  privacy: ["Your privacy", "خصوصيتك"],
+  privacy_text: ["Results stay on this computer, encrypted. During a check the app contacts a few public internet services to test your connection. It doesn't send them your results.",
+    "تبقى النتائج مشفرة على هذا الكمبيوتر. أثناء الفحص يتصل البرنامج ببعض خدمات الإنترنت العامة لاختبار الاتصال، ولا يرسل إليها نتائجك."],
+  ask: ["May the app do this?", "هل تسمح للبرنامج بهذا؟"],
+  ask_why: ["If it doesn't help, the app puts the earlier setting back. You can also undo it later under History.",
+    "إذا لم يفد ذلك، يعيد البرنامج الإعداد السابق. ويمكنك أيضاً التراجع لاحقاً من السجل."],
+  yes: ["Yes, do it", "نعم، موافق"], no: ["No", "لا"], close: ["Close", "إغلاق"],
+  admin: ["The app runs without administrator rights, so most repairs won't work.", "يعمل البرنامج بدون صلاحيات المسؤول، لذلك لن تنجح معظم الإصلاحات."],
+  become_admin: ["Restart as administrator", "أعد التشغيل كمسؤول"],
+};
+const STAGES = ["computer", "devices", "wifi", "internet", "firewall", "router", "rules", "repairs"];
+const ICONS = {
+  good: "M5 12.5l4.5 4.5L19 7.5", attention: "M12 6v7M12 17v.5", problem: "M7 7l10 10M17 7L7 17",
+  start: "M4 10a12 12 0 0116 0M7 13.5a7.5 7.5 0 0110 0M12 18v.1",
+  internet: "M12 3a9 9 0 100 18 9 9 0 000-18M3 12h18M12 3c3.2 3 3.2 15 0 18M12 3c-3.200 3-3.200 15 0 18",
+  router: "M4 14h16v5H4zM8 14V6M16 14V6M8 16.500h.1M12 16.500h4", device: "M6 4h12v11H6zM4 19h16", computer: "M4 5h16v11H4zM9 20h6M12 16v4",
+};
+let state = null, lang = 0, stage = null, repairing = null, waiting = false, chosen = null, restored = null, errors = [];
+const $ = (id) => document.getElementById(id);
+const word = (key) => WORDS[key][lang];
+const say = (text) => (text ? (lang ? text.ar : text.en) : "");
+const send = (command) => window.ipc.postMessage(JSON.stringify(command));
+
+/** Makes an element. Texts are only ever set as text, never as HTML: names on
+    the network are chosen by others. */
+function el(tag, attributes = {}, ...children) {
+  const svg = ["svg", "g", "path", "circle", "text", "title"].includes(tag);
+  const node = svg ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+  for (const [key, value] of Object.entries(attributes)) {
+    if (key === "click") {
+      node.addEventListener("click", value);
+    } else if (value !== null && value !== undefined && value !== false) {
+      node.setAttribute(key, value === true ? "" : value);
+    }
+  }
+  node.append(...children.filter((c) => c !== null && c !== undefined && c !== ""));
+  return node;
+}
+const icon = (name) => el("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" },
+  el("path", { d: ICONS[name], fill: "none", stroke: "currentColor", "stroke-width": 2.4, "stroke-linecap": "round", "stroke-linejoin": "round" }));
+const time = (at) => new Date(at).toLocaleString(lang ? "ar-IQ-u-nu-latn" : "en-GB", { dateStyle: "medium", timeStyle: "short" });
+const technical = (text) => text && el("details", {}, el("summary", {}, word("technical")), el("pre", { class: "technical", dir: "ltr" }, String(text)));
+const isBusy = () => waiting || Boolean(state && state.busy);
+
+function start(command) {
+  waiting = true;
+  errors = [];
+  send(command);
+  draw();
+}
+
+/** Called by app.rs with each event. */
+function receive(event) {
+  if (event.type === "state") {
+    state = event;
+    if (!event.busy) {
+      waiting = false;
+      stage = repairing = null;
+    }
+    lang = event.settings.lang === "ar" ? 1 : 0;
+  } else if (event.type === "idle") {
+    // The job is over, but its result can't be read.
+    waiting = false;
+    stage = repairing = null;
+    if (state) {
+      state.busy = false;
+    }
+  } else if (event.type === "check") {
+    stage = event.stage;
+    waiting = true;
+  } else if (event.type === "repair") {
+    repairing = event;
+  } else if (event.type === "question") {
+    return question(event);
+  } else if (event.type === "error") {
+    errors.push(event);
+    scrollTo(0, 0);
+  } else if (event.type === "restore") {
+    restored = event;
+  } else if (event.type === "saved") {
+    return toast(word("saved") + event.path);
+  }
+  draw();
+}
+
+function question(event) {
+  const box = $("question");
+  if (!event.text) {
+    return box.close();
+  }
+  box.querySelector("p").textContent = say(event.text);
+  $("why").hidden = event.undo;
+  box.returnValue = "";
+  if (!box.open) {
+    box.showModal();
+  }
+}
+
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { $("toast").hidden = true; }, 6000);
+}
+
+/** Also works before there is a state, or without one: the words and the
+    buttons must always be there. */
+function draw() {
+  document.documentElement.lang = lang ? "ar" : "en";
+  document.documentElement.dir = lang ? "rtl" : "ltr";
+  for (const node of document.querySelectorAll("[data-word]")) {
+    node.textContent = word(node.dataset.word);
+  }
+  for (const node of document.querySelectorAll("[data-label]")) {
+    node.setAttribute("aria-label", word(node.dataset.label));
+  }
+  $("language").textContent = lang ? "English" : "العربية";
+  $("language").lang = lang ? "en" : "ar";
+  drawNotes();
+  drawStatus();
+  drawProblems();
+  if (state) {
+    drawMap();
+    drawHistory();
+    drawSettings();
+  }
+}
+
+function drawNotes() {
+  const notes = [];
+  if (state && state.windows && !state.admin) {
+    notes.push(el("div", { class: "note row" }, el("p", {}, word("admin")),
+      el("button", { class: "push", id: "become_admin", disabled: isBusy(), click: () => send({ do: "become_admin" }) }, word("become_admin"))));
+  }
+  if (state && state.notice) {
+    notes.push(el("div", { class: "note row" }, el("p", {}, say(state.notice)),
+      el("button", { class: "push", click: () => send({ do: "close_notice" }) }, word("close"))));
+  }
+  for (const error of errors) {
+    notes.push(el("div", { class: "note bad", role: "alert" }, el("p", {}, say(error.text)), technical(error.technical)));
+  }
+  $("notes").replaceChildren(...notes);
+  $("notes").hidden = !notes.length;
+}
+
+function drawStatus() {
+  const box = $("status"), report = state && state.report, checking = stage !== null;
+  const kind = checking || repairing || !report ? "start" : report.status;
+  box.className = `card is-${kind} ${isBusy() ? "busy" : ""}`;
+  box.querySelector(".mark").replaceChildren(icon(kind));
+  let title, text;
+  if (checking) {
+    [title, text] = [word("checking"), word("checking_text")];
+  } else if (repairing) {
+    [title, text] = [word("repairing"), say(repairing.text)];
+  } else if (waiting) {
+    [title, text] = [word("working"), ""];
+  } else if (report) {
+    [title, text] = [say(report.headline), `${say(report.summary)} ${word("last_check")}${time(report.scanned_at)}`];
+  } else {
+    [title, text] = [word("welcome"), word("welcome_text")];
+  }
+  box.querySelector("h1").textContent = title;
+  box.querySelector("p").textContent = text;
+  $("stages").hidden = !checking;
+  const at = STAGES.indexOf(stage);
+  $("stages").replaceChildren(...STAGES.map((s, i) =>
+    el("li", { class: i < at ? "done" : i === at ? "now" : "", "aria-current": i === at ? "step" : null }, word(s))));
+  $("check").textContent = word(report ? "again" : "check");
+  $("check").disabled = $("quick").disabled = isBusy();
+  $("copy").hidden = $("save").hidden = !report || checking;
+}
+
+function problemCard(p) {
+  const done = p.result && p.result.status, stopped = done === "stopped";
+  // A repair that A3 can't do on this computer ends as "manual".
+  const button = p.can_fix && !p.solved && done !== "manual";
+  const steps = p.solved || !p.steps.length ? null : el("details", { open: !button },
+    el("summary", {}, word("steps")), el("ol", {}, ...p.steps.map((s) => el("li", {}, say(s)))));
+  const result = p.result ? say(p.result.text) : say(p.last_result);
+  return el("article", { class: `card problem ${p.severity} ${p.solved ? "solved" : ""}`, "data-problem": p.finding_id },
+    el("div", { class: "row" }, el("h3", {}, say(p.title)), el("span", { class: "tag" }, word(p.solved ? "solved" : p.severity)),
+      button ? el("button", { class: "main push", disabled: isBusy(),
+        click: () => start({ do: "fix", finding_id: p.finding_id, again: stopped }) }, word(stopped ? "try_again" : "fix")) : null),
+    el("p", {}, say(p.meaning)),
+    result ? el("p", { class: "result" }, result) : null,
+    steps, technical([p.technical, p.result && p.result.technical].filter(Boolean).join("\n\n")));
+}
+
+function drawProblems() {
+  const all = state && state.report ? state.report.problems : [];
+  const checking = stage !== null;
+  $("problems").replaceChildren(...all.filter((p) => p.severity !== "info").sort((a, b) => a.solved - b.solved).map(problemCard));
+  const info = all.filter((p) => p.severity === "info");
+  $("problems").hidden = checking;
+  $("info").hidden = checking || !info.length;
+  $("info").querySelector("summary").textContent = `${word("good_to_know")} (${info.length})`;
+  $("info").querySelector("div").replaceChildren(...info.map(problemCard));
+}
+
+// ---- The map: internet on top, then the router, then everything on the network ----
+
+function mapNode(x, y, r, kind, name, sub, options = {}) {
+  const short = (s) => (s && s.length > 17 ? `${s.slice(0, 16)}…` : s);
+  const size = r / 14;
+  return el("g", { class: `node ${options.class || ""}`, role: options.click ? "button" : null, tabindex: options.click ? 0 : null,
+    "aria-label": options.click ? `${name} ${sub || ""}` : null, click: options.click },
+    el("circle", { cx: x, cy: y, r }),
+    el("path", { d: ICONS[kind], transform: `translate(${x - 12 * size} ${y - 12 * size}) scale(${size})` }),
+    el("text", { x, y: y + r + 17 }, short(name)),
+    sub ? el("text", { class: "sub", x, y: y + r + 33, direction: "ltr" }, short(sub)) : null);
+}
+
+function drawMap() {
+  const map = state.map;
+  $("map").hidden = !map || stage !== null;
+  if (!map) {
+    return;
+  }
+  const others = map.devices.filter((d) => !d.router && !d.this);
+  const router = map.devices.find((d) => d.router) || (map.router ? { ip: map.router } : null);
+  const me = map.devices.find((d) => d.this) || { ip: map.local_ip };
+  const shown = others.slice(0, drawMap.all ? others.length : 17), left = others.length - shown.length;
+  $("count").textContent = lang ? `${word("found")}: ${map.devices.length}` : `${map.devices.length} ${word("found")}`;
+
+  const W = 900, middle = W / 2, perRow = 6, top = 44, second = map.second_router ? 104 : 0, routerY = 160 + second, first = routerY + 128;
+  const all = [{ ...me, this: true }, ...shown];
+  if (left) {
+    all.push({ more: left });
+  }
+  const links = [], nodes = [];
+  const link = (x1, y1, x2, y2, kind) => links.push(el("path", { class: `link ${kind}`, d: `M${x1} ${y1}C${x1} ${(y1 + y2) / 2} ${x2} ${(y1 + y2) / 2} ${x2} ${y2}` }));
+  const online = map.internet === true ? "" : map.internet === false ? "broken" : "unknown";
+  if (second) {
+    link(middle, top, middle, top + second + 6, online);
+    link(middle, top + second + 6, middle, routerY, "");
+    nodes.push(mapNode(middle, top + second + 6, 24, "router", word("second")));
+  } else {
+    link(middle, top, middle, routerY, router ? online : "broken");
+  }
+  nodes.push(mapNode(middle, top, 28, "internet", word("internet"), null, { class: map.internet === false ? "bad" : "" }));
+  const pick = (d) => () => { chosen = chosen === d.ip ? null : d.ip; drawMap(); };
+  nodes.push(router
+    ? mapNode(middle, routerY, 30, "router", router.name || word("router"), router.ip, { click: pick(router), class: chosen === router.ip ? "chosen" : "" })
+    : mapNode(middle, routerY, 30, "router", word("no_router"), null, { class: "bad" }));
+  all.forEach((d, i) => {
+    const row = Math.floor(i / perRow), inRow = Math.min(perRow, all.length - row * perRow), gap = W / Math.max(inRow, 3);
+    let x = middle + (i % perRow - (inRow - 1) / 2) * gap;
+    if (lang) {
+      x = W - x;
+    }
+    const y = first + row * 108;
+    link(middle, routerY, x, y, router || !d.this ? "" : "broken");
+    nodes.push(d.more
+      ? mapNode(x, y, 22, "device", `+${d.more} ${word("more")}`, null, { click: () => { drawMap.all = true; drawMap(); } })
+      : mapNode(x, y, 22, d.this ? "computer" : "device", d.this ? word("this_computer") : d.name || word("unknown"), d.ip,
+        { click: pick(d), class: `${d.this ? "this" : ""} ${chosen === d.ip ? "chosen" : ""}` }));
+  });
+  const height = first + Math.ceil(all.length / perRow) * 108 - 42;
+  $("drawing").replaceChildren(el("svg", { viewBox: `0 0 ${W} ${height}`, role: "group", "aria-label": word("map") }, ...links, ...nodes));
+
+  const device = map.devices.find((d) => d.ip === chosen);
+  $("device").hidden = !device;
+  if (device) {
+    const rows = [["name", device.name], ["address", device.ip], ["maker", device.vendor], ["hardware", device.mac], ["ports", (device.ports || []).join(", ")]];
+    $("device").replaceChildren(el("dl", {}, ...rows.filter(([, v]) => v).flatMap(([k, v]) => [el("dt", {}, word(k)), el("dd", {}, el("bdi", {}, v))])));
+  }
+}
+
+function drawHistory() {
+  const changes = state.history.map((c) => el("div", { class: "item", "data-status": c.status },
+    el("div", {}, el("p", {}, say(c.what)), el("p", { class: "soft" }, `${time(c.when)} · ${say(c.result)}`), technical(c.technical)),
+    c.can_undo ? el("button", { disabled: isBusy(), click: () => start({ do: "undo", fix_id: c.id }) }, word("undo")) : null));
+  $("changes").replaceChildren(...(changes.length ? changes : [el("p", {}, word("nothing"))]));
+  const picked = $("checks").value;
+  $("checks").replaceChildren(...state.checks.map((c) => el("option", { value: c.id, selected: String(c.id) === picked }, time(c.at))));
+  $("compare").disabled = $("checks").disabled = isBusy() || !state.checks.length;
+  $("differences").replaceChildren(...(restored ? differences() : []));
+}
+
+function differences() {
+  const value = (v) => (typeof v === "string" ? v : JSON.stringify(v));
+  const rows = restored.differences.map((d) => {
+    const status = d.action === "reverted" ? word("reverted") : d.action === "failed" ? word("failed") : d.can_restore ? "" : word("cannot");
+    return el("div", { class: "item" }, el("div", {}, el("p", {}, say(d.text), status ? ` · ${status}` : ""),
+      technical([word("then") + value(d.then), word("now") + value(d.now), d.technical].filter(Boolean).join("\n"))));
+  });
+  if (!rows.length) {
+    rows.push(el("p", {}, word("same")));
+  }
+  if (restored.not_compared.length) {
+    rows.push(el("div", { class: "item" }, el("div", {}, el("p", {}, word("unread")), technical(restored.not_compared.join("\n")))));
+  }
+  if (!restored.done && restored.differences.some((d) => d.can_restore)) {
+    rows.push(el("button", { class: "main", id: "put_back", disabled: isBusy(),
+      click: () => start({ do: "restore", scan_id: restored.scan_id, put_back: true }) }, word("put_back")));
+  }
+  return rows;
+}
+
+function drawSettings() {
+  $("every").replaceChildren(...Object.entries(WORDS.every).map(([hours, text]) =>
+    el("option", { value: hours, selected: Number(hours) === state.settings.check_every_hours }, text[lang])));
+  const logins = Array.isArray(state.logins) ? state.logins.map((l) => el("div", { class: "item" },
+    el("div", {}, el("bdi", {}, l.device), " · ", el("bdi", {}, l.username)),
+    el("button", { click: () => send({ do: "remove_login", device: l.device }) }, word("remove"))))
+    : [el("p", {}, word("logins_bad")), technical(state.logins.error)];
+  $("logins").replaceChildren(...logins);
+  const device = $("login").elements.device;
+  if (!device.value && state.map && state.map.router && document.activeElement !== device) {
+    device.value = state.map.router;
+  }
+}
+
+function show(tab) {
+  for (const button of document.querySelectorAll("[data-tab]")) {
+    const on = button.dataset.tab === tab;
+    $(button.dataset.tab).hidden = !on;
+    on ? button.setAttribute("aria-current", "page") : button.removeAttribute("aria-current");
+  }
+}
+
+for (const button of document.querySelectorAll("[data-tab]")) {
+  button.addEventListener("click", () => show(button.dataset.tab));
+}
+$("language").addEventListener("click", () => send({ do: "settings", lang: lang ? "en" : "ar" }));
+$("check").addEventListener("click", () => start({ do: "check" }));
+$("quick").addEventListener("click", () => start({ do: "check", quick: true }));
+$("save").addEventListener("click", () => send({ do: "save_report" }));
+$("copy").addEventListener("click", () => {
+  const box = el("textarea", { style: "position:fixed;opacity:0" });
+  box.value = say(state.report_text);
+  document.body.append(box);
+  box.select();
+  if (document.execCommand("copy")) {
+    toast(word("copied"));
+  }
+  box.remove();
+});
+$("compare").addEventListener("click", () => {
+  restored = null;
+  start({ do: "restore", scan_id: Number($("checks").value) });
+});
+$("every").addEventListener("change", (e) => send({ do: "settings", check_every_hours: Number(e.target.value) }));
+$("login").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const form = e.target;
+  send({ do: "save_login", device: form.device.value, username: form.username.value, password: form.password.value });
+  form.reset();
+});
+for (const button of $("question").querySelectorAll("button")) {
+  button.addEventListener("click", () => $("question").close(button.value));
+}
+// Also when it's closed with Escape, which means no.
+$("question").addEventListener("close", () => {
+  send({ do: "answer", yes: $("question").returnValue === "yes" });
+  $("question").returnValue = "";
+});
+document.addEventListener("keydown", (e) => {
+  const node = e.target.closest && e.target.closest("g[role=button]");
+  if (node && (e.key === "Enter" || e.key === " ")) {
+    e.preventDefault();
+    node.dispatchEvent(new MouseEvent("click"));
+  }
+});
+document.addEventListener("contextmenu", (e) => e.target.closest("input, pre") || e.preventDefault());
+draw();
+send({ do: "show" });
+</script>
+</body>
+</html>

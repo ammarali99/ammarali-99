@@ -31,8 +31,13 @@ jobs:
         with:
           python-version: "3.13"
       - run: rustup update stable && rustup default stable
+      - name: Install what the window needs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev
       - run: pip install cryptography
-      - run: cargo test --locked
+      - name: Test
+        timeout-minutes: 25
+        run: cargo test --locked --no-fail-fast > cargo_all.txt 2>&1 || { cat cargo_all.txt; exit 1; }
       - run: cargo build --release --locked && cargo build --locked --bins --examples
       # The same input through both versions, for all systems.
       - name: Compare A2 and A6 with the Python versions
@@ -44,6 +49,10 @@ jobs:
         run: |
           python tests/a1/compare.py | tee a1.txt
           python tests/a4/compare.py | tee a4.txt
+          python tests/a1/garbage.py | tee garbage.txt
+      - name: Bad moments
+        if: runner.os == 'Linux'
+        run: sudo "$(command -v python)" -u tests/manager/bad_moments.py target/release 2>&1 | tee moments.txt
       # For real, on this system.
       - name: Change real settings and let A4 put them back
         if: success() || failure()
@@ -70,7 +79,8 @@ jobs:
       - name: Show the results
         if: always()
         run: |
-          for f in a1 a2 a4 a6 real_change a3_real live; do
+          ! [ -f cargo_all.txt ] || grep -aE -A3 'FAILED|^test result|panicked|^error|running for' cargo_all.txt > cargo.txt || true
+          for f in cargo a1 a2 a4 a6 garbage moments real_change a3_real live; do
             [ -f $f.txt ] || continue
             # A notice holds one line, with these characters escaped.
             text=$(tail -c 6000 $f.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
@@ -80,10 +90,75 @@ jobs:
         with:
           name: network-app-${{ runner.os }}
           path: |
+            rust/target/release/network_app*
             rust/target/release/a1_discovery*
             rust/target/release/a2_rules*
             rust/target/release/a3_fix*
             rust/target/release/a4_rollback*
+            rust/target/release/a5_report*
             rust/target/release/a6_cache*
+            rust/target/release/manager*
+            rust/target/release/credential_manager*
             !rust/target/release/*.d
             !rust/target/release/*.pdb
+
+  # Opens the real window and clicks through it. A job of its own, so that it
+  # runs at the same time as the tests above.
+  window:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          # Built with the other Windows compiler, as the download is.
+          - os: windows-latest
+            target: x86_64-pc-windows-gnu
+          - os: ubuntu-latest
+          - os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: rustup update stable && rustup default stable
+      - name: Install what the window needs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev xvfb
+      - name: Build
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            rustup target add ${{ matrix.target }}
+            cargo build --locked --release --bin network_app --features self-test --target ${{ matrix.target }}
+            mkdir -p out
+            cp target/${{ matrix.target }}/release/network_app.exe out/
+            find target/${{ matrix.target }} -path '*x64/WebView2Loader.dll' -exec cp {} out/ \;
+          else
+            cargo build --locked --release --bin network_app --features self-test
+            mkdir -p out && cp target/release/network_app* out/
+          fi
+      - name: Use the window like a person
+        timeout-minutes: 12
+        run: |
+          start=
+          [ "$RUNNER_OS" != Linux ] || start="sudo xvfb-run -a"
+          [ "$RUNNER_OS" != macOS ] || start=sudo
+          $start "$(command -v python)" -u tests/app/click_through.py out --change-this-computer 2>&1 | tee window.txt
+      - name: Odd cases
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        run: |
+          cargo build --locked --bins --features self-test
+          sudo xvfb-run -a "$(command -v python)" -u tests/app/odd_cases.py target/debug 2>&1 | tee odd.txt
+      - name: Show the results
+        if: always()
+        run: |
+          [ -f window.txt ] || exit 0
+          touch odd.txt
+          text=$(cat window.txt odd.txt | tail -c 6000 | tr -d '\r' | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::notice title=$RUNNER_OS ${{ matrix.target }} window::$text"

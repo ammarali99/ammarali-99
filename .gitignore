@@ -6,3 +6,6 @@ __pycache__/
 *.key
 *.lock
 !Cargo.lock
+
+# The Credential Manager's passwords and its key
+*.vault
