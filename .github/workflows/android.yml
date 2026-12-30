@@ -180,6 +180,8 @@ jobs:
           cores: 4
           ram-size: 4096M
           disk-size: 8G
+          # Android 17's graphics service dies in the usual kind of drawing without a graphics card.
+          emulator-options: -no-window -gpu ${{ matrix.api == 37 && 'swangle' || 'swiftshader_indirect' }} -no-snapshot -noaudio -no-boot-anim
           script: bash -c "set -o pipefail; python3 -u rust/tests/phone/emulator.py apk ${{ matrix.only }} 2>&1 | tee emulator.txt"
       - name: Show the results
         if: always()
