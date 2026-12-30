@@ -1130,25 +1130,21 @@ A7 and AI1 are not started yet.
   its page, `app.html`). The main branch is
   `master`, which also holds an older website: leave those files alone.
 
-- **Module-by-module, tested against real hardware before moving on.**
-  Ammar (the person you're working with) tests each module on his actual
-  network and reports results back — don't assume a module works until
-  it's been run against real devices.
+- **Tested against real hardware.** Ammar (the person you're working with)
+  tests on his actual network and reports results back — don't assume
+  something works until it's been run against real devices. The engines were
+  built one at a time; the app around them was built in one go at Ammar's
+  request (2026-12-30).
 - **Ammar can read code but isn't a professional coder.** Explain what code
   does clearly, without being condescending, and without assuming deep
   Python/networking-library familiarity.
-- **Standard-library-only Python** for v1 modules unless there's a specific
-  reason to add a dependency — flag it explicitly if you think one's needed,
-  don't just add it. (First exception: A6 uses `cryptography` for
-  encryption at rest — flagged and approved, see A6's current-state entry.
-  It's a build-time dependency bundled into the final installer, so it
-  doesn't add install friction for the end user.)
-- **Versioning:** every file gets a version number in its own filename and a
-  short changelog in its header comment (e.g. `network_discovery.py` ->
-  `network_discovery_v0.4.0.py` next time it changes, with a `VERSION:` /
-  `CHANGELOG:` block at the top listing what changed in each version and
-  why). No separate archive folder or spreadsheet needed — conversation/
-  commit history is the source of truth for old versions.
+- **New work is in Rust, with few libraries.** Everything is compiled into the
+  programs, so a customer installs nothing. Flag a new library instead of just
+  adding it. (The Python files were standard-library-only, except A6's
+  `cryptography`.)
+- **Versioning:** a Rust file keeps its name. Its version number and a short
+  changelog are in the comment at its top. (The old Python files carry the
+  version in their filename instead.)
 - Target device ecosystem to keep in mind: Tenda, TP-Link (consumer, more
   limited access — needs guided UX); MikroTik, Cisco (managed, more capable
   automation is reasonable here).
@@ -1257,11 +1253,9 @@ untested.
       `systemd-resolve`/`resolvectl` nor a working `timedatectl`) — the
       success path on a real system with those tools present is
       unverified.
-- Expand the MAC vendor OUI table (known gap, flagged above)
 - Add SNMP to A1's discovery methods (mDNS shipped in v0.15.0)
 - Expand A2's rule set further, once the real-hardware retest confirms the
   current rules
-- AI layer (AI1) stays deferred until after a working core (A1-A7 minus AI1)
-  exists end-to-end
+- AI layer (AI1) stays deferred until after v1
 - Cloud backend (FastAPI + PostgreSQL) is last — it's opportunistic/optional
   by design, so it shouldn't block or shape the on-device core
