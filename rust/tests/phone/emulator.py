@@ -75,6 +75,10 @@ def pid():
 def why():
     """After a failure: what is in front, and the last words about our app. Nothing about others."""
     print(f"      in front: {on_top()} / {focus()}; process: {pid() or 'none'}")
+    if not on_top():
+        lost = [line for line in adb("logcat", "-d", "-b", "crash,system").splitlines() if re.search(r"FATAL|Fatal signal|died|Watchdog", line)]
+        print(f"      Android itself: up {sh('cut -d. -f1 /proc/uptime')} s, system {sh('pidof system_server') or 'gone'}")
+        print("".join(f"      {line[:200]}\n" for line in lost[-6:]), end="")
     if not page.socket:
         print(f"      on the screen: {screen_text()[:300] or 'no text'}")
     lines = []
@@ -376,9 +380,12 @@ def closed_door():
         "our own address": "fetch('/other').then(() => 'open', () => 'closed')",
         "a picture": "new Promise((r) => { const i = new Image(); i.onload = () => r('open'); i.onerror = () => r('closed'); i.src = 'https://example.com/a.png'; })",
         "a script": "new Promise((r) => { const s = document.createElement('script'); s.src = 'https://example.com/a.js'; s.onload = () => r('open'); s.onerror = () => r('closed'); document.head.append(s); })",
-        # Android may answer with the page's own window. What counts is that nothing is loaded in it.
+        # Android may answer with a window, which it closes at once or which is the page's own. What counts is that nothing
+        # from outside is in it. When something is, its address can't be read.
         "a window": "(async () => { const w = window.open('https://example.com/'); if (!w) return 'closed';"
-                    " await new Promise((r) => setTimeout(r, 2000)); return w === window && w.location.href === location.href ? 'closed' : 'open'; })()",
+                    " await new Promise((r) => setTimeout(r, 2000)); if (w.closed) return 'closed'; let at;"
+                    " try { at = w.location.href; } catch { at = 'somewhere else'; }"
+                    " return w === window && at === location.href ? 'closed' : `open: ${at}, ${w === window ? 'our own' : 'another one'}`; })()",
         "cookies": "(() => { document.cookie = 'a=1'; return document.cookie ? 'open' : 'closed'; })()",
     }
     for name, code in tries.items():
