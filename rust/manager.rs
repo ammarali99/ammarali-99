@@ -22,7 +22,8 @@
 //! CHANGELOG
 //! 0.3.1 -- On a phone: the page hears that something changed before it hears how a
 //!          visit to the settings ended, and a report from before that is marked as
-//!          outdated until the next check.
+//!          outdated until the next check. Two settings changed quickly after each
+//!          other are both kept.
 //! 0.3.0 -- For Android: visits to the phone's settings, and what the page needs to
 //!          draw a phone (additions only). A check can be stopped.
 //! 0.2.0 -- Every job ends on the screen, also one that crashes. Undo asks first.
@@ -207,6 +208,8 @@ pub struct Manager {
     now: Mutex<Value>,
     /// Held while the state is read and shown, so an older one never comes last.
     showing: Mutex<()>,
+    /// Held while the settings are read, changed and saved.
+    saving: Mutex<()>,
     /// Until when no check starts by itself.
     pause: Mutex<Option<Instant>>,
     /// Where the answer to the open question goes.
@@ -303,6 +306,7 @@ impl Manager {
             stop: AtomicBool::new(false),
             now: Mutex::new(Value::Null),
             showing: Mutex::new(()),
+            saving: Mutex::new(()),
             pause: Mutex::new(None),
             answer: Mutex::new(None),
             results: Mutex::new(json!({})),
@@ -806,6 +810,7 @@ impl Manager {
     }
 
     fn change_settings(&self, new: &Value) -> Done {
+        let _alone = locked(&self.saving);
         let mut settings = self.settings();
         for key in ["lang", "check_every_hours", "welcomed", "look"] {
             if !new[key].is_null() {
@@ -848,8 +853,12 @@ impl Manager {
             // Only A1's part of a check: a repair is never cut off.
             return self.stop.store(self.scanning.load(Ordering::SeqCst), Ordering::SeqCst);
         }
+        // At once and in the order of the taps: side by side, one of two quick changes got lost.
+        let changed = (command["do"] == "settings").then(|| self.change_settings(&command));
         let manager = self.clone();
-        std::thread::spawn(move || manager.job(|| manager.run(&command).map(|()| true)));
+        std::thread::spawn(move || {
+            manager.job(|| changed.unwrap_or_else(|| manager.run(&command)).map(|()| true));
+        });
     }
 
     /// For the app's clock, every minute: starts a check if it's time.
@@ -1980,6 +1989,20 @@ mod tests {
         ] {
             let p = Problem::from(technical.to_string());
             assert!(p.plain.en.contains(en) && p.plain.ar != p.plain.en && p.technical == technical);
+        }
+    }
+
+    /// Two quick taps: each is saved, and the last one wins.
+    #[test]
+    fn quick_changes_of_the_settings_are_all_kept() {
+        let (m, _) = manager("settings-quick", Pretend::default());
+        for _ in 0..40 {
+            for (lang, hours) in [("ar", 1), ("en", 6)] {
+                m.handle(json!({"do": "settings", "check_every_hours": hours}));
+                m.handle(json!({"do": "settings", "lang": lang}));
+                let settings = m.settings();
+                assert_eq!((&settings["lang"], &settings["check_every_hours"]), (&json!(lang), &json!(hours)));
+            }
         }
     }
 
