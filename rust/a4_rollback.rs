@@ -10,9 +10,11 @@
 //! saving on Linux. Everything else A1 finds is an observation, not a setting.
 //! This computer only: router settings need the Credential Manager first.
 //!
-//! VERSION: 0.7.0
+//! VERSION: 0.8.0
 //!
 //! CHANGELOG
+//! 0.8.0 -- Knows Android, where an app may not change any of these settings: it
+//!          says so and touches nothing. No change on a computer.
 //! 0.7.0 -- What the earlier scan couldn't read is no longer taken for "nothing
 //!          there" and deleted. Every change is checked before it's made: a saved
 //!          one could have been written by another program. The hosts file is
@@ -42,7 +44,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
+
+const NOT_ON_A_PHONE: &str = "a phone doesn't let an app change this";
 
 /// The outcome of one change: what was done, or why it failed.
 pub type Outcome = Result<String, String>;
@@ -260,6 +264,7 @@ pub fn verify_and_rollback(os: Os, cache: &Cache, scan_id: Option<i64>) -> Resul
 
 /// Finds which settings differ between a saved scan and the computer now.
 pub mod diff {
+    use super::NOT_ON_A_PHONE;
     use super::a1_discovery::util::{Errors, Os};
     use super::a1_discovery::{interfaces, local, system, wifi};
     use serde::Serialize;
@@ -623,6 +628,7 @@ pub mod diff {
                 let on = |v| field(v, "Enable") == "1";
                 on(was) == on(now) && (!on(was) || ["Proxy", "Port"].iter().all(|f| field(was, f) == field(now, f)))
             }),
+            Os::Android => was == now,
         }
     }
 
@@ -645,7 +651,8 @@ pub mod diff {
             Os::MacOs if ["HTTPEnable", "HTTPSEnable"].iter().any(|k| was[*k] == "1") => d.not_revertible(
                 "A proxy was on in the baseline scan. This app can turn a Mac's proxy off, but not set one up again.",
             ),
-            _ => d,
+            Os::Android => d.not_revertible(NOT_ON_A_PHONE),
+            Os::Windows | Os::MacOs => d,
         });
     }
 
@@ -847,10 +854,10 @@ pub mod diff {
 ///
 /// All of these need Administrator or root.
 pub mod settings {
-    use super::Outcome;
     use super::a1_discovery::util::{Os, run};
     use super::a1_discovery::{local, system, wifi};
     use super::diff::Difference;
+    use super::{NOT_ON_A_PHONE, Outcome};
     use serde_json::Value;
     use std::io::Write;
 
@@ -865,6 +872,7 @@ pub mod settings {
         match os {
             Os::Windows => "this needs an elevated (Administrator) Command Prompt, if it isn't one already",
             Os::Linux | Os::MacOs => "this needs root, if it isn't running as root already",
+            Os::Android => NOT_ON_A_PHONE,
         }
     }
 
@@ -886,6 +894,9 @@ pub mod settings {
 
     /// Puts one difference back to its baseline value.
     pub fn revert(os: Os, d: &Difference) -> Outcome {
+        if os == Os::Android {
+            return Err(NOT_ON_A_PHONE.into());
+        }
         d.check_new()?;
         let was_on = d.baseline == "on" || d.baseline == true;
         let name = &d.target;
@@ -938,6 +949,7 @@ pub mod settings {
                 let service = mac_service(name, None)?;
                 command!["networksetup", "-setnetworkserviceenabled", service, if on { "on" } else { "off" }]
             }
+            Os::Android => return Err(NOT_ON_A_PHONE.into()),
         }])
     }
 
@@ -949,6 +961,7 @@ pub mod settings {
             }
             Os::Linux => command!["ip", "link", "set", name, "mtu", mtu],
             Os::MacOs => command!["networksetup", "-setMTU", mac_service(name, None)?, mtu],
+            Os::Android => return Err(NOT_ON_A_PHONE.into()),
         }])
     }
 
@@ -1001,6 +1014,7 @@ pub mod settings {
                 command.extend(if servers.is_empty() { &["empty"] } else { servers }.iter().map(|s| s.to_string()));
                 vec![command]
             }
+            Os::Android => return Err(NOT_ON_A_PHONE.into()),
         })
     }
 
@@ -1027,6 +1041,7 @@ pub mod settings {
                 ask(&["nmcli", "-g", "ipv4.dns", "con", "show", connection]).map(|text| split(&text))
             }
             Os::MacOs => ask(&["networksetup", "-getdnsservers", &mac_service(name, connection)?]).map(|t| split(&t)),
+            Os::Android => Err(NOT_ON_A_PHONE.into()),
         }
     }
 
@@ -1075,6 +1090,7 @@ pub mod settings {
                 let gateway = gateway.ok_or_else(|| format!("macOS needs a router address for {name}"))?;
                 vec![command!["networksetup", "-setmanual", mac_service(name, connection)?, ip, mask, gateway]]
             }
+            (Os::Android, _) => return Err(NOT_ON_A_PHONE.into()),
         })
     }
 
@@ -1097,6 +1113,7 @@ pub mod settings {
             #[cfg(not(windows))]
             Os::Windows => Err("the Windows Wi-Fi radio can only be set on Windows".into()),
             Os::MacOs => Err("macOS has no separate software switch for the Wi-Fi radio".into()),
+            Os::Android => Err(NOT_ON_A_PHONE.into()),
         }
     }
 
@@ -1164,6 +1181,7 @@ pub mod settings {
             #[cfg(not(windows))]
             Os::Windows => Err(format!("the Windows proxy ({baseline}) can only be set on Windows")),
             Os::Linux => Err("a Linux proxy can't be changed for programs that are already running".into()),
+            Os::Android => Err(NOT_ON_A_PHONE.into()),
             Os::MacOs if service.is_some() => {
                 // macOS remembers the address of a proxy that's off.
                 let service = service.unwrap_or_default();
@@ -1256,7 +1274,7 @@ pub mod actions {
     use super::a6_cache::{Cache, FindingFilter};
     use super::diff::Difference;
     use super::settings::{command, run_all};
-    use super::{Outcome, change, current};
+    use super::{NOT_ON_A_PHONE, Outcome, change, current};
     use serde_json::{Value, json};
 
     fn record(cache: &Cache, target: &str, action: &str, reason: &str, outcome: Outcome) -> Outcome {
@@ -1288,6 +1306,7 @@ pub mod actions {
             Os::MacOs => {
                 run_all(os, &[command!["dscacheutil", "-flushcache"], command!["killall", "-HUP", "mDNSResponder"]])
             }
+            Os::Android => Err(NOT_ON_A_PHONE.into()),
         };
         record(cache, "dns_cache", "flush_dns_cache", "DNS cache flush requested", outcome)
     }
@@ -1312,6 +1331,7 @@ pub mod actions {
                 run_all(os, &commands)
             }
             Os::MacOs => run_all(os, &[command!["sntp", "-sS", "time.apple.com"]]),
+            Os::Android => Err(NOT_ON_A_PHONE.into()),
         };
         record(cache, "system_clock", "sync_system_clock", "System clock sync requested", outcome)
     }
@@ -1353,6 +1373,7 @@ pub mod actions {
             Os::Windows => run_all(os, &[command!["ipconfig", "/renew", adapter]]),
             Os::Linux => run_all(os, &[command!["nmcli", "device", "connect", adapter]]),
             Os::MacOs => run_all(os, &[command!["ipconfig", "set", adapter, "DHCP"]]),
+            Os::Android => Err(NOT_ON_A_PHONE.into()),
         };
         record(cache, adapter, "renew_address", "New address requested", outcome)
     }

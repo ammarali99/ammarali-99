@@ -18,9 +18,15 @@
 //! Every fix can be undone later. This computer only: router settings need the
 //! Credential Manager first.
 //!
-//! VERSION: 0.3.0
+//! On a phone, Android lets no app change a setting. There A3 opens the settings
+//! screen where the person can do it, waits for them to come back, and checks
+//! again. Nothing is changed by A3 itself, so there's nothing to undo.
+//!
+//! VERSION: 0.4.0
 //!
 //! CHANGELOG
+//! 0.4.0 -- For Android: "take me there" (a visit to a settings screen), the result
+//!          "not-yet", and one repair: asking Android to test the network again.
 //! 0.3.0 -- "Go back to an earlier check" works through A3, so it has the same way
 //!          back as a fix. Saved changes are checked before they are undone. A DNS
 //!          change that was cut off halfway can be undone. The circuit breaker
@@ -53,12 +59,14 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.4.0";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;
 /// ...within this time.
 const WINDOW_HOURS: i64 = 24;
+/// How long to look for a good result after a visit to the settings.
+const VISIT_CHECK: std::time::Duration = std::time::Duration::from_secs(18);
 
 // ---- What A3 needs from the computer ----
 
@@ -86,6 +94,48 @@ pub enum OneOff {
     FlushDns,
     SyncClock,
     RenewAddress(String),
+    /// Android tests the network again, so it stops avoiding one that works.
+    Retest,
+}
+
+/// A place in a phone's settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Screen {
+    WifiPanel,
+    WifiList,
+    Airplane,
+    Vpn,
+    PrivateDns,
+    Date,
+    DataUsage,
+}
+
+impl Screen {
+    /// As the app's Android part knows it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Screen::WifiPanel => "wifi_panel",
+            Screen::WifiList => "wifi",
+            Screen::Airplane => "airplane",
+            Screen::Vpn => "vpn",
+            Screen::PrivateDns => "network",
+            Screen::Date => "date",
+            Screen::DataUsage => "data_usage",
+        }
+    }
+
+    /// The action's name in A6.
+    fn action(self) -> &'static str {
+        match self {
+            Screen::WifiPanel => "visit_wifi_panel",
+            Screen::WifiList => "visit_wifi",
+            Screen::Airplane => "visit_airplane",
+            Screen::Vpn => "visit_vpn",
+            Screen::PrivateDns => "visit_network",
+            Screen::Date => "visit_date",
+            Screen::DataUsage => "visit_data_usage",
+        }
+    }
 }
 
 /// Everything A3 reads from or does to the computer. Separate from the engine,
@@ -103,6 +153,10 @@ pub trait Computer {
     fn one_off(&self, cache: &Cache, action: &OneOff) -> Outcome;
     fn is_admin(&self) -> bool;
     fn wait(&self, seconds: u64);
+    /// Opens a settings screen and returns when the person is back in the app.
+    fn visit(&self, _: Screen) -> Outcome {
+        Err("there are no such screens here".into())
+    }
 }
 
 /// The real one: A1 reads, A2 judges, A4 changes.
@@ -314,6 +368,7 @@ pub mod this_computer {
                 OneOff::FlushDns => actions::flush_dns_cache(self.0, cache),
                 OneOff::SyncClock => actions::sync_clock(self.0, cache),
                 OneOff::RenewAddress(adapter) => actions::renew_address(self.0, cache, adapter),
+                OneOff::Retest => Err("only Android can do this".into()),
             }
         }
 
@@ -359,6 +414,8 @@ pub enum Work {
     /// Each one's `baseline` is the new value, `current` the one to go back to.
     Settings(Vec<Difference>),
     OneOff(OneOff),
+    /// The person does it, in this settings screen.
+    Visit(Screen),
 }
 
 impl Step {
@@ -369,15 +426,55 @@ impl Step {
     /// Only what A2 calls auto-fix may run without a yes, and even then never a
     /// change of settings.
     fn needs_yes(&self, finding: &Value) -> bool {
-        matches!(self.work, Work::Settings(_)) || finding["fix_classification"] != FIX_AUTO
+        !matches!(self.work, Work::OneOff(_)) || finding["fix_classification"] != FIX_AUTO
     }
 
     pub fn changes(&self) -> &[Difference] {
         match &self.work {
             Work::Settings(changes) => changes,
-            Work::OneOff(_) => &[],
+            Work::OneOff(_) | Work::Visit(_) => &[],
         }
     }
+}
+
+/// What A3 offers for a problem, as a button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Button {
+    /// A3 does it.
+    Repair,
+    /// A3 shows the person where to do it.
+    Visit(Screen),
+}
+
+/// None means there are only steps for a person.
+pub fn button(os: Os, rule: &str) -> Option<Button> {
+    if os != Os::Android {
+        return REPAIRS.contains(&rule).then_some(Button::Repair);
+    }
+    let screen = match rule {
+        "phone_android_unsure" => return Some(Button::Repair),
+        "phone_airplane_mode" => Screen::Airplane,
+        "wifi_radio_software_off" => Screen::WifiPanel,
+        "phone_not_connected" | "phone_on_mobile_data" | "phone_fixed_address" => Screen::WifiList,
+        "gateway_not_found" | "dns_not_configured" | "proxy_configured" | "captive_portal" => Screen::WifiList,
+        "vpn_active" => Screen::Vpn,
+        "phone_private_dns_broken" => Screen::PrivateDns,
+        "clock_not_synced" => Screen::Date,
+        "phone_data_saver" => Screen::DataUsage,
+        _ => return None,
+    };
+    Some(Button::Visit(screen))
+}
+
+/// The one step there is for a problem on a phone.
+fn phone_step(rule: &str) -> Option<Step> {
+    Some(match button(Os::Android, rule)? {
+        Button::Repair => Step::one_off("retest", "Let Android test this network again", OneOff::Retest),
+        Button::Visit(screen) => {
+            let what = format!("Open the phone's settings ({})", screen.name().replace('_', " "));
+            Step { action: screen.action(), what, work: Work::Visit(screen) }
+        }
+    })
 }
 
 /// The adapter carrying this computer's connection, and its settings.
@@ -391,6 +488,9 @@ fn active_adapter(network: &Value) -> Option<(&str, &Value)> {
 /// An error is the reason why only a person can do it.
 pub fn plan(pc: &dyn Computer, findings: &[Value]) -> Result<Vec<Step>, String> {
     let Some(finding) = findings.first() else { return Ok(vec![]) };
+    if pc.os() == Os::Android {
+        return Ok(phone_step(text(finding, "rule_id")).into_iter().collect());
+    }
     let target = text(finding, "target");
     let evidence = &finding["evidence"];
     // A change to `wanted`, unless it's already so.
@@ -477,6 +577,7 @@ pub fn plan(pc: &dyn Computer, findings: &[Value]) -> Result<Vec<Step>, String> 
                     d.baseline["HTTPEnable"] = json!("0");
                     d.baseline["HTTPSEnable"] = json!("0");
                 }
+                Os::Android => return Ok(vec![]), // Answered above.
             }
             step("proxy_off", "Turn off the proxy (its address stays saved)".into(), setting(d)?)
         }
@@ -634,6 +735,8 @@ pub enum Status {
     UndoFailed,
     /// Only an administrator may do it, so nothing was changed.
     NeedsAdmin,
+    /// The person was in the settings, but the problem is still there.
+    NotYet,
 }
 
 impl Status {
@@ -652,6 +755,7 @@ impl Status {
             Status::Failed => "failed",
             Status::UndoFailed => "undo-failed",
             Status::NeedsAdmin => "needs-admin",
+            Status::NotYet => "not-yet",
         }
     }
 
@@ -674,6 +778,8 @@ const IN_PLACE: [&str; 4] = ["fixed", "unconfirmed", "undo-failed", STARTED];
 pub enum Progress<'a> {
     Checking,
     Doing(&'a Step),
+    /// Whether a visit to the settings solved it.
+    CheckingAgain,
     /// For the connection to come back (true) or come up (false).
     Waiting(bool),
     /// Something the person should know about.
@@ -684,6 +790,7 @@ impl std::fmt::Display for Progress<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Progress::Checking => f.write_str("Checking whether the problem is still there..."),
+            Progress::CheckingAgain => f.write_str("Checking whether it's solved..."),
             Progress::Doing(step) => write!(f, "{}...", step.what),
             Progress::Waiting(true) => f.write_str("Waiting for the connection to come back..."),
             Progress::Waiting(false) => f.write_str("Waiting for the connection to come up..."),
@@ -746,6 +853,13 @@ impl Engine<'_> {
         let mut messages = Vec::new();
         let mut last = Status::Manual;
         for step in &plan {
+            if let Work::Visit(screen) = step.work {
+                let (status, message) = match (self.ask)(step) {
+                    true => self.visit(finding, step, screen)?,
+                    false => (Status::NeedsYes, format!("{}: only with your yes.", step.what)),
+                };
+                return report(status, message, &[]);
+            }
             if let Some(why) = self.stopped(finding, step.action)? {
                 messages.push(format!("{}: {why}", step.what));
                 last = Status::Stopped;
@@ -772,6 +886,54 @@ impl Engine<'_> {
             }
         }
         report(last, messages.join("\n"), if last.is_bad() { steps_for_person } else { &[] })
+    }
+
+    /// Sends the person to a settings screen, and looks whether that helped once
+    /// they are back. Saved like a repair, but never counted as one: it changes
+    /// nothing by itself, and trying again is up to the person.
+    fn visit(&self, finding: &Value, step: &Step, screen: Screen) -> Result<(Status, String), String> {
+        let mut details = json!({
+            "problem": finding["summary"], "target": finding["target"], "what": step.what, "changes": [],
+            "scan_id": self.latest_scan()?,
+        });
+        let id = self.cache.start_fix(
+            text(finding, "finding_id"),
+            text(finding, "rule_id"),
+            step.action,
+            STARTED,
+            &details,
+        )?;
+        (self.say)(Progress::Doing(step));
+        let went = self.pc.visit(screen);
+        let (status, message) = match &went {
+            Err(e) => (Status::Failed, format!("{}: this didn't work: {e}.", step.what)),
+            Ok(_) => {
+                (self.say)(Progress::CheckingAgain);
+                match self.solved_by_now(finding) {
+                    Check::Gone => (Status::Fixed, "Done, and the problem is gone.".into()),
+                    Check::Still(_) => (Status::NotYet, "The problem is still there.".into()),
+                    Check::Unknown(why) => (Status::NotYet, format!("It can't be told whether it's solved: {why}.")),
+                }
+            }
+        };
+        details["ran"] = json!(went.unwrap_or_else(|e| e));
+        details["message"] = json!(message);
+        self.cache.finish_fix(id, status.name(), &details)?;
+        Ok((status, message))
+    }
+
+    /// Joining a network takes some seconds, so this looks more than once.
+    fn solved_by_now(&self, finding: &Value) -> Check {
+        let start = std::time::Instant::now();
+        let mut check = self.pc.check(finding);
+        for wait in [1, 2, 3, 3, 3, 3, 3] {
+            if matches!(check, Check::Gone) || start.elapsed() > VISIT_CHECK {
+                break;
+            }
+            self.pc.wait(wait);
+            check = self.pc.check(finding);
+        }
+        check
     }
 
     /// The circuit breaker: why this fix may not run again, if so.
@@ -825,7 +987,7 @@ impl Engine<'_> {
             "scan_id": self.latest_scan()?,
         });
         // Neither of these can touch the connection.
-        let harmless = matches!(step.work, Work::OneOff(OneOff::FlushDns | OneOff::SyncClock));
+        let harmless = matches!(step.work, Work::OneOff(OneOff::FlushDns | OneOff::SyncClock | OneOff::Retest));
         let before = if harmless { Connection::Nothing } else { pc.connection() };
         let id = self
             .cache
@@ -835,6 +997,7 @@ impl Engine<'_> {
 
         let done = match &step.work {
             Work::OneOff(action) => pc.one_off(self.cache, action),
+            Work::Visit(_) => Err("a visit isn't a repair".into()),
             Work::Settings(changes) => {
                 changes.iter().map(|d| pc.change(d)).collect::<Result<Vec<_>, _>>().map(|ran| ran.join("; "))
             }
@@ -1078,6 +1241,17 @@ pub fn was_cut_off(cache: &Cache) -> Result<bool, String> {
     let last = past.iter().find(|f| f.details["changes"].as_array().is_some_and(|c| !c.is_empty()));
     let checked_since = |f: &Fix| f.details["scan_id"].as_i64().is_some_and(|scan| newest.is_some_and(|n| n > scan));
     Ok(last.is_some_and(|f| f.status == STARTED && can_undo(f) && !checked_since(f)))
+}
+
+/// Closes the visits to the settings that Android cut off by ending the app, and
+/// returns whether the last thing done was one. How it went, nobody knows.
+pub fn close_visits(cache: &Cache) -> Result<bool, String> {
+    let past = cache.fixes(None, u32::MAX)?;
+    let cut_off = |f: &&Fix| f.status == STARTED && f.action.starts_with("visit_");
+    for f in past.iter().filter(cut_off) {
+        cache.finish_fix(f.id, Status::Unconfirmed.name(), &f.details)?;
+    }
+    Ok(past.first().is_some_and(|f| cut_off(&f)))
 }
 
 /// What a fix changed. Nothing if any of it isn't what that fix does: another
@@ -1467,6 +1641,92 @@ mod tests {
     }
 
     #[test]
+    fn a_visit_opens_the_screen_and_looks_again() {
+        /// A pretend phone. The person solves it before the check with this number.
+        struct Phone {
+            solved_at: Cell<usize>,
+            checks: Cell<usize>,
+            opened: RefCell<Vec<&'static str>>,
+            refuses: bool,
+        }
+        impl Computer for Phone {
+            fn os(&self) -> Os {
+                Os::Android
+            }
+            fn check(&self, finding: &Value) -> Check {
+                self.checks.set(self.checks.get() + 1);
+                if self.checks.get() < self.solved_at.get() { Check::Still(vec![finding.clone()]) } else { Check::Gone }
+            }
+            fn connection(&self) -> Connection {
+                Connection::Nothing
+            }
+            fn network(&self) -> Value {
+                panic!("a phone has no settings to read")
+            }
+            fn working_dns(&self, _: &[String]) -> Vec<String> {
+                vec![]
+            }
+            fn current(&self, _: &Difference) -> Result<Value, String> {
+                Err("not on a phone".into())
+            }
+            fn change(&self, _: &Difference) -> Outcome {
+                panic!("nothing may be changed on a phone")
+            }
+            fn one_off(&self, _: &Cache, action: &OneOff) -> Outcome {
+                assert_eq!(*action, OneOff::Retest);
+                Ok("ok".into())
+            }
+            fn is_admin(&self) -> bool {
+                true
+            }
+            fn wait(&self, _: u64) {}
+            fn visit(&self, screen: Screen) -> Outcome {
+                self.opened.borrow_mut().push(screen.name());
+                if self.refuses { Err("no such screen".into()) } else { Ok("back".into()) }
+            }
+        }
+        let phone = |solved_at, refuses| Phone {
+            solved_at: Cell::new(solved_at),
+            checks: Cell::new(0),
+            opened: RefCell::new(vec![]),
+            refuses,
+        };
+        with_cache("visit", |cache| {
+            let off = finding("wifi_radio_software_off", "wifi", "guided-fix");
+            let fix = |pc: &Phone, f: &Value, yes: bool| {
+                pc.checks.set(0);
+                Engine { pc, cache, ask: &|_| yes, say: &|_| {} }.fix(f).unwrap().status
+            };
+            let pc = phone(1, false);
+            assert_eq!(fix(&pc, &off, true), Status::AlreadyGone);
+            let pc = phone(4, false);
+            assert_eq!(fix(&pc, &off, false), Status::NeedsYes);
+            assert!(pc.opened.borrow().is_empty() && statuses(cache).is_empty());
+            assert_eq!(fix(&pc, &off, true), Status::Fixed);
+            assert_eq!(*pc.opened.borrow(), ["wifi_panel"]);
+            let pc = phone(99, false);
+            for _ in 0..MAX_TRIES + 2 {
+                assert_eq!(fix(&pc, &off, true), Status::NotYet, "never stopped for repeating");
+            }
+            assert_eq!(fix(&phone(99, true), &off, true), Status::Failed);
+            // Even if A2 were to call it auto-fix, nobody is sent away unasked.
+            let auto = finding("phone_airplane_mode", "phone", "auto-fix");
+            assert_eq!(fix(&pc, &auto, false), Status::NeedsYes);
+            let unsure = finding("phone_android_unsure", "phone", "auto-fix");
+            assert_eq!(fix(&phone(3, false), &unsure, false), Status::Fixed, "harmless, so unasked");
+            assert_eq!(fix(&pc, &finding("telnet_open", "192.168.1.1", "not-fixable"), true), Status::NotFixable);
+            assert!(undoable(cache).unwrap().is_empty());
+
+            // Android ends the app while the person is in the settings.
+            assert!(!close_visits(cache).unwrap());
+            cache.start_fix("x", "phone_airplane_mode", "visit_airplane", STARTED, &json!({"changes": []})).unwrap();
+            assert!(!was_cut_off(cache).unwrap(), "not a repair that was interrupted");
+            assert!(close_visits(cache).unwrap() && !close_visits(cache).unwrap());
+            assert_eq!(statuses(cache)[0], "unconfirmed");
+        });
+    }
+
+    #[test]
     fn asks_first_and_respects_no() {
         with_cache("no", |cache| {
             let pc = adapter_off();
@@ -1620,6 +1880,20 @@ mod tests {
             assert!(plan.contains(&format!("\"{rule}\" =>")), "{rule}");
         }
         assert_eq!(plan.matches("\n        \"").count(), REPAIRS.len());
+    }
+
+    /// A2 says which problems a person solves in the settings, and A3 has the screens.
+    #[test]
+    fn every_visit_has_a_screen() {
+        for rule in a2_rules::PHONE_VISITS {
+            assert!(matches!(button(Os::Android, rule), Some(Button::Visit(_))), "{rule}");
+        }
+        for rule in ["internet_unreachable", "telnet_open", "wps_enabled", "interface_disabled", "hosts_file_hijack"] {
+            assert_eq!(button(Os::Android, rule), None, "{rule}");
+        }
+        assert_eq!(button(Os::Android, "phone_android_unsure"), Some(Button::Repair));
+        assert_eq!(button(Os::Windows, "clock_not_synced"), Some(Button::Repair));
+        assert_eq!(button(Os::Windows, "captive_portal"), None);
     }
 
     /// Every guided problem either gets a fix or tells the person what to do.

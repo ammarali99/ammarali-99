@@ -1,0 +1,174 @@
+name: Android
+
+on:
+  pull_request:
+    paths:
+      - "android/**"
+      - "rust/*.rs"
+      - "rust/phone.html"
+      - "rust/Cargo.*"
+      - "rust/data/**"
+      - "rust/tests/phone/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push replaces the test run of the older one.
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/bin/cargo-ndk
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            rust/target
+          key: android-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'android/**/*.kts', 'android/gradle/**') }}
+      - name: Get the tools
+        run: |
+          {
+            rustup update stable && rustup default stable
+            rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+            [ -x ~/.cargo/bin/cargo-ndk ] || cargo install cargo-ndk --version 4.1.2 --locked
+            ls "$ANDROID_HOME/ndk" "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+            # The part of Gradle that is in this repository, as Gradle published it.
+            echo "497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7  android/gradle/wrapper/gradle-wrapper.jar" | sha256sum -c
+          } 2>&1 | tee tools.txt
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+      - name: Build the engines
+        working-directory: rust
+        run: |
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            cargo ndk -t $abi -P 29 -o "$RUNNER_TEMP/lib-$abi" build --locked --lib --profile phone --no-default-features --features phone
+          done 2>&1 | tee ../engines.txt
+      - name: Build the app
+        working-directory: android
+        run: |
+          libs=app/src/main/jniLibs
+          out=app/build/outputs/apk
+          mkdir -p "$libs" ../apk
+          # Where the key of the test builds is made.
+          export ANDROID_USER_HOME=$HOME/.android
+          {
+            cp -R "$RUNNER_TEMP"/lib-arm*/* "$libs"
+            ./gradlew --no-daemon --console=plain lintDebug assembleDebug
+            cp $out/debug/app-debug.apk ../apk/network-app-test.apk
+            # For the emulators, which need another processor's code. The release one is signed with the same test key.
+            rm -r "$libs" && mkdir "$libs"
+            cp -R "$RUNNER_TEMP"/lib-x86_64/* "$libs"
+            ./gradlew --no-daemon --console=plain assembleDebug assembleRelease
+            cp $out/debug/app-debug.apk ../apk/emulator-debug.apk
+            "$ANDROID_HOME"/build-tools/36.0.0/apksigner sign --ks "$ANDROID_USER_HOME/debug.keystore" --ks-pass pass:android \
+              --out ../apk/emulator-release.apk $out/release/app-release-unsigned.apk
+          } 2>&1 | tee ../app.txt
+      - name: Check the app
+        run: |
+          for apk in network-app-test emulator-release; do
+            rust/tests/phone/check_apk.sh apk/$apk.apk || touch bad
+          done 2>&1 | tee apk.txt
+          [ ! -f bad ]
+      - name: Show the results
+        if: always()
+        run: |
+          for f in tools engines app apk; do
+            rust/tests/phone/show.sh "build: $f" $f.txt "${{ job.status }}"
+          done
+      # The app to try on a phone. Signed with a key that is thrown away: not for customers.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: network-app-test
+          path: apk/network-app-test.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulator-apps
+          path: apk/emulator-*.apk
+          retention-days: 3
+
+  # The page in Chromium, with a pretend engine.
+  page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          npm install --prefix "$RUNNER_TEMP/page" --ignore-scripts --no-audit --no-fund playwright@1.63.0
+          "$RUNNER_TEMP/page/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+      - run: node rust/tests/phone/page.mjs "$RUNNER_TEMP/page/node_modules" 2>&1 | tee page.txt
+      - name: Show the results
+        if: always()
+        run: rust/tests/phone/show.sh "page" page.txt "${{ job.status }}"
+
+  # The whole app on pretend phones, whose network is really broken and repaired.
+  emulator:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # 29 is the oldest Android the app runs on. 37 is the newest, and its emulator isn't always healthy.
+        api: [29, 34, 36, 37]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    continue-on-error: ${{ matrix.api == 37 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulator-apps
+          path: apk
+      - name: Let the emulator use the processor directly
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # Newer ones are called 37.0, or only come with 16 KB pages.
+      - name: Find the system image
+        id: image
+        run: |
+          manager=$(printf '%s\n' "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)
+          "$manager" --list 2>/dev/null | grep -oE "system-images;android-${{ matrix.api }}(\.0)?;google_apis(_ps16k)?;x86_64" | sort -u > image.txt || true
+          cat image.txt
+          IFS=';' read -r _ level target _ < image.txt || { echo "no image for ${{ matrix.api }}" | tee -a image.txt; exit 1; }
+          echo "level=${level#android-}" >> "$GITHUB_OUTPUT"
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+      - name: Use the app like a person
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ steps.image.outputs.level }}
+          target: ${{ steps.image.outputs.target }}
+          arch: x86_64
+          profile: pixel_6
+          cores: 4
+          ram-size: 4096M
+          script: bash -c "set -o pipefail; python3 -u rust/tests/phone/emulator.py apk 2>&1 | tee emulator.txt"
+      - name: Show the results
+        if: always()
+        run: |
+          [ -s emulator.txt ] || echo "the emulator didn't start" > emulator.txt
+          rust/tests/phone/show.sh "API ${{ matrix.api }}" emulator.txt "${{ job.status }}"

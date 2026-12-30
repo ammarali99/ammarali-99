@@ -1,0 +1,119 @@
+# Makes the APK that is given to people, signed with the owner's own key.
+#
+# Once, on the owner's own computer (needs Java):
+#   keytool -genkeypair -v -keystore network-app.jks -alias network-app -keyalg RSA -keysize 4096 -validity 10000
+# Keep two copies of that file and its password in safe places. Without them no update can ever be installed over the app.
+# Never send them to anybody, and never put them in this repository.
+#
+# Then in GitHub, Settings > Environments, make "release", let it need the owner's approval, allow only the branch
+# master, and give it these secrets:
+#   ANDROID_KEYSTORE           the file as text: base64 -w0 network-app.jks
+#   ANDROID_KEYSTORE_PASSWORD  its password
+#   ANDROID_KEY_ALIAS          network-app
+#   ANDROID_KEY_PASSWORD       the same password, unless another one was chosen
+#
+# For each release: raise versionCode and versionName in android/app/build.gradle.kts, wait for the Android tests, and
+# start this by hand from the Actions page.
+name: Android release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  # Building runs programs from many people (Rust, Gradle, their libraries), so it happens where there is no key.
+  build:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the engines
+        working-directory: rust
+        run: |
+          rustup update stable && rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          cargo install cargo-ndk --version 4.1.2 --locked
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865
+          cargo ndk -t arm64-v8a -t armeabi-v7a -P 29 -o ../android/app/src/main/jniLibs build --locked --lib --profile phone --no-default-features --features phone
+      - name: Build the app
+        working-directory: android
+        run: |
+          echo "497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7  gradle/wrapper/gradle-wrapper.jar" | sha256sum -c
+          ./gradlew --no-daemon --console=plain lintRelease assembleRelease
+      - name: Check the app
+        run: |
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865
+          rust/tests/phone/check_apk.sh android/app/build/outputs/apk/release/app-release-unsigned.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  # Runs only GitHub's own steps and Google's signing tool.
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+      - name: Is this a new version?
+        run: |
+          version=$("$ANDROID_HOME"/build-tools/36.0.0/aapt2 dump badging app-release-unsigned.apk | sed -n "s/^package:.* versionName='\([0-9.]*\)'.*/\1/p")
+          [ -n "$version" ]
+          if gh release view "android-v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::Version $version was released before. Raise versionName and versionCode in android/app/build.gradle.kts"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Sign
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          [ -n "$KEYSTORE" ] || { echo "::error::The secrets aren't set. The top of android-release.yml says how"; exit 1; }
+          (umask 077; base64 -d <<< "$KEYSTORE" > "$RUNNER_TEMP/release.jks")
+          "$ANDROID_HOME"/build-tools/36.0.0/apksigner sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD --out "network-app-$VERSION.apk" app-release-unsigned.apk
+      - name: Remove the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+      - name: Look at the signature
+        run: |
+          "$ANDROID_HOME"/build-tools/36.0.0/apksigner verify --print-certs "network-app-$VERSION.apk" | tee certs.txt
+          if grep -q 'CN=Android Debug' certs.txt; then
+            echo "::error::This is a test key"
+            exit 1
+          fi
+          echo "::notice title=Signed by::$(sed -n 's/.*certificate SHA-256 digest: //p' certs.txt | head -1)"
+      - name: Publish
+        run: |
+          sum=$(sha256sum "network-app-$VERSION.apk" | cut -d' ' -f1)
+          gh release create "android-v$VERSION" "network-app-$VERSION.apk" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Network App $VERSION for Android" \
+            --notes "For Android 10 and newer. SHA-256 of the file: $sum"

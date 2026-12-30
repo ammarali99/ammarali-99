@@ -1,0 +1,522 @@
+"""
+Uses the real Android app on an emulator like a person: runs checks, turns the phone around, leaves and comes back,
+goes through each repair. For that it really breaks the emulator's network and puts it back.
+
+    python3 tests/phone/emulator.py FOLDER     (with emulator-debug.apk and emulator-release.apk)
+
+It talks to the app's page through the WebView's own test door, which only the debug build opens, and to Android through
+adb. One line per thing that was tried. Needs nothing but Python and adb.
+"""
+import base64
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+APP = "io.github.ammarali99.networkapp"
+WINDOW = f"{APP}/.MainActivity"
+OLDEST_WEBVIEW = 113
+PORT = 9322
+failed = []
+
+
+def adb(*argv, timeout=60, check=False):
+    done = subprocess.run(["adb", *argv], capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
+    if check and done.returncode:
+        raise RuntimeError(f"adb {' '.join(argv)}: {done.stdout[-300:]} {done.stderr[-300:]}")
+    return (done.stdout + done.stderr).strip()
+
+
+def sh(command, timeout=60):
+    return adb("shell", command, timeout=timeout)
+
+
+def say(ok, name, detail=""):
+    print(f"{'ok  ' if ok else 'FAIL'}  {name}{f': {detail}' if detail != '' else ''}", flush=True)
+    if not ok:
+        failed.append(name)
+    return ok
+
+
+def until(what, seconds, ask, every=0.5):
+    """Asks until the answer is something, and returns it."""
+    end = time.time() + seconds
+    while True:
+        answer = ask()
+        if answer:
+            return answer
+        if time.time() > end:
+            raise TimeoutError(f"{what}: not within {seconds} s")
+        time.sleep(every)
+
+
+# ---- The page, through the WebView's test door (a WebSocket) ----
+class Page:
+    def __init__(self):
+        self.socket = None
+        self.number = 0
+
+    def connect(self, seconds=30):
+        """Finds the page of the app that runs now, and starts writing down the events it gets."""
+        self.close()
+        until("the page", seconds, self.try_connect)
+        until("the page's script", seconds, lambda: self.js("typeof receive === 'function' && typeof state === 'object' && Boolean(state)"))
+        self.js("""if (!window.heard) { window.heard = []; const old = window.receive;
+                   window.receive = (e) => { heard.push(e); old(e); }; }""")
+
+    def try_connect(self):
+        pid = sh(f"pidof {APP}").split()
+        if not pid:
+            return False
+        try:
+            adb("forward", f"tcp:{PORT}", f"localabstract:webview_devtools_remote_{pid[0]}", check=True)
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/json", timeout=5) as answer:
+                pages = json.load(answer)
+            path = next(p["webSocketDebuggerUrl"] for p in pages if p["type"] == "page").split("/", 3)[3]
+            self.socket = socket.create_connection(("127.0.0.1", PORT), timeout=30)
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.socket.sendall(f"GET /{path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += self.exactly(1)
+            return b" 101 " in head.split(b"\r\n")[0]
+        except (OSError, StopIteration, RuntimeError, ValueError, KeyError):
+            self.close()
+            return False
+
+    def close(self):
+        if self.socket:
+            self.socket.close()
+            self.socket = None
+
+    def exactly(self, count):
+        data = b""
+        while len(data) < count:
+            part = self.socket.recv(count - len(data))
+            if not part:
+                raise ConnectionError("the page is gone")
+            data += part
+        return data
+
+    def frame(self):
+        """One whole message. The other side may cut it into parts."""
+        message = b""
+        while True:
+            first, length = self.exactly(2)
+            if length == 126:
+                length = int.from_bytes(self.exactly(2), "big")
+            elif length == 127:
+                length = int.from_bytes(self.exactly(8), "big")
+            data = self.exactly(length)
+            if first & 15 == 8:
+                raise ConnectionError("the page is gone")
+            if first & 15 in (0, 1, 2):
+                message += data
+                if first & 128:
+                    return message
+
+    def command(self, method, **params):
+        self.number += 1
+        data = json.dumps({"id": self.number, "method": method, "params": params}).encode()
+        size = len(data)
+        head = bytes([0x81]) + (bytes([0x80 | size]) if size < 126 else bytes([0x80 | 126]) + size.to_bytes(2, "big"))
+        mask = os.urandom(4)
+        self.socket.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        while True:
+            answer = json.loads(self.frame())
+            if answer.get("id") == self.number:
+                return answer.get("result", answer)
+
+    def js(self, code):
+        result = self.command("Runtime.evaluate", expression=code, returnByValue=True, awaitPromise=True)
+        if "exceptionDetails" in result:
+            raise RuntimeError(f"{code[:80]}: {result['exceptionDetails']}"[:400])
+        return result.get("result", {}).get("value")
+
+    def send(self, **command):
+        self.js(f"window.ipc.postMessage({json.dumps(json.dumps(command))})")
+
+    def wait(self, what, seconds, code):
+        return until(what, seconds, lambda: self.js(code))
+
+
+page = Page()
+
+
+# ---- What a person does ----
+def start(connect=True):
+    text = sh(f"am start -W -n {WINDOW}")
+    if connect:
+        page.connect()
+    return text
+
+
+def on_top():
+    """The app whose window is in front."""
+    text = sh("dumpsys activity activities")
+    found = re.search(r"(?:topResumedActivity|mResumedActivity|ResumedActivity)[=:]\s*\S*\s*\S+ \S+ ([\w.]+)/", text)
+    return found[1] if found else ""
+
+
+def come_back():
+    for _ in range(4):
+        if on_top() == APP:
+            return
+        sh("input keyevent KEYCODE_BACK")
+        time.sleep(1.5)
+    start(connect=False)
+
+
+def check(quick=True, during=None):
+    """Runs a check and returns the report. `during` is done in the middle of it."""
+    page.js("heard.length = 0")
+    before = page.js("state.report && state.report.scan_id") or 0
+    page.send(**({"do": "check", "quick": True} if quick else {"do": "check"}))
+    page.wait("the check starts", 15, "heard.some((e) => e.type === 'check')")
+    if during:
+        during()
+    page.wait("the check ends", 240, f"!state.busy && state.report && state.report.scan_id > {before}")
+    return page.js("state.report")
+
+
+def rules(report, *severities):
+    return sorted(p["rule_id"] for p in report["problems"] if p["severity"] in severities and not p["solved"])
+
+
+def describe(report):
+    found = [f"{p['rule_id']} ({p['severity']}: {p['technical']})" for p in report["problems"]]
+    return f"{report['status']}; {report['facts']}; {'; '.join(found) or 'no findings'}"[:900]
+
+
+def healthy(name, report):
+    good = not rules(report, "critical", "warning") and report["facts"]["internet"] is True
+    return say(good, name, "good" if good else describe(report))
+
+
+def network(kind, seconds=60):
+    """Waits until the app itself has noticed this kind of connection."""
+    page.wait(f"connection {kind}", seconds, f"phone && phone.connection === '{kind}'")
+
+
+def healthy_again():
+    """Android needs a moment to join the Wi-Fi and to test it."""
+    network("wifi", 90)
+    page.wait("Android finds the internet", 90, "phone.internet === true")
+    time.sleep(2)
+
+
+# ---- The tests ----
+def first_start():
+    text = start()
+    took = re.search(r"TotalTime: (\d+)", text)
+    say(bool(took) and int(took[1]) < 15000, "starts", f"{took and took[1]} ms on a cold emulator")
+    title = page.wait("a title", 20, "document.querySelector('main:not([hidden]) h1')?.textContent.replaceAll('\\u2060', '')")
+    say(bool(title), "shows the welcome", title)
+    page.send(do="settings", lang="en", welcomed=True)
+    page.wait("the setting", 10, "state.settings.welcomed === true && state.settings.lang === 'en'")
+    state = page.js("state")
+    say(state["platform"] == "android" and state["features"]["logins"] is False, "says it's a phone", state["features"])
+    healthy_again()
+    event = page.js("phone")
+    say(event["internet"] is True and event["airplane"] is False and event["vpn"] is False, "the live line", event)
+
+
+def checks():
+    report = check(quick=False)
+    healthy("a whole check of a healthy network", report)
+    facts = report["facts"]
+    say(str(facts["local_ip"]).startswith("10.0.2."), "its own address", facts["local_ip"])
+    say(facts["dns_working"] is True and facts["connection"] == "wifi", "names and connection", facts)
+    say(all(v == "good" for v in facts["path"].values()), "the way to the internet", facts["path"])
+    stages = page.js("heard.filter((e) => e.type === 'check').map((e) => e.stage)")
+    say(stages[:1] == ["computer"] and "firewall" not in stages, "the stages", stages)
+    healthy("a quick check", check())
+
+
+def arabic():
+    page.send(do="settings", lang="ar")
+    page.wait("Arabic", 10, "document.documentElement.dir === 'rtl'")
+    say(page.js("/[\\u0600-\\u06ff]/.test(document.querySelector('main:not([hidden]) h1').textContent)"), "Arabic, from right to left")
+    page.send(do="settings", lang="en")
+    page.wait("English", 10, "document.documentElement.dir === 'ltr'")
+
+
+def turned():
+    page.js("window.mark = 1")
+    count = page.js("state.checks.length")
+    sh("settings put system accelerometer_rotation 0; settings put system user_rotation 1")
+    try:
+        wide = page.wait("the screen turns", 15, "innerWidth > innerHeight")
+        sh("settings put system user_rotation 0")
+        report = check(during=lambda: (time.sleep(1), sh("settings put system user_rotation 1")))
+        healthy("turned in the middle of a check", report)
+        say(wide and page.js("window.mark === 1") and page.js("state.checks.length") == count + 1, "the same page, one report more")
+    finally:
+        sh("settings put system user_rotation 0")
+
+
+def left():
+    def leave():
+        sh("input keyevent KEYCODE_HOME")
+        time.sleep(15)
+        start(connect=False)
+
+    healthy("left for 15 seconds in the middle of a check", check(during=leave))
+    stages = page.js("heard.filter((e) => e.type === 'check').map((e) => e.stage)")
+    say(True, "its stages", stages)
+
+
+def dark():
+    sh("cmd uimode night yes")
+    try:
+        time.sleep(3)
+        page.connect()
+        look = page.wait("dark", 15, "matchMedia('(prefers-color-scheme: dark)').matches")
+        say(look and page.js("Boolean(state.report)"), "dark, with the report still there")
+    finally:
+        sh("cmd uimode night no")
+        time.sleep(3)
+        page.connect()
+
+
+def killed():
+    count = page.js("state.checks.length")
+    sh(f"am force-stop {APP}")
+    start()
+    say(page.js("state.checks.length") == count and page.js("Boolean(state.report)"), "the report survives the end of the app")
+
+
+def back():
+    page.js("document.querySelector('[data-k=\"nav-more\"]').click()")
+    page.wait("another tab", 5, "tab === 'more'")
+    time.sleep(0.5)
+    sh("input keyevent KEYCODE_BACK")
+    page.wait("Back in the page", 10, "tab === 'home'")
+    time.sleep(1)
+    say(on_top() == APP, "Back stays in the app while something is open")
+    sh("input keyevent KEYCODE_BACK")
+    time.sleep(2)
+    say(on_top() != APP, "Back then leaves the app", on_top())
+    start()
+
+
+def closed_door():
+    """The page can't reach anything but the engines."""
+    tries = {
+        "fetch": "fetch('https://example.com/').then(() => 'open', () => 'closed')",
+        "our own address": "fetch('/other').then(() => 'open', () => 'closed')",
+        "a picture": "new Promise((r) => { const i = new Image(); i.onload = () => r('open'); i.onerror = () => r('closed'); i.src = 'https://example.com/a.png'; })",
+        "a script": "new Promise((r) => { const s = document.createElement('script'); s.src = 'https://example.com/a.js'; s.onload = () => r('open'); s.onerror = () => r('closed'); document.head.append(s); })",
+        "a window": "(() => { const w = window.open('https://example.com/'); return w ? 'open' : 'closed'; })()",
+        "cookies": "(() => { document.cookie = 'a=1'; return document.cookie ? 'open' : 'closed'; })()",
+    }
+    for name, code in tries.items():
+        result = page.js(code)
+        say(result == "closed", f"the page can't use {name}", result)
+    page.js("location.href = 'https://example.com/'; 1")
+    time.sleep(2)
+    say(page.js("location.href") == "https://appassets.androidplatform.net/", "the page can't be replaced")
+
+
+def visit(name, rule, damage, repair, severities=("critical", "warning"), kind=None):
+    """Breaks something, looks for exactly this problem, takes the app's way to the settings, repairs it, comes back."""
+    try:
+        damage()
+        if kind:
+            network(kind)
+        time.sleep(3)
+        report = check()
+        found = rules(report, *severities)
+        if not say(found == [rule], f"{name}: only {rule}", found if found == [rule] else describe(report)):
+            return
+        problem = next(p for p in report["problems"] if p["rule_id"] == rule)
+        page.js("heard.length = 0")
+        page.send(do="fix", finding_id=problem["finding_id"])
+        page.wait("the question", 60, "heard.some((e) => e.type === 'question' && e.kind === 'visit' && e.steps.length)")
+        page.send(do="answer", yes=True)
+        # A panel can lie over the app without being the front activity.
+        there = until("the settings", 20, lambda: on_top() != APP and on_top() or "Settings" in focus() and focus())
+        say(True, f"{name}: opened", there)
+        repair()
+        time.sleep(4)
+        come_back()
+        event = page.wait("the visit's end", 120, "heard.find((e) => e.type === 'visited')")
+        say(event["status"] == "fixed", f"{name}: solved", event["status"])
+        page.wait("the check afterwards", 240, "heard.some((e) => e.type === 'check') && !state.busy")
+        healthy(f"{name}: afterwards", page.js("state.report"))
+    finally:
+        repair()
+        come_back()
+        page.wait("the app is free", 60, "!state.busy")
+        healthy_again()
+
+
+def focus():
+    found = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([^}]+)\}", sh("dumpsys window"))
+    return found[1] if found else ""
+
+
+def clock(shift):
+    """Sets the clock this many seconds off."""
+    now = int(time.time()) + shift
+    text = sh(f"su 0 date @{now}")
+    if abs(int(sh("date +%s") or 0) - now) > 60:
+        raise RuntimeError(f"the clock can't be set here: {text}")
+
+
+def repairs():
+    airplane = "cmd connectivity airplane-mode {}"
+    visit("airplane mode", "phone_airplane_mode", lambda: sh(airplane.format("enable")), lambda: sh(airplane.format("disable")), kind="none")
+    sh("svc data disable")
+    try:
+        visit("Wi-Fi off", "wifi_radio_software_off", lambda: sh("svc wifi disable"), lambda: sh("svc wifi enable"), kind="none")
+    finally:
+        sh("svc data enable")
+    visit("private DNS", "phone_private_dns_broken",
+          lambda: sh("settings put global private_dns_specifier nobody.invalid; settings put global private_dns_mode hostname"),
+          lambda: sh("settings put global private_dns_mode opportunistic; settings delete global private_dns_specifier"))
+    visit("the clock", "clock_not_synced", lambda: (sh("settings put global auto_time 0"), clock(7200)),
+          lambda: (clock(0), sh("settings put global auto_time 1")))
+
+
+def mobile_data():
+    """Not a fault: the app says it, and doesn't frighten."""
+    sh("svc wifi disable")
+    try:
+        network("mobile")
+        time.sleep(3)
+        report = check()
+        say(rules(report, "critical", "warning") == [], "mobile data is no alarm", rules(report, "critical", "warning", "info"))
+        say(report["facts"]["path"]["router"] == "unknown", "and has no router", report["facts"]["path"])
+    finally:
+        sh("svc wifi enable")
+        healthy_again()
+
+
+def wifi_name():
+    sh("cmd location set-location-enabled true")
+    say(page.js("phone.permissions.wifi_name") == "ask" and page.js("phone.wifi") is None, "no name without permission")
+    page.send(do="ask_permission", what="wifi_name")
+    until("Android's question", 20, lambda: "permission" in on_top().lower() or "permission" in focus().lower())
+    say(True, "Android asks", focus())
+    sh(f"pm grant {APP} android.permission.ACCESS_COARSE_LOCATION; pm grant {APP} android.permission.ACCESS_FINE_LOCATION")
+    come_back()
+    page.connect()
+    page.send(do="show")
+    page.wait("the permission", 20, "phone.permissions.wifi_name === 'granted'")
+    page.wait("the name", 20, "phone.wifi")
+    say(page.js("phone.wifi") == "AndroidWifi", "the Wi-Fi's name", page.js("phone.wifi"))
+    healthy("a check with the name", check())
+    # Android ends the app when a permission is taken away.
+    sh(f"pm revoke {APP} android.permission.ACCESS_FINE_LOCATION; pm revoke {APP} android.permission.ACCESS_COARSE_LOCATION")
+    start()
+    page.wait("the permission is gone", 20, "phone && phone.permissions.wifi_name !== 'granted'")
+    say(True, "works on without the permission", page.js("phone.permissions"))
+
+
+def other_screens():
+    for name, command in {"sharing": {"do": "share_report"}, "saving": {"do": "save_report"},
+                          "the app's settings": {"do": "open", "what": "app_settings"}}.items():
+        page.send(**command)
+        top = until(name, 20, lambda: on_top() != APP and on_top())
+        say(True, f"{name} opens", top)
+        time.sleep(1)
+        come_back()
+    say(page.js("!state.busy"), "nothing hangs after these")
+    for command in ("not json", "[]", "{}", '{"do":"open","what":"router","address":"http://example.com"}', '{"do":"restore","scan_id":1}', "x" * 70000):
+        page.js(f"window.ipc.postMessage({json.dumps(command)})")
+    time.sleep(2)
+    say(on_top() == APP and page.js("1") == 1, "nonsense does no harm")
+
+
+def page_crash():
+    """The part that draws the page dies. The app makes a new one."""
+    pid = sh(f"pidof {APP}")
+    try:
+        page.socket.settimeout(5)
+        page.command("Page.crash")
+    except (OSError, ConnectionError):
+        pass
+    time.sleep(3)
+    page.connect()
+    say(sh(f"pidof {APP}") == pid and page.js("Boolean(state.report)"), "a new page after a crash of the old one")
+
+
+def log(name):
+    text = adb("logcat", "-d", "-v", "threadtime")
+    crashes = [line for line in text.splitlines() if re.search(r"FATAL EXCEPTION|Fatal signal|ANR in", line)]
+    ours = [line for line in text.splitlines() if APP in line and re.search(r"Process: |ANR in |>>> ", line)]
+    say(not ours, f"{name}: no crash", "" if not ours else crashes[:4] + ours[:4])
+    spoken = [line for line in text.splitlines() if re.search(r"\bNetworkApp\b", line)]
+    telling = [line for line in spoken if re.search(r"\d+\.\d+\.\d+\.\d+|AndroidWifi", line)]
+    say(not telling, f"{name}: no names or addresses in the log", telling[:3] or f"{len(spoken)} lines")
+
+
+def screen_text():
+    sh("uiautomator dump /sdcard/screen.xml", timeout=90)
+    return " | ".join(t for t in re.findall(r'(?:text|content-desc)="([^"]+)"', sh("cat /sdcard/screen.xml")))
+
+
+def release(apk):
+    """What customers get, but for the signature: starts, and has no test door."""
+    adb("uninstall", APP)
+    adb("logcat", "-c")
+    adb("install", str(apk), timeout=180, check=True)
+    start(connect=False)
+    text = until("words on the screen", 60, lambda: (t := screen_text()) and re.search("Zajil|زاجل|العربية", t) and t, every=2)
+    say(True, "the release build shows its page", text[:120])
+    say("not debuggable" in sh(f"run-as {APP} ls"), "the release build is closed")
+    pid = sh(f"pidof {APP}")
+    say(f"webview_devtools_remote_{pid}" not in sh("cat /proc/net/unix"), "the release build has no test door")
+    log("release build")
+
+
+def old_webview():
+    start(connect=False)
+    text = until("the plain screen", 40, lambda: (t := screen_text()) and "too old" in t and t, every=2)
+    say(sh(f"pidof {APP}") != "" and "قديم" in text, "an old WebView gets a plain screen, in both languages", text[:200])
+    log("old WebView")
+
+
+def main():
+    folder = Path(sys.argv[1])
+    say(True, "Android", f"{sh('getprop ro.build.version.sdk')}, {sh('getprop ro.product.model')}")
+    found = re.search(r"Current WebView package.*\(([\w.]+), (\d+)\.", sh("dumpsys webviewupdate"))
+    version = int(found[2]) if found else 0
+    say(version > 0, "WebView", version)
+    sh("svc power stayon true; wm dismiss-keyguard; settings put global hide_error_dialogs 1")
+    adb("uninstall", APP)
+    adb("install", str(folder / "emulator-debug.apk"), timeout=180, check=True)
+    adb("logcat", "-c")
+    if version < OLDEST_WEBVIEW:
+        old_webview()
+        return
+    first_start()
+    for test in (checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, repairs, wifi_name, other_screens, page_crash):
+        try:
+            test()
+        except Exception as e:
+            say(False, test.__name__, f"{type(e).__name__}: {e}; in front: {on_top()}"[:600])
+            # So that the next test starts from a good place.
+            sh("cmd connectivity airplane-mode disable; svc wifi enable; svc data enable")
+            sh("settings put global private_dns_mode opportunistic; settings put global auto_time 1")
+            sh(f"am force-stop {APP}")
+            start()
+    log("the whole run")
+    release(folder / "emulator-release.apk")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        say(False, "the run stopped", f"{type(e).__name__}: {e}")
+        print("\n".join(adb("logcat", "-d", "-t", "4000", "*:W").splitlines()[-25:])[-2500:])
+    print(f"{len(failed)} failed: {', '.join(failed)}" if failed else "all passed")
+    sys.exit(1 if failed else 0)

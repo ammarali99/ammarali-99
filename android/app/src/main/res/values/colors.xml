@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The same colours as sky, paper and ink in rust/phone.html. -->
+<resources>
+    <color name="sky">#a6dcda</color>
+    <color name="paper">#fffcf4</color>
+    <color name="ink">#17264a</color>
+</resources>

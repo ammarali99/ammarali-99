@@ -8,9 +8,14 @@
 //! way to tell "wrong" from "unusual": for example nothing judges MTU, link
 //! speed or NAT type, because odd values there are often fine.
 //!
-//! VERSION: 0.12.0
+//! A scan of a phone has a part called "phone": what Android says. There are
+//! rules only for that, and some of the others judge a phone differently.
+//!
+//! VERSION: 0.13.0
 //!
 //! CHANGELOG
+//! 0.13.0 -- Scans of a phone: 8 rules of their own, and no two problems for one
+//!           cause. Nothing changes for a computer.
 //! 0.12.0 -- A redirect in the hosts file is also found when it's in capitals, and
 //!           impossible signal numbers no longer stop the Wi-Fi rule.
 //! 0.11.0 -- A router that ignores pings is only worth a note when the internet
@@ -36,7 +41,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.12.0";
+pub const VERSION: &str = "0.13.0";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";
@@ -132,11 +137,40 @@ impl Internet {
     }
 }
 
+/// What Android said, if this is the scan of a phone.
+fn phone(scan: &Value) -> Option<&Value> {
+    Some(&scan["phone"]).filter(|p| p.is_object())
+}
+
+/// The network of the phone that was checked: "wifi", "cable", "mobile" or "none".
+fn checked(phone: &Value) -> &str {
+    phone["checked"].as_str().unwrap_or("none")
+}
+
+/// Whether the phone is in a home or office network, so that there's a router to
+/// look at. Behind a VPN it can't be seen.
+fn at_home(phone: &Value) -> bool {
+    ["wifi", "cable"].contains(&checked(phone)) && phone["vpn"] != true
+}
+
+/// A router that ignores pings but accepts or refuses a connection is there.
+fn router_answers(scan: &Value) -> bool {
+    let latency = &scan["gateway_latency"];
+    latency["received"].as_f64().is_some_and(|n| n > 0.0) || latency["answers_tcp"] == true
+}
+
 /// Wi-Fi switched off. Only alarming if the internet isn't working anyway:
 /// a computer on a cable with Wi-Fi off is fine.
 fn wifi_radio_off(scan: &Value) -> Findings {
     let radio = object(&scan["wifi_radio_state"]);
-    let internet = Internet::of(scan);
+    let mut internet = Internet::of(scan);
+    if let Some(phone) = phone(scan) {
+        // Airplane mode is a problem of its own, and mobile data is a connection too.
+        if phone["airplane"] == true && checked(phone) == "none" {
+            return vec![];
+        }
+        internet = if checked(phone) == "none" { Internet::Down } else { Internet::Working };
+    }
     let kinds = [
         ("software", "in software (Airplane Mode or an Fn-key toggle)"),
         ("hardware", "at the hardware level -- check for a physical Wi-Fi switch"),
@@ -221,6 +255,10 @@ fn gateway_missing(scan: &Value) -> Findings {
     if text(&scan["gateway"]).is_some() {
         return vec![];
     }
+    // Mobile data has no router, and a phone that isn't connected has another problem.
+    if phone(scan).is_some_and(|p| !at_home(p) || Internet::of(scan) == Internet::Working) {
+        return vec![];
+    }
     vec![finding(
         "gateway_not_found",
         "lan",
@@ -241,7 +279,9 @@ fn gateway_latency(scan: &Value) -> Findings {
         out.push(finding(rule, "lan", severity, target, summary, &latency, fix, json!({"gateway_latency": latency})));
     };
     let loss = latency["loss_percent"].as_f64().unwrap_or(0.0);
-    if loss == 100.0 {
+    if loss == 100.0 && latency["answers_tcp"] == true {
+        // Only a phone tries that. This router just ignores pings.
+    } else if loss == 100.0 {
         let mut summary = format!("The router ({target}) did not answer any of {} pings.", latency["sent"]);
         // Many routers ignore ping on purpose.
         let works = Internet::of(scan) == Internet::Working;
@@ -270,9 +310,11 @@ fn internet_unreachable(scan: &Value) -> Findings {
     if Internet::of(scan) != Internet::Down {
         return vec![];
     }
+    if phone(scan).is_some_and(|p| checked(p) == "none") {
+        return vec![]; // Why it isn't connected is the problem to report.
+    }
     let latency = object(&scan["gateway_latency"]);
-    let router_answers = latency["received"].as_f64().is_some_and(|n| n > 0.0);
-    let (summary, fix) = if router_answers {
+    let (summary, fix) = if router_answers(scan) {
         ("No internet connection, but the router itself is reachable -- looks like a WAN/ISP-side issue.", FIX_GUIDED)
     } else {
         (
@@ -295,6 +337,10 @@ fn internet_unreachable(scan: &Value) -> Findings {
 fn pool_usage(scan: &Value) -> Findings {
     let pool = &scan["pool_usage"];
     if pool["percent_used"].as_f64().is_none_or(|p| p < 90.0) {
+        return vec![];
+    }
+    // The network that another phone shares has room for a few only.
+    if phone(scan).is_some() && pool["total_usable"].as_i64().is_none_or(|total| total < 14) {
         return vec![];
     }
     vec![finding(
@@ -348,7 +394,17 @@ fn telnet_open(scan: &Value) -> Findings {
 
 fn wifi_channel(scan: &Value) -> Findings {
     let bands = scan["channel_recommendation"].as_object().into_iter().flatten();
+    // On a phone only for the Wi-Fi it's on, and only if that's a crowded place.
+    let worth_it = |band: &str, info: &Value| {
+        let wifi = &scan["wifi_connection"];
+        let scores = &info["congestion_by_channel"];
+        let score = |channel: &Value| scores[channel.to_string()].as_f64();
+        let used = text_or(&wifi["band"], "").to_lowercase().replace(' ', "") == band;
+        let own = score(&wifi["channel"]).or((band == "2.4ghz").then_some(f64::MAX)).unwrap_or(0.0);
+        used && !wifi["channel"].is_null() && own > score(&info["recommended_channel"]).unwrap_or(0.0) + 0.5
+    };
     bands
+        .filter(|(band, info)| phone(scan).is_none() || worth_it(band, info))
         .map(|(band, info)| {
             finding(
                 "wifi_channel_recommendation",
@@ -365,7 +421,7 @@ fn wifi_channel(scan: &Value) -> Findings {
 }
 
 fn dns_missing(scan: &Value) -> Findings {
-    if !list(&scan["dns_servers"]).is_empty() {
+    if !list(&scan["dns_servers"]).is_empty() || phone(scan).is_some_and(|p| checked(p) == "none") {
         return vec![];
     }
     vec![finding(
@@ -412,7 +468,7 @@ fn dns_is_broken(scan: &Value) -> bool {
 /// customer, but has a different fix. Auto-fixable because clearing the DNS
 /// cache (A4) is harmless.
 fn dns_not_resolving(scan: &Value) -> Findings {
-    if !dns_is_broken(scan) {
+    if !dns_is_broken(scan) || private_dns_is_broken(scan) {
         return vec![];
     }
     let resolution = &scan["dns_resolution"];
@@ -607,7 +663,8 @@ fn proxy_active(proxy: &Value) -> bool {
 /// down and it might be why.
 fn proxy_configured(scan: &Value) -> Findings {
     let proxy = &scan["system_proxy_config"];
-    if !proxy_active(proxy) {
+    // Mobile companies set one themselves.
+    if !proxy_active(proxy) || phone(scan).is_some_and(|p| checked(p) == "mobile") {
         return vec![];
     }
     let down = Internet::of(scan) == Internet::Down;
@@ -693,6 +750,9 @@ fn captive_portal(scan: &Value) -> Findings {
 /// A signal less than 15 dB above the noise is unreliable by any survey guide.
 fn wifi_weak_signal(scan: &Value) -> Findings {
     let wifi = &scan["wifi_connection"];
+    if phone(scan).is_some() {
+        return phone_weak_signal(scan, wifi);
+    }
     let (signal, noise) = (&wifi["signal_dbm"], &wifi["noise_dbm"]);
     // Whole numbers stay whole in the message.
     let ratio = match (signal.as_i64(), noise.as_i64(), signal.as_f64(), noise.as_f64()) {
@@ -715,6 +775,30 @@ fn wifi_weak_signal(scan: &Value) -> Findings {
         wifi,
         FIX_NONE,
         json!({"wifi_connection": wifi}),
+    )]
+}
+
+/// Android doesn't tell the noise. A weak signal alone is only worth a note, and
+/// a warning when messages to the router really suffer.
+fn phone_weak_signal(scan: &Value, wifi: &Value) -> Findings {
+    let Some(signal) = wifi["signal_dbm"].as_i64() else { return vec![] };
+    let latency = &scan["gateway_latency"];
+    let loss = latency["loss_percent"].as_f64().filter(|l| *l < 100.0).unwrap_or(0.0);
+    let suffers = loss >= 20.0 || latency["jitter_ms"].as_f64().is_some_and(|j| j > 30.0);
+    let severity = match signal {
+        ..=-75 if suffers => WARNING,
+        ..=-80 => INFO,
+        _ => return vec![],
+    };
+    vec![finding(
+        "wifi_weak_signal",
+        "wifi",
+        severity,
+        "wifi",
+        format!("The Wi-Fi signal is weak ({signal} dBm) -- try moving closer to the router."),
+        wifi,
+        FIX_NONE,
+        json!({"wifi_connection": wifi, "gateway_latency": latency}),
     )]
 }
 
@@ -835,12 +919,162 @@ fn throughput_low(scan: &Value) -> Findings {
     )]
 }
 
+// ---- Rules only for a phone ----
+
+/// A finding about what Android says.
+fn phone_finding(rule: &str, category: &str, severity: &str, phone: &Value, summary: &str) -> Vec<Value> {
+    vec![finding(rule, category, severity, "phone", summary.into(), "", FIX_GUIDED, json!({"phone": phone}))]
+}
+
+/// Why the phone isn't on the Wi-Fi: the first of these that's true. Wi-Fi that
+/// is off is `wifi_radio_off`.
+fn phone_not_on_wifi(scan: &Value) -> Findings {
+    let Some(phone) = phone(scan) else { return vec![] };
+    // Android's own way to have Wi-Fi in airplane mode is fine.
+    if phone["airplane"] == true && checked(phone) == "none" {
+        let summary = "Airplane mode is on, so the phone has no connection at all.";
+        return phone_finding("phone_airplane_mode", "wifi", CRITICAL, phone, summary);
+    }
+    match checked(phone) {
+        "none" if phone["wifi_on"] == true => {
+            let summary = "Wi-Fi is on, but the phone isn't connected to any network.";
+            phone_finding("phone_not_connected", "wifi", CRITICAL, phone, summary)
+        }
+        "mobile" if phone["wifi_on"] == true && phone["vpn"] != true => {
+            let summary = "The phone uses mobile data, so the router and the Wi-Fi weren't checked.";
+            phone_finding("phone_on_mobile_data", "wifi", INFO, phone, summary)
+        }
+        _ => vec![],
+    }
+}
+
+/// An address typed in by hand is fine as long as it works. When neither the
+/// router nor the internet answers, it may be from another network.
+fn phone_fixed_address(scan: &Value) -> Findings {
+    let Some(phone) = phone(scan) else { return vec![] };
+    let silent = scan["gateway_latency"]["loss_percent"].as_f64() == Some(100.0) && !router_answers(scan);
+    let fixed = checked(phone) == "wifi" && phone["vpn"] != true && phone["link"]["fixed_address"] == true;
+    if !fixed || !silent || Internet::of(scan) != Internet::Down {
+        return vec![];
+    }
+    let summary = "This Wi-Fi is set to a fixed address, and neither the router nor the internet answers.";
+    phone_finding("phone_fixed_address", "dhcp", WARNING, phone, summary)
+}
+
+/// The phone looks for websites through a server that somebody typed in, and
+/// that one doesn't answer although the network's own servers do.
+fn private_dns_is_broken(scan: &Value) -> bool {
+    let typed_in = |p: &Value| text(&p["link"]["private_dns_name"]).is_some();
+    phone(scan).is_some_and(typed_in) && dns_is_broken(scan) && scan["dns_resolution"]["raw_working"] == true
+}
+
+fn phone_private_dns(scan: &Value) -> Findings {
+    match phone(scan) {
+        Some(phone) if private_dns_is_broken(scan) => {
+            let summary = "The Private DNS server set on this phone doesn't answer, but the network's own DNS works.";
+            phone_finding("phone_private_dns_broken", "dhcp", CRITICAL, phone, summary)
+        }
+        _ => vec![],
+    }
+}
+
+/// Our tests all passed, but Android still thinks this Wi-Fi has no internet, and
+/// uses mobile data instead or warns about it. It can be asked to look again.
+fn phone_android_unsure(scan: &Value) -> Findings {
+    let Some(phone) = phone(scan) else { return vec![] };
+    let works = Internet::of(scan) == Internet::Working
+        && scan["dns_resolution"]["any_working"] == true
+        && scan["captive_portal"]["portal_detected"] == false
+        && scan["captive_portal"]["status_code"] == 204;
+    if !(works && phone["validated"] == false && checked(phone) == "wifi" && phone["vpn"] != true) {
+        return vec![];
+    }
+    let severity = if phone["default"] == "mobile" { WARNING } else { INFO };
+    let summary = "The Wi-Fi's internet works, but Android hasn't noticed and may use mobile data instead.";
+    phone_finding("phone_android_unsure", "wan", severity, phone, summary)
+}
+
+fn phone_data_saver(scan: &Value) -> Findings {
+    match phone(scan) {
+        Some(phone) if phone["data_saver"] == true && phone["metered"] == true => {
+            let summary = "Data Saver is on, so apps get no data while they aren't open.";
+            phone_finding("phone_data_saver", "wan", INFO, phone, summary)
+        }
+        _ => vec![],
+    }
+}
+
+/// A public network with a sign-in page has no password on purpose.
+fn phone_wifi_open(scan: &Value) -> Findings {
+    match phone(scan) {
+        Some(phone) if phone["wifi"]["open"] == true && scan["captive_portal"]["portal_detected"] != true => {
+            let summary = "This Wi-Fi has no password, or only the old WEP kind, so anybody nearby can join it.";
+            phone_finding("phone_wifi_open", "security", INFO, phone, summary)
+        }
+        _ => vec![],
+    }
+}
+
+/// Problems that the person solves in the phone's own settings. A3 has the screen
+/// for each.
+pub const PHONE_VISITS: [&str; 13] = [
+    "phone_airplane_mode",
+    "wifi_radio_software_off",
+    "phone_not_connected",
+    "phone_on_mobile_data",
+    "phone_fixed_address",
+    "phone_private_dns_broken",
+    "phone_data_saver",
+    "gateway_not_found",
+    "dns_not_configured",
+    "proxy_configured",
+    "vpn_active",
+    "captive_portal",
+    "clock_not_synced",
+];
+
+/// What's different about the findings on a phone.
+fn for_a_phone(findings: &mut Findings, phone: &Value) {
+    let there = |rule: &str| findings.iter().any(|f| f["rule_id"] == rule && f["severity"] != INFO);
+    // That there is no internet follows from each of these.
+    if ["captive_portal", "gateway_not_found", "gateway_unreachable"].into_iter().any(there) {
+        findings.retain(|f| f["rule_id"] != "internet_unreachable");
+    }
+    for f in findings {
+        let rule = f["rule_id"].as_str().unwrap_or_default().to_string();
+        f["fix_classification"] = json!(match rule.as_str() {
+            "phone_android_unsure" => FIX_AUTO,
+            visit if PHONE_VISITS.contains(&visit) => FIX_GUIDED,
+            _ => FIX_NONE,
+        });
+        // Most home routers are sold like this, so it's no reason for alarm.
+        if rule == "wps_enabled" {
+            f["severity"] = json!(INFO);
+        }
+        let words = [
+            ("this machine", "this phone"),
+            ("This computer", "This phone"),
+            (" in software (Airplane Mode or an Fn-key toggle)", ""),
+            (" or cabling issue", ""),
+        ];
+        let summary = f["summary"].as_str().unwrap_or_default();
+        f["summary"] = json!(words.iter().fold(summary.to_string(), |s, (from, to)| s.replace(from, to)));
+        let evidence = &mut f["evidence"];
+        evidence["device"] = json!("phone");
+        evidence["connection"] = json!(checked(phone));
+        evidence["vpn"] = json!(phone["vpn"] == true);
+        evidence["mobile_instead"] = json!(checked(phone) == "wifi" && phone["default"] == "mobile");
+    }
+}
+
 /// Every rule, in the order findings are reported.
-const RULES: [fn(&Value) -> Findings; 27] = [
+const RULES: [fn(&Value) -> Findings; 33] = [
+    phone_not_on_wifi,
     wifi_radio_off,
     interfaces,
     gateway_missing,
     gateway_latency,
+    phone_fixed_address,
     internet_unreachable,
     pool_usage,
     upnp_notes,
@@ -848,6 +1082,7 @@ const RULES: [fn(&Value) -> Findings; 27] = [
     wifi_channel,
     dns_missing,
     interface_dns_missing,
+    phone_private_dns,
     dns_not_resolving,
     firewall_blocking,
     rogue_dhcp,
@@ -864,6 +1099,9 @@ const RULES: [fn(&Value) -> Findings; 27] = [
     clock_not_synced,
     high_jitter,
     throughput_low,
+    phone_android_unsure,
+    phone_data_saver,
+    phone_wifi_open,
 ];
 
 const LISTS: [&str; 8] = [
@@ -905,7 +1143,11 @@ pub fn evaluate(scan: &Value) -> (Findings, Vec<String>) {
     let errors = unexpected(fields, &LISTS, Value::is_array, "a list")
         .chain(unexpected(fields, &OBJECTS, Value::is_object, "an object"))
         .collect();
-    (RULES.iter().flat_map(|rule| rule(scan)).collect(), errors)
+    let mut findings: Findings = RULES.iter().flat_map(|rule| rule(scan)).collect();
+    if let Some(phone) = phone(scan) {
+        for_a_phone(&mut findings, phone);
+    }
+    (findings, errors)
 }
 
 fn unexpected<'a>(

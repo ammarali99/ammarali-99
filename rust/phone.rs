@@ -1,0 +1,1460 @@
+//! The app on an Android phone: everything between the engines and Android.
+//!
+//! The screen is `phone.html`, shown by a small Java part (`android/`) in the
+//! phone's own browser part. Java passes the page's commands to `Engine.handle`
+//! here, and this file passes the manager's events back. It also gives the
+//! engines what only Android knows: Java collects "facts" about the network, A1
+//! makes a scan of them, and settings screens are opened through Java too.
+//!
+//! What can happen on a phone and not on a computer:
+//!   - Android uses mobile data when the Wi-Fi has no internet. During a check all
+//!     our tests go through the network that is checked, and never longer.
+//!   - The person leaves the app, and Android stops it. Then the check starts over.
+//!   - Android ends the app while the person is in the settings.
+//!
+//! Passwords are never kept on a phone, and nothing is ever changed by itself.
+//!
+//! VERSION: 0.1.0
+//!
+//! CHANGELOG
+//! 0.1.0 -- First version.
+
+// Desktop builds make an empty library of this.
+#![cfg(any(feature = "phone", test))]
+#![allow(dead_code)]
+
+#[path = "manager.rs"]
+mod manager;
+
+use manager::a3_fix::a4_rollback::Outcome;
+use manager::a3_fix::a4_rollback::a1_discovery::a6_cache::Cache;
+use manager::a3_fix::a4_rollback::a1_discovery::util::Os;
+use manager::a3_fix::a4_rollback::a1_discovery::{self, Skip};
+use manager::a3_fix::a4_rollback::diff::Difference;
+use manager::a3_fix::{Check, Computer, Connection, OneOff, Screen, a2_rules};
+use manager::{Emit, Lang, Machine, Manager, Problem, locked, text};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+pub const VERSION: &str = "0.1.0";
+
+const PAGE: &str = include_str!("phone.html");
+/// A longer command can't come from our page.
+const LONGEST_COMMAND: usize = 64 * 1024;
+/// How long the person may stay in the settings.
+const VISIT_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// A check that was stopped for longer than this may have missed answers.
+const SHORT_BREAK: Duration = Duration::from_secs(5);
+/// Joining a Wi-Fi takes this long at most, and so does Android's own test of it.
+const JOINING: Duration = Duration::from_secs(8);
+
+/// The Java part. `what` is one of the words in Engine.java. None means that it
+/// couldn't, or that there's nothing to say.
+pub trait Shell: Send + Sync {
+    fn call(&self, what: &str, argument: &str) -> Option<String>;
+}
+
+/// What happened to the app's window.
+struct Life {
+    visible: bool,
+    since: Instant,
+    /// How often the person came back, and left.
+    resumed: u32,
+    paused: u32,
+    /// How often the app was away for more than a short break.
+    breaks: u32,
+    network_changed: Instant,
+}
+
+/// Android, as the engines see it.
+pub struct Phone {
+    shell: Mutex<Arc<dyn Shell>>,
+    life: Mutex<Life>,
+    happened: Condvar,
+    /// One check at a time has our sockets on the network it checks.
+    bound: Mutex<()>,
+}
+
+/// Puts everything back that "begin" changed, also when a check crashes.
+struct Bound<'a>(&'a Phone, #[allow(dead_code)] MutexGuard<'a, ()>);
+
+impl Drop for Bound<'_> {
+    fn drop(&mut self) {
+        self.0.call("end", "");
+    }
+}
+
+impl Phone {
+    pub fn new(shell: Arc<dyn Shell>) -> Phone {
+        let now = Instant::now();
+        let life = Life { visible: true, since: now, resumed: 0, paused: 0, breaks: 0, network_changed: now };
+        Phone { shell: Mutex::new(shell), life: Mutex::new(life), happened: Condvar::new(), bound: Mutex::new(()) }
+    }
+
+    fn call(&self, what: &str, argument: &str) -> Option<String> {
+        // Not called with the lock on: a call can take seconds.
+        let shell = locked(&self.shell).clone();
+        shell.call(what, argument)
+    }
+
+    /// What Android says about the network now. `around` also looks for other
+    /// Wi-Fi networks, which takes some seconds.
+    fn facts(&self, around: bool) -> Option<Value> {
+        let facts = self.call("facts", if around { "networks" } else { "" })?;
+        serde_json::from_str(&facts).ok().filter(Value::is_object)
+    }
+
+    fn signal(&self, what: &str) {
+        let mut life = locked(&self.life);
+        match what {
+            "started" if !life.visible => {
+                life.breaks += u32::from(life.since.elapsed() > SHORT_BREAK);
+                (life.visible, life.since) = (true, Instant::now());
+            }
+            "stopped" if life.visible => (life.visible, life.since) = (false, Instant::now()),
+            "resumed" => life.resumed += 1,
+            "paused" => life.paused += 1,
+            "changed" => life.network_changed = Instant::now(),
+            _ => {}
+        }
+        self.happened.notify_all();
+    }
+
+    /// Waits until `ready`, at most until `end`. Returns whether it was.
+    fn wait_until(&self, end: Instant, ready: impl Fn(&Life) -> bool) -> bool {
+        let mut life = locked(&self.life);
+        while !ready(&life) {
+            let Some(left) = end.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) else { return false };
+            // Not in one go: some conditions come true with time.
+            let nap = left.min(Duration::from_secs(1));
+            life = self.happened.wait_timeout(life, nap).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        true
+    }
+
+    /// The facts once the phone has finished joining a network, if it is.
+    fn settled_facts(&self, around: bool) -> Option<Value> {
+        let end = Instant::now() + JOINING;
+        loop {
+            let facts = self.facts(false)?;
+            let at_home = facts["checked"] == "wifi" || facts["checked"] == "cable";
+            let expected = facts["wifi_on"] == true && facts["airplane"] != true && facts["vpn"] != true && !at_home;
+            let just_now = {
+                let life = locked(&self.life);
+                life.network_changed.elapsed() < JOINING
+            };
+            let no_address = at_home && facts["link"]["address"].is_null();
+            if !(expected && just_now || no_address) || Instant::now() >= end {
+                return if around { self.facts(true) } else { Some(facts) };
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// Everything A1 can find out. Fails rather than call the phone "not
+    /// connected" only because Android didn't say anything.
+    fn scan(&self, skip: Skip, stage: &dyn Fn(&'static str)) -> Result<Value, String> {
+        for attempt in 0.. {
+            self.wait_until(Instant::now() + VISIT_LIMIT, |life| life.visible);
+            let start = Instant::now();
+            let breaks = locked(&self.life).breaks;
+            let around = !skip.wifi;
+            let facts = self.settled_facts(around).ok_or("Android didn't say what the network looks like")?;
+            let mut scan = {
+                let _bound = self.bind()?;
+                a1_discovery::phone::run(&facts, skip, stage)
+            };
+            let mut after = self.facts(false).unwrap_or_default();
+            let life = locked(&self.life);
+            let stopped = life.breaks != breaks || !life.visible && life.since.elapsed() > SHORT_BREAK;
+            drop(life);
+            let same = ["network", "checked", "vpn"].iter().all(|key| after[*key] == facts[*key]);
+            if (stopped || !same) && attempt == 0 {
+                continue;
+            }
+            if same {
+                // Android needs some seconds to test a new network itself.
+                if after["validated"] == false && scan["internet"]["reachable"] == true {
+                    std::thread::sleep(JOINING.saturating_sub(start.elapsed()));
+                    after = self.facts(false).unwrap_or(after);
+                }
+                for key in ["validated", "captive"] {
+                    scan["phone"][key] = after[key].clone();
+                }
+            }
+            return Ok(scan);
+        }
+        unreachable!("the second attempt always counts")
+    }
+
+    /// From now on our tests go through the network that is checked.
+    fn bind(&self) -> Result<Bound<'_>, String> {
+        let bound = Bound(self, locked(&self.bound));
+        // Otherwise mobile data could answer for a Wi-Fi without internet.
+        self.call("begin", "").map(|_| bound).ok_or("Android didn't let the app use the network that is checked".into())
+    }
+
+    /// The line at the top of the page: what Android says, without a check.
+    fn live(&self) -> Option<Value> {
+        let facts = self.facts(false)?;
+        let connection = facts["checked"].as_str().unwrap_or("none");
+        let internet = match (connection, facts["validated"].as_bool()) {
+            ("none", _) => Some(false),
+            (_, validated) => validated.map(|ok| ok && facts["captive"] != true),
+        };
+        Some(json!({
+            "type": "phone", "connection": connection, "wifi": facts["wifi"]["ssid"],
+            "signal": manager::a5_report::signal_bars(a1_discovery::phone::signal(&facts["wifi"])), "internet": internet,
+            "airplane": facts["airplane"] == true, "vpn": facts["vpn"] == true,
+            "permissions": {"nearby": "not_needed", "wifi_name": facts["location"]},
+        }))
+    }
+}
+
+/// What the manager needs from the phone.
+struct PhoneMachine(Arc<Phone>);
+
+impl Machine for PhoneMachine {
+    fn scan(&self, skip: Skip, stage: &dyn Fn(&'static str)) -> Value {
+        // The manager says it to the person: "the check stopped before it was finished".
+        self.0.scan(skip, stage).unwrap_or_else(|why| panic!("{why}"))
+    }
+    fn computer(&self) -> Box<dyn Computer> {
+        Box::new(PhoneComputer(self.0.clone()))
+    }
+    fn os(&self) -> Os {
+        Os::Android
+    }
+    fn lang(&self) -> &'static str {
+        match self.0.facts(false) {
+            Some(facts) if facts["lang"] == "ar" => "ar",
+            _ => "en",
+        }
+    }
+    fn version(&self) -> &'static str {
+        VERSION
+    }
+}
+
+/// What A3 needs from the phone.
+struct PhoneComputer(Arc<Phone>);
+
+/// Why nothing can be said about a problem while the phone is on another network
+/// than the one that had it. The silence of its rule isn't "solved" then.
+fn undecided(rule: &str, scan: &Value) -> Option<&'static str> {
+    let checked = scan["phone"]["checked"].as_str().unwrap_or("none");
+    let at_home = ["wifi", "cable"].contains(&checked) && scan["phone"]["vpn"] != true;
+    let null = |key: &str, field: &str| scan[key][field].is_null();
+    match rule {
+        "gateway_not_found" | "phone_fixed_address" if !at_home => Some("the phone isn't on the Wi-Fi right now"),
+        "phone_android_unsure" if checked != "wifi" => Some("the phone isn't on the Wi-Fi right now"),
+        "dns_not_configured"
+        | "proxy_configured"
+        | "captive_portal"
+        | "phone_private_dns_broken"
+        | "clock_not_synced"
+            if checked == "none" =>
+        {
+            Some("the phone isn't connected right now")
+        }
+        "captive_portal" if scan["captive_portal"]["error"].is_string() && scan["internet"]["reachable"] != true => {
+            Some("the test page for login screens didn't answer")
+        }
+        "phone_private_dns_broken" if scan["internet"]["reachable"] != true => {
+            Some("the internet can't be reached at all right now")
+        }
+        "clock_not_synced" if null("clock_drift", "synchronized") => {
+            Some("nothing says what the right time is, because the internet can't be reached")
+        }
+        _ => None,
+    }
+}
+
+impl Computer for PhoneComputer {
+    fn os(&self) -> Os {
+        Os::Android
+    }
+
+    fn check(&self, finding: &Value) -> Check {
+        let rule = finding["rule_id"].as_str().unwrap_or_default();
+        // For these Android's own words are enough.
+        let known = [
+            "phone_airplane_mode",
+            "wifi_radio_software_off",
+            "phone_not_connected",
+            "phone_on_mobile_data",
+            "phone_data_saver",
+            "vpn_active",
+            "proxy_configured",
+            "dns_not_configured",
+        ];
+        let skip = Skip {
+            devices: true,
+            ports: true,
+            wifi: true,
+            internet: known.contains(&rule),
+            upnp: true,
+            firewall: true,
+            dhcp_probe: true,
+            mdns: true,
+            traceroute: true,
+            pmtu: true,
+            captive_portal: false,
+            throughput: true,
+            nat_type: true,
+        };
+        let scan = match self.0.scan(skip, &|_| {}) {
+            Ok(scan) => scan,
+            Err(why) => return Check::Unknown(why),
+        };
+        let (findings, errors) = a2_rules::evaluate(&scan);
+        let still: Vec<Value> = findings.into_iter().filter(|f| f["finding_id"] == finding["finding_id"]).collect();
+        if !still.is_empty() {
+            Check::Still(still)
+        } else if let Some(why) = undecided(rule, &scan) {
+            Check::Unknown(why.into())
+        } else if !errors.is_empty() {
+            Check::Unknown(errors.join("; "))
+        } else {
+            Check::Gone
+        }
+    }
+
+    fn visit(&self, screen: Screen) -> Outcome {
+        let phone = &self.0;
+        let (resumed, paused) = {
+            let life = locked(&phone.life);
+            (life.resumed, life.paused)
+        };
+        phone.call("open", screen.name()).ok_or("the settings didn't open")?;
+        let start = Instant::now();
+        // On a divided screen the settings can open beside the app. Then nobody
+        // leaves, and only the change itself tells.
+        phone.wait_until(start + VISIT_LIMIT, |life| {
+            let left = life.paused != paused;
+            let beside = !left && start.elapsed() > Duration::from_secs(4);
+            let changed = life.network_changed > start;
+            life.resumed != resumed && left || beside && (changed || start.elapsed() > Duration::from_secs(60))
+        });
+        Ok("the person came back from the settings".into())
+    }
+
+    fn one_off(&self, _: &Cache, action: &OneOff) -> Outcome {
+        match action {
+            OneOff::Retest => self.0.call("retest", "").ok_or("Android didn't test the network again".into()),
+            _ => Err("a phone doesn't let an app do this".into()),
+        }
+    }
+
+    // The rest is about changing settings, which no app may do on a phone.
+    fn connection(&self) -> Connection {
+        Connection::Nothing
+    }
+    fn network(&self) -> Value {
+        Value::Null
+    }
+    fn working_dns(&self, _: &[String]) -> Vec<String> {
+        vec![]
+    }
+    fn current(&self, _: &Difference) -> Result<Value, String> {
+        Err("a phone doesn't let an app read this".into())
+    }
+    fn change(&self, _: &Difference) -> Outcome {
+        Err("a phone doesn't let an app change this".into())
+    }
+    fn is_admin(&self) -> bool {
+        true
+    }
+    fn wait(&self, seconds: u64) {
+        std::thread::sleep(Duration::from_secs(seconds));
+    }
+}
+
+/// The whole app. There is one, for as long as Android lets the program live.
+pub struct App {
+    phone: Arc<Phone>,
+    manager: Arc<Manager>,
+    /// The last line at the top, so that the same one isn't sent again.
+    last_live: Mutex<Value>,
+}
+
+impl App {
+    pub fn start(folder: &Path, shell: Arc<dyn Shell>) -> Result<App, String> {
+        let phone = Arc::new(Phone::new(shell));
+        let to = phone.clone();
+        let emit: Emit = Box::new(move |event| {
+            to.call("emit", &event.to_string());
+        });
+        let manager = Arc::new(Manager::new(folder, Arc::new(PhoneMachine(phone.clone())), emit)?);
+        Ok(App { phone, manager, last_live: Mutex::new(Value::Null) })
+    }
+
+    /// Android made the Java part anew.
+    pub fn use_shell(&self, shell: Arc<dyn Shell>) {
+        *locked(&self.phone.shell) = shell;
+    }
+
+    fn emit(&self, event: &Value) {
+        self.phone.call("emit", &event.to_string());
+    }
+
+    fn show_live(&self, again: bool) {
+        // Held until it's sent, so an older one never comes last.
+        let mut last = locked(&self.last_live);
+        if let Some(live) = self.phone.live()
+            && (again || *last != live)
+        {
+            self.emit(&live);
+            *last = live;
+        }
+    }
+
+    pub fn signal(self: &Arc<App>, what: &str) {
+        self.phone.signal(what);
+        if ["changed", "resumed"].contains(&what) {
+            let app = self.clone();
+            std::thread::spawn(move || app.show_live(false));
+        }
+    }
+
+    /// A command from the page. Anything else than a small JSON object is dropped.
+    pub fn handle(self: &Arc<App>, command: &str) {
+        if command.len() > LONGEST_COMMAND {
+            return;
+        }
+        let Ok(command @ Value::Object(_)) = serde_json::from_str::<Value>(command) else { return };
+        let word = |key: &str| command[key].as_str().unwrap_or_default();
+        match word("do") {
+            "ask_permission" | "share_report" | "save_report" | "open" | "saved" | "save_failed" => {
+                let app = self.clone();
+                std::thread::spawn(move || {
+                    if let Err(problem) = app.with_android(&command) {
+                        app.emit(&json!({"type": "error", "text": problem.plain, "technical": problem.technical}));
+                    }
+                });
+            }
+            "show" => {
+                let app = self.clone();
+                std::thread::spawn(move || app.show_live(true));
+                self.manager.handle(command);
+            }
+            _ => self.manager.handle(command),
+        }
+    }
+
+    /// The commands that need Android and none of the engines.
+    fn with_android(&self, command: &Value) -> Result<(), Problem> {
+        let word = |key: &str| command[key].as_str().unwrap_or_default();
+        let failed = |en: &str, ar: &str, technical: &str| Problem { plain: text(en, ar), technical: technical.into() };
+        let lang = if self.manager.settings()["lang"] == "ar" { Lang::Ar } else { Lang::En };
+        let done = match (word("do"), word("what")) {
+            ("ask_permission", "wifi_name") => self.phone.call("ask_permission", "wifi_name"),
+            ("share_report", _) => self.phone.call("share", &self.manager.export(lang, false)?),
+            ("save_report", _) => self.phone.call("save", &self.manager.export(lang, true)?),
+            ("open", "app_settings") => self.phone.call("open", "app"),
+            // Never an address from the page: only the router of the last check.
+            ("open", "router") => match self.manager.router_page()? {
+                Some(address) => self.phone.call("router", &address),
+                None => None,
+            },
+            ("saved", _) => {
+                let name: String = word("path").chars().take(200).collect();
+                self.emit(&json!({"type": "saved", "path": name}));
+                return Ok(());
+            }
+            ("save_failed", _) => {
+                let why: String = word("why").chars().take(200).collect();
+                return Err(failed(
+                    "The report couldn't be saved. Try another folder.",
+                    "تعذر حفظ التقرير. جرّب مجلداً آخر.",
+                    &why,
+                ));
+            }
+            (_, what) => return Err(Problem::from(format!("unknown command {what:?}"))),
+        };
+        done.map(drop).ok_or_else(|| {
+            let technical = format!("{} {}: Android didn't do it", word("do"), word("what"));
+            failed("This couldn't be opened on this phone.", "تعذر فتح هذا على هذا الهاتف.", technical.trim())
+        })
+    }
+}
+
+/// The page. Names on the network are chosen by others. Even if one got into the
+/// page as code, only the script with this one-time word may run.
+pub fn page(nonce: &str) -> String {
+    let safe: String = nonce.chars().filter(|c| c.is_ascii_alphanumeric() || "+/=-_".contains(*c)).collect();
+    PAGE.replace("NONCE", &safe)
+}
+
+/// What Engine.java calls. A crash never gets through to Java, which would end
+/// the app.
+#[cfg(feature = "phone")]
+mod java {
+    use super::{App, Shell, page};
+    use jni::errors::{Error, ErrorPolicy, Result};
+    use jni::objects::{Global, JClass, JObject, JString, JValue};
+    use jni::{Env, EnvUnowned, JavaVM, jni_sig, jni_str};
+    use std::any::Any;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static APP: OnceLock<Arc<App>> = OnceLock::new();
+    static STARTING: Mutex<()> = Mutex::new(());
+
+    struct JavaShell {
+        vm: JavaVM,
+        shell: Global<JObject<'static>>,
+    }
+
+    impl Shell for JavaShell {
+        fn call(&self, what: &str, argument: &str) -> Option<String> {
+            let answer = self.vm.attach_current_thread(|env| -> Result<Option<String>> {
+                let (what, argument) = (env.new_string(what)?, env.new_string(argument)?);
+                let arguments = [JValue::Object(&what), JValue::Object(&argument)];
+                let signature = jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+                let answer = env.call_method(&self.shell, jni_str!("call"), signature, &arguments);
+                // It must not stay behind: the next call would fail because of it.
+                if env.exception_check() {
+                    env.exception_clear();
+                }
+                let answer = answer?.l()?;
+                if answer.is_null() {
+                    return Ok(None);
+                }
+                env.cast_local::<JString>(answer)?.try_to_string(env).map(Some)
+            });
+            answer.unwrap_or_else(|_| {
+                log("Java didn't answer");
+                None
+            })
+        }
+    }
+
+    /// Answers with nothing, and says why only in the phone's own log.
+    struct Nothing;
+
+    impl<T: Default> ErrorPolicy<T, Error> for Nothing {
+        type Captures<'a: 'b, 'b> = ();
+
+        fn on_error<'a: 'b, 'b>(env: &mut Env<'a>, _: &mut (), _: Error) -> Result<T> {
+            env.exception_clear();
+            log("a call from Java failed");
+            Ok(T::default())
+        }
+        fn on_panic<'a: 'b, 'b>(_: &mut Env<'a>, _: &mut (), _: Box<dyn Any + Send>) -> Result<T> {
+            log("a call from Java crashed");
+            Ok(T::default())
+        }
+    }
+
+    /// Never with a name or an address in it: other programs can read this log.
+    fn log(text: &str) {
+        #[cfg(target_os = "android")]
+        {
+            #[link(name = "log")]
+            unsafe extern "C" {
+                fn __android_log_write(level: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+            }
+            const WARN: i32 = 5;
+            if let Ok(text) = std::ffi::CString::new(text) {
+                // SAFETY: both texts end with a zero and outlive the call.
+                unsafe { __android_log_write(WARN, c"NetworkApp".as_ptr(), text.as_ptr()) };
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        eprintln!("{text}");
+    }
+
+    fn start(folder: &str, shell: JavaShell) -> std::result::Result<(), String> {
+        let _one = super::locked(&STARTING);
+        let shell = Arc::new(shell);
+        match APP.get() {
+            Some(app) => app.use_shell(shell),
+            None => {
+                std::panic::set_hook(Box::new(|crash| {
+                    // Only where, because the message could hold a name.
+                    let place = crash.location().map(ToString::to_string).unwrap_or_default();
+                    log(&format!("crashed at {place}"));
+                }));
+                let _ = APP.set(Arc::new(App::start(Path::new(folder), shell)?));
+            }
+        }
+        Ok(())
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_io_github_ammarali99_networkapp_Engine_start<'a>(
+        mut env: EnvUnowned<'a>,
+        _: JClass<'a>,
+        folder: JString<'a>,
+        shell: JObject<'a>,
+    ) -> JString<'a> {
+        env.with_env(|env| {
+            let folder = folder.try_to_string(env)?;
+            let shell = JavaShell { vm: env.get_java_vm()?, shell: env.new_global_ref(&shell)? };
+            let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| start(&folder, shell)));
+            // Java takes null for "it runs", so a crash needs words of its own.
+            match started.unwrap_or_else(|_| Err("the engines crashed while starting".into())) {
+                Ok(()) => Ok(JString::null()),
+                Err(why) => env.new_string(why),
+            }
+        })
+        .resolve::<Nothing>()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_io_github_ammarali99_networkapp_Engine_handle<'a>(
+        mut env: EnvUnowned<'a>,
+        _: JClass<'a>,
+        command: JString<'a>,
+    ) {
+        env.with_env(|env| {
+            let command = command.try_to_string(env)?;
+            if let Some(app) = APP.get() {
+                app.handle(&command);
+            }
+            Ok(())
+        })
+        .resolve::<Nothing>()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_io_github_ammarali99_networkapp_Engine_signal<'a>(
+        mut env: EnvUnowned<'a>,
+        _: JClass<'a>,
+        what: JString<'a>,
+    ) {
+        env.with_env(|env| {
+            let what = what.try_to_string(env)?;
+            if let Some(app) = APP.get() {
+                app.signal(&what);
+            }
+            Ok(())
+        })
+        .resolve::<Nothing>()
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_io_github_ammarali99_networkapp_Engine_page<'a>(
+        mut env: EnvUnowned<'a>,
+        _: JClass<'a>,
+        nonce: JString<'a>,
+    ) -> JString<'a> {
+        env.with_env(|env| {
+            let nonce = nonce.try_to_string(env)?;
+            env.new_string(page(&nonce))
+        })
+        .resolve::<Nothing>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manager::a3_fix::a2_rules::{CRITICAL, INFO, WARNING};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{Receiver, channel};
+
+    /// A healthy phone at home, as Android 16 describes it.
+    fn at_home() -> Value {
+        json!({
+            "api": 36, "lang": "ar", "airplane": false, "wifi_on": true, "auto_time": true, "checked": "wifi",
+            "default": "wifi", "network": "432902426637", "vpn": false, "metered": false, "data_saver": false,
+            "validated": true, "captive": false,
+            "link": {"interface": "wlan0", "address": "192.168.1.23", "prefix": 24, "gateway": "192.168.1.1",
+                     "dns": ["192.168.1.1"], "dhcp_server": "192.168.1.1", "fixed_address": false, "mtu": 1500,
+                     "private_dns_name": null, "proxy": null},
+            "wifi": {"ssid": "MyHome", "rssi": -61, "frequency": 5180, "link_mbps": 390, "rx_mbps": 433,
+                     "standard": "802.11ac", "open": false},
+            "networks": [{"ssid": "MyHome", "frequency": 5180, "rssi": -61, "capabilities": "[WPA2-PSK-CCMP][ESS][WPS]"},
+                         {"ssid": "Next door", "frequency": 5745, "rssi": -80, "capabilities": "[WPA2-PSK-CCMP][ESS]"}],
+            "location": "granted",
+        })
+    }
+
+    /// What the tests find in a healthy network.
+    fn all_good() -> Value {
+        json!({
+            "gateway_latency": {"target": "192.168.1.1", "sent": 10, "received": 10, "loss_percent": 0.0, "avg_ms": 4.0,
+                                "jitter_ms": 2.0, "answers_tcp": true},
+            "internet": {"reachable": true, "checks": []},
+            "dns_resolution": {"servers_tested": [{"server": "192.168.1.1", "working": true}], "any_working": true,
+                               "raw_working": true},
+            "captive_portal": {"portal_detected": false, "status_code": 204, "error": null},
+            "clock_drift": {"synchronized": true, "offset_seconds": 1},
+            "throughput": {"mbps": 21.5},
+            "pool_usage": {"subnet": "192.168.1.0/24", "percent_used": 2.4, "used": 6, "total_usable": 254},
+            "devices": [{"ip": "192.168.1.1", "open_ports": [53, 80]}, {"ip": "192.168.1.23", "open_ports": []}],
+        })
+    }
+
+    /// Puts in what's different, also deep inside.
+    fn with(mut base: Value, changes: Value) -> Value {
+        fn merge(base: &mut Value, changes: Value) {
+            match (base, changes) {
+                (Value::Object(base), Value::Object(changes)) => {
+                    changes.into_iter().for_each(|(k, v)| merge(base.entry(k).or_insert(Value::Null), v));
+                }
+                (base, changes) => *base = changes,
+            }
+        }
+        merge(&mut base, changes);
+        base
+    }
+
+    /// The scan that `phone::run` makes of these facts and test results.
+    fn scan(facts: &Value, found: Value) -> Value {
+        let mut scan =
+            with(a1_discovery::phone::from_facts(facts), if facts["checked"] == "none" { json!({}) } else { found });
+        if scan["gateway"].is_null() {
+            for key in ["gateway_latency", "pool_usage"] {
+                scan[key] = json!({"target": null});
+            }
+        }
+        scan
+    }
+
+    const NO_INTERNET: &str = r#"{"internet": {"reachable": false}, "dns_resolution": {"any_working": false, "raw_working": false},
+        "captive_portal": {"status_code": null, "error": "no answer"}, "clock_drift": {"synchronized": null},
+        "throughput": {"mbps": null}}"#;
+    const SILENT_ROUTER: &str = r#"{"gateway_latency": {"received": 0, "loss_percent": 100.0, "avg_ms": null,
+        "jitter_ms": null, "answers_tcp": false}}"#;
+
+    /// Real situations, with exactly the problems each may show.
+    #[test]
+    fn each_situation_has_its_problems_and_no_others() {
+        let parse = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let no_internet = || with(all_good(), parse(NO_INTERNET));
+        let silent = || with(no_internet(), parse(SILENT_ROUTER));
+        let on_mobile = || {
+            with(
+                at_home(),
+                json!({"checked": "mobile", "default": "mobile", "metered": true, "wifi": null, "networks": [],
+                "link": {"interface": "rmnet0", "address": "10.23.4.5", "prefix": 30, "gateway": "10.23.4.6",
+                         "dns": ["10.0.0.1"], "dhcp_server": null, "fixed_address": null}}),
+            )
+        };
+        let alone = || {
+            with(
+                at_home(),
+                json!({"checked": "none", "default": "none", "network": null, "link": null, "wifi": null,
+                                              "networks": [], "validated": false}),
+            )
+        };
+        let good = "good good good good good";
+        type Case = (&'static str, Value, Value, Vec<(&'static str, &'static str)>, &'static str);
+        let cases: Vec<Case> = vec![
+            ("healthy, WPS is only a note", at_home(), all_good(), vec![("wps_enabled", INFO)], good),
+            (
+                "no permission for names",
+                with(at_home(), json!({"wifi": {"ssid": null}, "networks": [], "location": "ask"})),
+                all_good(),
+                vec![],
+                good,
+            ),
+            (
+                "Android 10 knows less",
+                with(
+                    at_home(),
+                    json!({"api": 29, "networks": [], "wifi": {"standard": null, "open": null,
+             "ssid": null}, "link": {"fixed_address": null, "dhcp_server": null, "mtu": null, "private_dns_name": null}}),
+                ),
+                all_good(),
+                vec![],
+                good,
+            ),
+            (
+                "the router ignores pings",
+                with(at_home(), json!({"networks": []})),
+                with(all_good(), with(parse(SILENT_ROUTER), json!({"gateway_latency": {"answers_tcp": true}}))),
+                vec![],
+                good,
+            ),
+            (
+                "the router ignores everything, but passes it on",
+                with(at_home(), json!({"networks": []})),
+                with(all_good(), parse(SILENT_ROUTER)),
+                vec![("gateway_unreachable", INFO)],
+                good,
+            ),
+            (
+                "airplane mode",
+                with(alone(), json!({"airplane": true, "wifi_on": false})),
+                json!({}),
+                vec![("phone_airplane_mode", CRITICAL)],
+                "bad unknown unknown unknown unknown",
+            ),
+            (
+                "airplane mode with Wi-Fi on again",
+                with(at_home(), json!({"airplane": true, "networks": []})),
+                all_good(),
+                vec![],
+                good,
+            ),
+            (
+                "Wi-Fi off, no mobile data",
+                with(alone(), json!({"wifi_on": false})),
+                json!({}),
+                vec![("wifi_radio_software_off", CRITICAL)],
+                "good bad unknown unknown unknown",
+            ),
+            (
+                "Wi-Fi off, mobile data on",
+                with(on_mobile(), json!({"wifi_on": false})),
+                all_good(),
+                vec![("wifi_radio_software_off", INFO)],
+                "good good unknown good good",
+            ),
+            (
+                "Wi-Fi on, joined nothing",
+                alone(),
+                json!({}),
+                vec![("phone_not_connected", CRITICAL)],
+                "good bad unknown unknown unknown",
+            ),
+            (
+                "mobile data",
+                on_mobile(),
+                all_good(),
+                vec![("phone_on_mobile_data", INFO)],
+                "good good unknown good good",
+            ),
+            (
+                "mobile data without internet",
+                on_mobile(),
+                no_internet(),
+                vec![("internet_unreachable", CRITICAL), ("phone_on_mobile_data", INFO)],
+                "good good unknown bad unknown",
+            ),
+            (
+                "VPN",
+                with(at_home(), json!({"vpn": true, "networks": []})),
+                all_good(),
+                vec![("vpn_active", INFO)],
+                "good good unknown good good",
+            ),
+            (
+                "VPN without internet",
+                with(at_home(), json!({"vpn": true, "networks": []})),
+                no_internet(),
+                vec![("internet_unreachable", CRITICAL), ("vpn_active", WARNING)],
+                "good good unknown bad unknown",
+            ),
+            (
+                "sign-in page",
+                with(at_home(), json!({"validated": false, "captive": true, "wifi": {"open": true}, "networks": []})),
+                with(
+                    no_internet(),
+                    json!({"captive_portal": {"portal_detected": true, "status_code": 302, "error": null}}),
+                ),
+                vec![("captive_portal", CRITICAL)],
+                "good good good bad unknown",
+            ),
+            (
+                "the line is down",
+                with(at_home(), json!({"validated": false, "networks": []})),
+                no_internet(),
+                vec![("internet_unreachable", CRITICAL)],
+                "good good good bad unknown",
+            ),
+            (
+                "the line is down, mobile data helps out",
+                with(
+                    at_home(),
+                    json!({"validated": false, "default": "mobile",
+             "networks": []}),
+                ),
+                no_internet(),
+                vec![("internet_unreachable", CRITICAL)],
+                "good good good bad unknown",
+            ),
+            (
+                "the router is frozen",
+                with(at_home(), json!({"validated": false, "networks": []})),
+                silent(),
+                vec![("gateway_unreachable", CRITICAL)],
+                "good good bad unknown unknown",
+            ),
+            (
+                "an address typed in for another network",
+                with(
+                    at_home(),
+                    json!({"validated": false, "networks": [],
+             "link": {"fixed_address": true, "dhcp_server": null}}),
+                ),
+                silent(),
+                vec![("gateway_unreachable", CRITICAL), ("phone_fixed_address", WARNING)],
+                "good good bad unknown unknown",
+            ),
+            (
+                "a typed-in address that works",
+                with(at_home(), json!({"networks": [], "link": {"fixed_address": true}})),
+                all_good(),
+                vec![],
+                good,
+            ),
+            (
+                "no address from the router",
+                with(
+                    at_home(),
+                    json!({"validated": false, "networks": [],
+             "link": {"address": null, "gateway": null, "dns": ["192.168.1.1"]}}),
+                ),
+                no_internet(),
+                vec![("gateway_not_found", CRITICAL)],
+                "good good bad unknown unknown",
+            ),
+            (
+                "no DNS servers",
+                with(at_home(), json!({"networks": [], "link": {"dns": []}})),
+                with(
+                    all_good(),
+                    json!({"dns_resolution": {"servers_tested": [], "any_working": false, "raw_working": null}}),
+                ),
+                vec![("dns_not_configured", WARNING), ("dns_not_resolving", WARNING)],
+                "good good good good bad",
+            ),
+            (
+                "DNS of the provider is down",
+                with(at_home(), json!({"networks": [], "validated": false})),
+                with(
+                    all_good(),
+                    json!({"dns_resolution": {"any_working": false, "raw_working": false},
+                                     "captive_portal": {"status_code": null, "error": "x"}}),
+                ),
+                vec![("dns_not_resolving", WARNING)],
+                "good good good good bad",
+            ),
+            (
+                "Private DNS is broken",
+                with(
+                    at_home(),
+                    json!({"networks": [], "validated": false,
+             "link": {"private_dns_name": "dns.example.net"}}),
+                ),
+                with(
+                    all_good(),
+                    json!({"dns_resolution": {"any_working": false}, "captive_portal": {"status_code": null, "error": "x"}}),
+                ),
+                vec![("phone_private_dns_broken", CRITICAL)],
+                "good good good good bad",
+            ),
+            (
+                "Private DNS that works",
+                with(at_home(), json!({"networks": [], "link": {"private_dns_name": "one.one.one.one"}})),
+                all_good(),
+                vec![],
+                good,
+            ),
+            (
+                "Android isn't sure",
+                with(at_home(), json!({"networks": [], "validated": false})),
+                all_good(),
+                vec![("phone_android_unsure", INFO)],
+                good,
+            ),
+            (
+                "Android isn't sure and uses mobile data",
+                with(
+                    at_home(),
+                    json!({"networks": [], "validated": false,
+             "default": "mobile"}),
+                ),
+                all_good(),
+                vec![("phone_android_unsure", WARNING)],
+                good,
+            ),
+            (
+                "weak signal",
+                with(at_home(), json!({"networks": [], "wifi": {"rssi": -83}})),
+                all_good(),
+                vec![("wifi_weak_signal", INFO)],
+                "good weak good good good",
+            ),
+            (
+                "weak signal that hurts",
+                with(at_home(), json!({"networks": [], "wifi": {"rssi": -78}})),
+                with(all_good(), json!({"gateway_latency": {"received": 7, "loss_percent": 30.0}})),
+                vec![("gateway_packet_loss", WARNING), ("wifi_weak_signal", WARNING)],
+                "good good weak good good",
+            ),
+            (
+                "the clock is wrong",
+                with(at_home(), json!({"networks": []})),
+                with(all_good(), json!({"clock_drift": {"synchronized": false, "offset_seconds": -7200}})),
+                vec![("clock_not_synced", WARNING)],
+                "weak good good good good",
+            ),
+            (
+                "a proxy",
+                with(at_home(), json!({"networks": [], "link": {"proxy": "10.0.0.9:8080"}})),
+                all_good(),
+                vec![("proxy_configured", INFO)],
+                good,
+            ),
+            (
+                "a proxy, and no internet",
+                with(at_home(), json!({"networks": [], "link": {"proxy": "10.0.0.9:8080"}})),
+                no_internet(),
+                vec![("internet_unreachable", CRITICAL), ("proxy_configured", WARNING)],
+                "good good good bad unknown",
+            ),
+            (
+                "Data Saver",
+                with(on_mobile(), json!({"data_saver": true})),
+                all_good(),
+                vec![("phone_on_mobile_data", INFO), ("phone_data_saver", INFO)],
+                "good good unknown good good",
+            ),
+            (
+                "Data Saver at home does nothing",
+                with(at_home(), json!({"data_saver": true, "networks": []})),
+                all_good(),
+                vec![],
+                good,
+            ),
+            (
+                "a network without a password",
+                with(at_home(), json!({"networks": [], "wifi": {"open": true}})),
+                all_good(),
+                vec![("phone_wifi_open", INFO)],
+                good,
+            ),
+            (
+                "another phone's hotspot is small",
+                with(at_home(), json!({"networks": [], "metered": true, "link": {"prefix": 29}})),
+                with(all_good(), json!({"pool_usage": {"percent_used": 100.0, "used": 6, "total_usable": 6}})),
+                vec![],
+                good,
+            ),
+            (
+                "a crowded channel",
+                with(
+                    at_home(),
+                    json!({"wifi": {"frequency": 2437, "rssi": -60}, "networks": [
+                {"ssid": "A", "frequency": 2437, "rssi": -50, "capabilities": "[WPA2]"},
+                {"ssid": "B", "frequency": 2437, "rssi": -55, "capabilities": "[WPA2]"},
+                {"ssid": "MyHome", "frequency": 2437, "rssi": -60, "capabilities": "[WPA2]"},
+                {"ssid": "Six", "frequency": 5955, "rssi": -40, "capabilities": "[SAE]"}]}),
+                ),
+                all_good(),
+                vec![("wifi_channel_recommendation", INFO)],
+                good,
+            ),
+        ];
+        for (name, facts, found, expected, way) in cases {
+            let scan = scan(&facts, found);
+            let (findings, errors) = a2_rules::evaluate(&scan);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let text = |f: &Value, key: &str| f[key].as_str().unwrap().to_string();
+            let mut got: Vec<_> = findings.iter().map(|f| (text(f, "rule_id"), text(f, "severity"))).collect();
+            let mut expected: Vec<_> = expected.iter().map(|(r, s)| (r.to_string(), s.to_string())).collect();
+            got.sort();
+            expected.sort();
+            assert_eq!(got, expected, "{name}");
+            for f in &findings {
+                let summary = text(f, "summary").to_lowercase();
+                assert!(
+                    !["computer", "machine", "cabl", "fn-key"].iter().any(|w| summary.contains(w)),
+                    "{name}: {summary}"
+                );
+                let class = f["fix_classification"].as_str().unwrap();
+                let button = manager::a3_fix::button(Os::Android, f["rule_id"].as_str().unwrap());
+                assert_eq!(button.is_some(), class != a2_rules::FIX_NONE, "{name}");
+            }
+            let path = manager::a5_report::way(&scan);
+            let path: Vec<&str> =
+                ["phone", "link", "router", "internet", "websites"].map(|p| path[p].as_str().unwrap()).to_vec();
+            assert_eq!(path.join(" "), way, "{name}");
+        }
+    }
+
+    /// Java should never send such facts, but a crash would be a poor answer.
+    #[test]
+    fn odd_facts_still_make_a_scan() {
+        let odd = [
+            json!(null),
+            json!(true),
+            json!(-1),
+            json!(u64::MAX),
+            json!(1e308),
+            json!("<b>\u{202E}"),
+            json!([]),
+            json!({}),
+            json!([[], 7]),
+        ];
+        let paths = [
+            "",
+            "/checked",
+            "/vpn",
+            "/wifi_on",
+            "/airplane",
+            "/metered",
+            "/default",
+            "/validated",
+            "/link",
+            "/link/address",
+            "/link/prefix",
+            "/link/gateway",
+            "/link/dns",
+            "/link/dns/0",
+            "/link/proxy",
+            "/link/fixed_address",
+            "/link/private_dns_name",
+            "/wifi",
+            "/wifi/ssid",
+            "/wifi/rssi",
+            "/wifi/frequency",
+            "/wifi/open",
+            "/networks",
+            "/networks/0",
+            "/networks/0/ssid",
+            "/networks/0/frequency",
+            "/networks/0/rssi",
+            "/networks/0/capabilities",
+        ];
+        for path in paths {
+            for value in &odd {
+                let mut facts = at_home();
+                *facts.pointer_mut(path).unwrap() = value.clone();
+                let scan = a1_discovery::phone::from_facts(&facts);
+                a2_rules::evaluate(&scan);
+                manager::a5_report::way(&scan);
+            }
+        }
+    }
+
+    // ---- A pretend Android ----
+
+    #[derive(Default)]
+    struct Pretend {
+        facts: Mutex<Value>,
+        /// What is called, except for reading the facts.
+        calls: Mutex<Vec<String>>,
+        events: Mutex<Option<std::sync::mpsc::Sender<Value>>>,
+        /// The answer to "open".
+        opens: bool,
+        /// Between "begin" and "end".
+        bound: AtomicUsize,
+        most_bound: AtomicUsize,
+    }
+
+    impl Shell for Pretend {
+        fn call(&self, what: &str, argument: &str) -> Option<String> {
+            match what {
+                "facts" => {
+                    let facts = locked(&self.facts).clone();
+                    return (!facts.is_null()).then(|| facts.to_string());
+                }
+                "emit" => {
+                    if let Some(events) = &*locked(&self.events) {
+                        let _ = events.send(serde_json::from_str(argument).unwrap());
+                    }
+                    return None;
+                }
+                "begin" => {
+                    let now = self.bound.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.most_bound.fetch_max(now, Ordering::SeqCst);
+                    return Some("ok".into());
+                }
+                "end" => {
+                    self.bound.fetch_sub(1, Ordering::SeqCst);
+                    return Some("ok".into());
+                }
+                _ => {}
+            }
+            locked(&self.calls).push(format!("{what} {}", argument.chars().take(60).collect::<String>()));
+            (what != "open" || self.opens).then(|| "ok".into())
+        }
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("phone-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        folder
+    }
+
+    fn app(name: &str, facts: Value, opens: bool) -> (Arc<App>, Arc<Pretend>, Receiver<Value>) {
+        let (send, events) = channel();
+        let shell =
+            Arc::new(Pretend { facts: Mutex::new(facts), events: Mutex::new(Some(send)), opens, ..Default::default() });
+        (Arc::new(App::start(&folder(name), shell.clone()).unwrap()), shell, events)
+    }
+
+    fn wait_for(events: &Receiver<Value>, kind: &str) -> Value {
+        loop {
+            let event = events.recv_timeout(Duration::from_secs(40)).expect(kind);
+            if event["type"] == kind && !(kind == "question" && event["text"].is_null()) {
+                return event;
+            }
+        }
+    }
+
+    fn airplane() -> Value {
+        json!({"api": 34, "lang": "ar", "airplane": true, "wifi_on": false, "checked": "none", "default": "none",
+               "network": null, "vpn": false, "metered": false, "data_saver": false, "validated": false, "captive": false,
+               "link": null, "wifi": null, "networks": [], "location": "ask"})
+    }
+
+    /// Mobile data on a phone without Wi-Fi: nothing here needs a real network.
+    fn wifi_off() -> Value {
+        with(airplane(), json!({"airplane": false}))
+    }
+
+    #[test]
+    fn a_visit_that_solves_it() {
+        let (app, shell, events) = app("visit", airplane(), true);
+        app.handle(r#"{"do":"show"}"#);
+        let state = wait_for(&events, "state");
+        assert_eq!((&state["platform"], &state["settings"]["lang"]), (&json!("android"), &json!("ar")));
+        assert_eq!(state["settings"], json!({"lang": "ar", "check_every_hours": 0, "welcomed": false, "look": "auto"}));
+        assert_eq!(state["features"]["restore"], false);
+        app.handle(r#"{"do":"check"}"#);
+        let state = wait_for(&events, "state");
+        let problem = &state["report"]["problems"][0];
+        assert_eq!((&problem["rule_id"], &problem["button"]["kind"]), (&json!("phone_airplane_mode"), &json!("visit")));
+        assert_eq!(state["report"]["facts"]["path"]["phone"], "bad");
+        let id = problem["finding_id"].clone();
+
+        app.handle(&json!({"do": "fix", "finding_id": id}).to_string());
+        let question = wait_for(&events, "question");
+        assert_eq!((&question["kind"], &question["text"]["en"]), (&json!("visit"), &json!("Turn airplane mode off")));
+        assert!(question["steps"].as_array().unwrap().len() == 2 && question["yes"]["ar"].is_string());
+        app.handle(r#"{"do":"show"}"#);
+        assert_eq!(wait_for(&events, "state")["now"]["type"], "question", "a new page can draw it again");
+        app.handle(r#"{"do":"answer","yes":true}"#);
+        while wait_for(&events, "repair")["waiting"] != true {}
+        while !locked(&shell.calls).contains(&"open airplane".to_string()) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.signal("paused");
+        app.signal("stopped");
+        *locked(&shell.facts) = with(wifi_off(), json!({"wifi_on": true}));
+        app.signal("started");
+        app.signal("resumed");
+        let visited = wait_for(&events, "visited");
+        assert_eq!((&visited["status"], &visited["finding_id"]), (&json!("fixed"), &id));
+        // The next problem shows up by itself.
+        wait_for(&events, "check");
+        let state = wait_for(&events, "state");
+        assert_eq!(state["report"]["problems"][0]["rule_id"], "phone_not_connected");
+        assert_eq!((&state["busy"], &state["now"], &state["logins"]), (&json!(false), &Value::Null, &json!([])));
+        assert_eq!(state["history"][0]["status"], "fixed");
+        assert_eq!(state["history"][0]["can_undo"], false);
+        assert_eq!(shell.bound.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_visit_that_does_not_solve_it() {
+        for (opens, status) in [(true, "not-yet"), (false, "failed")] {
+            let (app, _, events) = app(status, wifi_off(), opens);
+            app.handle(r#"{"do":"check","quick":true}"#);
+            let state = wait_for(&events, "state");
+            let id = &state["report"]["problems"][0]["finding_id"];
+            app.handle(&json!({"do": "fix", "finding_id": id}).to_string());
+            wait_for(&events, "question");
+            app.handle(r#"{"do":"answer","yes":true}"#);
+            if opens {
+                while wait_for(&events, "repair")["waiting"] != true {}
+                std::thread::sleep(Duration::from_millis(300));
+                app.signal("paused");
+                app.signal("resumed");
+                assert_eq!(wait_for(&events, "visited")["status"], status);
+            }
+            let state = wait_for(&events, "state");
+            let problem = &state["report"]["problems"][0];
+            assert_eq!((&problem["result"]["status"], &problem["solved"]), (&json!(status), &json!(false)));
+        }
+    }
+
+    #[test]
+    fn a_visit_that_android_cut_off() {
+        let (app, _, events) = app("killed", airplane(), true);
+        app.handle(r#"{"do":"check","quick":true}"#);
+        let id = wait_for(&events, "state")["report"]["problems"][0]["finding_id"].clone();
+        app.handle(&json!({"do": "fix", "finding_id": id}).to_string());
+        wait_for(&events, "question");
+        app.handle(r#"{"do":"answer","yes":true}"#);
+        while wait_for(&events, "repair")["waiting"] != true {}
+        // The program starts anew while the old one never got to the end.
+        let again = Arc::new(Pretend { facts: Mutex::new(airplane()), ..Default::default() });
+        let folder = std::env::temp_dir().join(format!("phone-{}-killed", std::process::id()));
+        let state = App::start(&folder, again).unwrap().manager.state().unwrap();
+        assert!(state["notice"]["en"].as_str().unwrap().starts_with("Welcome back"), "{}", state["notice"]);
+        assert_eq!(state["history"][0]["status"], "unconfirmed");
+        app.signal("paused");
+        app.signal("resumed");
+    }
+
+    #[test]
+    fn what_only_android_can_do() {
+        let (app, shell, events) = app("android", airplane(), true);
+        app.handle(r#"{"do":"check","quick":true}"#);
+        wait_for(&events, "state");
+        let calls = |command: Value, expected: &str| {
+            locked(&shell.calls).clear();
+            app.handle(&command.to_string());
+            let end = Instant::now() + Duration::from_secs(5);
+            while locked(&shell.calls).is_empty() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let calls = locked(&shell.calls).join("|");
+            assert!(calls.starts_with(expected), "{command}: {calls:?}");
+        };
+        calls(json!({"do": "ask_permission", "what": "wifi_name"}), "ask_permission wifi_name");
+        calls(json!({"do": "open", "what": "app_settings"}), "open app");
+        calls(json!({"do": "share_report"}), "share توجد مشكلة في شبكتك");
+        calls(json!({"do": "save_report"}), "save <!DOCTYPE html>");
+        app.handle(r#"{"do":"saved","path":"a.html"}"#);
+        assert_eq!(wait_for(&events, "saved")["path"], "a.html");
+        // Refused, and nothing of it reaches Android.
+        locked(&shell.calls).clear();
+        for command in [
+            json!({"do": "open", "what": "router"}),
+            json!({"do": "open", "what": "router", "address": "http://evil.example/"}),
+            json!({"do": "open", "what": "http://evil.example/"}),
+            json!({"do": "open", "what": "airplane"}),
+            json!({"do": "ask_permission", "what": "camera"}),
+            json!({"do": "save_failed", "why": "x"}),
+            json!({"do": "undo", "fix_id": 1}),
+            json!({"do": "restore", "scan_id": 1, "put_back": true}),
+            json!({"do": "save_login", "device": "x", "username": "x", "password": "x"}),
+            json!({"do": "nonsense"}),
+            json!({}),
+        ] {
+            app.handle(&command.to_string());
+            assert!(!wait_for(&events, "error")["text"]["ar"].as_str().unwrap().is_empty(), "{command}");
+        }
+        assert!(locked(&shell.calls).is_empty(), "{:?}", locked(&shell.calls));
+        let folder = std::env::temp_dir().join(format!("phone-{}-android", std::process::id()));
+        let files: Vec<_> = std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().file_name()).collect();
+        assert!(!files.iter().any(|f| f.to_string_lossy().contains("credentials")), "{files:?}");
+        // Dropped without a word.
+        while events.recv_timeout(Duration::from_millis(500)).is_ok() {}
+        let long = json!({"do": "show", "x": "a".repeat(LONGEST_COMMAND)}).to_string();
+        for junk in ["", "x", "[]", "null", "\"show\"", "{\"do\":", "[{\"do\":\"show\"}]", &long] {
+            app.handle(junk);
+        }
+        assert!(events.recv_timeout(Duration::from_millis(500)).is_err());
+    }
+
+    #[test]
+    fn the_router_page_is_only_the_checked_router() {
+        let (app, shell, _) = app("router", airplane(), true);
+        let folder = std::env::temp_dir().join(format!("phone-{}-router", std::process::id()));
+        let cache = Cache::open(&folder.join("network_cache.db"), &folder.join("network_cache.key")).unwrap();
+        for (gateway, ports, page) in [
+            ("192.168.1.1", json!([53, 80]), Some("http://192.168.1.1/")),
+            ("192.168.1.1", json!([53]), None),
+            ("8.8.8.8", json!([80]), None),
+            ("evil.example/", json!([80]), None),
+        ] {
+            cache
+                .write_scan(&json!({"gateway": gateway, "devices": [{"ip": gateway, "open_ports": ports}]}), None)
+                .unwrap();
+            assert_eq!(app.manager.router_page().unwrap().as_deref(), page);
+        }
+        cache
+            .write_scan(&json!({"gateway": "10.0.0.1", "devices": [{"ip": "10.0.0.1", "open_ports": [80]}]}), None)
+            .unwrap();
+        app.with_android(&json!({"do": "open", "what": "router"})).ok().unwrap();
+        assert_eq!(*locked(&shell.calls), ["router http://10.0.0.1/"]);
+    }
+
+    #[test]
+    fn a_check_can_be_stopped_and_starts_over_after_a_break() {
+        let phone = Phone::new(Arc::new(Pretend { facts: Mutex::new(airplane()), ..Default::default() }));
+        let stages = Mutex::new(0);
+        // Away for more than 5 seconds in the first try.
+        let scan = phone.scan(Skip::default(), &|stage| {
+            if stage == "devices" {
+                let mut n = locked(&stages);
+                *n += 1;
+                if *n == 1 {
+                    locked(&phone.life).breaks += 1;
+                }
+            }
+        });
+        assert_eq!((scan.unwrap()["phone"]["checked"].clone(), *locked(&stages)), (json!("none"), 2));
+
+        // Android says nothing: no scan rather than "not connected".
+        let phone = Phone::new(Arc::new(Pretend::default()));
+        assert!(phone.scan(Skip::default(), &|_| {}).is_err());
+
+        let (app, shell, events) = app("stop", with(wifi_off(), json!({"wifi_on": true})), true);
+        app.signal("changed"); // Joining a network, so the check waits for it.
+        app.handle(r#"{"do":"check"}"#);
+        wait_for(&events, "check");
+        std::thread::sleep(Duration::from_millis(300));
+        app.handle(r#"{"do":"stop"}"#);
+        let state = wait_for(&events, "state");
+        assert_eq!((&state["busy"], &state["report"]), (&json!(false), &Value::Null));
+        // The next one runs, and never at the same time as the rest of that one.
+        app.handle(r#"{"do":"check"}"#);
+        assert!(wait_for(&events, "state")["report"].is_object());
+        assert_eq!(shell.most_bound.load(Ordering::SeqCst), 1);
+        assert_eq!(shell.bound.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_crash_never_leaves_the_app_on_one_network() {
+        let shell = Arc::new(Pretend { facts: Mutex::new(airplane()), ..Default::default() });
+        let phone = Phone::new(shell.clone());
+        for _ in 0..2 {
+            let crash = std::panic::AssertUnwindSafe(|| phone.scan(Skip::default(), &|_| panic!("a pretend crash")));
+            assert!(std::panic::catch_unwind(crash).is_err());
+            assert_eq!(shell.bound.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn the_line_at_the_top() {
+        let line =
+            |facts: Value| Phone::new(Arc::new(Pretend { facts: Mutex::new(facts), ..Default::default() })).live();
+        assert_eq!(
+            line(at_home()).unwrap(),
+            json!({
+                "type": "phone", "connection": "wifi", "wifi": "MyHome", "signal": 3, "internet": true, "airplane": false,
+                "vpn": false, "permissions": {"nearby": "not_needed", "wifi_name": "granted"},
+            })
+        );
+        let internet = |facts| line(facts).unwrap()["internet"].clone();
+        assert_eq!(internet(airplane()), false);
+        assert_eq!(internet(with(at_home(), json!({"captive": true}))), false);
+        assert_eq!(internet(with(at_home(), json!({"validated": null}))), Value::Null);
+        assert!(line(Value::Null).is_none(), "nothing rather than a guess");
+    }
+
+    #[test]
+    fn silence_of_a_rule_is_not_always_solved() {
+        let on = |checked: &str, more: Value| with(json!({"phone": {"checked": checked}}), more);
+        let connected = json!({"internet": {"reachable": true}, "clock_drift": {"synchronized": true}});
+        for rule in a2_rules::PHONE_VISITS {
+            let own = [
+                "phone_airplane_mode",
+                "wifi_radio_software_off",
+                "phone_not_connected",
+                "phone_on_mobile_data",
+                "phone_data_saver",
+                "vpn_active",
+            ];
+            // Turning Wi-Fi off and on again leaves the phone alone for a moment.
+            assert_eq!(undecided(rule, &on("none", json!({}))).is_none(), own.contains(&rule), "{rule}");
+            assert!(undecided(rule, &on("wifi", connected.clone())).is_none(), "{rule}");
+        }
+        assert!(
+            undecided("phone_private_dns_broken", &on("wifi", json!({"internet": {"reachable": false}}))).is_some()
+        );
+        assert!(undecided("clock_not_synced", &on("wifi", json!({}))).is_some());
+    }
+
+    #[test]
+    fn the_page_has_its_word_and_nothing_else() {
+        let page = page("abc123==");
+        assert!(page.contains("nonce=\"abc123==\"") && !page.contains("NONCE"));
+        assert!(!super::page("\"><script>").contains("\"><script>\""));
+    }
+}

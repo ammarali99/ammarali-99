@@ -14,9 +14,14 @@
 //!
 //! AI1 and A7 aren't built. AI1 would come after A2, and A7 after everything.
 //!
-//! VERSION: 0.2.0
+//! On an Android phone `phone.rs` takes the window's place. The engines and their
+//! order are the same; what's different is asked from the `Machine`.
+//!
+//! VERSION: 0.3.0
 //!
 //! CHANGELOG
+//! 0.3.0 -- For Android: visits to the phone's settings, and what the page needs to
+//!          draw a phone (additions only). A check can be stopped.
 //! 0.2.0 -- Every job ends on the screen, also one that crashes. Undo asks first.
 //!          Going back to an earlier check has the safeguards of a repair. A repair
 //!          that was interrupted is mentioned at the start. Links in the app's
@@ -27,11 +32,11 @@
 #![allow(dead_code)]
 
 #[path = "a3_fix.rs"]
-mod a3_fix;
+pub mod a3_fix;
 // These load A6 for themselves too, and share only its files with the others.
 #[allow(clippy::duplicate_mod)]
 #[path = "a5_report.rs"]
-mod a5_report;
+pub mod a5_report;
 #[path = "credential_manager.rs"]
 mod credential_manager;
 
@@ -40,7 +45,7 @@ use a3_fix::a4_rollback::a1_discovery::a6_cache::{Cache, Scan};
 use a3_fix::a4_rollback::a1_discovery::util::Os;
 use a3_fix::a4_rollback::a1_discovery::{self, Skip};
 use a3_fix::a4_rollback::diff::Difference;
-use a3_fix::{Computer, Engine, Progress, Status, Step, a2_rules, a4_rollback};
+use a3_fix::{Button, Computer, Engine, Progress, Status, Step, Work, a2_rules, a4_rollback};
 pub use a5_report::Lang;
 use a5_report::Text;
 use clap::Parser;
@@ -54,7 +59,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -73,6 +78,17 @@ pub trait Machine: Send + Sync {
     fn computer(&self) -> Box<dyn Computer>;
     fn compare(&self, scan: Scan) -> Comparison {
         a4_rollback::compare(Os::current(), scan)
+    }
+    fn os(&self) -> Os {
+        Os::current()
+    }
+    /// The language to start with.
+    fn lang(&self) -> &'static str {
+        "en"
+    }
+    /// The app's version.
+    fn version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
     }
 }
 
@@ -95,6 +111,8 @@ pub fn default_folder() -> PathBuf {
         Os::Windows => from("LOCALAPPDATA").unwrap_or_else(|| ".".into()).join("Network App"),
         Os::MacOs => home().join("Library/Application Support/Network App"),
         Os::Linux => from("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share")).join("network-app"),
+        // Only Android's own part of the app knows it, and tells it when it starts.
+        Os::Android => ".".into(),
     }
 }
 
@@ -179,6 +197,11 @@ pub struct Manager {
     changing: AtomicBool,
     /// The window is gone, so nobody can answer a question any more.
     closing: AtomicBool,
+    /// Whether A1 is at work, and whether the customer doesn't want to wait for it.
+    scanning: AtomicBool,
+    stop: AtomicBool,
+    /// The running job's last event, for a page that is opened in the middle of it.
+    now: Mutex<Value>,
     /// Held while the state is read and shown, so an older one never comes last.
     showing: Mutex<()>,
     /// Until when no check starts by itself.
@@ -192,7 +215,7 @@ pub struct Manager {
     notice: Mutex<Option<Text>>,
 }
 
-fn text(en: &str, ar: &str) -> Text {
+pub fn text(en: &str, ar: &str) -> Text {
     Text { en: en.into(), ar: ar.into() }
 }
 
@@ -230,6 +253,7 @@ struct Busy<'a>(&'a Manager);
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
+        *locked(&self.0.now) = Value::Null;
         self.0.changing.store(false, Ordering::SeqCst);
         self.0.busy.store(false, Ordering::SeqCst);
     }
@@ -252,6 +276,9 @@ impl Manager {
             busy: AtomicBool::new(false),
             changing: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            scanning: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            now: Mutex::new(Value::Null),
             showing: Mutex::new(()),
             pause: Mutex::new(None),
             answer: Mutex::new(None),
@@ -278,7 +305,18 @@ impl Manager {
                 "انقطع أحد الإصلاحات قبل أن يكتمل. افتح السجل للتراجع عنه، أو افحص مرة أخرى.",
             ));
         }
+        // Android may end the app while the customer is in the phone's settings.
+        if manager.on_phone() && a3_fix::close_visits(&cache)? {
+            *locked(&manager.notice) = Some(text(
+                "Welcome back. Check again to see if it's solved.",
+                "أهلاً بعودتك. افحص مرة أخرى لترى إن حُلّت المشكلة.",
+            ));
+        }
         Ok(manager)
+    }
+
+    fn on_phone(&self) -> bool {
+        self.machine.os() == Os::Android
     }
 
     fn db(&self) -> PathBuf {
@@ -360,7 +398,7 @@ impl Manager {
             throughput: quick || by_itself,
             ..Default::default()
         };
-        let scan = self.scan(skip)?;
+        let Some(scan) = self.scan(skip)? else { return Ok(()) };
 
         self.show(json!({"type": "check", "stage": "rules"}));
         let (findings, errors) = a2_rules::evaluate(&scan);
@@ -397,8 +435,8 @@ impl Manager {
 
     /// Runs A1 on a thread of its own, so that a scan that hangs or crashes
     /// doesn't take the app with it. Only the manager writes the result, so a
-    /// late one is simply dropped.
-    fn scan(&self, skip: Skip) -> Result<Value, Problem> {
+    /// late one is simply dropped. None if the customer stopped it.
+    fn scan(&self, skip: Skip) -> Result<Option<Value>, Problem> {
         let failed = |technical: &str| Problem {
             plain: text(
                 "The check stopped before it was finished. Try again, or restart the app.",
@@ -414,14 +452,33 @@ impl Manager {
         let machine = self.machine.clone();
         std::thread::spawn(move || {
             let stages = send.clone();
-            let scan = machine.scan(skip, &move |stage| drop(stages.send(Message::Stage(stage))));
+            let scan = machine.scan(skip, &move |stage| {
+                if stages.send(Message::Stage(stage)).is_err() {
+                    // Nobody waits for it any more, so the rest isn't worth doing.
+                    std::panic::resume_unwind(Box::new("stopped"));
+                }
+            });
             let _ = send.send(Message::Finished(scan));
         });
+        struct Scanning<'a>(&'a Manager);
+        impl Drop for Scanning<'_> {
+            fn drop(&mut self) {
+                self.0.scanning.store(false, Ordering::SeqCst);
+            }
+        }
+        self.stop.store(false, Ordering::SeqCst);
+        self.scanning.store(true, Ordering::SeqCst);
+        let _scanning = Scanning(self);
         let end = Instant::now() + SCAN_LIMIT;
         loop {
-            match receive.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if self.stop.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            match receive.recv_timeout(left.min(Duration::from_millis(200))) {
                 Ok(Message::Stage(stage)) => self.show(json!({"type": "check", "stage": stage})),
-                Ok(Message::Finished(scan)) => return Ok(scan),
+                Ok(Message::Finished(scan)) => return Ok(Some(scan)),
+                Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
                 Err(RecvTimeoutError::Timeout) => return Err(failed("A1 took more than 10 minutes")),
                 // The thread ended without a result, so it crashed.
                 Err(RecvTimeoutError::Disconnected) => return Err(failed("A1 stopped unexpectedly")),
@@ -433,7 +490,13 @@ impl Manager {
     fn repair(&self, cache: &Cache, finding: &Value, ask: &dyn Fn(&Step) -> bool) -> Result<Status, Problem> {
         let id = &finding["finding_id"];
         let say = |progress: Progress| {
+            // The page may show something else while the customer is away.
+            let visiting = matches!(&progress, Progress::Doing(step) if matches!(step.work, Work::Visit(_)));
             let shown = match &progress {
+                Progress::Doing(_) if visiting => {
+                    text("Do the step in Settings, then come back here.", "نفّذ الخطوة في الإعدادات ثم عُد إلى هنا.")
+                }
+                Progress::CheckingAgain => text("Checking if it's solved...", "جارٍ التحقق من حل المشكلة..."),
                 Progress::Checking => text("Checking the problem...", "جارٍ التحقق من المشكلة..."),
                 Progress::Doing(step) => {
                     let what = step_text(step);
@@ -444,7 +507,11 @@ impl Manager {
                     text(note, "تعذر حفظ نتيجة الإصلاح.") // The only note there is.
                 }
             };
-            self.show(json!({"type": "repair", "finding_id": id, "text": shown}));
+            let mut event = json!({"type": "repair", "finding_id": id, "text": shown});
+            if visiting {
+                event["waiting"] = json!(true);
+            }
+            self.show(event);
         };
         let computer = self.machine.computer();
         let report = Engine { pc: computer.as_ref(), cache, ask, say: &say }.fix(finding)?;
@@ -461,7 +528,7 @@ impl Manager {
     /// a repair that was stopped for repeating.
     pub fn fix(&self, finding_id: &str, again: bool) -> Result<Status, Problem> {
         let _busy = self.start()?;
-        let _lock = self.start_changing()?;
+        let lock = self.start_changing()?;
         let cache = self.cache()?;
         let (scan_id, _) = cache.scan_times(1)?.pop().ok_or("there is no check yet".to_string())?;
         let findings = a3_fix::findings_of(&cache, scan_id)?;
@@ -471,13 +538,37 @@ impl Manager {
             let computer = self.machine.computer();
             Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {} }.try_again(finding_id)?;
         }
-        let status = self.repair(&cache, finding, &|step| self.ask(step_text(step), false))?;
+        let rule = finding["rule_id"].as_str().unwrap_or_default();
+        let status = self.repair(&cache, finding, &|step| match step.work {
+            Work::Visit(_) => self.ask_to_visit(finding),
+            _ => self.ask(json!({"type": "question", "kind": "change", "text": step_text(step), "undo": false})),
+        })?;
         self.report(scan_id)?;
+        let visited = matches!(a3_fix::button(self.machine.os(), rule), Some(Button::Visit(_)));
+        if visited && matches!(status, Status::Fixed | Status::NotYet) {
+            let text = a5_report::describe_status(status.name());
+            self.show(json!({"type": "visited", "finding_id": finding_id, "status": status.name(), "text": text}));
+            if status == Status::Fixed {
+                // What was behind it may show only now.
+                drop(lock);
+                self.check_now(true, false)?;
+            }
+        }
         Ok(status)
     }
 
+    /// Asks before sending the customer to the phone's settings, and says what to
+    /// do there.
+    fn ask_to_visit(&self, finding: &Value) -> bool {
+        let visit = a5_report::describe_visit(finding["rule_id"].as_str().unwrap_or_default());
+        self.ask(json!({
+            "type": "question", "kind": "visit", "undo": false, "text": visit.what, "yes": visit.button,
+            "steps": a5_report::explain(finding).steps,
+        }))
+    }
+
     /// Shows a question and waits for the answer.
-    fn ask(&self, question: Text, undo: bool) -> bool {
+    fn ask(&self, question: Value) -> bool {
         let (send, receive) = channel();
         *locked(&self.answer) = Some(send);
         // Looked at after `answer` is ready: closing does it the other way round.
@@ -485,7 +576,7 @@ impl Manager {
             *locked(&self.answer) = None;
             return false;
         }
-        self.show(json!({"type": "question", "text": question, "undo": undo}));
+        self.show(question);
         let yes = receive.recv_timeout(ANSWER_LIMIT).unwrap_or(false);
         *locked(&self.answer) = None;
         self.show(json!({"type": "question", "text": null}));
@@ -502,7 +593,8 @@ impl Manager {
         self.undo_if(fix_id, &|back| {
             let what = a5_report::describe_changes(&json!(back));
             let ar = format!("إعادة الإعداد السابق. {}", what.ar);
-            self.ask(Text { en: format!("Put the earlier setting back. {}", what.en), ar }, true)
+            let question = Text { en: format!("Put the earlier setting back. {}", what.en), ar };
+            self.ask(json!({"type": "question", "kind": "undo", "text": question, "undo": true}))
         })
     }
 
@@ -575,6 +667,10 @@ impl Manager {
     // ---- What the window shows ----
 
     fn show(&self, event: Value) {
+        if ["check", "repair", "question"].iter().any(|kind| event["type"] == *kind) {
+            let closed = event["type"] == "question" && event["text"].is_null();
+            *locked(&self.now) = if closed { Value::Null } else { event.clone() };
+        }
         (self.emit)(event);
     }
 
@@ -584,6 +680,7 @@ impl Manager {
         let checks: Vec<Value> =
             cache.scan_times(30)?.into_iter().map(|(id, at)| json!({"id": id, "at": at})).collect();
         let (mut report, mut map) = (Value::Null, Value::Null);
+        let os = self.machine.os();
         if let Some(scan) = cache.scans(1)?.pop() {
             // Missing if the app was closed in the middle of a check.
             report = match cache.report(scan.id)? {
@@ -593,22 +690,44 @@ impl Manager {
             let results = locked(&self.results);
             for p in report["problems"].as_array_mut().into_iter().flatten() {
                 let rule = p["rule_id"].as_str().unwrap_or_default();
-                p["can_fix"] = json!(a3_fix::REPAIRS.contains(&rule));
+                let button = a3_fix::button(os, rule);
+                let shown = button.map(|b| match b {
+                    Button::Repair => ("repair", text("Fix", "إصلاح")),
+                    Button::Visit(_) => ("visit", a5_report::describe_visit(rule).button),
+                });
+                p["router_page"] = json!(IN_ROUTER.contains(&rule) && router_page(&scan.discovery).is_some());
+                p["can_fix"] = json!(button.is_some());
+                p["button"] = json!(shown.map(|(kind, label)| json!({"kind": kind, "label": label})));
                 p["result"] = results[p["finding_id"].as_str().unwrap_or_default()].clone();
             }
             map = network_map(&scan.discovery);
         }
         let text = |lang| if report.is_null() { String::new() } else { a5_report::to_text(&report, lang) };
         let text = json!({"en": text(Lang::En), "ar": text(Lang::Ar)});
-        let logins = match self.vault() {
-            Ok(vault) => json!(vault.list().map(|(d, u)| json!({"device": d, "username": u})).collect::<Vec<_>>()),
-            Err(e) => json!({"error": e}),
+        let phone = self.on_phone();
+        let logins = if phone {
+            json!([]) // Passwords are never kept on a phone, so there's no file for them.
+        } else {
+            match self.vault() {
+                Ok(vault) => json!(vault.list().map(|(d, u)| json!({"device": d, "username": u})).collect::<Vec<_>>()),
+                Err(e) => json!({"error": e}),
+            }
         };
         Ok(json!({
             "type": "state",
             "busy": self.busy.load(Ordering::SeqCst),
             "admin": self.machine.computer().is_admin(),
-            "windows": Os::current() == Os::Windows,
+            "windows": os == Os::Windows,
+            "platform": match os {
+                Os::Windows => "windows",
+                Os::MacOs => "macos",
+                Os::Linux => "linux",
+                Os::Android => "android",
+            },
+            "version": self.machine.version(),
+            "features": {"restore": !phone, "logins": !phone, "auto_check": !phone, "save": true, "share": phone,
+                         "stop": true},
+            "now": *locked(&self.now),
             "notice": *locked(&self.notice),
             "settings": self.settings(),
             "report_text": text,
@@ -624,15 +743,22 @@ impl Manager {
         let saved = check_folder(&self.folder).ok();
         let saved = saved.and_then(|()| std::fs::read(self.folder.join("settings.json")).ok());
         let saved: Value = saved.and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default();
-        json!({
-            "lang": if saved["lang"] == "ar" { "ar" } else { "en" },
+        let one_of = |key: &str, words: &[&'static str]| words.iter().copied().find(|word| saved[key] == **word);
+        let mut settings = json!({
+            "lang": one_of("lang", &["ar", "en"]).unwrap_or_else(|| self.machine.lang()),
             "check_every_hours": saved["check_every_hours"].as_u64().filter(|h| [1, 6, 24].contains(h)).unwrap_or(0),
-        })
+        });
+        if self.on_phone() {
+            settings["check_every_hours"] = json!(0);
+            settings["welcomed"] = json!(saved["welcomed"] == true);
+            settings["look"] = json!(one_of("look", &["auto", "light", "dark"]).unwrap_or("auto"));
+        }
+        settings
     }
 
     fn change_settings(&self, new: &Value) -> Done {
         let mut settings = self.settings();
-        for key in ["lang", "check_every_hours"] {
+        for key in ["lang", "check_every_hours", "welcomed", "look"] {
             if !new[key].is_null() {
                 settings[key] = new[key].clone();
             }
@@ -640,6 +766,11 @@ impl Manager {
         check_folder(&self.folder)?;
         // In one step, so a power cut can't leave half a file.
         Ok(credential_manager::write_private(&self.folder.join("settings.json"), settings.to_string().as_bytes())?)
+    }
+
+    /// The address of the router's own page, if it answered in the last check.
+    pub fn router_page(&self) -> Result<Option<String>, String> {
+        Ok(self.cache()?.scans(1)?.pop().and_then(|scan| router_page(&scan.discovery)))
     }
 
     /// The latest report, to save or send.
@@ -656,6 +787,10 @@ impl Manager {
     pub fn handle(self: &Arc<Self>, command: Value) {
         if command["do"] == "answer" {
             return self.handle_answer(command["yes"] == true);
+        }
+        if command["do"] == "stop" {
+            // Only A1's part of a check: a repair is never cut off.
+            return self.stop.store(self.scanning.load(Ordering::SeqCst), Ordering::SeqCst);
         }
         let manager = self.clone();
         std::thread::spawn(move || manager.job(|| manager.run(&command).map(|()| true)));
@@ -701,6 +836,10 @@ impl Manager {
         let word = |key: &str| command[key].as_str().unwrap_or_default();
         let number = |key: &str| command[key].as_i64().ok_or_else(|| Problem::from(format!("{key} is missing")));
         match word("do") {
+            "undo" | "restore" | "save_login" | "remove_login" if self.on_phone() => Err(Problem {
+                plain: text("This isn't possible on a phone.", "هذا غير ممكن على الهاتف."),
+                technical: format!("{} on a phone", word("do")),
+            }),
             "show" => Ok(()),
             "check" => self.check(command["quick"] == true, false),
             "fix" => self.fix(word("finding_id"), command["again"] == true).map(drop),
@@ -758,6 +897,50 @@ fn step_text(step: &Step) -> Text {
     a5_report::describe_action(step.action, &step.what, &json!(step.changes()))
 }
 
+/// Problems that are solved in the router's own page.
+const IN_ROUTER: [&str; 5] =
+    ["ip_pool_near_exhaustion", "wifi_channel_recommendation", "pmtu_blackhole", "wps_enabled", "phone_wifi_open"];
+
+/// Only a device in a private network whose web page answered.
+fn router_page(scan: &Value) -> Option<String> {
+    let router = scan["gateway"].as_str()?;
+    let private = router.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private());
+    let its = scan["devices"].as_array()?.iter().find(|d| d["ip"] == router)?;
+    let answers = its["open_ports"].as_array()?.iter().any(|port| *port == 80);
+    (private && answers).then(|| format!("http://{router}/"))
+}
+
+/// What a device is, only if it says so itself: these names are only used by one
+/// kind of device.
+fn device_kind(scan: &Value, device: &Value) -> Option<&'static str> {
+    let ip = &device["ip"];
+    if ip.is_null() {
+        return None;
+    }
+    if *ip == scan["gateway"] {
+        return Some("router");
+    }
+    if *ip == scan["local_ip"] {
+        return Some(if scan["phone"].is_object() { "phone" } else { "computer" });
+    }
+    let all = |key: &str| scan[key].as_array().into_iter().flatten().filter(move |d| d["ip"] == *ip);
+    let services: Vec<&str> = all("mdns_devices")
+        .flat_map(|d| d["services"].as_array().into_iter().flatten())
+        // "Printer._ipp._tcp.local", or without the device's own name.
+        .filter_map(|s| s.as_str()?.split_once("._tcp")?.0.rsplit('.').next())
+        .collect();
+    [
+        ("printer", &["_ipp", "_ipps", "_printer"][..]),
+        ("camera", &["_axis-video", "_rtsp"]),
+        ("tv", &["_androidtvremote2"]),
+        ("storage", &["_adisk"]),
+        ("computer", &["_smb", "_afpovertcp"]),
+    ]
+    .into_iter()
+    .find(|(_, names)| services.iter().any(|s| names.contains(s)))
+    .map(|(kind, _)| kind)
+}
+
 /// The parts of a scan the map is drawn from.
 fn network_map(scan: &Value) -> Value {
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
@@ -771,6 +954,7 @@ fn network_map(scan: &Value) -> Value {
             json!({
                 "ip": d["ip"], "mac": d["mac"], "name": name, "vendor": Some(&d["vendor"]).filter(|v| known(v)),
                 "ports": d["open_ports"], "router": d["ip"] == scan["gateway"], "this": d["ip"] == scan["local_ip"],
+                "kind": device_kind(scan, &d),
             })
         })
         .collect();
@@ -1080,6 +1264,21 @@ mod tests {
         scan
     }
 
+    /// The same on a phone that is on this kind of network.
+    fn everything_wrong_on_a_phone(checked: &str) -> Value {
+        let n = BAD_NAME;
+        let mut scan = everything_wrong(checked != "none");
+        scan["dns_resolution"]["raw_working"] = json!(checked == "wifi");
+        scan["phone"] = json!({
+            "airplane": false, "wifi_on": true, "checked": checked, "default": "mobile", "vpn": false, "metered": true,
+            "data_saver": true, "validated": false, "captive": false,
+            "link": {"fixed_address": true, "private_dns_name": n, "proxy": n}, "wifi": {"open": true, "rssi": -80},
+        });
+        scan["wifi_connection"] =
+            json!({"ssid": n, "signal_dbm": -80, "noise_dbm": null, "band": "2.4 GHz", "channel": 3});
+        scan
+    }
+
     /// Puts each of a scan's values, one at a time, in place of something else.
     fn each_value(scan: &mut Value, path: String, test: &mut dyn FnMut(&str, &mut dyn FnMut(Value) -> Value)) {
         let keys: Vec<String> = match scan {
@@ -1149,6 +1348,18 @@ mod tests {
         rules.dedup();
         assert_eq!(rules.len(), 31, "every rule, or this test looks at too little: {rules:?}");
 
+        // On a phone each network has its own, and only one of them at a time.
+        let phones = ["wifi", "mobile", "none"].map(everything_wrong_on_a_phone);
+        let judged = phones.each_ref().map(|scan| judge(scan, ""));
+        for (rules, own) in judged.iter().zip([
+            &["phone_private_dns_broken", "phone_data_saver"][..],
+            &["phone_on_mobile_data", "phone_data_saver"],
+            &["phone_not_connected", "phone_data_saver"],
+        ]) {
+            let phone: Vec<&String> = rules.iter().filter(|r| r.starts_with("phone_")).collect();
+            assert_eq!(phone, own);
+        }
+
         let odd = [
             json!(null),
             json!(true),
@@ -1167,6 +1378,19 @@ mod tests {
             each_value(&mut everything_wrong(internet), String::new(), &mut |path, change| {
                 for value in &odd {
                     judge(&change(value.clone()), &format!("{path} = {value}"));
+                }
+            });
+        }
+        for mut scan in phones {
+            each_value(&mut scan, String::new(), &mut |path, change| {
+                // The rest was tried above.
+                if ["/phone", "/wifi_connection", "/channel_recommendation", "/gateway_latency"]
+                    .iter()
+                    .any(|p| path.starts_with(p))
+                {
+                    for value in &odd {
+                        judge(&change(value.clone()), &format!("on a phone, {path} = {value}"));
+                    }
                 }
             });
         }
@@ -1640,7 +1864,7 @@ mod tests {
         let (m, events) = manager("close-early", Pretend::default());
         m.closing.store(true, Ordering::SeqCst);
         let start = Instant::now();
-        assert!(!m.ask(text("?", "؟"), false) && start.elapsed() < Duration::from_secs(1));
+        assert!(!m.ask(json!({"type": "question", "text": "?"})) && start.elapsed() < Duration::from_secs(1));
         assert!(events.try_recv().is_err(), "nothing is shown");
         assert!(m.start_changing().is_err(), "and no new change starts");
         m.changing.store(false, Ordering::SeqCst);

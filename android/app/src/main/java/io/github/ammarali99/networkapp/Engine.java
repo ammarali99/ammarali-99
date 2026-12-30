@@ -1,0 +1,52 @@
+package io.github.ammarali99.networkapp;
+
+/**
+ * The door to the engines, which are written in Rust (rust/phone.rs, built as libphone.so).
+ * No Android in this file, so that a test can load it in an ordinary Java program.
+ */
+final class Engine {
+    static {
+        System.loadLibrary("phone");
+    }
+
+    private Engine() {}
+
+    /** Starts the engines, which keep their data in this folder. Returns null, or why they can't start. */
+    static native String start(String folder, Shell shell);
+
+    /** A command from the page, as JSON. Does not wait for the work to be done. */
+    static native void handle(String json);
+
+    /**
+     * Tells what happened to the app: "started", "resumed", "paused", "stopped", or "changed" (the network or a permission).
+     * Called on the main thread, so it must return at once: never wait here, not even for Shell.call.
+     */
+    static native void signal(String what);
+
+    /** The page, with this random word in the places that say NONCE. */
+    static native String page(String nonce);
+
+    /**
+     * What the engines ask of Android. Called from any thread. Never throws: null means "couldn't".
+     *
+     * <pre>
+     * what            argument          answer
+     * emit            an event (JSON)   null; the page gets it
+     * facts           "" or "networks"  JSON, see Phone.facts(); "networks" can take 6 seconds
+     * begin           ""                "ok": sockets now use the network that is checked, broadcasts arrive, the screen stays on
+     * end             ""                "ok": undoes "begin"
+     * retest          ""                "ok": Android tests the checked network again
+     * open            a screen          "ok" if a settings screen opened. The names are in Phone.SCREENS:
+     *                                   wifi_panel wifi airplane network vpn date data_usage app
+     * router          http://address    "ok" if a browser opened. Only for an address in a private network
+     * ask_permission  "wifi_name"       "ok"; when the person has answered, signal("changed") follows
+     * share           text              "ok" if Android's share sheet opened
+     * save            HTML              "ok" if the "Save as" screen opened. The result comes back as a command:
+     *                                   handle({"do":"saved","path":"name.html"}) or handle({"do":"save_failed","why":"..."}).
+     *                                   Nothing comes back when the person cancels
+     * </pre>
+     */
+    interface Shell {
+        String call(String what, String argument);
+    }
+}
