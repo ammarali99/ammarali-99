@@ -3277,7 +3277,8 @@ pub mod lan {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             let to = socket.local_addr().unwrap();
             let stop = std::sync::atomic::AtomicBool::new(false);
-            std::thread::scope(|scope| {
+            // Checked after the flood has been stopped, or a failure would never end.
+            let (count, took) = std::thread::scope(|scope| {
                 scope.spawn(|| {
                     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3285,10 +3286,12 @@ pub mod lan {
                     }
                 });
                 let start = Instant::now();
-                assert_eq!(listen(&socket, Duration::from_secs(30)).len(), 1000);
-                assert!(start.elapsed() < Duration::from_secs(20));
+                let count = listen(&socket, Duration::from_secs(30)).len();
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                (count, start.elapsed())
             });
+            assert_eq!(count, 1000);
+            assert!(took < Duration::from_secs(20), "{took:?}");
         }
 
         #[test]
