@@ -13,6 +13,7 @@ customers get doesn't take tools from PATH as root, which planted_tool checks.
 import os
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -87,7 +88,9 @@ def read_only_folder(data):
     os.chmod(data.parent, 0o755)
     for path in [data, *data.iterdir()]:
         os.chmod(path, 0o555 if path.is_dir() else 0o444)
-    code, out = done(manager(data, user=65534, group=65534, extra_groups=[]))
+    # An ordinary user may not be allowed into the folder the program was built in.
+    shutil.copy(PROGRAMS / "manager", data.parent / "manager")
+    code, out = done(manager(data, programs=data.parent, user=65534, group=65534, extra_groups=[]))
     assert code != 0 and out.strip(), (code, out)
     assert before == {p.name: p.read_bytes() for p in data.iterdir() if p.is_file()}, "files changed"
     print("  it says:", out.strip().splitlines()[-1][:200])
