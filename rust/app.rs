@@ -9,9 +9,11 @@
 //! with events. This file only passes them on, and does what needs a window:
 //! asking Windows for administrator rights, and choosing where to save a report.
 //!
-//! VERSION: 0.2.0
+//! VERSION: 0.2.1
 //!
 //! CHANGELOG
+//! 0.2.1 -- With engines that also run on a phone. Setting the clock back no longer
+//!          makes the saved history unreadable.
 //! 0.2.0 -- One copy at a time. The window can't stay on "One moment" any more.
 //!          Undo asks first. No check right after sleep. Settings for WebView2
 //!          from outside are ignored.
@@ -39,7 +41,7 @@ use tao::window::{Window, WindowBuilder};
 use wry::http::{Request, Response};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.2.1";
 
 const PAGE: &str = include_str!("app.html");
 

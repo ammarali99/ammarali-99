@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">تطبيق الشبكة</string>
+    <string name="share_title">مشاركة التقرير</string>
+    <string name="open_again">افتح من جديد</string>
+    <string name="update">تحديث</string>
+</resources>

@@ -1,6 +1,6 @@
 [package]
 name = "network-app"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Offline network diagnostic and self-healing app"
 publish = false
@@ -15,6 +15,14 @@ default = ["window"]
 window = ["dep:rfd", "dep:tao", "dep:wry"]
 # Lets a test script click through the window. Never in what customers get.
 self-test = ["window"]
+# The app on Android: the library that the Java part in android/ loads.
+# cargo ndk ... build --lib --profile phone --no-default-features --features phone
+phone = ["dep:jni"]
+
+[lib]
+name = "phone"
+path = "phone.rs"
+crate-type = ["cdylib"]
 
 # What customers start. It holds all the engines.
 [[bin]]
@@ -60,8 +68,10 @@ path = "manager.rs"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive"] }
 dns-lookup = "4.0"
-fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto"] }
+# "danger_timestamps": to read what was saved while the clock was wrong. See `unlock` in a6_cache.rs.
+fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto", "fernet_danger_timestamps"] }
 getrandom = "0.3"
+jni = { version = "0.22", optional = true }
 mac_address = "1.2"
 regex = "1.13"
 rfd = { version = "0.18", default-features = false, features = ["gtk3"], optional = true }
@@ -95,3 +105,11 @@ winresource = { version = "0.1", default-features = false }
 [profile.release]
 lto = "thin"
 strip = true
+
+# As small as it gets: people send the app to each other. Crashes must still
+# unwind, because the manager catches them.
+[profile.phone]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1

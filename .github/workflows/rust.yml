@@ -2,7 +2,8 @@ name: Rust
 
 on:
   pull_request:
-    paths: ["rust/**", ".github/workflows/rust.yml"]
+    # What only the phone app uses is tested by android.yml.
+    paths: ["rust/**", ".github/workflows/rust.yml", "!rust/phone.*", "!rust/tests/phone/**"]
   workflow_dispatch:
 
 permissions:

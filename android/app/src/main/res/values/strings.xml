@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Network App</string>
+    <string name="share_title">Share the report</string>
+    <string name="open_again">Open again</string>
+    <string name="update">Update</string>
+</resources>

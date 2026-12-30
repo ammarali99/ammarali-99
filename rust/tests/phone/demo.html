@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<!-- For trying the phone page on a computer. Never shipped. Start a small web server in the rust folder
+     (python -m http.server) and open tests/phone/demo.html: a page can't read its neighbour from file://. -->
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Network App: demo</title>
+<style>
+body { margin: 0; min-height: 100vh; display: flex; flex-wrap: wrap; gap: 32px; justify-content: center; align-items: center; background: #25324f; color: #fff; font: 16px/1.5 system-ui, sans-serif; }
+form { display: grid; gap: 12px; width: 220px; } label { display: grid; gap: 4px; } select { font: inherit; padding: 8px; }
+iframe { border: 10px solid #0a1230; border-radius: 30px; width: 380px; height: 800px; background: #fff; }
+</style>
+</head>
+<body>
+<form>
+  <label>Story<select name="scenario"></select></label>
+  <label>Language<select name="lang"><option value="ar">العربية</option><option value="en">English</option></select></label>
+  <label>Start with<select name="begin"><option value="welcome">First start</option><option value="home">Home</option><option value="checked">A finished check</option></select></label>
+  <label>A repair ends as<select name="after"><option value="">solved</option><option>not-yet</option><option>no-help</option><option>stopped</option><option>manual</option></select></label>
+  <label>Speed<select name="speed"><option>1</option><option selected>2</option><option>10</option></select></label>
+</form>
+<iframe title="The app"></iframe>
+<script>
+const form = document.forms[0];
+const names = { good: "All good", slow: "Slow Wi-Fi", provider: "Internet company down", dns: "Names don't work (DNS)", portal: "Login page", airplane: "Airplane mode", nowifi: "Wi-Fi off", mobile: "Mobile data", many: "Many devices, hostile names", cutoff: "Repair is cut off", error: "Engine error" };
+for (const [value, name] of Object.entries(names)) { form.scenario.append(new Option(name, value)); }
+async function play() {
+  const page = await (await fetch("../../phone.html")).text(), begin = form.begin.value;
+  const demo = { scenario: form.scenario.value, lang: form.lang.value, speed: Number(form.speed.value), welcomed: begin !== "welcome", checked: begin === "checked", after: form.after.value || null, permissions: { nearby: "not_needed", wifi_name: "ask" } };
+  const extra = `<script nonce="NONCE">window.DEMO = ${JSON.stringify(demo)};<\/script><script nonce="NONCE" src="demo.js"><\/script>`;
+  document.querySelector("iframe").srcdoc = page.replace("</head>", () => `${extra}</head>`);
+}
+form.addEventListener("change", play);
+play();
+</script>
+</body>
+</html>
