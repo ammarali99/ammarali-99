@@ -23,7 +23,8 @@
 //! 0.3.1 -- On a phone: the page hears that something changed before it hears how a
 //!          visit to the settings ended, and a report from before that is marked as
 //!          outdated until the next check. Two settings changed quickly after each
-//!          other are both kept.
+//!          other are both kept. A check that starts right after a setting was
+//!          changed no longer shows the first screen for a moment.
 //! 0.3.0 -- For Android: visits to the phone's settings, and what the page needs to
 //!          draw a phone (additions only). A check can be stopped.
 //! 0.2.0 -- Every job ends on the screen, also one that crashes. Undo asks first.
@@ -370,6 +371,8 @@ impl Manager {
     }
 
     fn start(&self) -> Result<Busy<'_>, Problem> {
+        // A state that says "not busy" is on the screen before the job's first word, never after it.
+        let _order = locked(&self.showing);
         if self.busy.swap(true, Ordering::SeqCst) {
             return Err(Problem {
                 plain: text("The app is still busy. Wait a moment.", "البرنامج ما زال مشغولاً. انتظر قليلاً."),
@@ -2004,6 +2007,18 @@ mod tests {
                 assert_eq!((&settings["lang"], &settings["check_every_hours"]), (&json!(lang), &json!(hours)));
             }
         }
+    }
+
+    /// Otherwise the window goes back to its first screen in the middle of a check.
+    #[test]
+    fn a_job_starts_after_a_state_that_is_just_being_shown() {
+        let (m, events) = manager("state-check", Pretend::default());
+        let showing = locked(&m.showing);
+        m.handle(json!({"do": "check", "quick": true}));
+        assert!(events.recv_timeout(Duration::from_millis(300)).is_err() && !m.busy.load(Ordering::SeqCst));
+        drop(showing);
+        wait_for(&events, "check");
+        assert_eq!(wait_for(&events, "state")["busy"], false);
     }
 
     #[test]
