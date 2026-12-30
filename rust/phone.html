@@ -593,7 +593,7 @@ const problems = () => ((state && state.report && state.report.problems) || []);
 const ABOUT = { phone: /airplane|clock|app_blocked|vpn_lock/, link: /wifi_weak|wifi_radio|not_connected/, router: /^gateway|fixed_address/, internet: /internet_unreachable|captive|throughput|vpn_active/, websites: /dns|proxy/ };
 const isAbout = (p, fault) => Boolean(fault && ABOUT[fault].test(p.rule_id));
 /** What needs a look: the worst first, and of those the one where the way stops. */
-function open() {
+function unsolved() {
   const fault = faultOf(way()), order = (p) => (p.severity === "critical" ? 0 : 2) + (isAbout(p, fault) ? 0 : 1);
   return problems().filter((p) => !p.solved && p.severity !== "info").sort((a, b) => order(a) - order(b));
 }
@@ -868,7 +868,7 @@ const routerValue = (path) => (path.router === "bad" ? "bad" : path.link === "ba
 const stops = (path) => ({ phone: path.phone, router: path.router === "unknown" && path.internet !== "unknown" && path.link !== "bad" ? "left_out" : routerValue(path), company: path.internet, internet: path.websites });
 
 function verdict() {
-  const report = state.report, path = report.facts.path || way(), top = open()[0], fault = faultOf(path);
+  const report = state.report, path = report.facts.path || way(), top = unsolved()[0], fault = faultOf(path);
   const text = top ? say(top.meaning) : say(report.summary);
   const title = (() => {
     if (report.status === "good") {
@@ -1185,7 +1185,7 @@ function panel() {
   }
   const report = state.report, checkButton = (label, main = true) => (main ? big : second)(label, check, { k: "check" });
   if (noNetwork()) {
-    const top = open()[0], mine = top && !outdated() && report.facts.path && ["phone", "link"].includes(faultOf(report.facts.path));
+    const top = unsolved()[0], mine = top && !outdated() && report.facts.path && ["phone", "link"].includes(faultOf(report.facts.path));
     if (!mine) {
       const air = phone.airplane;
       return [...notes(), heading(t(air ? "v_airplane" : "v_none")), para(t(air ? "v_airplane_text" : "v_none_text")), checkButton(t("check"))];
@@ -1197,7 +1197,7 @@ function panel() {
     return [...notes(), heading(t(fine ? "ready_fine" : "hello")), para(t(fine ? "ready_fine_text" : "hello_text")), checkButton(t("check")),
       report && para(t(outdated() ? "outdated" : "other_network"), "soft"), checkedAt];
   }
-  const { title, what, text } = verdict(), [top, ...others] = open();
+  const { title, what, text } = verdict(), [top, ...others] = unsolved();
   const info = problems().filter((p) => !p.solved && p.severity === "info"), solved = problems().filter((p) => p.solved);
   const list = (ps) => el("ul", { class: "rows" }, ps.map((p) => el("li", {}, problemRow(p))));
   return [...notes(), heading(title), what && el("h2", {}, what), para(text), top && actionButton(top), top && link(t("about"), () => go("problem", { id: top.finding_id })),
@@ -1213,7 +1213,7 @@ function outcomePanel() {
   if (outcome.status === "well") {
     return [heading(t("all_well")), para(t("v_good_text")), big(t("solved_ok"), done)];
   }
-  const p = problem(outcome.id), left = outdated() ? [] : open();
+  const p = problem(outcome.id), left = outdated() ? [] : unsolved();
   if (["fixed", "already-gone"].includes(outcome.status)) { // Also if the check after it failed: the notes say so.
     return [...notes(), heading(t("solved")), para(say(outcome.text || (p && p.result && p.result.text))), left.length ? big(t("solved_next"), done) : big(t("solved_ok"), done), technical(p && p.result && p.result.technical, "outcome")];
   }
@@ -1261,7 +1261,7 @@ const PAGES = {
     if (!p) {
       return gone();
     }
-    const a = action(p), path = state.report.facts.path, value = path && open()[0] === p ? faultOf(path) : null;
+    const a = action(p), path = state.report.facts.path, value = path && unsolved()[0] === p ? faultOf(path) : null;
     const result = say(p.result ? p.result.text : p.last_result);
     return [topbar(), inner(value && route(stops(path)), heading(say(p.title)), result && el("div", { class: "note" }, sign(p.solved ? "good" : "weak"), el("div", {}, el("p", {}, result))),
       el("h2", { class: "group" }, t("means")), para(say(p.meaning)),
@@ -1458,7 +1458,7 @@ function questionSheet() {
 }
 const SHEETS = {
   stop({ id }) {
-    const path = way(), value = stops(path)[id], f = (state && state.report && state.report.facts) || {}, top = open()[0], fault = faultOf(path);
+    const path = way(), value = stops(path)[id], f = (state && state.report && state.report.facts) || {}, top = unsolved()[0], fault = faultOf(path);
     const mine = top && !isBusy() && !isOld() && isAbout(top, fault) && ({ phone: ["phone"], router: ["link", "router"], company: ["internet"], internet: ["websites"] }[id]).includes(fault);
     const facts = { phone: [["address", f.local_ip]], router: [["wifi", f.wifi], ["band", f.wifi_band], ["address", f.router]], company: [["speed", f.download_mbps && `${f.download_mbps} Mbps`]], internet: [] }[id].filter(([, v]) => v);
     return [el("div", { class: "row" }, value === "left_out" ? sign("unknown") : sign(value), el("div", {}, heading(stopName(id)))), para(t("at")[id][value] || t("at")[id].unknown), mine && actionButton(top),
