@@ -825,8 +825,15 @@ impl Manager {
     /// The latest report, to save or send.
     pub fn export(&self, lang: Lang, page: bool) -> Result<String, String> {
         let cache = self.cache()?;
-        let (id, _) = cache.scan_times(1)?.pop().ok_or("there is no check yet")?;
-        let report = cache.report(id)?.ok_or("the latest check has no report")?;
+        // The newest check may still be on its way to a report, also in another copy of this program.
+        let mut report = None;
+        for (id, _) in cache.scan_times(KEEP_SCANS)? {
+            report = cache.report(id)?;
+            if report.is_some() {
+                break;
+            }
+        }
+        let report = report.ok_or("there is no report yet")?;
         Ok(if page { a5_report::to_html(&report, lang) } else { a5_report::to_text(&report, lang) })
     }
 
@@ -1592,6 +1599,9 @@ mod tests {
         m.handle(json!({"do": "answer", "yes": true})); // Nobody asked.
         wait_for(&events, "state");
         m.check(true, false).ok().unwrap();
+        assert!(m.export(Lang::En, true).is_ok());
+        // A check whose report isn't written yet.
+        m.cache().unwrap().write_scan(&json!({"local_ip": "192.168.1.5"}), None).unwrap();
         assert!(m.export(Lang::En, true).is_ok());
 
         // The files go bad while the app is open.

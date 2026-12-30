@@ -179,6 +179,7 @@ jobs:
           profile: pixel_6
           cores: 4
           ram-size: 4096M
+          disk-size: 8G
           script: bash -c "set -o pipefail; python3 -u rust/tests/phone/emulator.py apk ${{ matrix.only }} 2>&1 | tee emulator.txt"
       - name: Show the results
         if: always()

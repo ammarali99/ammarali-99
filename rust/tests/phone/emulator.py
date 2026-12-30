@@ -19,6 +19,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from xml.etree import ElementTree
 
 APP = "io.github.ammarali99.networkapp"
 WINDOW = f"{APP}/.MainActivity"
@@ -375,7 +376,9 @@ def closed_door():
         "our own address": "fetch('/other').then(() => 'open', () => 'closed')",
         "a picture": "new Promise((r) => { const i = new Image(); i.onload = () => r('open'); i.onerror = () => r('closed'); i.src = 'https://example.com/a.png'; })",
         "a script": "new Promise((r) => { const s = document.createElement('script'); s.src = 'https://example.com/a.js'; s.onload = () => r('open'); s.onerror = () => r('closed'); document.head.append(s); })",
-        "a window": "(() => { const w = window.open('https://example.com/'); return w ? 'open' : 'closed'; })()",
+        # Android may answer with the page's own window. What counts is that nothing is loaded in it.
+        "a window": "(async () => { const w = window.open('https://example.com/'); if (!w) return 'closed';"
+                    " await new Promise((r) => setTimeout(r, 2000)); return w === window && w.location.href === location.href ? 'closed' : 'open'; })()",
         "cookies": "(() => { document.cookie = 'a=1'; return document.cookie ? 'open' : 'closed'; })()",
     }
     for name, code in tries.items():
@@ -520,7 +523,11 @@ def log(name):
 
 def screen_text():
     sh("rm -f /sdcard/screen.xml; uiautomator dump /sdcard/screen.xml", timeout=90)
-    return " | ".join(t for t in re.findall(r'(?:text|content-desc)="([^"]+)"', sh("cat /sdcard/screen.xml")))
+    try:
+        screen = ElementTree.fromstring(sh("cat /sdcard/screen.xml"))
+    except ElementTree.ParseError:
+        return ""  # Nothing could be read this time.
+    return " | ".join(text for part in screen.iter() for text in (part.get("text"), part.get("content-desc")) if text)
 
 
 def release(apk):
