@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks a finished APK: what it may do, how big it is, and that it fits phones with 16 KB memory pages (Android 15 and newer).
-# And that nobody gets an app that listens to the pretend server of our own tests.
+# And that nobody gets an app that listens to the pretend server of our own tests, or has their door for an open Wi-Fi.
 #   check_apk.sh app.apk
 # Needs ANDROID_HOME, and the NDK in ANDROID_NDK_HOME. If the app was built with A7_SERVER and A7_KEYS, both have to be
 # set here too. The file's name says what it is: *test* is for testers, emulator-debug* for the tests on an emulator.
@@ -44,18 +44,21 @@ for lib in "$folder"/lib/*/*.so; do
   esac
 done
 
-# With the feature test-server the app also takes cards over plain http, and from a key that anybody can read here. Only
-# the app for the emulator has that. It's checked too, so that a search that finds nothing any more is noticed.
+# With the feature test-server the app also takes cards over plain http, and from a key that anybody can read here. And it
+# has a door through which it would send a router's password over an emulator's open Wi-Fi (phone.rs). Only the app for the
+# emulator may have these. That one is checked too, so that a search that finds nothing any more is noticed.
 holds() { grep -rqaiF -e "$1" "$folder"; }
 key=$(python3 "$(dirname "$0")/pretend_server.py" --public)
 [ ${#key} = 64 ] || { echo "FAIL    pretend_server.py doesn't tell its key"; exit 1; }
 marker=no; ! holds test-server-build || marker=yes
+door=no; ! holds test-door-closed-wifi || door=yes
 known=no; ! holds "$key" || known=yes
 case $(basename "$apk") in
   emulator-debug*) wanted=yes ;;
   *) wanted=no ;;
 esac
 [ "$marker" = "$wanted" ] && say ok "test-server-build is in it: $marker" || say FAIL "test-server-build is in it: $marker, not $wanted"
+[ "$door" = "$wanted" ] && say ok "the door for an open Wi-Fi is in it: $door" || say FAIL "the door for an open Wi-Fi is in it: $door, not $wanted"
 [ "$known" = "$wanted" ] && say ok "the public key of the tests is in it: $known" || say FAIL "the public key of the tests is in it: $known, not $wanted"
 if [ "$wanted" = no ]; then
   if [ -z "${A7_SERVER:-}" ]; then

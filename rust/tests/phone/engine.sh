@@ -14,7 +14,7 @@ javac -Xlint:all -Werror -d "$out" "$java/Engine.java" "$rust/tests/phone/Harnes
 # Xcheck looks for mistakes in how the library uses Java.
 java -Xcheck:jni -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED -Djava.library.path="$(dirname "$library")" -cp "$out" \
   io.github.ammarali99.networkapp.Harness "$out/data" "$@" 2>&1 | tee "$out/log"
-! grep -E "^(WARNING|FATAL)" "$out/log"
+if grep -E "^(WARNING|FATAL)" "$out/log"; then exit 1; fi
 [ $# -eq 0 ] || exit 0
 
 # The restart of a router, in a network of its own where there's nothing but that router.
@@ -44,13 +44,18 @@ fcntl.ioctl(ask, 0x890B, struct.pack("@L16s16s16sHhLPhPLLH", 0, to("239.0.0.0"),
                                      ctypes.addressof(name), 0, 0, 0))
 END
 export out library rust
-unshare -rn bash -euo pipefail -c '
-  python3 "$out/network.py"
-  python3 "$rust/tests/phone/pretend_router.py" --port 80 --password "Zq7!geheim" --away 6 --upnp --log "$out/router" > /dev/null &
-  router=$!
-  trap "kill $router" EXIT
-  until [ -s "$out/router" ]; do sleep 0.1; done
-  java -Xcheck:jni -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED -Djava.library.path="$(dirname "$library")" -cp "$out" \
-    io.github.ammarali99.networkapp.Harness "$out/restart" "$out/facts" "$out/router" 2>&1
-' | tee "$out/log"
-! grep -E "^(WARNING|FATAL)" "$out/log"
+for family in tenda tplink; do
+  export family
+  echo "      a router of $family"
+  unshare -rn bash -euo pipefail -c '
+    python3 "$out/network.py"
+    python3 "$rust/tests/phone/pretend_router.py" --port 80 --password "Zq7!geheim" --away 6 --upnp --family $family \
+      --log "$out/router-$family" > /dev/null &
+    router=$!
+    trap "kill $router" EXIT
+    until [ -s "$out/router-$family" ]; do sleep 0.1; done
+    java -Xcheck:jni -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED -Djava.library.path="$(dirname "$library")" -cp "$out" \
+      io.github.ammarali99.networkapp.Harness "$out/restart-$family" "$out/facts" "$out/router-$family" 2>&1
+  ' | tee "$out/log"
+  if grep -E "^(WARNING|FATAL)" "$out/log"; then exit 1; fi
+done

@@ -309,7 +309,9 @@ def choices(cards, situation):
         first += [] if signs & (ANSWERS["home_seen"] | {"home_visible", "home_missing"}) else ["ask:home_seen"]
     done = {t["what"] for t in situation["tried"] if t["end"] != "failed"}
     first += [f"do:{action}" for action in situation["offers"] if action not in done]
-    last = ["check:full"] * situation["quick"] + ["none"]
+    # If it's certain, or if the phone keeps the app offline, a whole check sees no more.
+    no_more = situation["sure"] == "certain" or signs & {"problem:phone_vpn_lock", "problem:phone_app_blocked"}
+    last = ["check:full"] * bool(situation["quick"] and not no_more) + ["none"]
     without = ONLY_ASK | (
         {"just_started", "router_starting"} if {"what": "restart_router", "end": "no-help"} in situation["tried"] else set()
     )
@@ -526,7 +528,7 @@ def by_hand(s):
     signs, ends = set(s["signs"]), {t["what"]: t["end"] for t in s["tried"]}
 
     def first_of(*wanted):
-        return next((c for want in wanted for c in offered if c.startswith(want)), None)
+        return next((c for want in wanted for c in offered if c == want or want == "do:" and c.startswith(want)), None)
 
     # A question or a repair that's left comes first, and a repair doesn't need an answer first.
     if best := first_of("ask:light", "ask:at_home", "ask:home_seen", "do:"):

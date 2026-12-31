@@ -147,14 +147,18 @@ jobs:
         # 29 is the oldest Android the app runs on. 37 is the newest, and its emulator isn't always healthy.
         api: [29, 34, 36, 37]
         android: [google_apis]
-        # "closed": the Wi-Fi has a password. Only then does the app restart a router, and an emulator has either this Wi-Fi
-        # or its usual open one. 29 shows only one screen, and 37 is busy enough with itself.
-        only: ["", closed]
+        # The restart of a router takes minutes each time, so each of the two pretend ones has a run of its own. 29 shows
+        # only one screen, and 37 is busy enough with itself.
+        only: ["", tenda, tplink]
         exclude:
           - api: 29
-            only: closed
+            only: tenda
+          - api: 29
+            only: tplink
           - api: 37
-            only: closed
+            only: tenda
+          - api: 37
+            only: tplink
         include:
           # An Android as on phones in shops, for the app as people get it. The others are test builds of Android.
           - api: 36
@@ -205,8 +209,10 @@ jobs:
           echo "no image for ${{ matrix.api }}" | tee -a image.txt
           exit 1
       - name: Use the app like a person
+        id: app
+        continue-on-error: true
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
-        with:
+        with: &emulator
           api-level: ${{ steps.image.outputs.level }}
           target: ${{ steps.image.outputs.target }}
           arch: x86_64
@@ -220,17 +226,32 @@ jobs:
           pre-emulator-launch-script: |
             [ ${{ matrix.api }} -lt 37 ] || find "$HOME" -maxdepth 6 -path "*.avd/config.ini" -exec sed -i -e "/^hw.mainKeys/d" -e "\$ a hw.mainKeys=yes" {} + || true
           # "software" is what Google suggests without a graphics card: the emulator chooses. The older name stays for the
-          # older ones, where it works. The last part makes the Wi-Fi with a password, with the words of emulator.py.
-          emulator-options: >-
-            -no-window -gpu ${{ matrix.api == 37 && 'software' || 'swiftshader_indirect' }} -no-snapshot -noaudio -no-boot-anim
-            ${{ matrix.only == 'closed' && '-netsim-args ''--wifi ZajilHome zajil-home-1''' || '' }}
+          # older ones, where it works.
+          emulator-options: -no-window -gpu ${{ matrix.api == 37 && 'software' || 'swiftshader_indirect' }} -no-snapshot -noaudio -no-boot-anim
           script: bash -c "set -o pipefail; python3 -u rust/tests/phone/emulator.py apk ${{ matrix.only }} 2>&1 | tee emulator.txt"
+      # Now and then the download of the emulator is broken, or Android dies while it starts. Only then, before anything was
+      # tried, it gets a second go. A test that failed never does.
+      - name: Start the emulator once more
+        id: again
+        if: steps.app.outcome == 'failure' && hashFiles('emulator.txt') == ''
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with: *emulator
+      - if: steps.app.outcome == 'failure' && steps.again.outcome == 'skipped'
+        run: exit 1
       - name: Show the results
         if: always()
         run: |
           [ -s emulator.txt ] || echo "the emulator didn't start" > emulator.txt
           rust/tests/phone/show.sh "API ${{ matrix.api }} ${{ matrix.only }}" emulator.txt "${{ job.status }}"
-          # This run is there for one thing. If the emulator couldn't do that, nobody should take it for a success.
-          if [ "${{ matrix.only }}" = closed ] && grep -q '^NOT TRIED' emulator.txt; then
-            echo "::warning title=API ${{ matrix.api }}: the restart of the router wasn't tried::$(grep -m 1 '^NOT TRIED' emulator.txt)"
+          # If the emulator couldn't do a part of it, nobody should take that for a success. (29 never can.)
+          if [ ${{ matrix.api }} != 29 ] && grep -q '^NOT TRIED' emulator.txt; then
+            echo "::warning title=API ${{ matrix.api }} ${{ matrix.only }}: a part wasn't tried::$(grep -m 1 '^NOT TRIED' emulator.txt)"
           fi
+      # What the person sees while the router restarts. No password is on them, see emulator.py.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && (matrix.only == 'tenda' || matrix.only == 'tplink')
+        with:
+          name: screens-${{ matrix.api }}-${{ matrix.only }}
+          path: apk/screens/*.png
+          if-no-files-found: warn
+          retention-days: 14

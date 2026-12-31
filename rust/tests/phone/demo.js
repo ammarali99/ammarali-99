@@ -202,7 +202,7 @@
   const suggested = () => ({
     own: next("ask", { own: true }), ask: next("ask", { title: QUESTIONS.light[0], question: { id: "light", text: QUESTIONS.light[0], about: QUESTIONS.light[1], answers: Object.entries(QUESTIONS.light[2]).map(([id, text]) => ({ id, text })) } }),
     card: next("card", { head: T("What to try next. Perhaps:", "الخطوة التالية. ربما:"), title: T("The wire between the router and the fibre box is probably loose", "السلك بين الراوتر وجهاز الفايبر غير موصول جيداً على الأغلب"),
-      text: T("This is only a guess, but it's quick to look at.", "هذا مجرد احتمال، لكن التأكد منه سريع."),
+      text: T("This is only a guess, so it may not be the cause.", "هذا مجرد احتمال، وقد لا يكون هو السبب."),
       steps: [T("Push both ends of that wire in firmly, and see that the fibre box has power.", "ثبّت طرفي هذا السلك جيداً، وتأكد أن جهاز الفايبر موصول بالكهرباء."), call] }),
     do: next("do", { title: RESTART, button: RESTART, action: "restart_router", text: T("Everyone on this Wi-Fi will be offline for about 3 minutes. No setting is changed.", "سينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. لن يتغير أي إعداد.") }),
     check: next("check", { title: T("Check everything once more", "افحص كل شيء مرة أخرى"), text: T("The last check was only a short one. A whole one sees more.", "كان الفحص الأخير قصيراً. الفحص الكامل يرى أكثر.") }),

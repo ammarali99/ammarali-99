@@ -39,7 +39,7 @@ cloud credential storage, and anything else that assumes connectivity.
   plain-language output, transparency about what the app is doing, and
   word-of-mouth distribution (local Facebook/WhatsApp business groups,
   hardware shop partnerships) over technical feature depth.
-- v1 ships **without** the AI layer, to get to market faster. AI is a
+- v1 ships **without** a language model, to get to market faster. AI is a
   planned later addition, not a launch blocker.
 
 ## Architecture
@@ -54,7 +54,7 @@ dashboard artifact — keep that panel in sync with this section).
 |---|---|---|
 | A1 | Discovery | Finds devices on the network. Current: ARP, ping, hostname, MAC vendor, port probing, Wi-Fi scan, mDNS. Planned additions: SNMP |
 | A2 | Rule Engine | Deterministic known-issue rules. Decides what needs fixing from A1's structured data |
-| AI1 | AI Advisory Layer | **Deferred to post-v1.** Runs locally on-device (never cloud — see constraint above). Does anomaly detection on A1's raw data and correlation on A2's findings, outputs confidence-scored *suggestions only* — never executes fixes itself. Versioned, with rollback, same as rules |
+| AI1 | AI Advisory Layer | On the phone it's rules written by hand (Ammar, 2026-12-31: "Tested rules now, AI later"), see "Current state". The plan for later: Runs locally on-device (never cloud — see constraint above). Does anomaly detection on A1's raw data and correlation on A2's findings, outputs confidence-scored *suggestions only* — never executes fixes itself. Versioned, with rollback, same as rules |
 | A3 | Fix Engine | Executes fixes, classified per-finding as **auto-fix**, **guided-fix**, or **not-fixable**. Idempotent, with a circuit-breaker that stops itself if a fix loops. Draws credentials from the Credential Manager |
 | A4 | Snapshot/Rollback Manager | Pre-fix snapshot before A3 touches anything, config rollback on demand, and **auto-rollback if the device becomes unreachable** after a fix attempt |
 | A5 | Report Generator | Plain-language report for non-technical users, in English and Arabic, from **offline templates**. Reads only from A6 (findings, fixes, and rollbacks by A3 or A4) and saves its report there |
@@ -137,22 +137,25 @@ ever sees what A7 chooses to push, on its own schedule.
 ## Current state
 
 **The whole local offline app is built, in Rust, with a window (2026-12-30).**
-Not built: A7 (needs the cloud part) and AI1 (planned after v1). Everything is
-in `rust/`, one file per engine:
+A7, AI1 and the server were added for Android (2026-12-31). The server isn't
+running anywhere yet. The app is in `rust/`, one file per engine, the server in
+`server/`:
 
 | File | Version | What it is |
 |---|---|---|
 | `a1_discovery.rs` | 0.22.0 | A1 |
-| `router.rs` | 0.2.1 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Also restarts it, with its password, for A3 on a phone. Only tried with pretend routers |
-| `a2_rules.rs` | 0.15.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 39 cards in `data/cards.json` |
+| `router.rs` | 0.3.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Also restarts it, with its password, for A3 on a phone. Only tried with pretend routers |
+| `a2_rules.rs` | 0.16.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 39 cards in `data/cards.json` |
 | `a3_fix.rs` | 0.6.1 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and can restart the router |
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
-| `a5_report.rs` | 0.5.1 | A5, English and Arabic |
-| `a6_cache.rs` | 0.9.0 | A6 |
+| `a5_report.rs` | 0.6.0 | A5, English and Arabic |
+| `a6_cache.rs` | 0.10.0 | A6 |
+| `a7_sync.rs` | 0.1.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address |
+| `ai1_advisor.rs` | 0.1.1 | AI1, only on a phone: picks the next step to try. Rules, no language model |
 | `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them to restart the router |
-| `manager.rs` | 0.5.1 | Starts each engine in order |
+| `manager.rs` | 0.6.0 | Starts each engine in order |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
-| `phone.rs` + `phone.html` | 0.3.1 | The Android app: the same engines as one library, and the page the customer sees |
+| `phone.rs` + `phone.html` | 0.4.1 | The Android app: the same engines as one library, and the page the customer sees |
 
 **Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
 app is a small Java shell in `android/` around `phone.rs`. Its look is new: a
@@ -182,8 +185,21 @@ sign-in, one restart, then it waits and says honestly whether that helped. **Onl
 tried with pretend routers.** The password is kept only on the phone, if the person
 wants that, and is reused only for a router that says which one it is. These routers
 use plain HTTP, so someone on the same Wi-Fi may be able to read it: the limits are
-in `rust/README.md`. No router setting is read or changed. Later steps (router
-settings, A7 and AI1) are not to be built before Ammar says so.
+in `rust/README.md`. No router setting is read or changed. Router settings are not
+to be built before Ammar says so.
+
+**A7 and the server (step 3, 2026-12-31: "i want you to build all").** After a yes,
+a finished fault goes to our server as fixed words only, never a name, address,
+Wi-Fi name, password or typed text. A person there improves the cards and signs them
+with a key that isn't on the server, and phones fetch them. The server is FastAPI and
+PostgreSQL in `server/`; `server/README.md` says how to install it. **None is rented or
+running; that needs Ammar's word.** Until then A7 is invisible and silent.
+
+**AI1 (step 4, 2026-12-31).** If the verdict isn't sure or a repair didn't help, the
+phone suggests one next step at a time from a safe list, and says whom to call when
+nothing is left. Ammar chose rules written by hand over Gemma 4, which picked worse in
+two trials (`rust/tests/ai/try_model.py`). A better model could replace one function,
+`pick`. The computer's window shows neither A7, AI1 nor the verdict yet.
 
 `rust/README.md` says how to run, build and test them, which problem gets which
 fix, what differs from Python and why, and the known gaps. The Python files stay
@@ -1077,7 +1093,7 @@ applied here):
 
 Everything else in this section's Python history predates A3, A5, the
 Credential Manager, the manager and the app window, which exist only in Rust.
-A7 and AI1 are not started yet.
+For A7 and AI1 see above.
 
 ## Flagged / open decisions
 
@@ -1290,6 +1306,6 @@ untested.
 - Add SNMP to A1's discovery methods (mDNS shipped in v0.15.0)
 - Expand A2's rule set further, once the real-hardware retest confirms the
   current rules
-- AI layer (AI1) stays deferred until after v1
-- Cloud backend (FastAPI + PostgreSQL) is last — it's opportunistic/optional
-  by design, so it shouldn't block or shape the on-device core
+- AI1 with a language model: only if one picks better than the rules do
+- Cloud backend: built in `server/`, not rented or running. It stays optional by
+  design, so it must never block or shape the on-device core

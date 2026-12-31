@@ -805,6 +805,40 @@ const TESTS = {
     await p.says("It works again");
     return p;
   },
+  async "next: in Arabic, another answer, and the app is closed in between"() {
+    const next = (x) => x.evaluate(() => { const n = document.querySelector("#panel .next"); return n && [n.dataset.next, getComputedStyle(n).direction, n.innerText.replaceAll("\u2060", "")]; });
+    const facts = phone(NOTHING, DOWN), old = await checked(facts);
+    await old.key("answer-light-red");
+    await old.says("خط الفايبر بلا إشارة");
+    assert.equal(await next(old), null);
+    const from = old.engine.events.length;
+    old.engine.write({ do: "check" });
+    old.state = await old.engine.done(from);
+    await old.waitForSelector('[data-next="end"]');
+    await everyWord(old, "ar");
+    assert.match((await next(old))[2], /لم يبقَ شيء نجربه هنا[^]*اتصل الآن بشركة الإنترنت/);
+    await old.end();
+    // Opened again: it still stands there. The person looks at the light once more.
+    const p = await open(facts, { folder: old.engine.folder });
+    await p.waitForSelector('[data-next="end"]');
+    await p.key("text-تغيير إجابتي");
+    await p.waitForSelector('#panel [data-k="next"]');
+    assert.deepEqual([await next(p), await p.locator("#panel .answers").count()], [null, 1], "what was said before is gone");
+    await p.key("answer-light-none");
+    await p.says("الخط أو شركة الإنترنت");
+    for (const words of [/ربما:[^]*السلك/, /ربما:[^]*شركة الإنترنت/, /لم يبقَ شيء نجربه هنا/]) {
+      p.state = await p.evaluate(() => state);
+      const [, way, text] = await next(p);
+      assert.equal(way, "rtl");
+      assert.match(text, words);
+      await everyWord(p, "ar");
+      const from = p.engine.events.length;
+      p.engine.write({ do: "check" });
+      await p.engine.done(from);
+      await sleep(100);
+    }
+    return p;
+  },
   async "next: the internet company is down"() {
     const p = await begins(merge(stuck({}, false), ACCESS));
     await sees(p, "No internet reaches your router", RED, LIGHT);

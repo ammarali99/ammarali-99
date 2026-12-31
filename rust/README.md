@@ -9,22 +9,24 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.22.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.2.1, which [recognises the router](#recognising-the-router) and can restart it |
-| A2 Rule Engine | `a2_rules.rs` v0.15.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
+| A1 Discovery | `a1_discovery.rs` v0.22.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.3.0, which [recognises the router](#recognising-the-router) and can restart it |
+| A2 Rule Engine | `a2_rules.rs` v0.16.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
 | A3 Fix Engine | `a3_fix.rs` v0.6.1 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A5 Report Generator | `a5_report.rs` v0.5.1 | New. Explains everything in plain English and Arabic |
-| A6 Encrypted Cache | `a6_cache.rs` v0.9.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers and verdicts |
+| A5 Report Generator | `a5_report.rs` v0.6.0 | New. Explains everything in plain English and Arabic |
+| A6 Encrypted Cache | `a6_cache.rs` v0.10.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers, verdicts, finished faults and newer cards |
+| A7 Sync | `a7_sync.rs` v0.1.0 | New, only on a phone. [Learning from cases](#learning-from-cases). Off until there's a server |
+| AI1 Advisor | `ai1_advisor.rs` v0.1.1 | New, only on a phone. [What to try next](#what-to-try-next). Rules written by hand, no language model |
 | Credential Manager | `credential_manager.rs` v0.3.0 | New. Keeps router logins. Only the phone uses them, to [restart the router](#restarting-the-router) |
-| Manager | `manager.rs` v0.5.1 | New. Starts each engine when it's its turn |
+| Manager | `manager.rs` v0.6.0 | New. Starts each engine when it's its turn |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
-| Phone app | `phone.rs` + `phone.html` v0.3.1 | New. The same on Android |
+| Phone app | `phone.rs` + `phone.html` v0.4.1 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `Cargo.toml`, which lists the libraries; and the tests. Engines that
 need another one load its file instead of copying it, so keep all the files together.
 
-A7, the cloud backend and AI1 aren't started.
+The server that A7 talks to is in `../server`, with a guide of its own. It isn't running anywhere yet.
 
 ## How the engines work together
 
@@ -191,18 +193,46 @@ LOS light is red"), goes down the 39 cards in `data/cards.json`, and takes the f
 - To add a verdict: a card with its signs and its words in both languages, and a situation for it in
   `tests/phone/cases.json`. Order matters. A test refuses unknown signs, missing words, and blaming nobody for certain.
 
+### What to try next
+
+If the verdict isn't sure, or a repair didn't help, the page suggests one next step, as a technician would: a question whose
+answer decides, a repair that A3 offers right now, a verdict that nearly fits, or a full check. `ai1_advisor.rs` makes the list
+of what's possible (`choices`) and picks one (`pick`). It works on every phone, at once and without internet.
+
+- It never repairs anything and never says who's to blame. A repair still needs a yes, with all of A3's limits.
+- It only sees A2's signs, in fixed words, and can only pick from its own list. Names and router texts never reach it.
+- Nothing is suggested twice for one fault, for 24 hours. If nothing is left, it says so, and whom to call.
+- **Why no language model:** two trials on GitHub had Gemma 4 E2B and E4B pick from the same lists. On 20 situations that
+  nobody had tuned anything for, the rules picked well in 17, E2B in 15 at best (and once something forbidden), E4B in 12. A model would
+  also be a download of 2.6 GB. `tests/ai/try_model.py` compares any other one, and only `pick` would be replaced.
+
+### Learning from cases
+
+When a fault is over, the app can ask what helped and, only after a yes, send the case to our server. A person there turns
+cases into better cards, and phones get them by themselves. `a7_sync.rs` is the only part that talks to that server. **An app
+built without the variables `A7_SERVER` and `A7_KEYS` shows none of this and never connects.** No server runs yet.
+
+- **What a case holds** is 14 fixed fields with fixed words: the router's brand and model from our own list, the signs, the verdict,
+  what was tried and how it ended. No name, address, Wi-Fi name, password or typed text. The page shows exactly what's
+  sent before it's sent, and the yes can be taken back.
+- **When:** at most once an hour, never during a check or a repair, and nothing waits for it.
+- **New cards** count only if one of two keys signed them, A2 understands them completely, and their number is higher. Whoever
+  takes over the server can't send any. Cards signed with the spare key end the first key for good on that phone.
+- Cards are only words and signs. They can't bring a new repair or a link.
+
 **Tests**, none of which need Android except the last:
 
-    cargo test --lib --no-default-features    # 104 situations and their verdicts, and a pretend Android
+    cargo test --lib --no-default-features --features phone  # 114 situations and their verdicts, and a pretend Android
     node tests/phone/page.mjs                 # the page with a pretend engine (needs Playwright)
     node tests/phone/seam.mjs                 # the page with the real engine, on a pretend phone
     tests/phone/engine.sh                     # the library as Java loads it (needs a JDK)
     tests/phone/emulator.py                   # the whole app on an emulator, with real faults. GitHub runs it
 
 The emulator test really cuts the network (airplane mode, a dead line, a silent router, dead mobile data, a firewall for
-this app only) and mends it. If the app ever doesn't answer Android in time, it prints the reason and where it stood.
-When Google's own services die there and Android ends our app with them, it repeats that one test once and says so. Our
-own crashes always count.
+this app only) and mends it. With `tenda` or `tplink` it restarts a pretend router, through a door that only the app for
+emulators has: there the emulator's Wi-Fi, which has no password, counts as one that has. If the app ever
+doesn't answer Android in time, it prints the reason and where it stood. When Google's own services die there and Android
+ends our app with them, it repeats that one test once and says so. Our own crashes always count.
 
 **Known gaps on Android**
 - The verdicts were only tried with pretend routers and on emulators. What real Tenda, TP-Link and Huawei boxes say
@@ -362,6 +392,8 @@ it on all three systems. It needs `cargo build --features self-test`, which is n
 - A4 can switch firewall rules off on Windows only, and can turn a Mac's proxy off but not on.
 - A4 covers this computer only. No router setting is read or changed; a phone can only restart the router.
 - The Wi-Fi radio switch hasn't been tried on a real Windows computer with Wi-Fi yet. Test it carefully.
+- A7 and AI1 are for the phone. The computer's window shows neither them nor the verdict yet.
+- The server has only run on GitHub's test machines, never on a rented one, and no real phone has sent a case.
 - The cache key sits in a file next to the database, also on Windows, so another program of the same user could read or
   change it. An installer could use a folder only administrators can write to.
 
@@ -371,5 +403,5 @@ Python's standard library covered most of this; Rust's is smaller, so the module
 into the program, so there is still nothing to install: `clap` (options), `serde`/`serde_json` (JSON), `regex`,
 `roxmltree` (UPnP replies), `ureq` (HTTP), `socket2` and `dns-lookup` (network sockets and names), `mac_address`,
 `getrandom`, `sha2` (finding ids), `aes`, `base64`, `cbc`, `hmac`, `md-5`, `rsa` and `sha1` (only for the logins of routers, whose
-own pages want these; the app's files are locked by `fernet`), `chrono` (times), `rusqlite` with `fernet` (the encrypted cache), and on Windows
+own pages want these; the app's files are locked by `fernet`), `aws-lc-rs` (the signature of new cards; `rustls` brings it anyway), `chrono` (times), `rusqlite` with `fernet` (the encrypted cache), and on Windows
 `winreg` and `windows-sys` (settings that have no command). The window uses `wry` and `tao`, and `rfd` for the save dialog.

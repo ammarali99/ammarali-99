@@ -2,11 +2,13 @@
 Uses the real Android app on an emulator like a person: runs checks, turns the phone around, leaves and comes back,
 goes through each repair. For that it really breaks the emulator's network and puts it back.
 
-    python3 tests/phone/emulator.py FOLDER [release|closed]     (with emulator-debug.apk and emulator-release.apk)
+    python3 tests/phone/emulator.py FOLDER [release|tenda|tplink]     (with emulator-debug.apk and emulator-release.apk)
 
 With "release" it tries only what customers get, on an emulator with an Android as it is on phones in shops.
-With "closed" it tries what needs a Wi-Fi with a password: the restart of the router. The emulator has to make that Wi-Fi
-when it starts, instead of its usual open one:  -netsim-args '--wifi ZajilHome zajil-home-1'  (emulator 36.5 or newer).
+With "tenda" or "tplink" it tries the restart of such a router, which pretend_router.py plays. An emulator's Wi-Fi has no
+password, and there the app restarts nothing. So these runs open a door that only emulator-debug.apk has: that Wi-Fi then
+counts as one with a password. The usual run leaves it shut, and tries that the app asks for no password there. The
+pictures of the screen go into FOLDER/screens. The router's password is in none of them.
 
 Whatever an emulator can't show is listed after "NOT TRIED" in the last line, so "all passed" really means all.
 
@@ -18,16 +20,19 @@ the letters that a WebView asks for. If Android's log names exactly that as the 
 more, with a note. A crash of our own always counts.
 """
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
+import zlib
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -44,9 +49,11 @@ FREE = "!isBusy() && !now"
 CUT = "zajil_test"
 # Of the pretend router, whose address in the emulator is 10.0.2.2.
 SECRET = "Zq7!geheim"
-# A Wi-Fi with a password. android.yml has the same two words.
-CLOSED, CLOSED_PASSWORD = "ZajilHome", "zajil-home-1"
+# With this file the emulator's Wi-Fi counts as one with a password (phone.rs, only with the feature test-server).
+DOOR = "no_backup/data/test-door-closed-wifi"
 failed = []
+# Where the pictures of the screen go.
+screens = Path("screens")
 # What couldn't be tried here, and why.
 untried = []
 pids = set()
@@ -157,11 +164,6 @@ def wifi_state():
     """What Android itself says about its Wi-Fi, in short."""
     text = sh("cmd wifi status") if android() >= 30 else sh("dumpsys wifi | grep -m 3 -E 'Wi-Fi is|mNetworkInfo'")
     return " / ".join(line.strip()[:200] for line in text.splitlines()[:4])
-
-
-def on_closed_wifi():
-    """Whether the phone is on the Wi-Fi with a password."""
-    return f'"{CLOSED}"' in sh("cmd wifi status")
 
 
 def notes_of_hangs():
@@ -310,10 +312,10 @@ page = Page()
 def start(connect=True):
     text = sh(f"am start -W -n {WINDOW}")
 
-    nudged = time.time()
+    nudged, stuck = time.time(), 0
 
     def in_front():
-        nonlocal nudged
+        nonlocal nudged, stuck
         if on_top() == APP:
             if APP in focus():
                 return True
@@ -321,6 +323,12 @@ def start(connect=True):
             # keep it from settling, so that is done seldom.
             if time.time() - nudged < 15:
                 return False
+            stuck += 1
+            home = re.match(r"[\w.]*launcher[\w.]*", focus())
+            if stuck > 1 and home:
+                # The home screen hangs, not our app: Android has already told ours that it's in front.
+                print(f"      note: {home[0]} doesn't let go of the keys, and is started anew")
+                sh(f"am force-stop {home[0]}")
             sh("input keyevent KEYCODE_HOME")
         nudged = time.time()
         # Something of a phone that has just been started lies over it: the lock, the first set-up, a late home screen.
@@ -737,11 +745,11 @@ def router_silent():
 class Router:
     """pretend_router.py on this computer, which is what the emulator sees at its router's address."""
 
-    def __init__(self, away):
+    def __init__(self, family, away=20):
         self.log = Path(tempfile.mkdtemp()) / "router.txt"
         self.log.touch()
         self.program = subprocess.Popen([sys.executable, str(Path(__file__).with_name("pretend_router.py")), "--port", "80",
-                                         "--password", SECRET, "--away", str(away), "--upnp", "--says", "10.0.2.2",
+                                         "--family", family, "--password", SECRET, "--away", str(away), "--upnp", "--says", "10.0.2.2",
                                          "--log", str(self.log)],
                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8")
 
@@ -766,28 +774,6 @@ class Router:
     def asked(self):
         """How often it got a wrong password, the right one, and a restart."""
         return self.count("login wrong"), self.count("login ok"), self.count("restart")
-
-
-def join_closed_wifi():
-    """The app sends no password through a Wi-Fi that is open, as the emulator's own is. Android tells apps so since 12.
-    So this emulator was told to make another one. Returns False if it didn't."""
-    text = ""
-    for turn in range(6):
-        # Usually the shell may do it. Some versions want root.
-        text = sh(f"{'su 0 ' if turn % 2 else ''}cmd wifi connect-network {CLOSED} wpa2 {CLOSED_PASSWORD}")
-        try:
-            until("the Wi-Fi with a password", 40, on_closed_wifi, every=2)
-            say(True, "on a Wi-Fi with a password", wifi_state())
-            return True
-        except TimeoutError:
-            print(f"      note: not on it yet: {text[:200]}; {wifi_state()}")
-    sh("cmd wifi start-scan")
-    time.sleep(8)
-    seen = sh("cmd wifi list-scan-results; su 0 cmd wifi list-scan-results")
-    print("".join(f"      in the air: {line.strip()[:160]}\n" for line in seen.splitlines()[:6]), end="")
-    if CLOSED in seen:
-        raise RuntimeError(f"the emulator made the Wi-Fi {CLOSED}, but the phone doesn't join it: {text[:200]}")
-    return False
 
 
 def answers_here(port):
@@ -821,107 +807,261 @@ def cut_off_at_home():
     return report["problems"][0]
 
 
-def ask_to_restart(problem, password=None, remember=True):
+def press(what, *keys):
+    """Taps the first of these buttons that is on the screen. The page takes no second tap for a moment."""
+    time.sleep(2)
+    chosen = ", ".join(f'[data-k="{key}"]:enabled' for key in keys)
+    page.wait(f"a button: {what}", 30, f"""(() => {{ const place = document.querySelector('dialog[open]') || document;
+        const b = place.querySelector({json.dumps(chosen)}); b && b.click(); return Boolean(b); }})()""")
+
+
+def fill(password, remember):
+    """Types into the sheet, as far as the page can tell."""
+    typed = page.js(f"""(() => {{ const field = document.querySelector('dialog[open] [data-k="router-password"]');
+        const keep = document.querySelector('dialog[open] [data-k="router-remember"]');
+        field.value = {json.dumps(password)}; field.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        if (keep && keep.checked !== {json.dumps(remember)}) {{ keep.click(); }}
+        return field.type === 'password' && (!keep || keep.checked === {json.dumps(remember)}); }})()""")
+    if not typed:
+        raise RuntimeError("the sheet doesn't take the password as it should")
+
+
+def ask_to_restart(name, password=None, remember=True):
+    """Taps the button, fills in the sheet, and says yes. Returns the question."""
     page.js("heard.length = 0")
-    page.send(do="fix", finding_id=problem["finding_id"])
+    press("restart the router", "second-restart", "big-retype", "second-retry", "big-main")
     question = page.wait("the question about the restart", 90, "heard.find((e) => e.type === 'question' && e.kind === 'restart')")
-    if password and is_hidden() is not None:
-        until("no picture of the password's sheet", 15, is_hidden)
-    typed = {"password": password, "name": "admin", "remember": remember} if password else {}
-    page.send(do="answer", yes=True, **typed)
+    page.wait("the sheet", 20, "document.querySelector('dialog[open] .its')?.textContent === (question && question.router)")
+    asks = page.js("Boolean(document.querySelector('dialog[open] [data-k=\"router-password\"]'))")
+    if asks is not bool(password):
+        raise RuntimeError(f"the sheet asks for a password: {asks}")
+    if password:
+        fill(password, remember)
+        if is_hidden() is None:
+            time.sleep(5)
+        else:
+            until("no picture of the password's sheet", 15, is_hidden)
+            time.sleep(1)
+        # Not kept if anything can be seen in it.
+        shown = colours(*screen())
+        say(shown < 3, f"{name}: a picture of the password's sheet shows nothing", f"{shown} colours")
+    else:
+        picture(f"{name}, the question")
+    press("yes", "big-main")
+    page.wait("the sheet closes", 20, "!document.querySelector('dialog[open]')")
     return question
 
 
-def restarted(name, router, before):
-    """The router is off after exactly one more restart, and the line comes back meanwhile."""
+def screen():
+    """What a screenshot shows: width, height, and four bytes for each dot."""
+    data = subprocess.run(["adb", "exec-out", "screencap"], capture_output=True, timeout=60).stdout
+    width, height = struct.unpack_from("<2I", data) if len(data) > 16 else (0, 0)
+    if not width or len(data) - width * height * 4 not in (12, 16):
+        raise RuntimeError(f"no picture of the screen: {data[:80]!r}")
+    return width, height, data[-width * height * 4:]
+
+
+def colours(width, height, dots):
+    """How many colours are in the middle of the picture, without the bars that Android draws itself."""
+    line = width * 4
+    rows = (dots[y * line:(y + 1) * line] for y in range(height // 8, height * 7 // 8, 16))
+    return len({row[x:x + 3] for row in rows for x in range(0, line, 16)})
+
+
+def picture(name):
+    """Keeps a picture of the screen, for people to look at. No password is ever on it: the sheet with one can't be taken."""
+    width, height, dots = screen()
+    line = width * 4
+    part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + dots[y * line:(y + 1) * line] for y in range(height))
+    screens.mkdir(parents=True, exist_ok=True)
+    file = screens / f"{len(list(screens.iterdir())) + 1:02} {name.replace(':', ',')}.png"
+    file.write_bytes(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">2I5B", width, height, 8, 6, 0, 0, 0))
+                     + part(b"IDAT", zlib.compress(rows, 6)) + part(b"IEND", b""))
+    shown = colours(width, height, dots)
+    say(shown > 5, f"a picture: {name}", f"{shown} colours")
+
+
+def restarted(name, router, before, works=True):
+    """The router is off after exactly one more restart, and the line comes back meanwhile, or doesn't."""
     until("the router goes off", 150, lambda: router.count("away") > before)
-    mend()
-    say(True, f"{name}: the router restarts", router.asked())
+    if works:
+        mend()
+    say(router.count("away") == before + 1, f"{name}: the router restarts", router.asked())
+    page.wait("the time that it takes so far", 60, "Boolean(document.getElementById('since')?.textContent)")
+    picture(f"{name}, waiting")
 
 
-def ends(name, status):
+def ends(name, status, words):
+    """How it ends, and that the screen says so."""
     event = page.wait("the end of the restart", 420, "heard.find((e) => e.type === 'visited')")
-    say(event["status"] == status, f"{name}: {status}", event["text"]["en"])
+    text = event["text"]["en"]
+    say(event["status"] == status and re.search(words, text), f"{name}: {status}", text)
     page.wait("the app is free", 240, FREE)
+    page.wait("the end on the screen", 20, f"document.querySelector('main:not([hidden])').textContent.replaceAll('\\u2060', '').includes({json.dumps(text)})")
+    time.sleep(1)
+    picture(f"{name}, the end")
 
 
-def restart_router():
-    """The app signs in to a router and restarts it: a real login over the emulator's network, a real Keystore, and an
-    app that is closed in the middle. The router's own log counts what it was asked."""
+def open_wifi():
+    """The emulator's own Wi-Fi has no password. Anybody near could read what is sent there, so the app asks for no router's
+    password, although it knows this router and restarting it would be the thing to do."""
+    if android() < 31:
+        not_tried("no password over an open Wi-Fi", "before version 12 Android doesn't tell whether a Wi-Fi is open")
+        return
     try:
-        # Before version 12 Android doesn't tell whether there's a password, and the app asks the person.
-        closed = android() < 31 or on_closed_wifi()
-        if "closed" in sys.argv and not closed:
-            raise RuntimeError(f"the phone left the Wi-Fi with a password: {wifi_state()}")
         sh("svc data disable")
         ask_the_router(True)
-        with Router(away=20) as router:
+        with Router("tenda") as router:
             answers_here(80)
             problem = cut_off_at_home()
-            if not closed:
-                say(not problem.get("restart") and not problem["button"], "an open Wi-Fi: no password is asked for", problem["button"])
-                say(router.asked() == (0, 0, 0), "and none was sent", router.asked())
-                not_tried("the restart of the router", "this emulator's Wi-Fi is open. The run \"closed\" has one with a password")
-                return
-            offered = (problem["button"] or {}).get("kind") == "restart"
-            say(offered, "the app offers to restart the router", problem.get("restart"))
-            if not offered:
-                # Everything below would only wait for a question that never comes.
-                print(f"      what the app knows: {page.js('JSON.stringify([state.router_check, phone])')[:700]}")
-                print(f"      asked of the router: {router.asked_for()}")
-                return
+            known = page.js("state.router_check")
+            say(known.get("supported") is True, "it knows the router", known)
+            say(not problem.get("restart") and (problem["button"] or {}).get("kind") != "restart", "an open Wi-Fi: no password is asked for", problem["button"])
+            page.send(do="fix", finding_id=problem["finding_id"])
+            time.sleep(10)
+            say(router.asked() == (0, 0, 0), "and none was sent", router.asked())
+    finally:
+        ask_the_router(False)
+        after_a_cut()
 
-            say(is_hidden() is not True, "the app can be seen in the list of recent apps")
-            known = ask_to_restart(problem, "not the password")["can_remember"]
-            if not known:
-                print("      note: the router can't say here which one it is, so its password isn't kept, and the Keystore isn't tried")
-            ends("a wrong password", "failed")
-            say(is_hidden() is not True, "and again after the password was sent")
-            say(router.asked() == (1, 0, 0) and not page.js("state.router_check.saved"), "it was tried once, and isn't kept", router.asked())
-            ask_to_restart(page.js("state.report.problems[0]"), SECRET)
-            restarted("with the password", router, 0)
-            ends("with the password", "fixed")
-            healthy("the internet after the restart", page.js("state.report"))
 
-            problem = cut_off_at_home()
-            say(problem["restart"]["saved"] is known, f"the password is kept: {known}", problem["restart"])
-            question = ask_to_restart(problem, None if known else SECRET)
-            restarted("closed in the middle", router, 1)
-            sh(f"am force-stop {APP}")
-            time.sleep(5)
-            start()
-            say(question["saved"] is known and page.js("Boolean(isBusy() || now) || state.history[0].status === 'fixed'"), "opened again, it goes on")
-            page.wait("the end of the restart", 420, f"{FREE} && state.history[0].status !== 'started'")
-            say(page.js("state.history[0].status") == "fixed", "closed in the middle: fixed", page.js("state.history[0]"))
-            say(router.asked() == (1, 2, 2), "two logins and two restarts, never one more", router.asked())
-            nowhere()
+def open_door():
+    """From now on the emulator's Wi-Fi counts as one with a password."""
+    sh(f"run-as {APP} touch {DOOR}")
+    if DOOR not in sh(f"run-as {APP} ls {DOOR}").split():
+        raise RuntimeError("the door for this test can't be opened")
 
-            problem = cut_off_at_home()
-            say(not problem["button"] and problem["restart"]["blocked"]["id"] == "twice", "not a third time today", problem["restart"])
 
-            # As new, and then the phone leaves the Wi-Fi in the middle.
-            mend()
-            sh(f"pm clear {APP}")
-            start()
-            page.send(do="settings", lang="en", welcomed=True)
-            page.wait("the setting", 10, "state.settings.welcomed === true && state.settings.lang === 'en'")
-            healthy_again()
-            problem = cut_off_at_home()
-            say(problem["restart"]["saved"] is False, "a new start of everything forgets the password", problem["restart"])
-            ask_to_restart(problem, SECRET, remember=False)
-            until("the router goes off", 150, lambda: router.count("away") > 2)
-            sh("cmd connectivity airplane-mode enable")
-            time.sleep(30)
-            mend()
-            sh("cmd connectivity airplane-mode disable")
-            ends("airplane mode in the middle", "fixed")
-            say(router.asked() == (1, 3, 3), "still one restart for each yes", router.asked())
-            say(not page.js("state.router_check.saved"), "and the password isn't kept, as wished")
-            nowhere()
+@contextlib.contextmanager
+def at_home_with(family):
+    """A home with this router and no mobile data. At the end everything is as it was."""
+    try:
+        sh("svc data disable")
+        ask_the_router(True)
+        open_door()
+        with Router(family) as router:
+            answers_here(80)
+            yield router
     finally:
         sh("cmd connectivity airplane-mode disable")
         ask_the_router(False)
         after_a_cut()
+
+
+def offers_restart(problem, router):
+    """Whether the app offers it. Without that everything after it would only wait for a question that never comes."""
+    offered = (problem["button"] or {}).get("kind") == "restart"
+    say(offered, "the app offers to restart the router", problem.get("restart"))
+    if not offered:
+        print(f"      what the app knows: {page.js('JSON.stringify([state.router_check, phone])')[:700]}")
+        print(f"      asked of the router: {router.asked_for()}")
+    return offered
+
+
+def which_one(question, router):
+    """Whether the router could say over UPnP which one it is. Only then the app keeps its password."""
+    known = question["can_remember"]
+    if not known:
+        not_tried("the saved password and Android's Keystore",
+                  f"the router's word over UPnP which one it is doesn't get through this emulator; the router was asked {router.count('ask UPnP')} times")
+    return known
+
+
+def restart_tenda():
+    """The app signs in to a router and restarts it: a real login over the emulator's network, a real Keystore, and an
+    app that is closed in the middle. The router's own log counts what it was asked."""
+    with at_home_with("tenda") as router:
+        problem = cut_off_at_home()
+        if not offers_restart(problem, router):
+            return
+        say(is_hidden() is not True, "the app can be seen in the list of recent apps")
+        picture("the offer")
+        known = which_one(ask_to_restart("a wrong password", "not the password"), router)
+        ends("a wrong password", "failed", "didn't accept the password")
+        say(is_hidden() is not True, "and again after the password was sent")
+        say(router.asked() == (1, 0, 0) and not page.js("state.router_check.saved"), "it was tried once, and isn't kept", router.asked())
+        ask_to_restart("with the password", SECRET)
+        restarted("with the password", router, 0)
+        ends("with the password", "fixed", "internet works again")
+        healthy("the internet after the restart", page.js("state.report"))
+
+        problem = cut_off_at_home()
+        say(problem["restart"]["saved"] is known, f"the password is kept: {known}", problem["restart"])
+        question = ask_to_restart("closed in the middle", None if known else SECRET)
+        restarted("closed in the middle", router, 1)
+        sh(f"am force-stop {APP}")
+        time.sleep(5)
+        start()
+        say(question["saved"] is known and page.js("Boolean(isBusy() || now) || state.history[0].status === 'fixed'"), "opened again, it goes on")
+        page.wait("the end of the restart", 420, f"{FREE} && state.history[0].status !== 'started'")
+        say(page.js("state.history[0].status") == "fixed", "closed in the middle: fixed", page.js("state.history[0]"))
+        say(router.asked() == (1, 2, 2), "two logins and two restarts, never one more", router.asked())
+        nowhere()
+
+        problem = cut_off_at_home()
+        say(not problem["button"] and problem["restart"]["blocked"]["id"] == "twice", "not a third time today", problem["restart"])
+        picture("not a third time today")
+
+        # As new, and then the phone leaves the Wi-Fi in the middle.
+        mend()
+        as_new()
+        problem = cut_off_at_home()
+        say(problem["restart"]["saved"] is False, "a new start of everything forgets the password", problem["restart"])
+        ask_to_restart("airplane mode in the middle", SECRET, remember=False)
+        until("the router goes off", 150, lambda: router.count("away") > 2)
+        sh("cmd connectivity airplane-mode enable")
+        time.sleep(30)
+        mend()
+        sh("cmd connectivity airplane-mode disable")
+        ends("airplane mode in the middle", "fixed", "internet works again")
+        say(router.asked() == (1, 3, 3), "still one restart for each yes", router.asked())
+        say(not page.js("state.router_check.saved"), "and the password isn't kept, as wished")
+        nowhere()
+
+
+def as_new():
+    """The app forgets everything, also our door."""
+    sh(f"pm clear {APP}")
+    start()
+    page.send(do="settings", lang="en", welcomed=True)
+    page.wait("the setting", 10, "state.settings.welcomed === true && state.settings.lang === 'en'")
+    open_door()
+    healthy_again()
+
+
+def restart_tplink():
+    """A router that encrypts everything, and a line that stays dead the first time: the app has to say that it didn't help.
+    Then the app is closed, and the password comes back out of Android's Keystore."""
+    with at_home_with("tplink") as router:
+        problem = cut_off_at_home()
+        if not offers_restart(problem, router):
+            return
+        picture("the offer")
+        question = ask_to_restart("a wrong password", "not the password")
+        say(question["router"] == "TP-Link TL-WR840N", "it says which router it means", question["router"])
+        known = which_one(question, router)
+        ends("a wrong password", "failed", "didn't accept the password")
+        say(router.asked() == (1, 0, 0) and router.count("away") == 0, "one login, and nothing was restarted", router.asked())
+        ask_to_restart("no help", SECRET)
+        restarted("no help", router, 0, works=False)
+        ends("no help", "no-help", "still no internet")
+        say(router.asked() == (1, 1, 1), "one more login, and one restart", router.asked())
+        nowhere()
+
+        sh(f"am force-stop {APP}")
+        start()
+        problem = cut_off_at_home()
+        if not offers_restart(problem, router):
+            return
+        say(problem["restart"]["saved"] is known, f"the password is kept after the app was closed: {known}", problem["restart"])
+        question = ask_to_restart("the saved password" if known else "again", None if known else SECRET)
+        say(question["saved"] is known, f"it isn't asked for again: {known}")
+        restarted("the second time", router, 1)
+        ends("the second time", "fixed", "internet works again")
+        healthy("the internet after the restart", page.js("state.report"))
+        say(router.asked() == (1, 2, 2), "two logins and two restarts, never one more", router.asked())
+        nowhere()
 
 
 def nowhere():
@@ -1058,7 +1198,7 @@ def log(name):
     ours = crashes_of_ours()
     say(not ours, f"{name}: no crash", "" if not ours else crashes[:4] + ours[:4])
     spoken = [line for line in text.splitlines() if re.search(r"\bNetworkApp\b", line)]
-    telling = [line for line in spoken if re.search(rf"\d+\.\d+\.\d+\.\d+|AndroidWifi|{CLOSED}", line)]
+    telling = [line for line in spoken if re.search(r"\d+\.\d+\.\d+\.\d+|AndroidWifi", line)]
     say(not telling, f"{name}: no names or addresses in the log", telling[:3] or f"{len(spoken)} lines")
 
 
@@ -1129,12 +1269,12 @@ def booted():
         print(f"      note: no home screen, in front is {on_top() or focus() or 'nothing'}")
 
 
-def settled(wifi=True):
+def settled():
     """A new phone is busy with itself for minutes, and joins its Wi-Fi late. Nothing here is a test of our app."""
     began = time.time()
     busy = lambda: number(sh("cat /proc/loadavg"))
     try:
-        if wifi and android() >= 30:
+        if android() >= 30:
             until("Android's own Wi-Fi", 180, lambda: re.search('Wifi is connected to|"AndroidWifi"', sh("cmd wifi status")), every=3)
         until("a calm phone", 120, lambda: busy() < 6, every=5)
     except TimeoutError as e:
@@ -1212,8 +1352,9 @@ def emulator_version():
 
 
 def main():
-    global patience
+    global patience, screens
     folder, only = Path(sys.argv[1]), "".join(sys.argv[2:])
+    screens = folder / "screens"
     booted()
     if android() >= 37:
         patience = 2
@@ -1223,14 +1364,9 @@ def main():
     say(android() > 0, "Android", described(version))
     say(version > 0, "WebView", version)
     sh("svc power stayon true; wm dismiss-keyguard; settings put global hide_error_dialogs 1")
-    settled(wifi=only != "closed")
+    settled()
     if only == "release":
         like_in_shops(folder)
-        return
-    closed = only == "closed" and join_closed_wifi()
-    if only == "closed" and not closed:
-        # Then nothing of this run has a sense: the usual Wi-Fi has a run of its own.
-        not_tried("the restart of the router", f"emulator {emulator_version()} made no Wi-Fi with a password, though it was told to")
         return
     install(folder / "emulator-debug.apk")
     if version < OLDEST_WEBVIEW:
@@ -1238,14 +1374,15 @@ def main():
         not_tried("the app itself", f"WebView {version} on this image is older than {OLDEST_WEBVIEW}. Only the screen that asks for an update ran")
         return
     first_start()
-    tests = [checks, restart_router] if closed else [
+    routers = {"tenda": restart_tenda, "tplink": restart_tplink}
+    tests = [routers[only]] if only else [
         checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, mobile_data_off, airplane_mode, wifi_off,
-        private_dns, wrong_clock, line_down, router_silent, restart_router, shut_out, mobile_down, wifi_name, other_screens, page_crash,
+        private_dns, wrong_clock, line_down, router_silent, open_wifi, shut_out, mobile_down, wifi_name, other_screens, page_crash,
         our_server, *sync_stories.tests(sys.modules[__name__])]
     for test in tests:
         run(test)
     log("the whole run")
-    if not closed:
+    if not only:
         release(folder / "emulator-release.apk")
 
 

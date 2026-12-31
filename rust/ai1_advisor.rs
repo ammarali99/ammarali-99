@@ -14,9 +14,12 @@
 //! small enough for a phone had them pick worse (rust/tests/ai/try_model.py). A better one
 //! could take the place of that one function, and everything around it would stay.
 //!
-//! VERSION: 0.1.0
+//! VERSION: 0.1.1
 //!
 //! CHANGELOG
+//! 0.1.1 -- No whole check is suggested where it can't show anything new. A newer card whose
+//!          name only begins like a known one is never picked in its place. `--ask` always
+//!          uses the cards in the file.
 //! 0.1.0 -- First version. The rule is called "rules-1" in A6 and in a case.
 
 // Other parts of the app load this file too, and none of them uses all of it.
@@ -32,7 +35,7 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.1.1";
 /// Who picks, for A6 and for a case. Another way of picking gets another name.
 pub const PICKER: &str = "rules-1";
 
@@ -40,6 +43,8 @@ pub const PICKER: &str = "rules-1";
 pub const NONE: &str = "none";
 const FULL_CHECK: &str = "check:full";
 const MOST_CHOICES: usize = 12;
+/// The highest one that A2 takes.
+const HIGHEST_VERSION: u32 = 99_999;
 
 /// The cards that are a question or no fault at all, as in `a7_sync::cases::NO_CASE`. A test
 /// in manager.rs compares them.
@@ -57,7 +62,8 @@ pub const NO_FAULT: [&str; 10] = [
 ];
 /// These cards only ask, and their questions are choices of their own.
 const ONLY_ASK: [&str; 4] = ["choose_goal", "ask_at_home", "ask_home_seen", "ask_light"];
-/// The phone itself keeps the app offline, so nothing is known about what comes after it.
+/// The phone itself keeps the app offline, so nothing is known about what comes after it. The
+/// first two never let it through.
 const PHONE_BLOCKS: [&str; 3] = ["problem:phone_vpn_lock", "problem:phone_app_blocked", "problem:vpn_active"];
 /// A repair that ended like this is over, and the fault is still there.
 const DID_NOT_HELP: [&str; 3] = ["no-help", "unconfirmed", "not-yet"];
@@ -209,7 +215,7 @@ fn whom_to_call(s: &Situation) -> Option<&'static str> {
 /// - `do:` and an action: A3 offers it, and it wasn't tried. If it failed it wasn't done.
 ///   Suggested and not done until the next check means that the person can't or won't.
 /// - `card:` and an id: A2 has it in `nearly`.
-/// - `check:full`: the last check was a quick one.
+/// - `check:full`: the last check was a quick one, and a whole one could see more.
 pub fn choices(s: &Situation) -> Vec<String> {
     let mut first: Vec<String> = Vec::new();
     let light_is_known = ["told_red", "told_no_red", "told_no_light"];
@@ -234,7 +240,9 @@ pub fn choices(s: &Situation) -> Vec<String> {
     first.extend(s.offers.iter().filter(|action| !done(action)).map(|action| format!("do:{action}")).filter(fresh));
 
     let mut last: Vec<String> = Vec::new();
-    last.extend(s.quick.then(|| FULL_CHECK.to_string()).filter(fresh));
+    // If it's certain, or if the phone keeps the app offline, a whole check sees no more.
+    let more_to_see = s.quick && s.verdict["sure"] != "certain" && !s.any(&PHONE_BLOCKS[..2]);
+    last.extend(more_to_see.then(|| FULL_CHECK.to_string()).filter(fresh));
     last.push(NONE.into());
 
     // A check after a restart comes after the wait.
@@ -253,7 +261,9 @@ pub fn choices(s: &Situation) -> Vec<String> {
 ///
 /// This is `by_hand` in rust/tests/ai/try_model.py, step by step. A test compares the two.
 pub fn pick(s: &Situation, choices: &[String]) -> Option<(String, Sure)> {
-    let first_of = |wanted: &[&str]| wanted.iter().find_map(|w| choices.iter().find(|c| c.starts_with(w))).cloned();
+    // Any repair, but only the very card: a newer one can have a name that begins like it.
+    let is = |choice: &str, wanted: &str| choice == wanted || wanted == "do:" && choice.starts_with(wanted);
+    let first_of = |wanted: &[&str]| wanted.iter().find_map(|w| choices.iter().find(|c| is(c, w))).cloned();
     let sure = |pick: Option<String>| pick.map(|pick| (pick, Sure::High));
     let guess = |pick: Option<String>| pick.map(|pick| (pick, Sure::Medium));
 
@@ -318,9 +328,12 @@ fn answer(question: &str) -> Result<Value, String> {
     let signs = signs.ok_or("a sign isn't a word")?;
     let path = question["cards"].as_str().ok_or("there's no library of cards")?;
     let library = std::fs::read_to_string(path).map_err(|e| format!("{path} can't be read: {e}"))?;
-    // These cards count, and not those that this program was built with, even if they're newer.
-    a2_rules::install(library.as_bytes(), true)?;
-    let library: Value = serde_json::from_str(&library).map_err(|e| format!("{path} isn't JSON: {e}"))?;
+    a2_rules::check(library.as_bytes())?;
+    let mut library: Value = serde_json::from_str(&library).map_err(|e| format!("{path} isn't JSON: {e}"))?;
+    // These cards count, and not those that this program was built with, even if they're newer. A2
+    // only takes the ones with the higher number.
+    library["version"] = json!(HIGHEST_VERSION);
+    a2_rules::install(library.to_string().as_bytes(), true)?;
 
     let card = a2_rules::choose(&signs);
     let its = library["cards"].as_array().and_then(|cards| cards.iter().find(|c| c["id"] == json!(card)));
@@ -608,6 +621,65 @@ mod tests {
             let all = choices(&at_home(&signs, &v, &steps, &[]));
             assert_eq!(all.contains(&"do:restart_router".into()), again, "{end}");
         }
+    }
+
+    /// Newer cards can have names that begin like those that the rule knows, and say something else.
+    #[test]
+    fn only_the_very_card_is_picked() {
+        let cards = cards();
+        let signs = ["internet_down", "on_wifi", "router_answers", "wan_up", "told_no_light"].map(String::from);
+        let v = verdict(&cards, &json!("line_or_company"));
+        let steps = tried(&[("restart_router", "no-help")]);
+        let card = |id: &str| json!({"id": id, "who": "phone"});
+        let similar = ["company_up_not", "wire_loose_not", "link_down_not"].map(card);
+        let s = Situation { nearly: &similar, ..at_home(&signs, &v, &steps, &[]) };
+        assert_eq!(advise(&s).unwrap().pick, NONE);
+        let both = [card("company_up_not"), card("company_up")];
+        assert_eq!(advise(&Situation { nearly: &both, ..s }).unwrap().pick, "card:company_up");
+    }
+
+    /// While the phone keeps the app offline, a whole check sees no more than a short one.
+    #[test]
+    fn no_whole_check_where_it_can_show_nothing_new() {
+        let cards = cards();
+        for (card, signs, what) in [
+            ("kept_out", &["on_wifi", "internet_down", "problem:phone_vpn_lock"][..], "visit_vpn"),
+            ("kept_out", &["on_wifi", "internet_down", "problem:phone_app_blocked"], "visit_app"),
+            ("mobile_data_off", &["off_wifi", "goal_mobile", "data_off", "internet_down"], "visit_mobile"),
+        ] {
+            let signs: Vec<String> = signs.iter().map(|sign| sign.to_string()).collect();
+            let v = verdict(&cards, &json!(card));
+            let failed = tried(&[(what, "not-yet")]);
+            let s = Situation { offers: &[what], quick: true, ..at_home(&signs, &v, &failed, &[]) };
+            assert_eq!(advise(&s), None, "{card}: its repair is still there");
+        }
+        let red = ["on_wifi", "internet_down", "router_answers", "told_red"].map(String::from);
+        let v = verdict(&cards, &json!("fibre_cut"));
+        let s = Situation { offers: &[], quick: true, again: true, ..at_home(&red, &v, &[], &[]) };
+        assert_eq!(advise(&s).unwrap().pick, NONE, "it's certain");
+    }
+
+    /// Its own process, so that these cards don't get into the other tests.
+    #[test]
+    fn the_cards_of_the_server_count_even_if_they_are_older() {
+        let me = std::env::current_exe().unwrap();
+        if let Some(file) = std::env::var_os("AI1_OLDER_CARDS") {
+            let signs = ["internet_down", "on_wifi", "router_answers", "wan_up"];
+            let said = answer(&json!({"signs": signs, "cards": file.to_str()}).to_string()).unwrap();
+            assert_eq!(said, json!({"pick": "card:company_up", "sure": "medium"}));
+            return;
+        }
+        let mut library: Value = serde_json::from_str(include_str!("data/cards.json")).unwrap();
+        library["version"] = json!(1);
+        // This card fits by the app's own cards. By these it only nearly does.
+        let company = library["cards"].as_array_mut().unwrap().iter_mut().find(|card| card["id"] == "company_up");
+        company.unwrap()["all"].as_array_mut().unwrap().push(json!("link_up"));
+        let file = std::env::temp_dir().join(format!("ai1_older_{}.json", std::process::id()));
+        std::fs::write(&file, library.to_string()).unwrap();
+        let name = "the_cards_of_the_server_count_even_if_they_are_older";
+        let its = std::process::Command::new(me).arg(name).env("AI1_OLDER_CARDS", &file).output().unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert!(its.status.success(), "{}", String::from_utf8_lossy(&its.stdout));
     }
 
     #[test]

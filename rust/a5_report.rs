@@ -1819,7 +1819,7 @@ pub fn describe_advice(advice: &Value, card: &Value, verdict: &Value, rule: &str
                 let restarted = advice["restarted"] == true;
                 steps.retain(|step| step["en"] != "Check again." && !(restarted && step["picture"] == "plug"));
             }
-            let guess = t("This is only a guess, but it's quick to look at.", "هذا مجرد احتمال، لكن التأكد منه سريع.");
+            let guess = t("This is only a guess, so it may not be the cause.", "هذا مجرد احتمال، وقد لا يكون هو السبب.");
             json!({"head": t("What to try next. Perhaps:", "الخطوة التالية. ربما:"), "title": card["title"],
                    "text": if advice["known"] == true { card["meaning"].clone() } else { json!(guess) }, "steps": steps})
         }

@@ -21,9 +21,11 @@
 //! If the app was built with the address of our server, a person can agree to share finished
 //! faults, and newer advice comes from there (`a7_sync.rs`). Nothing else ever leaves the phone.
 //!
-//! VERSION: 0.4.0
+//! VERSION: 0.4.1
 //!
 //! CHANGELOG
+//! 0.4.1 -- Only in the app for our tests on an emulator: the emulator's own Wi-Fi, which has no
+//!          password, can count as one that has. Without that the restart can't be tried there.
 //! 0.4.0 -- Helping others: the page asks what helped, shows exactly what would be sent, and
 //!          sends it only after a yes. None of it is there if the app was built without the
 //!          address of our server. Tests can set the clock. Under the verdict stands what to
@@ -74,7 +76,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.4.1";
 
 const PAGE: &str = include_str!("phone.html");
 /// A longer command can't come from our page.
@@ -129,6 +131,8 @@ pub struct Phone {
     bound: Mutex<()>,
     /// The network that Android was last asked to test again, and what it thought of it.
     asked: Mutex<Option<([Value; 2], Instant)>>,
+    #[cfg(feature = "test-server")]
+    folder: std::path::PathBuf,
 }
 
 /// Puts everything back that "begin" changed, also when a check crashes.
@@ -151,6 +155,8 @@ impl Phone {
             happened: Condvar::new(),
             bound: Mutex::new(()),
             asked: Mutex::new(None),
+            #[cfg(feature = "test-server")]
+            folder: std::path::PathBuf::new(),
         }
     }
 
@@ -164,7 +170,11 @@ impl Phone {
     /// Wi-Fi networks, which takes some seconds.
     fn facts(&self, around: bool) -> Option<Value> {
         let facts = self.call("facts", if around { "networks" } else { "" })?;
-        serde_json::from_str(&facts).ok().filter(Value::is_object)
+        #[allow(unused_mut)]
+        let mut facts = serde_json::from_str(&facts).ok().filter(Value::is_object)?;
+        #[cfg(feature = "test-server")]
+        close_wifi_of_emulator(&mut facts, &self.folder);
+        Some(facts)
     }
 
     fn signal(&self, what: &str) {
@@ -695,7 +705,13 @@ pub struct App {
 
 impl App {
     pub fn start(folder: &Path, shell: Arc<dyn Shell>) -> Result<App, String> {
-        let phone = Arc::new(Phone::new(shell));
+        #[allow(unused_mut)]
+        let mut phone = Phone::new(shell);
+        #[cfg(feature = "test-server")]
+        {
+            phone.folder = folder.into();
+        }
+        let phone = Arc::new(phone);
         let to = phone.clone();
         let emit: Emit = Box::new(move |event| {
             to.call("emit", &event.to_string());
@@ -988,6 +1004,18 @@ impl Phone {
             return DateTime::parse_from_rfc3339(clock).expect("a test says the time").to_utc();
         }
         Utc::now()
+    }
+}
+
+/// Only in the app for our tests on an emulator. The Wi-Fi of an emulator has no password, so the
+/// app rightly never restarts a router there. With this file in the app's folder that Wi-Fi counts
+/// as one with a password. Only an emulator has a router at this address. check_apk.sh looks for
+/// the file's name in every app, so no other app can have this.
+#[cfg(any(test, feature = "test-server"))]
+fn close_wifi_of_emulator(facts: &mut Value, folder: &Path) {
+    let file = folder.join(std::hint::black_box("test-door-closed-wifi"));
+    if facts["wifi"]["open"] == true && facts["link"]["gateway"] == "10.0.2.2" && file.exists() {
+        facts["wifi"]["open"] = json!(false);
     }
 }
 
@@ -1638,6 +1666,188 @@ mod tests {
         // Windows may have the file with other line ends.
         let old = include_str!("tests/phone/cases_signs.json").replace("\r\n", "\n");
         assert!(old == new, "tests/phone/cases_signs.json isn't up to date. Run this test with UPDATE_CASES=1");
+    }
+
+    /// What the app knows about one fault after some checks of it, as manager.rs would hand it to AI1.
+    #[derive(Clone, Default)]
+    struct Story {
+        answers: Value,
+        tried: Vec<Value>,
+        picked: Vec<String>,
+        cards: Vec<String>,
+        quick: bool,
+    }
+
+    /// Everything that a person can do with a fault that stays, in every situation: answer, press the button, let it
+    /// fail, or only check again. Whatever is suggested has to hold these rules.
+    #[test]
+    fn what_to_try_next_never_goes_wrong_in_any_situation() {
+        use manager::{a3_fix, a5_report, ai1_advisor};
+        let file: Value = serde_json::from_str(include_str!("tests/phone/cases.json")).unwrap();
+        let router = json!({"brand": "TP-Link", "model": "TL-WR840N", "firmware": null, "family": "tplink_gdpr",
+                            "kind": "pkcs1", "certain": true, "evidence": ["x"], "supported": true, "id": "x"});
+        let not_arabic = regex::Regex::new("[A-Za-z]{2,}").unwrap();
+        let on_devices = ["LOS", "VPN", "DNS", "PIN", "SIM", "IP"];
+        let latin = |text: &str| not_arabic.find_iter(text).any(|word| !on_devices.contains(&word.as_str()));
+        let (mut seen, mut kinds) = (0, std::collections::BTreeMap::new());
+
+        for case in file["cases"].as_array().unwrap() {
+            let usual: Vec<String> = serde_json::from_value(case["usual"].clone()).unwrap();
+            for (known_router, blocked) in [(true, None), (true, Some("locked")), (false, None)] {
+                let (mut scan, _) = judged(case, &file["parts"]);
+                if known_router && scan["gateway"].is_null() {
+                    continue; // There's none to know.
+                }
+                if known_router {
+                    scan["router"] = router.clone();
+                }
+                let start = Story { answers: case["answers"].clone(), ..Default::default() };
+                let mut open = vec![(0, start.clone()), (0, Story { quick: true, ..start })];
+                let mut been = std::collections::HashSet::new();
+                while let Some((checks, k)) = open.pop() {
+                    let same = format!("{} {:?} {:?} {:?} {}", k.answers, k.tried, k.picked, k.cards, k.quick);
+                    if !been.insert(same) {
+                        continue;
+                    }
+                    let name = format!(
+                        "{}, {known_router} {blocked:?}, {} {:?} {:?}",
+                        case["name"], k.answers, k.tried, k.picked
+                    );
+                    let Some(verdict) = a2_rules::diagnose(&scan, &k.answers, &usual) else { continue };
+                    let signs = a2_rules::signs_of(&scan, &k.answers, &usual);
+                    let holds = |sign: &str| signs.iter().any(|s| s == sign);
+                    let report = a5_report::build(a5_report::Input {
+                        scan_id: 1,
+                        scanned_at: "2026-12-30T10:00:00+00:00",
+                        scan: &scan,
+                        findings: a2_rules::evaluate(&scan).0,
+                        fixes: vec![],
+                        rollbacks: vec![],
+                        verdict: Some(verdict.clone()),
+                        goal: None,
+                    });
+                    let first = &report["problems"][0];
+                    let rule = first["rule_id"].as_str().unwrap();
+                    let offers = a3_fix::offers(Os::Android, rule, &first["verdict"], &scan, blocked);
+                    let offers: Vec<&str> = offers.iter().map(|offer| offer.action).collect();
+                    let card = verdict["card"].as_str().unwrap().to_string();
+                    let advice = ai1_advisor::advise(&ai1_advisor::Situation {
+                        signs: &signs,
+                        verdict: &verdict,
+                        offers: &offers,
+                        nearly: &a2_rules::nearly(&signs),
+                        tried: &k.tried,
+                        quick: k.quick,
+                        picked: &k.picked,
+                        again: k.cards.contains(&card),
+                    });
+                    seen += 1;
+                    let pick = advice.as_ref().map_or("", |advice| advice.pick.as_str()).to_string();
+                    let done = |what: &str| k.tried.iter().any(|t| t["what"] == what && t["end"] != "failed");
+
+                    if let Some(advice) = &advice {
+                        let (kind, id) = pick.split_once(':').unwrap_or(("end", ""));
+                        *kinds.entry(pick.clone()).or_insert(0) += 1;
+                        assert!(kind == "ask" || kind == "end" || !k.picked.contains(&pick), "{name}: {pick} again");
+                        assert!(kind != "do" || offers.contains(&id) && !done(id), "{name}: {pick}");
+                        assert!(kind != "card" || id != card && verdict["sure"] != "certain", "{name}: {pick}");
+                        let kept_out = holds("problem:phone_vpn_lock") || holds("problem:phone_app_blocked");
+                        let more_to_see = k.quick && !kept_out && verdict["sure"] != "certain";
+                        assert!(kind != "check" || more_to_see, "{name}: a whole check shows nothing new");
+                        let answered = k.answers[id]
+                            .as_str()
+                            .is_some_and(|a| a != "other" && a2_rules::allowed_answers(id).contains(&a));
+                        assert!(kind != "ask" || !answered, "{name}: {pick} was answered");
+                        let tell = advice.tell.unwrap_or("nobody");
+                        assert!(tell != "company" || !holds("goal_mobile") && !holds("hotspot"), "{name}: {tell}");
+                        assert!(tell != "mobile" || !holds("on_wifi"), "{name}: {tell}");
+                        assert!(kind != "end" || verdict["who"] != "phone", "{name}: the settings are still there");
+
+                        let restarted = k.tried.iter().any(|t| t["what"] == "restart_router" && t["end"] == "no-help");
+                        let stored = json!({"pick": pick, "tell": advice.tell, "restarted": restarted,
+                                            "known": ai1_advisor::is_true(&pick, &signs)});
+                        let text = if kind == "card" { a2_rules::card_text(id).unwrap() } else { Value::Null };
+                        let said =
+                            a5_report::describe_advice(&stored, &text, &verdict, rule, "2026-12-30T10:00:00+00:00");
+                        assert!(said["title"].is_object() && said["steps"].is_array(), "{name}: {said}");
+                        let steps = said["steps"].to_string();
+                        assert!(!restarted || !steps.contains("Unplug"), "{name}: that was just done");
+                        for (key, value) in said.as_object().unwrap() {
+                            let mut texts = vec![value.clone()];
+                            while let Some(one) = texts.pop() {
+                                if one["en"].is_string() || one["ar"].is_string() {
+                                    let (en, ar) = (one["en"].as_str().unwrap_or(""), one["ar"].as_str().unwrap_or(""));
+                                    assert!(!en.trim().is_empty() && !ar.trim().is_empty(), "{name}: {key} {one}");
+                                    assert!(
+                                        !en.to_lowercase().contains("cable") && !ar.contains("كيبل"),
+                                        "{name}: {one}"
+                                    );
+                                    assert!(key == "message" || !latin(ar), "{name}: {ar}");
+                                } else if let Some(all) = one.as_array() {
+                                    texts.extend(all.iter().cloned());
+                                } else if let Some(all) = one.as_object() {
+                                    texts.extend(all.values().cloned());
+                                }
+                            }
+                        }
+                    }
+
+                    assert!(checks < 9, "{name}: it never ends");
+                    let mut later = k.answers.clone();
+                    later.as_object_mut().map(|answers| answers.remove("restarted"));
+                    let next = Story {
+                        answers: later,
+                        picked: k.picked.iter().cloned().chain((!pick.is_empty()).then(|| pick.clone())).collect(),
+                        cards: k.cards.iter().cloned().chain([card.clone()]).collect(),
+                        quick: false,
+                        ..k.clone()
+                    };
+                    // Every question that's on the page can be answered.
+                    let asks = [verdict["question"].as_str(), pick.strip_prefix("ask:")];
+                    for question in asks.into_iter().flatten() {
+                        let page = a5_report::describe_question(question, &verdict["wifi"]);
+                        for answer in page["answers"].as_array().unwrap().iter().map(|answer| &answer["id"]) {
+                            let mut k = k.clone();
+                            if !k.answers.is_object() {
+                                k.answers = json!({});
+                            }
+                            k.answers[question] = answer.clone();
+                            open.push((checks, k));
+                        }
+                    }
+                    if pick == "none" {
+                        continue;
+                    }
+                    let stands_still = if pick.is_empty() { k.cards.contains(&card) } else { k.picked.contains(&pick) };
+                    if !stands_still {
+                        open.push((checks + 1, next.clone()));
+                    }
+                    if k.tried.len() < 2 {
+                        for what in offers.iter().filter(|what| !done(what)) {
+                            let ends: &[&str] = match *what {
+                                "restart_router" => &["no-help", "unconfirmed", "failed"],
+                                _ => &["not-yet", "failed"],
+                            };
+                            for end in ends {
+                                let mut now = k.clone();
+                                now.tried.push(json!({"what": what, "end": end}));
+                                if *end == "no-help" {
+                                    // The check that follows. What was picked before it isn't counted.
+                                    now.cards.push(card.clone());
+                                    now.answers["restarted"] = json!("yes");
+                                    now.quick = false;
+                                    open.push((checks + 1, now));
+                                } else {
+                                    open.push((checks, now));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("{seen} situations: {kinds:?}");
+        assert!(seen > 3000, "{seen}");
     }
 
     /// Java should never send such facts, but a crash would be a poor answer.
@@ -2428,6 +2638,51 @@ mod tests {
         let computer = PhoneComputer(Arc::new(Phone::new(shell.clone())));
         let end = computer.restart_router(&known(), &typed(), &|| false, &|| panic!("nobody signed in"));
         assert_eq!((end, locked(&shell.router.log).len()), (Err(Trouble::Stopped), 0));
+    }
+
+    /// The door for the tests on an emulator is as narrow as it can be. And without the feature
+    /// nobody goes through it: the facts stay as Android tells them, and nothing is sent.
+    #[test]
+    fn only_the_emulators_own_wifi_can_count_as_closed() {
+        let folder = folder("door");
+        std::fs::create_dir_all(&folder).unwrap();
+        let emulator =
+            with(at_home_without_internet(), json!({"wifi": {"open": true}, "link": {"gateway": "10.0.2.2"}}));
+        let close = |facts: &Value| {
+            let mut facts = facts.clone();
+            close_wifi_of_emulator(&mut facts, &folder);
+            facts
+        };
+        assert_eq!(close(&emulator), emulator, "without the file");
+        std::fs::write(folder.join("test-door-closed-wifi"), "").unwrap();
+        assert_eq!(close(&emulator), with(emulator.clone(), json!({"wifi": {"open": false}})), "and nothing else");
+        for other in [
+            json!({"link": {"gateway": "192.168.1.1"}}),
+            json!({"link": {"gateway": null}}),
+            json!({"wifi": {"open": null}}),
+            json!({"wifi": null}),
+        ] {
+            let facts = with(emulator.clone(), other);
+            assert_eq!(close(&facts), facts);
+        }
+        let shell = Arc::new(Pretend { facts: Mutex::new(emulator.clone()), ..Default::default() });
+        #[allow(unused_mut)]
+        let mut phone = Phone::new(shell.clone());
+        #[cfg(feature = "test-server")]
+        {
+            phone.folder = folder.clone();
+        }
+        let phone = Arc::new(phone);
+        let open = !cfg!(feature = "test-server");
+        assert_eq!(phone.facts(false).unwrap()["wifi"]["open"], open);
+        let known = Known { gateway: "10.0.2.2".into(), ..known() };
+        assert_eq!(is_its_wifi(&phone.facts(false).unwrap(), &known), !open);
+        if open {
+            let end =
+                PhoneComputer(phone).restart_router(&known, &typed(), &|| panic!("noted"), &|| panic!("signed in"));
+            assert_eq!((end, locked(&shell.router.log).len()), (Err(Trouble::Stopped), 0));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     fn typed() -> Login {

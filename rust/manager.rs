@@ -14,7 +14,7 @@
 //! The window (`app.rs`) sends commands and shows events; the manager has no
 //! screen of its own, so it can also run without the window.
 //!
-//! A7 (helping others, newer cards) and AI1 (the smart helper, not built yet) have a block
+//! A7 (helping others, newer cards) and AI1 (what to try next) have a block
 //! each at the end. The rest calls them when a report is ready, a repair is over, and the
 //! app starts or is left. They only exist on a phone, and nothing depends on them.
 //!
@@ -1752,8 +1752,8 @@ impl Manager {
 
 // ---- What to try next (AI1) ----
 
-/// How many earlier checks can belong to one fault, and for how long.
-const SAME_FAULT: (u32, chrono::TimeDelta) = (20, chrono::TimeDelta::hours(24));
+/// For how long earlier checks can belong to one fault.
+const SAME_FAULT: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 /// How long an answer also counts for the next check.
 const STILL_TRUE: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 /// After such an end the router can only be restarted by hand.
@@ -1865,7 +1865,7 @@ impl Manager {
         Ok(advice.map_or(Value::Null, |advice| {
             let known = ai1_advisor::is_true(&advice.pick, &signs);
             json!({"known": known, "pick": advice.pick, "sure": advice.sure.name(), "model": ai1_advisor::PICKER, "tell": advice.tell,
-                   "restarted": restarted})
+                   "restarted": restarted, "answers": answers})
         }))
     }
 
@@ -1879,13 +1879,16 @@ impl Manager {
     /// The earlier checks of the fault that this check found: at the same place, not long ago,
     /// and never without a fault in between.
     fn past_of(&self, cache: &Cache, scan: &Scan, place: &str, usual: &[String]) -> Result<Past, String> {
-        let (many, long) = SAME_FAULT;
         let mut past = Past::default();
+        // Mostly only a few, and to read one takes a while.
+        let times = cache.scan_times(KEEP_SCANS)?;
+        let many =
+            times.iter().rposition(|(_, at)| within(at, &scan.scanned_at, SAME_FAULT)).map_or(0, |last| last + 1);
         // What was picked at the end of a restart nobody saw: the next check came at once.
         let restarted = |id: i64| Ok::<_, String>(cache.answers(id)?[a2_rules::RESTARTED].is_string());
         let mut unseen = restarted(scan.id)?;
-        for earlier in cache.scans(many)?.into_iter().filter(|earlier| earlier.id < scan.id) {
-            if !within(&earlier.scanned_at, &scan.scanned_at, long) {
+        for earlier in cache.scans(many as u32)?.into_iter().filter(|earlier| earlier.id < scan.id) {
+            if !within(&earlier.scanned_at, &scan.scanned_at, SAME_FAULT) {
                 break;
             }
             if a2_rules::place(&earlier.discovery, &cache.answers(earlier.id)?, usual).as_deref() != Some(place) {
@@ -1968,7 +1971,9 @@ impl Manager {
         let (Some(pick), Some(scan)) = (advice["pick"].as_str(), cache.scan(scan_id)?) else { return Ok(Value::Null) };
         let report = cache.report(scan_id)?.unwrap_or_default();
         let (first, verdict) = (&report["problems"][0], cache.verdict(scan_id)?.unwrap_or_default());
-        if first["verdict"].is_null() || verdict.is_null() {
+        // The app can be ended after an answer was saved, and before AI1 was asked again.
+        let is_older = advice["answers"] != cache.answers(scan_id)?;
+        if first["verdict"].is_null() || verdict.is_null() || is_older {
             return Ok(Value::Null);
         }
         let offers = self.offers_for(cache, &scan, first)?;
@@ -3508,6 +3513,41 @@ mod tests {
         let picks: Vec<String> = (0..3).map(|_| suggested(&whole(&h, false)).0.to_string()).collect();
         assert_eq!(picks, ["card:wire_loose", "card:company_up", "none"]);
         assert!(first(&h.m.state().unwrap())["can_fix"] == true, "the button of the verdict stays");
+        h.end();
+    }
+
+    /// Whoever checks all day long doesn't hear the same again from the beginning.
+    #[test]
+    fn many_checks_of_one_fault_never_start_over() {
+        let h = Helper::new("many", None);
+        let state = whole(&h, false);
+        h.m.tell(state["report"]["scan_id"].as_i64().unwrap(), "light", Some("none")).ok().unwrap();
+        let mut picks = vec![suggested(&h.m.state().unwrap()).0.to_string()];
+        for _ in 0..27 {
+            picks.push(suggested(&whole(&h, false)).0.to_string());
+        }
+        picks.retain(|pick| pick != "none");
+        assert_eq!(picks, ["do:restart_router", "card:wire_loose", "card:company_up"]);
+        h.end();
+    }
+
+    /// The phone ended the app after an answer was saved, and before AI1 was asked again.
+    #[test]
+    fn a_suggestion_from_before_an_answer_is_never_shown() {
+        let h = Helper::new("cut-off", None);
+        let state = whole(&h, false);
+        assert_eq!(suggested(&state).0, "ask:light");
+        let id = state["report"]["scan_id"].as_i64().unwrap();
+        h.m.cache().unwrap().write_answer(id, "light", Some("red")).unwrap();
+        h.m.report(id).unwrap();
+        let h = h.again(None);
+        let state = h.m.state().unwrap();
+        assert_eq!(first(&state)["verdict"]["card"], "fibre_cut");
+        assert_eq!(suggested(&state).0, "nothing", "the light was looked at");
+        let sent = h.m.message(Lang::En, &json!(id)).ok().unwrap();
+        assert!(sent.contains("my home internet isn't working"));
+        // The next check goes on as usual.
+        assert_eq!(suggested(&whole(&h, false)).0, "none");
         h.end();
     }
 
