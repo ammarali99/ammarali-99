@@ -1773,7 +1773,7 @@ pub fn described_fields() -> Vec<&'static str> {
 pub fn describe_case_question(kind: &str, answers: &[&str]) -> Value {
     let text = match kind {
         "is_it_back" => t(
-            "Yesterday something was wrong with your internet. Is it back? What helped?",
+            "Something was wrong with your internet. Is it back? What helped?",
             "كان في الإنترنت عندك مشكلة. هل عاد؟ وما الذي أفاد؟",
         ),
         "what_helped" => t("It works again. What helped?", "عاد الإنترنت. ما الذي أفاد؟"),

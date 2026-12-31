@@ -61,24 +61,29 @@ def hidden_word(token: str) -> str:
 # ---- Limits. All of them live in memory only and are forgotten when the server restarts ----
 
 class Tries:
-    """Wrong passwords: 5 in 15 minutes, no matter from where."""
+    """Wrong passwords in 15 minutes: 5 from one address, and 100 from everywhere, which still leaves a guesser far too few.
+    A stranger must not be able to lock the owner out. So only the address itself is stopped at 5, and the limit for all
+    doesn't count where the owner has signed in since the start."""
 
-    MOST, SECONDS = 5, 15 * 60
+    MOST, IN_ALL, SECONDS = 5, 100, 15 * 60
 
     def __init__(self, clock=time.monotonic):
-        self._clock, self._wrong, self._lock = clock, [], threading.Lock()
+        self._clock, self._lock, self._key = clock, threading.Lock(), secrets.token_bytes(32)
+        self._wrong, self._known = [], set()
 
-    def check(self, right) -> bool | None:
+    def check(self, address: str, right) -> bool | None:
         """`right` does the checking. None: too many wrong ones, nothing was checked. One at a time, so that a
         hundred at once don't slip through."""
         with self._lock:
-            now = self._clock()
-            self._wrong = [t for t in self._wrong if now - t < self.SECONDS]
-            if len(self._wrong) >= self.MOST:
+            now, who = self._clock(), _number(self._key, address)
+            self._wrong = [(t, w) for t, w in self._wrong if now - t < self.SECONDS]
+            its = sum(w == who for _, w in self._wrong)
+            if its >= self.MOST or len(self._wrong) >= self.IN_ALL and who not in self._known:
                 return None
             if right():
+                self._known.add(who)
                 return True
-            self._wrong.append(now)
+            self._wrong.append((now, who))
             return False
 
 
@@ -99,9 +104,14 @@ class Limits:
                 self._day, self._key = now // 86400, secrets.token_bytes(32)
             if self._hour != now // 3600 or len(self._counts) >= self.ADDRESSES:
                 self._hour, self._counts = now // 3600, {}
-            who = hmac.new(self._key, f"{what} {_home_of(address)}".encode(), hashlib.sha256).digest()[:16]
+            who = _number(self._key, address, what)
             self._counts[who] = self._counts.get(who, 0) + 1
             return self._counts[who] <= most
+
+
+def _number(key: bytes, address: str, what: str = "") -> bytes:
+    """Stands for an address. Without the key, which is only in memory, nobody can find out which."""
+    return hmac.new(key, f"{what} {_home_of(address)}".encode(), hashlib.sha256).digest()[:16]
 
 
 def _home_of(address: str) -> str:

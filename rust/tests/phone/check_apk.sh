@@ -1,7 +1,9 @@
 #!/bin/bash
 # Checks a finished APK: what it may do, how big it is, and that it fits phones with 16 KB memory pages (Android 15 and newer).
+# And that nobody gets an app that listens to the pretend server of our own tests.
 #   check_apk.sh app.apk
-# Needs ANDROID_HOME, and the NDK in ANDROID_NDK_HOME.
+# Needs ANDROID_HOME, and the NDK in ANDROID_NDK_HOME. If the app was built with A7_SERVER and A7_KEYS, both have to be
+# set here too. The file's name says what it is: *test* is for testers, emulator-debug* for the tests on an emulator.
 set -euo pipefail
 apk=$1
 tools=$(printf '%s\n' "$ANDROID_HOME"/build-tools/3[67].* | sort -V | tail -1)
@@ -18,7 +20,7 @@ exported=$("$tools"/aapt2 dump xmltree --file AndroidManifest.xml "$apk" | grep 
 # The app that people get opens no door for looking inside. Only the test build may.
 debuggable=$("$tools"/aapt2 dump badging "$apk" | grep -c '^application-debuggable' || true)
 case $(basename "$apk") in
-  *test*) wanted=1 ;;
+  *test* | emulator-debug*) wanted=1 ;;
   *) wanted=0 ;;
 esac
 [ "$debuggable" = "$wanted" ] && say ok "debuggable: $debuggable" || say FAIL "debuggable is $debuggable, not $wanted"
@@ -30,7 +32,7 @@ size=$(stat -c %s "$apk")
 
 folder=$(mktemp -d)
 trap 'rm -rf "$folder"' EXIT
-unzip -q "$apk" 'lib/*' -d "$folder"
+unzip -q "$apk" -d "$folder"
 readelf=$(printf '%s\n' "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf | head -1)
 for lib in "$folder"/lib/*/*.so; do
   name=${lib#"$folder"/lib/}
@@ -41,5 +43,28 @@ for lib in "$folder"/lib/*/*.so; do
     *) [ "$small" = 0 ] && say ok "$name $(stat -c %s "$lib") bytes, 16 KB pages" || say FAIL "$name isn't made for 16 KB pages" ;;
   esac
 done
+
+# With the feature test-server the app also takes cards over plain http, and from a key that anybody can read here. Only
+# the app for the emulator has that. It's checked too, so that a search that finds nothing any more is noticed.
+holds() { grep -rqaiF -e "$1" "$folder"; }
+key=$(python3 "$(dirname "$0")/pretend_server.py" --public)
+[ ${#key} = 64 ] || { echo "FAIL    pretend_server.py doesn't tell its key"; exit 1; }
+marker=no; ! holds test-server-build || marker=yes
+known=no; ! holds "$key" || known=yes
+case $(basename "$apk") in
+  emulator-debug*) wanted=yes ;;
+  *) wanted=no ;;
+esac
+[ "$marker" = "$wanted" ] && say ok "test-server-build is in it: $marker" || say FAIL "test-server-build is in it: $marker, not $wanted"
+[ "$known" = "$wanted" ] && say ok "the public key of the tests is in it: $known" || say FAIL "the public key of the tests is in it: $known, not $wanted"
+if [ "$wanted" = no ]; then
+  if [ -z "${A7_SERVER:-}" ]; then
+    say ok "built without our server: A7 is off"
+  elif holds "${A7_SERVER%/}" && holds "${A7_KEYS:-no keys}"; then
+    say ok "asks $A7_SERVER for new cards"
+  else
+    say FAIL "it was built without $A7_SERVER or its keys"
+  fi
+fi
 sha256sum "$apk" | sed "s|$apk|$(basename "$apk")|"
 exit $bad

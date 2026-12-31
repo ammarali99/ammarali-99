@@ -33,5 +33,5 @@ def test_pages_on_a_phone_and_on_a_computer(pg):
                               capture_output=True, text=True, timeout=300)
         assert done.returncode == 0, done.stderr[-3000:]
         found = json.loads(done.stdout)
-        assert found["wrong"] == [] and found["seen"] == 4 * 10
+        assert found["wrong"] == [] and found["seen"] == 4 * 13
     assert program.said == ""  # Not a word in the log.

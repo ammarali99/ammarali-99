@@ -1,4 +1,5 @@
 -- Applied at every start. Later changes don't go in here but into numbered files next to this one: schema_001.sql ...
+-- They say IF NOT EXISTS too: after an older backup was brought back, a file can run a second time.
 
 CREATE TABLE IF NOT EXISTS cases (           -- what phones sent. No name, no address, no time
     id char(32) PRIMARY KEY, received date NOT NULL, day date, app text, library int,

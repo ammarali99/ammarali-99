@@ -1613,6 +1613,7 @@ impl Manager {
         let Some(place) = a2_rules::place(&scan.discovery, &answers, &usual) else { return Ok(()) };
         let library = verdict["library"].as_u64().and_then(|n| u32::try_from(n).ok());
         let seen = a7_sync::cases::Seen {
+            scan: scan_id,
             place: &place,
             app: self.machine.version(),
             library: library.unwrap_or_else(a2_rules::library_version),
@@ -1629,6 +1630,11 @@ impl Manager {
         }
         let cache = self.cache()?;
         let Some(scan) = cache.scan(scan_id)? else { return Ok(()) };
+        // An older fault can be open at this place. Switching the Wi-Fi on again doesn't solve that one.
+        let verdict = cache.verdict(scan_id)?.unwrap_or_default();
+        if verdict.is_null() || a7_sync::cases::NO_CASE.iter().any(|card| verdict["card"] == *card) {
+            return Ok(());
+        }
         let usual = usual_wifi(&cache, &scan)?;
         let Some(place) = a2_rules::place(&scan.discovery, &cache.answers(scan_id)?, &usual) else { return Ok(()) };
         self.with_store(|store| a7_sync::cases::note_repair(store, &place, action, status.name()))
@@ -3471,6 +3477,94 @@ mod tests {
         *h.home.wifi.lock().unwrap() = "Office".into();
         assert_eq!(question(&h.check(false)), ("what_helped".into(), json!(true)));
         assert!(!h.m.state().unwrap()["help"].to_string().contains("MarkerWifi"), "the place stays in the engine");
+        h.end();
+    }
+
+    /// The home had a fault yesterday, and today only the phone's Wi-Fi is off. Switching it on
+    /// isn't what solved the fault of yesterday.
+    #[test]
+    fn a_repair_of_something_else_solves_no_fault() {
+        let h = Helper::new("help-else", Some(Web::new(|_| None).server(&[&key(1)])));
+        h.check(false);
+        h.later(10);
+        let cache = h.m.cache().unwrap();
+        let scan = json!({"internet": {"reachable": false}, "wifi_radio_state": {"software": "off"},
+                          "phone": {"api": 36, "checked": "none", "wifi_on": false, "mobile": {"sim": "absent"}}});
+        let id = cache.write_scan(&scan, None).unwrap();
+        h.m.report(id).unwrap();
+        assert_eq!(cache.verdict(id).unwrap().unwrap()["card"], "home_wifi_off");
+        h.m.after_report(id);
+        h.m.after_repair(id, "visit_wifi_panel", Status::Fixed);
+        drop(cache);
+        let help = h.check(true)["help"].clone();
+        assert_eq!((&help["question"]["kind"], &help["newest"]), (&json!("what_helped"), &Value::Null));
+        h.end();
+    }
+
+    /// Nothing can be written any more. The report says the same as ever, the page of help is still
+    /// there, and nobody is told that something was saved.
+    #[test]
+    fn no_room_for_the_cases() {
+        let _alone = locked(&CARDS);
+        let h = Helper::new("help-full", Some(Web::new(|_| None).server(&[&key(1)])));
+        h.check(false);
+        h.later(21);
+        let before = h.help();
+        let db = rusqlite::Connection::open(h.m.db()).unwrap();
+        for table in ["cases", "kept"] {
+            for what in ["INSERT", "UPDATE"] {
+                let name = format!("full_{table}_{what}");
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER {name} BEFORE {what} ON {table} BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+                ))
+                .unwrap();
+            }
+        }
+        for command in [
+            json!({"do": "case_answer", "case": before["question"]["case"], "answer": "paid"}),
+            json!({"do": "share", "yes": true}),
+        ] {
+            assert!(h.says(command.clone()).iter().any(|e| e["type"] == "error"), "{command}");
+            assert_eq!(h.help(), before, "{command}");
+        }
+        assert!(h.check(false)["report"]["problems"][0]["verdict"]["card"] == "ask_light");
+        // A week later it would be finished, but it can't be.
+        h.later(200);
+        assert!(h.help().is_object());
+        assert!(h.m.sync().is_ok());
+        h.end();
+    }
+
+    /// Our server takes its time. No check waits for it, and the report is the same.
+    #[test]
+    fn a_check_does_not_wait_for_a_slow_server() {
+        let _alone = locked(&CARDS);
+        let web = Web::new(|_| {
+            std::thread::sleep(Duration::from_secs(2));
+            None
+        });
+        let h = Helper::new("help-slow", Some(web.server(&[&key(1)])));
+        let report = |state: Value| {
+            let mut report = state["report"].clone();
+            for key in ["scan_id", "scanned_at", "created_at"] {
+                report.as_object_mut().unwrap().shift_remove(key);
+            }
+            report["problems"][0]["verdict"]["message"] = Value::Null;
+            report.to_string()
+        };
+        let normal = report(h.check(false));
+        h.check(true);
+        let m = h.m.clone();
+        let round = std::thread::spawn(move || m.sync());
+        let end = Instant::now() + Duration::from_secs(5);
+        while web.got().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let began = Instant::now();
+        assert_eq!(report(h.check(false)), normal);
+        assert!(began.elapsed() < Duration::from_millis(1500), "{:?}", began.elapsed());
+        assert!(!round.is_finished());
+        round.join().unwrap().unwrap();
         h.end();
     }
 

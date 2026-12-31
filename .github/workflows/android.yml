@@ -55,9 +55,15 @@ jobs:
       - name: Build the engines
         working-directory: rust
         run: |
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            cargo ndk -t $abi -P 29 -o "$RUNNER_TEMP/lib-$abi" build --locked --lib --profile phone --no-default-features --features phone
-          done 2>&1 | tee ../engines.txt
+          {
+            for abi in arm64-v8a armeabi-v7a x86_64; do
+              cargo ndk -t $abi -P 29 -o "$RUNNER_TEMP/lib-$abi" build --locked --lib --profile phone --no-default-features --features phone
+            done
+            # Only for the tests on an emulator: it knows pretend_server.py, which the emulator finds at this address.
+            A7_KEYS=$(python3 tests/phone/pretend_server.py --public)
+            export A7_KEYS A7_SERVER=http://10.0.2.2:8000
+            cargo ndk -t x86_64 -P 29 -o "$RUNNER_TEMP/lib-for-tests" build --locked --lib --profile phone --no-default-features --features phone,test-server
+          } 2>&1 | tee ../engines.txt
       - name: Build the app
         working-directory: android
         run: |
@@ -72,15 +78,19 @@ jobs:
             cp $out/debug/app-debug.apk ../apk/network-app-test.apk
             # For the emulators, which need another processor's code. The release one is signed with the same test key.
             rm -r "$libs" && mkdir "$libs"
-            cp -R "$RUNNER_TEMP"/lib-x86_64/* "$libs"
-            ./gradlew --no-daemon --console=plain assembleDebug assembleRelease
+            cp -R "$RUNNER_TEMP"/lib-for-tests/* "$libs"
+            ./gradlew --no-daemon --console=plain assembleDebug
             cp $out/debug/app-debug.apk ../apk/emulator-debug.apk
+            rm -r "$libs" && mkdir "$libs"
+            cp -R "$RUNNER_TEMP"/lib-x86_64/* "$libs"
+            ./gradlew --no-daemon --console=plain assembleRelease
             "$ANDROID_HOME"/build-tools/36.0.0/apksigner sign --ks "$ANDROID_USER_HOME/debug.keystore" --ks-pass pass:android \
               --out ../apk/emulator-release.apk $out/release/app-release-unsigned.apk
           } 2>&1 | tee ../app.txt
       - name: Check the app
         run: |
-          for apk in network-app-test emulator-release; do
+          for apk in network-app-test emulator-release emulator-debug; do
+            echo "$apk"
             rust/tests/phone/check_apk.sh apk/$apk.apk || touch bad
           done 2>&1 | tee apk.txt
           [ ! -f bad ]
@@ -129,6 +139,7 @@ jobs:
 
   # The whole app on pretend phones, whose network is really broken and repaired.
   emulator:
+    name: emulator (${{ matrix.api }}, ${{ matrix.android }}${{ matrix.only && format(', {0}', matrix.only) }})
     needs: build
     strategy:
       fail-fast: false
@@ -136,6 +147,14 @@ jobs:
         # 29 is the oldest Android the app runs on. 37 is the newest, and its emulator isn't always healthy.
         api: [29, 34, 36, 37]
         android: [google_apis]
+        # "closed": the Wi-Fi has a password. Only then does the app restart a router, and an emulator has either this Wi-Fi
+        # or its usual open one. 29 shows only one screen, and 37 is busy enough with itself.
+        only: ["", closed]
+        exclude:
+          - api: 29
+            only: closed
+          - api: 37
+            only: closed
         include:
           # An Android as on phones in shops, for the app as people get it. The others are test builds of Android.
           - api: 36
@@ -162,16 +181,29 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       # The emulator finds this computer at the address of its router. A pretend one answers there, on a router's port.
       - run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80
-      # Newer ones are called 37.0, or only come with 16 KB pages.
+      # Newer ones are called 37.0, or only come with 16 KB pages. Of 37 the newest is taken, such as 37.1: Google still
+      # mends that one.
       - name: Find the system image
         id: image
         run: |
           manager=$(printf '%s\n' "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)
-          "$manager" --list 2>/dev/null | grep -oE "system-images;android-${{ matrix.api }}(\.0)?;${{ matrix.android }}(_ps16k)?;x86_64" | LC_ALL=C sort -u > image.txt || true
+          "$manager" --list > all.txt 2>/dev/null || true
+          minor='(\.0)?'
+          [ ${{ matrix.api }} -lt 37 ] || minor='(\.[0-9]+)?'
+          grep -oE "system-images;android-${{ matrix.api }}$minor;${{ matrix.android }}(_ps16k)?;x86_64" all.txt |
+            LC_ALL=C sort -u -t';' -k2,2Vr -k3,3 > image.txt || true
           cat image.txt
-          IFS=';' read -r _ level target _ < image.txt || { echo "no image for ${{ matrix.api }}" | tee -a image.txt; exit 1; }
-          echo "level=${level#android-}" >> "$GITHUB_OUTPUT"
-          echo "target=$target" >> "$GITHUB_OUTPUT"
+          # The runner also wants the platform of the same number.
+          while IFS=';' read -r _ level target _; do
+            if grep -qE "platforms;${level//./\\.}([ |]|$)" all.txt; then
+              echo "takes $level $target"
+              echo "level=${level#android-}" >> "$GITHUB_OUTPUT"
+              echo "target=$target" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done < image.txt
+          echo "no image for ${{ matrix.api }}" | tee -a image.txt
+          exit 1
       - name: Use the app like a person
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
@@ -180,13 +212,25 @@ jobs:
           arch: x86_64
           profile: pixel_6
           cores: 4
-          ram-size: 4096M
+          # Android 17 takes 4 GB for itself.
+          ram-size: ${{ matrix.api == 37 && '6144M' || '4096M' }}
           disk-size: 8G
-          # Android 17's graphics service dies in the usual kind of drawing without a graphics card.
-          emulator-options: -no-window -gpu ${{ matrix.api == 37 && 'swangle' || 'swiftshader_indirect' }} -no-snapshot -noaudio -no-boot-anim
+          # Android 17's graphics service dies of the line for gestures (see quiet_graphics in emulator.py). A phone with
+          # buttons of its own has none.
+          pre-emulator-launch-script: |
+            [ ${{ matrix.api }} -lt 37 ] || find "$HOME" -maxdepth 6 -path "*.avd/config.ini" -exec sed -i -e "/^hw.mainKeys/d" -e "\$ a hw.mainKeys=yes" {} + || true
+          # "software" is what Google suggests without a graphics card: the emulator chooses. The older name stays for the
+          # older ones, where it works. The last part makes the Wi-Fi with a password, with the words of emulator.py.
+          emulator-options: >-
+            -no-window -gpu ${{ matrix.api == 37 && 'software' || 'swiftshader_indirect' }} -no-snapshot -noaudio -no-boot-anim
+            ${{ matrix.only == 'closed' && '-netsim-args ''--wifi ZajilHome zajil-home-1''' || '' }}
           script: bash -c "set -o pipefail; python3 -u rust/tests/phone/emulator.py apk ${{ matrix.only }} 2>&1 | tee emulator.txt"
       - name: Show the results
         if: always()
         run: |
           [ -s emulator.txt ] || echo "the emulator didn't start" > emulator.txt
           rust/tests/phone/show.sh "API ${{ matrix.api }} ${{ matrix.only }}" emulator.txt "${{ job.status }}"
+          # This run is there for one thing. If the emulator couldn't do that, nobody should take it for a success.
+          if [ "${{ matrix.only }}" = closed ] && grep -q '^NOT TRIED' emulator.txt; then
+            echo "::warning title=API ${{ matrix.api }}: the restart of the router wasn't tried::$(grep -m 1 '^NOT TRIED' emulator.txt)"
+          fi

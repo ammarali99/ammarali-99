@@ -2,6 +2,7 @@
 
 Nothing here can reach a phone without a signature that is made on the owner's own computer (sign.html)."""
 
+import hashlib
 import json
 import re
 import secrets
@@ -20,7 +21,7 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import plain, security
+from . import phone_api, plain, security
 from .cards import Broken, NotSigned, check_signed, differences, write
 from .db import note, today
 
@@ -46,6 +47,17 @@ class SignIn(Exception):
     """Nobody is signed in, or not any more."""
 
 
+class Unsaved(Exception):
+    """A form came from somebody who isn't signed in any more, or is signed in anew. What was typed must not be lost."""
+
+    def __init__(self, fields: dict):
+        self.fields = fields
+
+
+KEPT = "kept "  # Before the names of the fields that wait on the page for signing in.
+KEPT_MOST = 128 * 1024
+
+
 def owner(request: Request) -> None:
     token = request.cookies.get(security.COOKIE, "")
     with request.app.state.db.open() as c:
@@ -63,10 +75,23 @@ def same_page(request: Request) -> None:
 
 async def owners_form(request: Request) -> None:
     same_page(request)
-    await run_in_threadpool(owner, request)
+    signed_out = False
+    try:
+        await run_in_threadpool(owner, request)
+    except SignIn:
+        signed_out = True
     form = await request.form(max_files=1, max_fields=2000)
-    if not secrets.compare_digest(str(form.get("word", "")).encode(), security.hidden_word(request.state.token).encode()):
-        raise HTTPException(403, "This form is out of date. Go back, load the page again, and try once more.")
+    if signed_out or not secrets.compare_digest(str(form.get("word", "")).encode(), security.hidden_word(request.state.token).encode()):
+        typed: dict = {}
+        for key, value in form.multi_items():
+            if key != "word" and isinstance(value, str) and value.strip():
+                typed.setdefault(key, []).append(value)
+        # In a form each letter can become six, and this goes back and forth once.
+        if typed and len(json.dumps(typed)) < KEPT_MOST / 4:
+            raise Unsaved(typed)
+        if signed_out:
+            raise SignIn
+        raise HTTPException(403, "This form is out of date. Load the page again, and try once more.")
     fields: dict = {}
     for key, value in form.multi_items():
         value = await value.read() if isinstance(value, UploadFile) else value
@@ -123,11 +148,23 @@ def errors(app):
             return JSONResponse({}, status)
         return show(request, "message.html", status, words=words)
 
+    def unsaved(request: Request, e: Unsaved) -> Response:
+        if getattr(request.state, "token", None):
+            return show(request, "again.html", 403, where=request.url.path, fields=e.fields, came_back=False)
+        return show(request, "sign_in.html", 401, wrong=None, where=request.url.path, fields=e.fields)
+
     app.add_exception_handler(SignIn, lambda request, e: go("/sign-in"))
+    app.add_exception_handler(Unsaved, unsaved)
     app.add_exception_handler(HTTPException, lambda request, e: for_whom(request, e.status_code, e.detail))
     app.add_exception_handler(RequestValidationError, lambda request, e: for_whom(request, 400, "This address isn't right."))
     app.add_exception_handler(NotSigned, lambda request, e: for_whom(request, 400, str(e)))
     app.add_exception_handler(Broken, lambda request, e: for_whom(request, 500, f"The program that checks cards doesn't work ({e})."))
+
+
+def sorry(status: int, words: str, headers=None) -> Response:
+    """For what goes wrong so early or so badly that nobody knows who asked."""
+    page = templates.get_template("message.html").render(signed_in=False, said=None, path="", words=words)
+    return HTMLResponse(page, status, {**security.HEADERS, **(headers or {})})
 
 
 def download(content: bytes, name: str) -> Response:
@@ -137,17 +174,24 @@ def download(content: bytes, name: str) -> Response:
 
 @router.get("/sign-in")
 def sign_in_page(request: Request):
-    return show(request, "sign_in.html", wrong=None)
+    return show(request, "sign_in.html", wrong=None, where=None, fields={})
 
 
 @router.post("/sign-in")
 async def sign_in(request: Request):
     same_page(request)
-    form = await request.form(max_files=0, max_fields=10)
-    return await run_in_threadpool(_sign_in, request, str(form.get("name", "")), str(form.get("password", "")))
+    form = await request.form(max_files=0, max_fields=2000)
+    kept: dict = {}
+    for key, value in form.multi_items():
+        if key.startswith(KEPT):
+            kept.setdefault(key.removeprefix(KEPT), []).append(str(value))
+    where = str(form.get("where", ""))
+    if not re.fullmatch(r"/(situations|cards|versions?)(/\w+){0,2}", where, re.ASCII):
+        where, kept = None, {}
+    return await run_in_threadpool(_sign_in, request, str(form.get("name", "")), str(form.get("password", "")), where, kept)
 
 
-def _sign_in(request: Request, name: str, password: str) -> Response:
+def _sign_in(request: Request, name: str, password: str, where: str | None, kept: dict) -> Response:
     app = request.app.state
 
     def right() -> bool:
@@ -155,17 +199,18 @@ def _sign_in(request: Request, name: str, password: str) -> Response:
         fits = security.verify_password(password, app.settings.admin_hash)
         return secrets.compare_digest(name.encode(errors="replace"), app.settings.admin_name.encode()) and fits
 
-    match app.tries.check(right):
+    match app.tries.check(phone_api.address(request), right):
         case None:
-            return show(request, "sign_in.html", 429, wrong="Too many wrong tries. Wait 15 minutes.")
+            return show(request, "sign_in.html", 429, wrong="Too many wrong tries. Wait 15 minutes.", where=where, fields=kept)
         case False:
-            return show(request, "sign_in.html", 401, wrong="The name or the password is wrong.")
+            return show(request, "sign_in.html", 401, wrong="The name or the password is wrong.", where=where, fields=kept)
     token = security.new_token()
     until = datetime.now(UTC) + timedelta(hours=security.HOURS_SIGNED_IN)
     with app.db.open() as c:
         c.execute("INSERT INTO sessions VALUES (%s, %s)", [security.token_hash(token), until])
         note(c, "Signed in")
-    answer = go("/")
+    request.state.token = token
+    answer = show(request, "again.html", where=where, fields=kept, came_back=True) if kept else go("/")
     answer.set_cookie(security.COOKIE, token, max_age=security.HOURS_SIGNED_IN * 3600, path="/", secure=True,
                       httponly=True, samesite="strict")
     return answer
@@ -250,6 +295,11 @@ def check(app, c, library: bytes) -> dict:
     by_name = {t["name"]: t for t in tests}
     wrong = [{**by_name[w["name"]], "got": w["got"]} for w in answer["wrong"]]
     return {"ok": answer["ok"], "problem": answer.get("problem"), "situations": len(tests), "wrong": wrong}
+
+
+def fingerprint(what) -> str:
+    """Stands in a form, to notice that something was changed in another window meanwhile."""
+    return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def by_id(cards: list[dict]) -> dict[str, dict]:
@@ -466,12 +516,17 @@ def sign_groups(words: dict) -> list[tuple[str, list[str]]]:
             ("The router", [f"brand:{b}" for b in words["brands"]] + [f"family:{f}" for f in words["families"]])]
 
 
-def _card_page(request, card, cards, place, new, problem=None, status=200, situation="", router="") -> Response:
+def _card_page(request, card, cards, place, new, problem=None, status=200, situation="", router="", other=False,
+               seen_place=None, before=None) -> Response:
     words = request.app.state.rules.words
     role = {sign: r for r in ROLES for sign in card[r]}
+    if before is None:
+        before = cards[place - 1]["id"] if place <= len(cards) else ""
     groups = [(name, [s for s in signs if s not in role]) for name, signs in sign_groups(words)]
     return show(request, "card.html", status, card=card, place=place, of=len(cards) + new, new=new, problem=problem, role=role,
-                groups=groups, words=words, steps_most=STEPS_MOST, situation=situation, router=router, title=plain.title(card, card["id"] or "new"))
+                groups=groups, words=words, steps_most=STEPS_MOST, situation=situation, router=router, title=plain.title(card, card["id"] or "new"),
+                other=other, seen="" if new else fingerprint(by_id(cards)[card["id"]]), before=before,
+                seen_place=seen_place or place)
 
 
 @change.post("/cards/new")
@@ -484,15 +539,30 @@ def save_new_card(request: Request):
         problem = None
         if not re.fullmatch("[a-z_]{1,40}", card["id"]) or card["id"] == "new":
             problem = "The short name needs small letters a to z and _ only, at most 40."
+        elif by_id(cards).get(card["id"]) == card:
+            return go(f"/cards?said=saved#{card['id']}")  # The button was pressed twice.
         elif card["id"] in by_id(cards):
             problem = "There's a card with this short name already."
         if problem:
-            return _card_page(request, card, cards, form.whole("place"), True, problem, 400, key, router_key)
-        cards.insert(min(max(form.whole("place"), 1), len(cards) + 1) - 1, card)
+            return _card_page(request, card, cards, form.whole("place"), True, problem, 400, key, router_key,
+                              seen_place=form.text("seen_place"), before=form.text("before"))
+        cards.insert(_chosen_place(form, cards) - 1, card)
         save_draft(c, cards)
         if key:
             _test_from(c, _situation(c, key), _chosen_router(app, c, key, router_key), card["id"])
     return go(f"/cards?said=saved#{card['id']}")
+
+
+def _chosen_place(form: Form, cards: list[dict], now: int | None = None) -> int:
+    """Nobody who left the number alone means a number: in another window cards may have come or gone since. `now`:
+    where the card itself is. A new one goes before the card that it was going to stand before."""
+    if form.text("place") == form.text("seen_place"):
+        ids = [card["id"] for card in cards]
+        if now:
+            return now
+        if form.text("before") in ids:
+            return ids.index(form.text("before")) + 1
+    return min(max(form.whole("place"), 1), len(cards) + 1)
 
 
 @change.post("/cards/{card_id}")
@@ -500,9 +570,16 @@ def save_card(request: Request, card_id: str):
     app, form = request.app.state, request.state.form
     with changing(app) as c:
         cards = draft(c)
+        what = form.text("what")
+        if card_id not in by_id(cards) and what == "remove":
+            return go("/cards?said=removed")  # The button was pressed twice.
+        if card_id not in by_id(cards) and what == "save":
+            typed = {**read_card(form, app.rules.words, NEW), "id": card_id}
+            return _card_page(request, typed, cards, min(max(form.whole("place"), 1), len(cards) + 1), True,
+                              "This card was removed in another window after you opened it. Add it again, or cancel.", 409)
         place = _place(cards, card_id)
         old = cards.pop(place - 1)
-        if form.text("what") == "remove":
+        if what == "remove":
             save_draft(c, cards)
             return go("/cards?said=removed")
         if form.text("what") in ("up", "down"):
@@ -511,7 +588,10 @@ def save_card(request: Request, card_id: str):
             save_draft(c, cards)
             return go(f"/cards?said=moved#{card_id}")
         card = {**read_card(form, app.rules.words, old), "id": card_id}
-        cards.insert(min(max(form.whole("place"), 1), len(cards) + 1) - 1, card)
+        if form.text("seen") not in ("", fingerprint(old)) and card != old:
+            return _card_page(request, card, draft(c), _chosen_place(form, cards, place), False, "This card was changed in another window after you opened it. "
+                              "Below is what you typed. Save it to replace the other change, or cancel to keep that one.", 409, other=True, seen_place=place)
+        cards.insert(_chosen_place(form, cards, place) - 1, card)
         save_draft(c, cards)
     return go(f"/cards?said=saved#{card_id}")
 
@@ -559,7 +639,7 @@ def version_page(request: Request, why: str = ""):
         return _version_page(request, c, why[:500])
 
 
-def _version_page(request: Request, c, why: str, status: int = 200) -> Response:
+def _version_page(request: Request, c, why: str, status: int = 200, changed: bool = False) -> Response:
     app = request.app.state
     cards, used, version = draft(c), in_use(app, c, stopped=True), next_version(app, c)
     checked = check(app, c, in_bytes(app, cards, version))
@@ -569,8 +649,8 @@ def _version_page(request: Request, c, why: str, status: int = 200) -> Response:
         d["title"] = plain.title(after.get(d["id"]) or before.get(d["id"]))
     for test in checked["wrong"]:
         test["expected_title"], test["got_title"] = (plain.title(after.get(i) or before.get(i), i) for i in (test["card"], test["got"]))
-    return show(request, "version.html", status, changes=changes, checked=checked, version=version, used=used["version"], why=why,
-                moved=_cases_that_change(app, c, used, cards, version), went_back=_was_checked_before(app, c, cards))
+    return show(request, "version.html", status, changed=changed, changes=changes, checked=checked, version=version, used=used["version"], why=why,
+                seen=fingerprint(cards), titles={i: plain.title(card, i) for i, card in {**before, **after}.items()}, moved=_cases_that_change(app, c, used, cards, version), went_back=_was_checked_before(app, c, cards))
 
 
 def _cases_that_change(app, c, used: dict, cards: list[dict], version: int) -> list[dict]:
@@ -595,6 +675,8 @@ def make_version(request: Request):
         cards, version = draft(c), next_version(app, c)
         library = in_bytes(app, cards, version)
         checked = check(app, c, library)
+        if request.state.form.text("seen") not in ("", fingerprint(cards)):
+            return _version_page(request, c, why, 409, changed=True)
         if not why or not checked["ok"] or not differences(in_use(app, c, stopped=True)["cards"], cards):
             return _version_page(request, c, why, 400)
         c.execute("INSERT INTO releases (version, library, checked, state, why, made_at) VALUES (%s, %s, %s, 'ready', %s, now())",
@@ -702,6 +784,8 @@ def publish(request: Request, version: int):
     with changing(app) as c:
         release = _release(c, version)
         newest = c.execute("SELECT max(version) AS v FROM releases WHERE state <> 'ready'").fetchone()["v"] or 0
+        if release["state"] == "published":
+            return go(f"/versions/{version}?said=published")  # The button was pressed twice.
         if release["state"] != "ready" or not release["signed"]:
             raise HTTPException(400, "This version isn't checked and signed.")
         if version <= newest:
@@ -717,7 +801,7 @@ def publish(request: Request, version: int):
 def stop(request: Request, version: int):
     with changing(request.app.state) as c:
         if c.execute("UPDATE releases SET state = 'stopped' WHERE version = %s AND state = 'published'", [version]).rowcount == 0:
-            raise HTTPException(400, "This version isn't being handed out.")
+            raise HTTPException(400, "This version isn't being handed out (any more).")
         note(c, f"Stopped handing out version {version}")
     return go(f"/versions/{version}?said=stopped")
 

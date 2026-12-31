@@ -254,11 +254,18 @@ fn send_one(server: &Server, cache: &Cache) -> Result<u32, Trouble> {
         Ok(None)
     };
     let Some((row, body)) = next().map_err(|_| Trouble::DiskFull)? else { return Ok(0) };
+    let still = || -> Result<bool, String> {
+        let _alone = alone();
+        let waits = cache.cases(Some("waiting"), 1000)?.iter().any(|other| other.id == row.id);
+        Ok(waits && cases::shares(cache)? == Some(true))
+    };
+    let mut letter = Letter { left: body.as_bytes(), still: &|| still() == Ok(true), asked: false };
     let answer = server
         .client()
         .post(format!("{}/v1/cases", server.address))
         .header("Content-Type", "application/json")
-        .send(body)
+        .header("Content-Length", body.len().to_string())
+        .send(ureq::SendBody::from_reader(&mut letter))
         .map_err(|_| Trouble::Offline)?;
     let _alone = alone();
     let mark = |state: &str| cache.write_case(Some(row.id), state, &row.payload).map_err(|_| Trouble::DiskFull);
@@ -273,6 +280,24 @@ fn send_one(server: &Server, cache: &Cache) -> Result<u32, Trouble> {
         400 | 413 | 422 => mark("refused").map(|_| 0),
         // Too many at the moment, or it's in trouble. The case goes in a later round.
         _ => Ok(0),
+    }
+}
+
+/// A case on its way out. It's read only once the connection stands, which can take ten seconds.
+/// So whether the person still wants it to go is asked here again: after a no, nothing of it goes.
+struct Letter<'a> {
+    left: &'a [u8],
+    still: &'a dyn Fn() -> bool,
+    asked: bool,
+}
+
+impl Read for Letter<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if !self.asked && !(self.still)() {
+            return Err(std::io::Error::other("the person said no"));
+        }
+        self.asked = true;
+        self.left.read(buffer)
     }
 }
 
@@ -314,7 +339,7 @@ fn time_in(value: &Value) -> Option<DateTime<Utc>> {
 
 /// A fault from its first check to its end, for others to learn from.
 ///
-/// In A6 a case is {"place", "first", "last", "solved_at", "fixed", "case"}. Only "case" is
+/// In A6 a case is {"place", "scan", "first", "last", "solved_at", "fixed", "case"}. Only "case" is
 /// ever sent, and once it's finished the rest is thrown away. A6's states: `open` (the fault
 /// was there at the last check), `asking` (it's over, and nobody has said why), `waiting`
 /// (finished), `sent`, `refused` (by the server) and `dropped` (then nothing of it is kept).
@@ -501,12 +526,16 @@ pub mod cases {
     const ASK_AFTER: TimeDelta = TimeDelta::hours(20);
     /// Nobody answers any more.
     const GIVE_UP: TimeDelta = TimeDelta::days(7);
+    /// Longer than this didn't pass: the clock was wrong and has been set.
+    const NO_WAY: TimeDelta = TimeDelta::days(60);
     const MOST_WAITING: usize = 20;
     const MOST_SIGNS: usize = 40;
     const MOST_TRIED: usize = 10;
 
     /// What a check on a phone found.
     pub struct Seen<'a> {
+        /// Its number in A6.
+        pub scan: i64,
         /// The Wi-Fi's name without endings, or "mobile". It stays on the phone.
         pub place: &'a str,
         pub app: &'a str,
@@ -530,16 +559,20 @@ pub mod cases {
         Ok(rows.into_iter().filter(|row| ["open", "asking"].contains(&row.state.as_str())).collect())
     }
 
+    fn day(now: DateTime<Utc>) -> String {
+        now.format("%Y-%m-%d").to_string()
+    }
+
     /// Nobody answered for a week: it's finished as it is.
     fn give_up(cache: &Cache, now: DateTime<Utc>) -> Result<(), String> {
         for mut row in unfinished(cache)? {
             let asking = row.state == "asking";
             let since = if asking { &row.payload["solved_at"] } else { &row.payload["last"] };
             let since = time_in(since).unwrap_or(now);
-            if since > now {
+            if since > now || now - since > NO_WAY {
                 // The clock was wrong then or is wrong now. Counting starts anew.
-                let now = json!(now.to_rfc3339());
-                row.payload[if asking { "solved_at" } else { "last" }] = now;
+                row.payload[if asking { "solved_at" } else { "last" }] = json!(now.to_rfc3339());
+                row.payload["case"]["day"] = json!(day(now));
                 cache.write_case(Some(row.id), &row.state, &row.payload)?;
             } else if now - since >= if asking { GIVE_UP } else { ASK_AFTER + GIVE_UP } {
                 finish(cache, row, if asking { "solved" } else { "unknown" }, None, now)?;
@@ -587,6 +620,11 @@ pub mod cases {
             if row.payload["fixed"] == true {
                 return finish(&cache, row, "solved", Some("app"), now);
             }
+            // Most routers have the same address, so this can be another place. The question of
+            // the next day doesn't claim anything.
+            if seen.place.parse::<std::net::IpAddr>().is_ok() {
+                return Ok(());
+            }
             row.payload["solved_at"] = json!(now.to_rfc3339());
             return cache.write_case(Some(row.id), "asking", &row.payload).map(|_| ());
         };
@@ -603,7 +641,7 @@ pub mod cases {
         let new = json!({
             "place": seen.place, "first": now.to_rfc3339(), "last": null, "fixed": false,
             "case": {
-                "format": FORMAT, "id": null, "app": seen.app, "day": now.format("%Y-%m-%d").to_string(), "library": 0,
+                "format": FORMAT, "id": null, "app": seen.app, "day": day(now), "library": 0,
                 "router": null, "signs": [], "card": null, "who": null, "sure": null, "tried": [], "ai": null,
                 "result": "unknown", "solved_by": null,
             }
@@ -612,9 +650,15 @@ pub mod cases {
         payload["last"] = json!(now.to_rfc3339());
         payload["fixed"] = json!(false);
         // Every check asks about the light anew, also the one after a restart. What the person
-        // said about this fault counts more than that nobody has answered again.
+        // said about this fault counts more than that nobody has answered again. In the same
+        // check it means that the person took the answer back.
         let knew = |sign: &Value| ["told_red", "told_no_red", "told_no_light"].iter().any(|told| sign == told);
-        if card == "ask_light" && payload["case"]["signs"].as_array().is_some_and(|signs| signs.iter().any(knew)) {
+        let same_check = payload["scan"] == seen.scan;
+        payload["scan"] = json!(seen.scan);
+        if card == "ask_light"
+            && !same_check
+            && payload["case"]["signs"].as_array().is_some_and(|signs| signs.iter().any(knew))
+        {
             return cache.write_case(id, "open", &payload).map(|_| ());
         }
         // The router says its name only while the phone is on its Wi-Fi.
@@ -639,11 +683,12 @@ pub mod cases {
         Ok(())
     }
 
-    /// Changes the case that is open at this place, if there's one.
+    /// Changes the case that is open at this place, if there's one. What happens after the end of
+    /// a fault doesn't belong to it.
     fn change(s: &Store, place: &str, change: impl FnOnce(&mut Value)) -> Result<(), String> {
         let _alone = alone();
         let cache = s.open()?;
-        let its = unfinished(&cache)?.into_iter().find(|row| row.payload["place"] == place);
+        let its = unfinished(&cache)?.into_iter().find(|row| row.state == "open" && row.payload["place"] == place);
         let Some(mut row) = its else { return Ok(()) };
         change(&mut row.payload);
         cache.write_case(Some(row.id), &row.state, &row.payload).map(|_| ())
@@ -675,7 +720,7 @@ pub mod cases {
     pub fn question(s: &Store, now: DateTime<Utc>) -> Result<Option<Value>, String> {
         let _alone = alone();
         let cache = s.open()?;
-        give_up(&cache, now)?;
+        let _ = give_up(&cache, now); // Without room for it the page is still right.
         if shares(&cache)? == Some(false) {
             return Ok(None);
         }
@@ -830,8 +875,7 @@ pub mod cases {
         }
         let (router, ai) = (&case["router"], &case["ai"]);
         let (brand, model) = (&router["brand"], &router["model"]);
-        let day = text("day");
-        let its_day = day.len() == 10 && NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok();
+        let its_day = text("day").len() == 10 && NaiveDate::parse_from_str(text("day"), "%Y-%m-%d").is_ok();
         let id = text("id");
         let its_id = id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let signs: Vec<&str> = list("signs").iter().filter_map(Value::as_str).collect();
@@ -1052,7 +1096,9 @@ pub(crate) mod tests {
 
     fn seen<'a>(place: &'a str, verdict: &'a Value) -> Seen<'a> {
         let signs = ["internet_down", "on_wifi", "problem:internet_unreachable", "router_answers", "told_no_red"];
+        static CHECKS: AtomicU32 = AtomicU32::new(1);
         Seen {
+            scan: CHECKS.fetch_add(1, Ordering::SeqCst).into(),
             place,
             app: "0.4.0",
             library: 4,
@@ -1403,7 +1449,118 @@ pub(crate) mod tests {
             let other = json!({"card": "fibre_cut", "who": "line", "sure": "certain"});
             cases::note_check(s, &Seen { signs: vec!["told_red".into()], ..seen("home", &other) }, hours(2)).unwrap();
             assert_eq!(card(), ("fibre_cut".into(), r#"["told_red"]"#.into()));
+            // Pressed by mistake, and taken back: then nobody said it.
+            let check = Seen { signs: vec!["told_red".into()], ..seen("home", &other) };
+            let back = Seen { scan: check.scan, ..unasked(&ask) };
+            cases::note_check(s, &check, hours(3)).unwrap();
+            cases::note_check(s, &back, hours(3)).unwrap();
+            assert_eq!(card(), ("ask_light".into(), r#"["on_wifi"]"#.into()));
         });
+    }
+
+    /// A phone whose battery was empty begins in 1970 or at the day of its Android, and learns the
+    /// time only with the internet. That isn't a week without an answer.
+    #[test]
+    fn a_clock_that_was_set_again() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            for (n, wrong) in
+                ["1970-01-01T00:03:00Z", "2025-03-01T08:00:00Z", "2099-01-01T00:00:00Z"].into_iter().enumerate()
+            {
+                let (place, now) = (format!("home {n}"), hours(100 * n as i64));
+                cases::note_check(s, &seen(&place, &fault()), at(wrong)).unwrap();
+                cases::note_check(s, &seen(&place, &Value::Null), now).unwrap();
+                let question = cases::question(s, now).unwrap().expect(wrong);
+                assert_eq!(question["kind"], "what_helped", "{wrong}");
+                cases::answer(s, question["case"].as_i64().unwrap(), Some("power"), now).unwrap();
+                let newest = cases::overview(s).unwrap()["newest"].clone();
+                assert_eq!((&newest["result"], &newest["solved_by"]), (&json!("solved"), &json!("power")), "{wrong}");
+                assert_eq!(newest["day"], now.format("%Y-%m-%d").to_string(), "{wrong}");
+            }
+            // The other way round: only for a moment.
+            cases::note_check(s, &seen("home", &fault()), hours(400)).unwrap();
+            assert_eq!(cases::question(s, at("1970-01-01T00:03:00Z")).unwrap(), None);
+            assert_eq!(cases::question(s, hours(401)).unwrap(), None);
+            assert_eq!(cases::question(s, hours(421)).unwrap().unwrap()["kind"], "is_it_back");
+        });
+    }
+
+    /// Without the right to see names a place is only an address, and most routers have the same
+    /// one. If it works there, nobody knows whether that is the place of the fault.
+    #[test]
+    fn an_address_is_no_place() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            cases::note_check(s, &seen("192.168.1.1", &fault()), hours(0)).unwrap();
+            cases::note_check(s, &seen("192.168.1.1", &Value::Null), hours(1)).unwrap();
+            assert_eq!(cases::question(s, hours(1)).unwrap(), None, "'it works again' could be wrong");
+            assert_eq!(cases::question(s, hours(20)).unwrap().unwrap()["kind"], "is_it_back");
+            // Right after a repair of the app it is the same one.
+            cases::note_check(s, &seen("192.168.1.1", &fault()), hours(21)).unwrap();
+            cases::note_repair(s, "192.168.1.1", "restart_router", "fixed").unwrap();
+            cases::note_check(s, &seen("192.168.1.1", &Value::Null), hours(21)).unwrap();
+            assert_eq!(cases::overview(s).unwrap()["newest"]["solved_by"], "app");
+        });
+    }
+
+    /// What's tried after a fault is over belongs to something else.
+    #[test]
+    fn a_repair_after_the_end() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            cases::note_check(s, &seen("home", &fault()), hours(0)).unwrap();
+            cases::note_check(s, &seen("home", &Value::Null), hours(1)).unwrap();
+            cases::note_repair(s, "home", "visit_date", "fixed").unwrap();
+            let question = cases::question(s, hours(2)).unwrap().unwrap();
+            cases::answer(s, question["case"].as_i64().unwrap(), Some("company"), hours(2)).unwrap();
+            assert_eq!(cases::overview(s).unwrap()["newest"]["tried"], json!([]));
+        });
+    }
+
+    /// A connection can take ten seconds. Whoever says no in the meantime, or deletes the case,
+    /// isn't overruled by it.
+    /// Only on Linux a full queue lets the phone knock again. Elsewhere it would be refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_no_while_it_connects() {
+        for deletes in [false, true] {
+            let folder = Folder::new();
+            // Somebody else is being served and one waits, so the phone has to wait at the door.
+            let door = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            door.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+            door.listen(0).unwrap();
+            let door = TcpListener::from(door);
+            let port = door.local_addr().unwrap().port();
+            let before = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let web = Web { port, seen: Default::default() };
+            folder.with(|s| {
+                cases::agree(s, true, start()).unwrap();
+                finished(s, "home", start());
+                let round = std::thread::scope(|scope| {
+                    let round = scope.spawn(|| sync(&web.server(&[&key(1)]), s, start(), 3, &check));
+                    std::thread::sleep(Duration::from_millis(500));
+                    assert!(!round.is_finished());
+                    if deletes {
+                        cases::drop_waiting(s, waiting(s)[0]["id"].as_i64().unwrap()).unwrap();
+                    } else {
+                        cases::agree(s, false, start()).unwrap();
+                    }
+                    drop((door.accept().unwrap(), before));
+                    let (mut phone, _) = door.accept().unwrap();
+                    let mut sent = Vec::new();
+                    phone.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let _ = phone.read_to_end(&mut sent);
+                    let _ = phone.write_all(&reply("202 Accepted", b"").unwrap());
+                    let sent = String::from_utf8_lossy(&sent).to_string();
+                    assert!(sent.starts_with("POST ") && !sent.contains("company"), "deletes: {deletes}, {sent}");
+                    drop(phone);
+                    round.join().unwrap()
+                });
+                assert_eq!(round.unwrap_err(), Trouble::Offline);
+                assert_eq!(cases::overview(s).unwrap()["sent_count"], 0);
+                assert_eq!(s.open().unwrap().cases(Some("dropped"), 9).unwrap().len(), 1);
+            });
+        }
     }
 
     /// The clock of a phone without internet can be anywhere.

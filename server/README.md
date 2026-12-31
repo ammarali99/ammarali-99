@@ -71,6 +71,9 @@ On GitHub, under *Settings, Secrets and variables, Actions, Variables*, add two 
 
 The next app that you build and give out talks to this server. Older ones never do.
 
+**Always update the server first** (see *Look after it*), and then give out a new app. A new app can use words that an older server doesn't know. It refuses
+such a case, and the phone doesn't send it again.
+
 ## Every week
 
 1. **Situations.** Each one stands for all cases with the same signs. Look at what helped.
@@ -103,13 +106,19 @@ All commands in `/opt/zajil/server`.
 
 **Bring a backup back** (everything after it is lost):
 ```
+ls backups
 docker compose stop app
 docker compose exec backup sh -c 'pg_restore --clean --if-exists --no-owner --exit-on-error -d server /backups/server-2027-01-10-0200.dump'
 docker compose start app
 ```
+Write the name of your file from the list in place of `server-2027-01-10-0200.dump`. You should see: no message at all, and your cards on the page again.
+
+If you had published a version after that backup, the server has forgotten it, but the phones have it, and they only take higher numbers. So make
+your next version, open *New version* again and make it once more, until its number is higher than the last one you published. Sign and publish only that one.
 
 **Move to another server:** make a backup now and copy `.env` and that file to your computer. On the new server do steps 3 to 5, but copy your old `.env`
 there instead of running the setup. Put the file into `backups/`, bring it back as above, and point the domain to the new address.
+If the old server is gone and you have only a backup: run the setup again, with the same two public keys, and bring the backup back.
 
 **The key was stolen or lost:** sign with the spare one from now on. Make a new pair, put it into `CARDS_KEYS` and `A7_KEYS`, and give out a new app.
 With a stolen key alone nobody can do anything: they'd also need this server's web page or its domain. And the worst that cards can do is show wrong words.
@@ -123,8 +132,10 @@ With a stolen key alone nobody can do anything: they'd also need this server's w
 | The browser finds nothing | Is the domain pointing here (`ping`)? Does `docker compose ps` say "Up"? |
 | A warning about the certificate | Ports 80 and 443 must be open, also at the server's seller. `docker compose logs caddy` says what it's waiting for |
 | Error 502 | The app isn't running: `docker compose logs app`. It names a missing setting |
-| "Too many wrong tries" | Wait 15 minutes, or `docker compose restart app` if it was somebody else |
+| "Too many wrong tries" | Wait 15 minutes. After 5 wrong tries only the internet connection they came from has to wait. If a stranger keeps you out all the same: `docker compose restart app` |
+| "You were signed out in the meantime" | That's after 12 hours. Sign in, and press *Save it now*: what you typed is still there |
 | "This form is out of date" | Load the page again |
+| "The server itself has a problem" | `docker compose ps`: is `db` "Up"? Then `docker compose logs app` |
 | The build stops or hangs | Too little memory: was the swap line of step 3 run? `free -h` shows it |
 | `failed to create network ... IPv6` | This server has IPv6 switched off. In `compose.yaml` change `enable_ipv6: true` to `false` |
 | Nothing arrives | Phones only send after a yes, at most one case an hour, and only a finished one |
@@ -141,7 +152,7 @@ It needs a server with 8 GB memory and an app that has the helper. Put `gemma-4-
 
 Nothing. A case holds only words from a fixed list (section 4 of the plan, `app/phone_api.py`): no names, no Wi-Fi name, no addresses, no time, only a day. Everything
 else is refused. A server always sees the address of who is talking to it. This one writes it nowhere: to count requests it makes a number from it with a
-random key, in memory, for an hour. Cases are deleted after 12 months.
+random key, in memory, for an hour, and for signing in until the next restart. Cases are deleted after 12 months.
 
 ## For developers
 

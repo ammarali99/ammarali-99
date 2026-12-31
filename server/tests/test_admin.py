@@ -67,12 +67,68 @@ def test_five_wrong_passwords_then_a_wait(app, monkeypatch):
     monkeypatch.setattr(security, "verify_password", lambda *a: checks.append(1) or real(*a))
     browser = Browser(app)
     assert [browser.sign_in(password="x").status_code for _ in range(5)] == [401] * 5
-    # Now the right one doesn't help either, and nothing is checked any more. From everywhere: it isn't counted by address.
+    # Now the right one doesn't help either, and nothing is checked any more.
     assert browser.sign_in().status_code == 429 and len(checks) == 5
     now[0] += 15 * 60 - 1
     assert browser.sign_in().status_code == 429
     now[0] += 2
     assert browser.sign_in().status_code == 200 and "What phones reported" in browser.text
+
+
+def test_a_stranger_cant_lock_the_owner_out(app):
+    now = [1000.0]
+    app.state.tries = security.Tries(clock=lambda: now[0])
+    at = lambda address: Browser(client=TestClient(app, base_url="https://cards.example.org", client=(address, 1), follow_redirects=False))
+    home, stranger = at("203.0.113.7"), at("198.51.100.9")
+    assert [stranger.sign_in(password="x").status_code for _ in range(7)] == [401] * 5 + [429] * 2
+    assert home.sign_in().status_code == 200, "another address, and never here before"
+    # With IPv6 a whole house is one address. Somebody with a hundred houses reaches the limit for all.
+    houses = [app.state.tries.check(f"2001:db8:0:{i // 4:x}::{i:x}", lambda: False) for i in range(200)]
+    assert houses.count(False) == security.Tries.IN_ALL - 5 and houses[-1] is None
+    assert at("192.0.2.1").sign_in().status_code == 429
+    assert home.sign_in().status_code == 200, "the owner has signed in from here"
+    assert [home.sign_in(password="x").status_code for _ in range(6)] == [401] * 5 + [429], "but guessing is limited here too"
+    assert "203.0.113" not in repr(vars(app.state.tries)) and "198.51" not in repr(vars(app.state.tries))
+    now[0] += 15 * 60 + 1
+    assert at("192.0.2.1").sign_in().status_code == 200
+
+
+TYPED = {"title en": "Pay “now” <b>", "title ar": "ادفع & جدد", "meaning en": "Two  words", "meaning ar": "كلمتان"}
+
+
+def test_a_session_that_ends_while_typing(app, db, owner):
+    """Twelve hours are over in the middle of a card."""
+    owner.open("/cards/company_light")
+    form = owner.form("/cards/company_light", "save")["fields"]
+    before = one(db, "SELECT body::text FROM draft")
+    with db.open() as c:
+        c.execute("UPDATE sessions SET until = now() - interval '1 second'")
+    owner.send("/cards/company_light", "save", **TYPED)
+    assert owner.answer.status_code == 401 and "what you typed isn't lost" in owner.text and one(db, "SELECT body::text FROM draft") == before
+    owner.send("/sign-in", name="owner", password="mistyped")
+    assert owner.answer.status_code == 401 and "what you typed isn't lost" in owner.text
+    owner.send("/sign-in", name="owner", password=PASSWORD)
+    assert "You're signed in again" in owner.text and "it isn't saved" in owner.text and one(db, "SELECT body::text FROM draft") == before
+    owner.send("/cards/company_light")
+    assert "Saved" in owner.text
+    card = admin.by_id(json.loads(one(db, "SELECT body::text FROM draft"))["cards"])["company_light"]
+    assert card["text"]["title"] == {"en": "Pay “now” <b>", "ar": "ادفع & جدد"} and card["text"]["meaning"]["en"] == "Two words"
+    assert card["sure"] == form["sure"][0] and card["all"], "and all that wasn't touched"
+
+    # In the other window somebody has signed in anew: the old page's hidden word is out of date.
+    owner.open("/cards/company_light")
+    old = owner.form("/cards/company_light", "save")["fields"]
+    owner.sign_in()
+    owner._arrive(owner.client.post("/cards/company_light", data={**old, "title en": "Again", "what": "save"}, headers={"Origin": owner.address}))
+    assert owner.answer.status_code == 403 and "it isn't saved" in owner.text and "Again" not in one(db, "SELECT body::text FROM draft")
+    owner.send("/cards/company_light")
+    assert "Again" in one(db, "SELECT body::text FROM draft")
+
+    # Only our own pages get such a form.
+    for where in ("https://evil.example/", "//evil.example", "/sign-out", "/cards/../sign-out", "javascript:x", "/cards\n"):
+        owner.open("/sign-in")
+        answer = owner.client.post("/sign-in", data={"name": "owner", "password": PASSWORD, "where": where, "kept what": "x"}, headers={"Origin": owner.address})
+        assert answer.status_code == 303 and answer.headers["location"] == "/", where
 
 
 def test_a_session_ends(app, db, owner):
@@ -109,6 +165,17 @@ def test_errors_are_a_page_and_say_no_more_than_the_kind(app, owner, monkeypatch
     strict = TestClient(app, base_url=owner.address, raise_server_exceptions=False, cookies=owner.client.cookies)
     answer = strict.get("/cards")
     assert answer.status_code == 500 and "secret" not in answer.text and "secret" not in "".join(capfd.readouterr())
+
+
+def test_what_goes_wrong_is_never_an_empty_page(app, owner, monkeypatch):
+    path = "/versions/4/signed"
+    answer = owner.client.post(path, files={"file": ("photo.jpg", b"x" * 2_000_000)}, headers={"Origin": owner.address})
+    assert answer.status_code == 413 and "too large" in answer.text and "That didn't work" in answer.text
+    monkeypatch.setattr(app.state.db, "_url", "postgresql://nobody@/nothing?host=/nowhere")
+    strict = TestClient(app, base_url=owner.address, raise_server_exceptions=False, cookies=owner.client.cookies)
+    answer = strict.get("/cards")
+    assert answer.status_code == 500 and "The server itself has a problem" in answer.text and answer.headers["cache-control"] == "no-store"
+    assert strict.get("/health").content == strict.get("/v1/cards?have=3").content == b"{}"
 
 
 def test_nothing_starts_without_password_and_keys(settings, monkeypatch):
@@ -259,6 +326,103 @@ def test_a_new_card(app, db, owner):
     owner.send("/cards/new", "save", id="my_card", **{"title en": "T", "title ar": "ت", "meaning en": "M", "meaning ar": "م", "sign hotspot": "all"})
     card = one(db, "SELECT body FROM draft")["cards"][-1]
     assert (card["id"], card["all"], card["text"]["title"]) == ("my_card", ["hotspot"], {"en": "T", "ar": "ت"})
+
+
+def test_two_windows(app, db, owner):
+    """The computer and the phone, or two tabs. Nobody's work goes away without a word."""
+    now = lambda: json.loads(one(db, "SELECT body::text FROM draft"))["cards"]
+    ids = lambda: [c["id"] for c in now()]
+    other = Browser(app)
+    other.sign_in()
+    owner.open("/cards/company_light"), other.open("/cards/company_light")
+    other.send("/cards/company_light", "save", **{"title en": "From the phone"})
+    owner.send("/cards/company_light", "save", **{"title en": "From the computer", "title ar": "من الكمبيوتر"})
+    assert owner.answer.status_code == 409 and "changed in another window" in owner.text and "من الكمبيوتر" in owner.answer.text
+    assert admin.by_id(now())["company_light"]["text"]["title"]["en"] == "From the phone"
+    owner.send("/cards/company_light", "save")
+    title = admin.by_id(now())["company_light"]["text"]["title"]
+    assert title == {"en": "From the computer", "ar": "من الكمبيوتر"}, "on purpose now"
+
+    # The number of the place stands for a neighbour, not for a number, unless somebody changes it.
+    place = ids().index("company_light")
+    owner.open("/cards/company_light")
+    other.open("/cards"), other.send(f"/cards/{ids()[0]}", "down"), other.open(f"/cards/{ids()[-1]}")
+    other.send(f"/cards/{ids()[-1]}", "save", place="1")
+    after = ids()
+    owner.send("/cards/company_light", "save", **{"title en": "Later"})
+    assert ids() == after and ids().index("company_light") == place + 1
+    owner.open("/cards/company_light")
+    owner.send("/cards/company_light", "save", place="2")
+    assert ids().index("company_light") == 1
+
+    # Removed over there, and still open here.
+    owner.open("/cards/company_light"), other.open("/cards/company_light")
+    other.send("/cards/company_light", "remove")
+    owner.send("/cards/company_light", "save", **{"title en": "Still needed"})
+    assert owner.answer.status_code == 409 and "removed in another window" in owner.text
+    owner.send("/cards/new", "save")
+    assert admin.by_id(now())["company_light"]["text"]["title"]["en"] == "Still needed" and ids().index("company_light") == 1
+
+
+def test_a_new_card_keeps_its_neighbour(app, db, owner):
+    """It was going to stand right before the card that these signs get now, whatever has moved since."""
+    ids = lambda: [c["id"] for c in json.loads(one(db, "SELECT body::text FROM draft"))["cards"]]
+    path = situation(app, owner)
+    owner.send(path, "new")
+    other = Browser(app)
+    other.sign_in(), other.open(f"/cards/{ids()[-1]}")
+    other.send(f"/cards/{ids()[-1]}", "save", place="1")
+    owner.send("/cards/new", "save", id="special")
+    assert ids().index("special") == ids().index("company_light") - 1
+
+
+def test_a_version_holds_only_what_was_seen(app, db, owner):
+    owner.open("/cards/company_light")
+    owner.send("/cards/company_light", "save", **{"title en": "One"})
+    owner.open("/version")
+    other = Browser(app)
+    other.sign_in(), other.open("/cards/company_light")
+    other.send("/cards/company_light", "save", **{"title en": "Two"})
+    owner.send("/version", why="Better words")
+    assert owner.answer.status_code == 409 and "No version was made" in owner.text and "Better words" in owner.answer.text
+    assert one(db, "SELECT count(*) FROM releases") == 0
+    owner.send("/version")
+    assert "The check is clean" in owner.text
+
+
+def test_a_button_pressed_twice(app, db, owner):
+    """A double click sends a form twice, and the browser shows the second answer."""
+    twice = lambda path, fields: [owner.client.post(path, data=fields, headers={"Origin": owner.address}) for _ in range(2)]
+    owner.open("/cards/new")
+    fields = {k: v for k, v in owner.form("/cards/new", "save")["fields"].items()}
+    new = {**fields, "id": "twice", "sign on_wifi": "all", "place": "40", "what": "save", **TYPED}
+    assert [a.headers.get("location") for a in twice("/cards/new", new)] == ["/cards?said=saved#twice"] * 2
+    owner.open("/cards/twice")
+    gone = {**owner.form("/cards/twice", "remove")["fields"], "what": "remove"}
+    assert [a.headers.get("location") for a in twice("/cards/twice", gone)] == ["/cards?said=removed"] * 2
+    ready(app, owner)
+    path = f"/versions/{app.state.repo_library['version'] + 1}"
+    owner.send(f"{path}/signed", file=("x.json", KEY.sign(owner.client.get(f"{path}/cards.json").content)))
+    assert [a.headers.get("location") for a in twice(f"{path}/publish", owner.form(f"{path}/publish")["fields"])] == [f"{path}?said=published"] * 2
+
+
+@pytest.mark.parametrize("changes, says", [
+    ({"finding": [], "title en": "", "title ar": "", "meaning en": "", "meaning ar": "", "restart": []}, "has no words yet. Write a title"),
+    ({"title ar": ""}, "only one language"),
+    ({"who": ""}, "If nobody is to blame"),
+    ({"finding": [], "restart": "yes"}, "A router restart needs"),
+    ("no signs", "Choose at least one".lower())])
+def test_a_card_that_cant_be_used_says_what_to_do(app, owner, changes, says):
+    """In words for somebody who has never seen the file, with the way to the card."""
+    owner.open("/cards/company_light")
+    if changes == "no signs":
+        changes = {name: "" for name in owner.form("/cards/company_light", "save")["names"] if name.startswith("sign ")}
+    if "title ar" in changes and "title en" in changes:
+        changes = {**changes, **{f"step {i} {lang}": "" for i in range(1, 7) for lang in ("en", "ar")}}
+    owner.send("/cards/company_light", "save", **changes)
+    for page in ("/cards", "/version"):
+        owner.open(page)
+        assert says in owner.text and '<a href="/cards/company_light" class="id">' in owner.answer.text, owner.text[:600]
 
 
 def test_links_in_a_card_are_noticed(owner):
@@ -457,7 +621,32 @@ def test_an_older_version_cant_follow_a_newer_one(app, db, owner):
     assert post(owner, f"/versions/{first}/publish").status_code == 400
 
 
+def test_after_a_backup_was_brought_back(app, db, owner):
+    """The phones have a version that this server has forgotten. As the guide says it: make the next one again until its number is higher."""
+    ready(app, owner)
+    published = app.state.repo_library["version"] + 1  # That's the number on the phones. Now it's as before.
+    with db.open() as c:
+        c.execute("DELETE FROM releases")
+    for number in (published, published + 1):
+        owner.open("/version")
+        owner.send("/version", why="After the backup")
+        assert f"Version {number}" in owner.text and "The check is clean" in owner.text
+
+
 # ---- After an update of the server ----
+
+def test_a_start_with_the_database_of_before(app, db, tmp_path, monkeypatch):
+    """Everything stays, and a later change of the tables comes once."""
+    from app import db as database
+    report(app, 2)
+    for file in database.HERE.glob("schema*.sql"):
+        (tmp_path / file.name).write_bytes(file.read_bytes())
+    (tmp_path / "schema_900.sql").write_text("ALTER TABLE cases ADD COLUMN IF NOT EXISTS later int DEFAULT 1; UPDATE cases SET later = later + 1;")
+    monkeypatch.setattr(database, "HERE", tmp_path)
+    db.prepare(), db.prepare()
+    assert one(db, "SELECT count(*) FROM cases") == 2 and one(db, "SELECT max(later) FROM cases") == 2
+    assert one(db, "SELECT max(number) FROM schema_changes") == 900
+
 
 def test_the_repositorys_tests(settings, tmp_path, app, db):
     def start(situations):

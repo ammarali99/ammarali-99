@@ -132,7 +132,19 @@ def test_other_addresses_and_methods_say_nothing(phone):
 
 # ---- Limits ----
 
-def test_limits_for_each_address(app):
+def test_a_mobile_company_behind_one_address(app):
+    """After a big fault everybody's phone reports within the hour, and a company can have one address for them all."""
+    phone = TestClient(app, base_url="https://cards.example.org", client=("203.0.113.7", 1))
+    assert {send(phone, case()).status_code for _ in range(300)} == {202}
+    limits = security.Limits()
+    assert all(limits.allow("cards", "203.0.113.7", phone_api.QUESTIONS_AN_HOUR) for _ in range(2000))
+    # But one address can't use up the day of all the others.
+    assert 24 * phone_api.CASES_AN_HOUR < phone_api.CASES_A_DAY
+
+
+def test_limits_for_each_address(app, monkeypatch):
+    monkeypatch.setattr(phone_api, "CASES_AN_HOUR", 30)
+    monkeypatch.setattr(phone_api, "QUESTIONS_AN_HOUR", 60)
     phone = lambda address: TestClient(app, base_url="https://cards.example.org", client=(address, 1))
     one = phone("203.0.113.7")
     assert [send(one, case()).status_code for _ in range(31)] == [202] * 30 + [429]

@@ -2,9 +2,13 @@
 Uses the real Android app on an emulator like a person: runs checks, turns the phone around, leaves and comes back,
 goes through each repair. For that it really breaks the emulator's network and puts it back.
 
-    python3 tests/phone/emulator.py FOLDER [release]     (with emulator-debug.apk and emulator-release.apk)
+    python3 tests/phone/emulator.py FOLDER [release|closed]     (with emulator-debug.apk and emulator-release.apk)
 
 With "release" it tries only what customers get, on an emulator with an Android as it is on phones in shops.
+With "closed" it tries what needs a Wi-Fi with a password: the restart of the router. The emulator has to make that Wi-Fi
+when it starts, instead of its usual open one:  -netsim-args '--wifi ZajilHome zajil-home-1'  (emulator 36.5 or newer).
+
+Whatever an emulator can't show is listed after "NOT TRIED" in the last line, so "all passed" really means all.
 
 It talks to the app's page through the WebView's own test door, which only the debug build opens, and to Android through
 adb. One line per thing that was tried. Needs nothing but Python and adb.
@@ -27,6 +31,9 @@ import urllib.request
 from pathlib import Path
 from xml.etree import ElementTree
 
+import pretend_server
+import sync_stories
+
 APP = "io.github.ammarali99.networkapp"
 WINDOW = f"{APP}/.MainActivity"
 OLDEST_WEBVIEW = 113
@@ -35,11 +42,16 @@ PORT = 9322
 FREE = "!isBusy() && !now"
 # Our own rules in the emulator's firewall, all in one place, so that they can be taken out together.
 CUT = "zajil_test"
-# Of the pretend router, whose address in the emulator is 10.0.2.2, and of a Wi-Fi of our own.
+# Of the pretend router, whose address in the emulator is 10.0.2.2.
 SECRET = "Zq7!geheim"
-CLOSED = "ZajilHome"
+# A Wi-Fi with a password. android.yml has the same two words.
+CLOSED, CLOSED_PASSWORD = "ZajilHome", "zajil-home-1"
 failed = []
+# What couldn't be tried here, and why.
+untried = []
 pids = set()
+# Android 17's emulator needs more time for everything.
+patience = 1
 
 
 class AppDied(Exception):
@@ -64,8 +76,15 @@ def say(ok, name, detail=""):
     return ok
 
 
+def not_tried(what, reason):
+    """The last line repeats it, because that's what people read."""
+    print(f"NOT TRIED  {what}: {reason}"[:900], flush=True)
+    untried.append(f"{what} ({reason})")
+
+
 def until(what, seconds, ask, every=0.5):
     """Asks until the answer is something, and returns it."""
+    seconds *= patience
     end = time.time() + seconds
     while True:
         answer = ask()
@@ -74,6 +93,17 @@ def until(what, seconds, ask, every=0.5):
         if time.time() > end:
             raise TimeoutError(f"{what}: not within {seconds} s")
         time.sleep(every)
+
+
+def android():
+    """Android's number, such as 36."""
+    return number(sh("getprop ro.build.version.sdk"))
+
+
+def number(text):
+    """The number that a text begins with. 0 if there's none, such as when Android didn't answer."""
+    found = re.match(r"[\d.]+", text)
+    return int(float(found[0])) if found else 0
 
 
 def pid():
@@ -123,6 +153,17 @@ def hangs(before=()):
             print("".join(f"        {line[:190]}\n" for line in shown[:22 if thread == "main" else 9]), end="")
 
 
+def wifi_state():
+    """What Android itself says about its Wi-Fi, in short."""
+    text = sh("cmd wifi status") if android() >= 30 else sh("dumpsys wifi | grep -m 3 -E 'Wi-Fi is|mNetworkInfo'")
+    return " / ".join(line.strip()[:200] for line in text.splitlines()[:4])
+
+
+def on_closed_wifi():
+    """Whether the phone is on the Wi-Fi with a password."""
+    return f'"{CLOSED}"' in sh("cmd wifi status")
+
+
 def notes_of_hangs():
     return set(sh("su 0 ls /data/anr").split())
 
@@ -134,6 +175,7 @@ def why():
         lost = [line for line in adb("logcat", "-d", "-b", "crash,system").splitlines() if re.search(r"FATAL|Fatal signal|died|Watchdog", line)]
         print(f"      Android itself: up {sh('cut -d. -f1 /proc/uptime')} s, system {sh('pidof system_server') or 'gone'}")
         print("".join(f"      {line[:200]}\n" for line in lost[-6:]), end="")
+    print(f"      Wi-Fi: {wifi_state()}")
     try:
         # Without the reports: only what kind of events came, and the errors among them in full.
         print(f"      the page heard: {page.ask('JSON.stringify([state && state.settings, state && state.busy, ...heard.slice(-12).map((e) => e.type === `error` ? e : e.type)])')[:700]}")
@@ -286,7 +328,8 @@ def start(connect=True):
         sh(f"am start -W -n {WINDOW}")
         return False
 
-    until("our window in front", 60, in_front, every=2)
+    # After the start of a phone its home screen can hold on to the keys for more than a minute.
+    until("our window in front", 150, in_front, every=2)
     if connect:
         page.connect()
     return text
@@ -374,10 +417,20 @@ def healthy_again():
 
 
 # ---- The tests ----
+def first_picture():
+    """How long our first picture took, from Android's log. If the start was disturbed, "am" doesn't tell it."""
+    found = re.search(rf"Displayed {re.escape(APP)}/\S+.*?: \+(?=\d)(?:(\d+)m(?!s))?(?:(\d+)s)?(?:(\d+)ms)?", adb("logcat", "-d", "-b", "system,main"))
+    if not found:
+        return None
+    minutes, seconds, rest = (int(part or 0) for part in found.groups())
+    return (minutes * 60 + seconds) * 1000 + rest
+
+
 def first_start():
     text = start()
     took = re.search(r"TotalTime: (\d+)", text)
-    say(bool(took) and int(took[1]) < 15000, "starts", f"{took and took[1]} ms on a cold emulator")
+    ms = int(took[1]) if took else first_picture()
+    say(ms is not None and ms < 15000, "starts", f"{ms} ms on a cold emulator" + ("" if took else f" ({' / '.join(text.splitlines())[:300]})"))
     title = page.wait("a title", 20, "document.querySelector('main:not([hidden]) h1')?.textContent.replaceAll('\\u2060', '')")
     say(bool(title), "shows the welcome", title)
     began = time.time()
@@ -706,6 +759,10 @@ class Router:
     def count(self, line):
         return self.log.read_text(encoding="utf-8").splitlines().count(line)
 
+    def asked_for(self):
+        """The pages that somebody asked for, each once. Never what was sent with it."""
+        return ", ".join(dict.fromkeys(line[4:] for line in self.log.read_text(encoding="utf-8").splitlines() if line.startswith("ask ")))[:400]
+
     def asked(self):
         """How often it got a wrong password, the right one, and a restart."""
         return self.count("login wrong"), self.count("login ok"), self.count("restart")
@@ -713,25 +770,30 @@ class Router:
 
 def join_closed_wifi():
     """The app sends no password through a Wi-Fi that is open, as the emulator's own is. Android tells apps so since 12.
-    Newer emulators can make a second one, with a password. Returns whether the phone is on it, or can't tell."""
-    if int(sh("getprop ro.build.version.sdk")) < 31:
-        return True
-    print(f"      note: a Wi-Fi with a password: {adb('emu', 'wifi', 'add', CLOSED, 'zajil-home-1')[:100]}")
-    try:
-        sh(f"cmd wifi connect-network {CLOSED} wpa2 zajil-home-1")
-        until("the closed Wi-Fi", 45, lambda: f'"{CLOSED}"' in sh("cmd wifi status"), every=2)
-        healthy_again()
-        return True
-    except TimeoutError:
-        leave_closed_wifi()
-        healthy_again()
-        return False
+    So this emulator was told to make another one. Returns False if it didn't."""
+    text = ""
+    for turn in range(6):
+        # Usually the shell may do it. Some versions want root.
+        text = sh(f"{'su 0 ' if turn % 2 else ''}cmd wifi connect-network {CLOSED} wpa2 {CLOSED_PASSWORD}")
+        try:
+            until("the Wi-Fi with a password", 40, on_closed_wifi, every=2)
+            say(True, "on a Wi-Fi with a password", wifi_state())
+            return True
+        except TimeoutError:
+            print(f"      note: not on it yet: {text[:200]}; {wifi_state()}")
+    sh("cmd wifi start-scan")
+    time.sleep(8)
+    seen = sh("cmd wifi list-scan-results; su 0 cmd wifi list-scan-results")
+    print("".join(f"      in the air: {line.strip()[:160]}\n" for line in seen.splitlines()[:6]), end="")
+    if CLOSED in seen:
+        raise RuntimeError(f"the emulator made the Wi-Fi {CLOSED}, but the phone doesn't join it: {text[:200]}")
+    return False
 
 
-def leave_closed_wifi():
-    found = re.search(rf"^\s*(\d+)\s+{CLOSED}\b", sh("cmd wifi list-networks"), re.M)
-    if found:
-        sh(f"cmd wifi forget-network {found[1]}; cmd wifi connect-network AndroidWifi open")
+def answers_here(port):
+    """For the log: whether the phone gets through to this computer. An ordinary program asks, not our app."""
+    text = sh(f"(printf 'GET / HTTP/1.0\\r\\n\\r\\n'; sleep 2) | nc -w 5 10.0.2.2 {port}")
+    print(f"      note: port {port} of this computer, asked from the phone's shell: {(text.splitlines() or ['no answer'])[0][:120]}")
 
 
 def ask_the_router(on):
@@ -787,17 +849,27 @@ def restart_router():
     """The app signs in to a router and restarts it: a real login over the emulator's network, a real Keystore, and an
     app that is closed in the middle. The router's own log counts what it was asked."""
     try:
-        closed = join_closed_wifi()
+        # Before version 12 Android doesn't tell whether there's a password, and the app asks the person.
+        closed = android() < 31 or on_closed_wifi()
+        if "closed" in sys.argv and not closed:
+            raise RuntimeError(f"the phone left the Wi-Fi with a password: {wifi_state()}")
         sh("svc data disable")
         ask_the_router(True)
         with Router(away=20) as router:
+            answers_here(80)
             problem = cut_off_at_home()
             if not closed:
                 say(not problem.get("restart") and not problem["button"], "an open Wi-Fi: no password is asked for", problem["button"])
                 say(router.asked() == (0, 0, 0), "and none was sent", router.asked())
-                print("      note: this emulator has no Wi-Fi with a password, so the restart itself isn't tried here")
+                not_tried("the restart of the router", "this emulator's Wi-Fi is open. The run \"closed\" has one with a password")
                 return
-            say((problem["button"] or {}).get("kind") == "restart", "the app offers to restart the router", problem.get("restart"))
+            offered = (problem["button"] or {}).get("kind") == "restart"
+            say(offered, "the app offers to restart the router", problem.get("restart"))
+            if not offered:
+                # Everything below would only wait for a question that never comes.
+                print(f"      what the app knows: {page.js('JSON.stringify([state.router_check, phone])')[:700]}")
+                print(f"      asked of the router: {router.asked_for()}")
+                return
 
             say(is_hidden() is not True, "the app can be seen in the list of recent apps")
             known = ask_to_restart(problem, "not the password")["can_remember"]
@@ -849,7 +921,6 @@ def restart_router():
     finally:
         sh("cmd connectivity airplane-mode disable")
         ask_the_router(False)
-        leave_closed_wifi()
         after_a_cut()
 
 
@@ -879,7 +950,7 @@ def shut_out():
         kept_out("a firewall for our app only")
         mend()
         healthy("our app is allowed again", check())
-        if int(sh("getprop ro.build.version.sdk")) < 34:
+        if android() < 34:
             return
         # Android's own switch for one app.
         text = sh(f"cmd connectivity set-chain3-enabled true; cmd connectivity set-package-networking-enabled false {APP}")
@@ -897,8 +968,20 @@ def shut_out():
 
 def allow():
     """Android's own switch for one app is as it was."""
-    if int(sh("getprop ro.build.version.sdk")) >= 34:
+    if android() >= 34:
         sh(f"cmd connectivity set-package-networking-enabled true {APP}; cmd connectivity set-chain3-enabled false")
+
+
+def signal(profile, wanted):
+    """Sets the signal of the mobile tower, 0 (none) to 4 (great), and waits until Android has noticed. It sometimes begins
+    with a weak one by itself."""
+    level = lambda: max(map(int, re.findall(r"\blevel=(\d)", sh("dumpsys telephony.registry | grep -m 1 mSignalStrength="))), default=-1)
+    adb("emu", "gsm", "signal-profile", str(profile))
+    try:
+        until("the signal", 30, lambda: level() in wanted, every=2)
+    except TimeoutError:
+        print(f"      note: the signal should be one of {wanted}, and Android says {level()}")
+    time.sleep(3)
 
 
 def mobile_down():
@@ -906,10 +989,10 @@ def mobile_down():
     sh("svc wifi disable")
     try:
         network("mobile")
+        signal(4, (2, 3, 4))
         cut()
         judged("mobile data is dead: nobody is blamed for sure", check(goal="mobile"), "mobile_down", who=("mobile", "unsure"))
-        adb("emu", "gsm", "signal-profile", "0")
-        time.sleep(10)
+        signal(0, (0, 1))
         report = check(goal="mobile")
         if verdict(report).get("card") == "mobile_down":
             print("      note: this emulator didn't pass on the weak signal")
@@ -975,7 +1058,7 @@ def log(name):
     ours = crashes_of_ours()
     say(not ours, f"{name}: no crash", "" if not ours else crashes[:4] + ours[:4])
     spoken = [line for line in text.splitlines() if re.search(r"\bNetworkApp\b", line)]
-    telling = [line for line in spoken if re.search(r"\d+\.\d+\.\d+\.\d+|AndroidWifi", line)]
+    telling = [line for line in spoken if re.search(rf"\d+\.\d+\.\d+\.\d+|AndroidWifi|{CLOSED}", line)]
     say(not telling, f"{name}: no names or addresses in the log", telling[:3] or f"{len(spoken)} lines")
 
 
@@ -989,11 +1072,16 @@ def screen_text():
 
 
 def release(apk):
-    """What customers get, but for the signature: starts, and has no test door."""
-    install(apk)
-    start(connect=False)
-    text = until("words on the screen", 60, lambda: (t := screen_text()) and re.search("Zajil|زاجل|العربية", t) and t, every=2)
-    say(True, "the release build shows its page", text[:120])
+    """What customers get, but for the signature: starts, has no test door, and doesn't look for the pretend server. An app
+    that knows its server asks it ten seconds after the start (sync_stories.py)."""
+    with sync_stories.Server(sync_stories.newer()) as server:
+        install(apk)
+        start(connect=False)
+        began = time.time()
+        text = until("words on the screen", 60, lambda: (t := screen_text()) and re.search("Zajil|زاجل|العربية", t) and t, every=2)
+        say(True, "the release build shows its page", text[:120])
+        time.sleep(max(0.0, 30 * patience - (time.time() - began)))
+        say(pid() != "" and server.asked == [], "the release build asks no pretend server", server.asked)
     say("not debuggable" in sh(f"run-as {APP} ls"), "the release build is closed")
     if sh("getprop ro.debuggable") == "1":
         say(True, "its test door can't be judged here", "this is a test build of Android, which opens that door in every app")
@@ -1009,10 +1097,13 @@ def test_door():
 def like_in_shops(folder):
     """On an Android that isn't a test build. The debug build comes first, to see that a test door would be noticed."""
     say(sh("getprop ro.debuggable") == "0", "an Android as in shops", sh("getprop ro.build.type"))
-    install(folder / "emulator-debug.apk")
-    start(connect=False)
-    until("the debug build's test door", 60, test_door)
-    say(True, "the debug build has a test door")
+    with sync_stories.Server(sync_stories.newer()) as server:
+        install(folder / "emulator-debug.apk")
+        start(connect=False)
+        until("the debug build's test door", 60, test_door)
+        say(True, "the debug build has a test door")
+        until("the debug build asks the pretend server", 90, lambda: server.asked)
+        say(True, "and asks the pretend server", server.asked)
     release(folder / "emulator-release.apk")
 
 
@@ -1023,6 +1114,12 @@ def old_webview():
     log("old WebView")
 
 
+def our_server():
+    """The stories of sync_stories.py need the pretend server on this computer."""
+    with sync_stories.Server():
+        answers_here(pretend_server.PORT)
+
+
 def booted():
     """The emulator says it's ready some time before it is."""
     until("the start of Android", 180, lambda: sh("getprop sys.boot_completed") == "1" and "package:" in sh("pm path android"), every=2)
@@ -1030,6 +1127,19 @@ def booted():
         until("the home screen", 90, lambda: re.search("launcher", on_top(), re.I), every=3)
     except TimeoutError:
         print(f"      note: no home screen, in front is {on_top() or focus() or 'nothing'}")
+
+
+def settled(wifi=True):
+    """A new phone is busy with itself for minutes, and joins its Wi-Fi late. Nothing here is a test of our app."""
+    began = time.time()
+    busy = lambda: number(sh("cat /proc/loadavg"))
+    try:
+        if wifi and android() >= 30:
+            until("Android's own Wi-Fi", 180, lambda: re.search('Wifi is connected to|"AndroidWifi"', sh("cmd wifi status")), every=3)
+        until("a calm phone", 120, lambda: busy() < 6, every=5)
+    except TimeoutError as e:
+        print(f"      note: {e}; {wifi_state()}")
+    print(f"      note: ready {time.time() - began:.0f} s after its start, load {busy()}, Android is up for {sh('cut -d. -f1 /proc/uptime')} s")
 
 
 def install(apk):
@@ -1079,32 +1189,75 @@ def run(test, again=True):
         put_back()
 
 
-def main():
-    folder = Path(sys.argv[1])
-    booted()
-    say(True, "Android", f"{sh('getprop ro.build.version.sdk')}, {sh('getprop ro.product.model')}")
-    if int(sh("getprop ro.build.version.sdk")) >= 37:
-        # Android colours the line of its gestures by what lies under it. This emulator's graphics service dies of that
-        # (surfaceflinger, RegionSampling), and all of Android with it. The three buttons may not need it.
+def quiet_graphics():
+    """Android 17 colours the line of its gestures by what lies under it, and this emulator's graphics service dies of that
+    (surfaceflinger, RegionSampling), and all of Android with it. android.yml makes a phone with buttons of its own, so that
+    there's no such line. If that didn't work, three buttons on the screen are the next best thing."""
+    own = sh("getprop qemu.hw.mainkeys")
+    print(f"      note: buttons of its own: {own or 'not said'}")
+    if own != "1":
         sh("cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.threebutton")
-        time.sleep(5)
+    sh("locksettings set-disabled true")  # The clock on the lock screen may do the same.
+    time.sleep(5)
+
+
+def emulator_version():
+    """Google changes the emulator every few weeks, and what it can do. Two files of it tell the version."""
+    folder = Path(os.environ.get("ANDROID_HOME", "."), "emulator")
+    for name, words in {"source.properties": r"Pkg\.Revision\s*=\s*(\S+)",
+                        "package.xml": r"<revision><major>(\d+)</major><minor>(\d+)</minor><micro>(\d+)</micro>"}.items():
+        if (folder / name).exists() and (found := re.search(words, (folder / name).read_text(encoding="utf-8", errors="replace"))):
+            return ".".join(found.groups())
+    return "unknown"
+
+
+def main():
+    global patience
+    folder, only = Path(sys.argv[1]), "".join(sys.argv[2:])
+    booted()
+    if android() >= 37:
+        patience = 2
+        quiet_graphics()
     found = re.search(r"Current WebView package.*\(([\w.]+), (\d+)\.", sh("dumpsys webviewupdate"))
     version = int(found[2]) if found else 0
+    say(android() > 0, "Android", described(version))
     say(version > 0, "WebView", version)
     sh("svc power stayon true; wm dismiss-keyguard; settings put global hide_error_dialogs 1")
-    if sys.argv[2:] == ["release"]:
+    settled(wifi=only != "closed")
+    if only == "release":
         like_in_shops(folder)
+        return
+    closed = only == "closed" and join_closed_wifi()
+    if only == "closed" and not closed:
+        # Then nothing of this run has a sense: the usual Wi-Fi has a run of its own.
+        not_tried("the restart of the router", f"emulator {emulator_version()} made no Wi-Fi with a password, though it was told to")
         return
     install(folder / "emulator-debug.apk")
     if version < OLDEST_WEBVIEW:
         old_webview()
+        not_tried("the app itself", f"WebView {version} on this image is older than {OLDEST_WEBVIEW}. Only the screen that asks for an update ran")
         return
     first_start()
-    for test in (checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, mobile_data_off, airplane_mode, wifi_off,
-                 private_dns, wrong_clock, line_down, router_silent, restart_router, shut_out, mobile_down, wifi_name, other_screens, page_crash):
+    tests = [checks, restart_router] if closed else [
+        checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, mobile_data_off, airplane_mode, wifi_off,
+        private_dns, wrong_clock, line_down, router_silent, restart_router, shut_out, mobile_down, wifi_name, other_screens, page_crash,
+        our_server, *sync_stories.tests(sys.modules[__name__])]
+    for test in tests:
         run(test)
     log("the whole run")
-    release(folder / "emulator-release.apk")
+    if not closed:
+        release(folder / "emulator-release.apk")
+
+
+def described(version):
+    return f"{android()}, {sh('getprop ro.product.model')}, image {sh('getprop ro.build.version.incremental')}, emulator {emulator_version()}, WebView {version}"
+
+
+def ending():
+    """The last line. It never says "all passed" if something couldn't be tried."""
+    if failed:
+        return f"{len(failed)} failed: {', '.join(failed)}" + (f". NOT TRIED: {', '.join(untried)}" if untried else "")
+    return f"what ran here passed. NOT TRIED: {', '.join(untried)}" if untried else "all passed"
 
 
 if __name__ == "__main__":
@@ -1113,5 +1266,5 @@ if __name__ == "__main__":
     except Exception as e:
         say(False, "the run stopped", f"{type(e).__name__}: {e}")
         why()
-    print(f"{len(failed)} failed: {', '.join(failed)}" if failed else "all passed")
+    print(ending())
     sys.exit(1 if failed else 0)

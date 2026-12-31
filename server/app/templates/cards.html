@@ -1,9 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Cards{% endblock %}
+{% macro trouble(problem) %}{% set card, words = plain.trouble(problem) %}{% if card %}The card <a href="/cards/{{ card }}" class="id">{{ card }}</a> {% endif %}{{ words }}{% endmacro %}
 {% block main %}
 <h1>The cards</h1>
 <p class="soft">This is your draft. The app goes through the list from the top and shows the first card whose signs fit, so the order decides.</p>
-{% if checked.problem %}<p class="bad">These cards can't be used yet: {{ checked.problem }}</p>
+{% if checked.problem %}<p class="bad">These cards can't be used yet: {{ trouble(checked.problem) }}</p>
 {% elif checked.wrong %}<p class="warn">{{ checked.wrong | length }} of {{ checked.situations }} tests {{ "fails" if checked.wrong | length == 1 else "fail" }}. <a href="/version">See which</a></p>
 {% elif changes %}<p class="good">All {{ checked.situations }} tests pass. <a href="/version">Make a new version</a></p>
 {% else %}<p class="good">The same cards as in version {{ version }}.</p>{% endif %}

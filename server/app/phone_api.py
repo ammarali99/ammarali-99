@@ -17,7 +17,11 @@ from starlette.responses import JSONResponse, Response
 from .db import today
 
 CASE_MOST = 8 * 1024
-CASES_AN_HOUR, QUESTIONS_AN_HOUR, CASES_A_DAY = 30, 60, 20_000
+# For one address. A phone sends at most one case and one question an hour, but a mobile company, and often an internet
+# company too, puts hundreds or thousands of customers behind one address, and after a big fault they all come at once.
+# So these are numbers of phones. A question costs next to nothing. And 24 * 500 cases are still not a whole day's,
+# so one address alone can never shut out all others.
+CASES_AN_HOUR, QUESTIONS_AN_HOUR, CASES_A_DAY = 500, 3000, 20_000
 
 router = APIRouter()
 
@@ -165,14 +169,14 @@ class Day:
 
 # ---- The requests ----
 
-def _address(request: Request) -> str:
+def address(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
 @router.post("/v1/cases")
 async def take_case(request: Request):
     app = request.app.state
-    if not app.limits.allow("case", _address(request), CASES_AN_HOUR):
+    if not app.limits.allow("case", address(request), CASES_AN_HOUR):
         return JSONResponse({}, 429)
     try:
         case = app.case_check.read(await request.body())  # main.py stops a body over the limit.
@@ -196,7 +200,7 @@ async def take_case(request: Request):
 @router.get("/v1/cards")
 def give_cards(request: Request, have: str = ""):
     app = request.app.state
-    if not app.limits.allow("cards", _address(request), QUESTIONS_AN_HOUR):
+    if not app.limits.allow("cards", address(request), QUESTIONS_AN_HOUR):
         return JSONResponse({}, 429)
     if not re.fullmatch(r"\d{1,5}", have, re.ASCII):
         return JSONResponse({"field": "have"}, 422)

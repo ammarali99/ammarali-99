@@ -71,7 +71,7 @@ class Guard:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self._app(scope, receive, send)
-        most = phone_api.CASE_MOST if scope["path"] in ("/v1/cases", "/sign-in") else self.ADMIN_MOST
+        most = {"/v1/cases": phone_api.CASE_MOST, "/sign-in": admin.KEPT_MOST}.get(scope["path"], self.ADMIN_MOST)
         got, began = 0, False
 
         class TooLong(Exception):
@@ -95,12 +95,21 @@ class Guard:
         except TooLong:
             if not began:
                 # The rest isn't read any more, so this connection is of no use afterwards.
-                await JSONResponse({}, 413, {"Connection": "close"})(scope, receive, send)
+                await self._sorry(scope, 413, "That was too large. A signed file ends in .signed.json and has less than half a megabyte.",
+                                  {"Connection": "close"})(scope, receive, send)
         except Exception as e:
             last = traceback.extract_tb(e.__traceback__)[-1]
             log.error("%s in %s, line %s", type(e).__name__, Path(last.filename).name, last.lineno)
             if not began:
-                await JSONResponse({}, 500, HEADERS)(scope, receive, send)
+                await self._sorry(scope, 500, "The server itself has a problem. Try again in a minute. If it stays like this, "
+                                  "look at “When something is wrong” in the guide.")(scope, receive, send)
+
+    @staticmethod
+    def _sorry(scope, status: int, words: str, headers=None):
+        """A phone gets nothing to read, and the owner a page and not an empty window."""
+        if scope["path"].startswith("/v1/") or scope["path"] == "/health":
+            return JSONResponse({}, status, {**HEADERS, **(headers or {})})
+        return admin.sorry(status, words, headers)
 
 
 def create(settings: Settings | None = None) -> FastAPI:

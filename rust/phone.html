@@ -894,7 +894,7 @@ const when = (at) => {
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleString(lang === "ar" ? "ar-IQ-u-nu-latn" : "en-GB", { day: "numeric", month: "long", hour: "numeric", minute: "2-digit" });
 };
 const big = (label, click, options = {}) => el("button", { class: "big", "data-k": `big-${options.k || "main"}`, disabled: options.disabled, click }, options.icon && pic(options.icon, "turn"), label);
-const second = (label, click, options = {}) => el("button", { class: "second", "data-k": `second-${options.k || label}`, disabled: options.disabled, click }, options.icon && pic(options.icon, "turn"), label);
+const second = (label, click, options = {}) => el("button", { class: "second", "data-k": `second-${options.k || label}`, "aria-label": options.name, disabled: options.disabled, click }, options.icon && pic(options.icon, "turn"), label);
 const link = (label, click) => el("button", { class: "text", "data-k": `text-${label}`, click }, label);
 const row = (picture, title, small, click, k) => el("button", { class: "row", "data-k": k, click }, picture, el("div", {}, el("b", {}, title), small && el("small", {}, small)), pic("i-next", "chevron turn"));
 function fold(title, k, ...inside) {
@@ -1739,13 +1739,13 @@ const SHEETS = {
 Object.assign(WORDS.en, { help: "Help Zajil learn", help_why: "What you share with us, if you want to",
   help_title: "Help Zajil learn?", help_text: "When a fault is over, the app sends us what it saw and what helped, so that others get help sooner. No names, no Wi-Fi name, no passwords, no addresses, and nothing that says who you are.",
   help_honest: "What was sent can't be taken back, because we can't tell whose it is. You can stop at any time in \"More\".", help_exactly: "Exactly this would be sent:", help_raw: "Letter for letter", help_yes: "Yes, help", help_no: "No",
-  help_on: "You're helping. Thank you!", help_off: "You aren't helping now. Nothing is sent.", help_first: "When a fault is over, you see here exactly what would be sent. Only then does Zajil ask you.", help_look: "See what would be sent", help_stop: "Stop helping",
+  help_on: "You're helping. Thank you!", help_off: "You aren't helping now. Nothing about your faults is sent.", help_first: "When a fault is over, you see here exactly what would be sent. Only then does Zajil ask you.", help_look: "See what would be sent", help_stop: "Stop helping",
   help_waiting: "Waiting to be sent", help_sent: "Sent", help_count: (n) => `Sent so far: ${n}`, help_delete: "Delete", help_cards: (n) => `Zajil's cards: version ${n}`, help_new: (n) => `Zajil has learned something new (version ${n}).`,
   help_thanks: "Thank you!", help_drop: "Don't ask about this", help_privacy: "If you agree, finished cases are sent to us without anything that says who you are. The app also asks our server for newer advice; it only sends the number of the version it has." });
 Object.assign(WORDS.ar, { help: "ساعد زاجل على التعلم", help_why: "ما تشاركه معنا إذا أردت",
   help_title: "هل تساعد زاجل على التعلم؟", help_text: "بعد انتهاء العطل يرسل التطبيق إلينا ما رآه وما الذي أفاد، ليحصل غيرك على المساعدة أسرع. بلا أسماء، ولا اسم الشبكة، ولا كلمات مرور، ولا عناوين، ولا أي شيء يدل عليك.",
   help_honest: "لا يمكن استرجاع ما أُرسل، لأننا لا نعرف لمن هو. يمكنك التوقف في أي وقت من «المزيد».", help_exactly: "هذا بالضبط ما سيُرسل:", help_raw: "حرفاً بحرف", help_yes: "نعم، أساعد", help_no: "لا",
-  help_on: "أنت تساعد. شكراً لك!", help_off: "أنت لا تساعد الآن. لا يُرسل أي شيء.", help_first: "بعد انتهاء أي عطل ترى هنا بالضبط ما سيُرسل، وعندها فقط يسألك زاجل.", help_look: "انظر ما الذي سيُرسل", help_stop: "أوقف المساعدة",
+  help_on: "أنت تساعد. شكراً لك!", help_off: "أنت لا تساعد الآن. لا يُرسل أي شيء عن أعطالك.", help_first: "بعد انتهاء أي عطل ترى هنا بالضبط ما سيُرسل، وعندها فقط يسألك زاجل.", help_look: "انظر ما الذي سيُرسل", help_stop: "أوقف المساعدة",
   help_waiting: "بانتظار الإرسال", help_sent: "أُرسلت", help_count: (n) => `عدد ما أُرسل حتى الآن: ${n}`, help_delete: "احذف", help_cards: (n) => `بطاقات زاجل: الإصدار ${n}`, help_new: (n) => `تعلّم زاجل شيئاً جديداً (الإصدار ${n}).`,
   help_thanks: "شكراً لك!", help_drop: "لا تسألني عن هذا", help_privacy: "إذا وافقت، تُرسل إلينا الحالات المنتهية بدون أي شيء يدل عليك. ويسأل التطبيق خادمنا عن نصائح أحدث، ولا يرسل إلا رقم الإصدار الذي عنده." });
 
@@ -1812,8 +1812,8 @@ PAGES.help = () => {
   return [topbar(), inner(heading(t("help")), ...notes(), help.library.new && el("div", { class: "note", style: "border-color:var(--good);background:var(--good-bg)" }, pic("zajil", "pic"), el("div", {}, el("p", {}, t("help_new")(version)))),
     el("p", { class: "blame" }, sign(on ? "good" : "unknown"), el("span", {}, t(on ? "help_on" : "help_off"))), para(t("help_text")), !on && !help.newest && para(t("help_first")), para(t("help_honest"), "soft"),
     on ? second(t("help_stop"), () => send({ do: "share", yes: false }), { k: "help-stop" }) : help.newest && big(t("help_look"), () => showSheet({ name: "share" }), { k: "help-look" }),
-    help.waiting.length > 0 && el("h2", { class: "group" }, t("help_waiting")), help.waiting.map((c) => el("div", { "data-case": c.id }, caseRows(c.rows), rawCase(c.raw, `raw-${c.id}`),
-      second(t("help_delete"), () => send({ do: "case_drop", case: c.id }), { k: `drop-${c.id}` }))),
+    help.waiting.length > 0 && el("h2", { class: "group" }, t("help_waiting")), help.waiting.map((c, i) => el("div", { "data-case": c.id }, caseRows(c.rows), rawCase(c.raw, `raw-${c.id}`),
+      second(t("help_delete"), () => send({ do: "case_drop", case: c.id }), { k: `drop-${c.id}`, name: `${t("help_delete")} ${i + 1}: ${say(c.rows[0].value)}` }))),
     help.sent_count > 0 && para(t("help_count")(help.sent_count)), help.sent.length > 0 && fold(t("help_sent"), "sent", ...help.sent.map((rows) => el("div", { style: "padding-bottom:1.5rem" }, caseRows(rows)))),
     para(t("help_cards")(version), "soft"))];
 };

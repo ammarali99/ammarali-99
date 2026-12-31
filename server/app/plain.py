@@ -1,6 +1,8 @@
 """The fixed words in plain English, for the owner's page. Only for showing: a word without a line here still works
 and is shown as it is. What's allowed comes from our own programs, never from here."""
 
+import re
+
 SIGNS = {
     "on_wifi": "On a Wi-Fi", "off_wifi": "Not on a Wi-Fi", "hotspot": "The Wi-Fi comes from another phone",
     "goal_home": "Wants the internet at home", "goal_mobile": "Wants mobile data", "goal_open": "Hasn't said what to fix",
@@ -64,6 +66,27 @@ ENDS = {"fixed": "it worked", "already-gone": "was fine already", "not-yet": "no
 FIELDS = {"all": "must be there", "any": "one of these", "none": "must not be there", "text": "words", "who": "who",
           "sure": "how sure", "finding": "problem", "show": "signs shown", "place": "place in the picture",
           "severity": "how serious", "button": "button", "restart": "router restart", "question": "question", "tell": "message for"}
+
+
+# What `a2_rules --check-library` says about a card, and what to do about it.
+TROUBLE = {
+    "needs no signs at all": "has no signs yet. Under “When it's shown”, choose at least one that must be there, or “one of these”.",
+    "contradicts itself": "doesn't fit together. If nobody is to blame, “How sure” has to be “Not sure”. A button needs a problem under "
+    "“The problem it belongs to”. A router restart needs “No internet” or “Names of websites aren't found” there.",
+    "has no words": "has no words yet. Write a title and a meaning, or choose “The problem it belongs to”: then the app uses its own words.",
+    "isn't in both languages": "has a text in only one language, or a meaning is missing. Title, meaning and every step need English and Arabic.",
+}
+
+
+def trouble(problem: str) -> tuple[str | None, str]:
+    """The card that is meant, if one is, and a sentence that says what to do. What has no line above is shown as it is."""
+    found = re.fullmatch(r'card "([a-z_]+)" (.+)', problem, re.DOTALL)
+    if found:
+        return found[1], TROUBLE.get(found[2], found[2] + ".")
+    missing = re.fullmatch(r'the library has no card "([a-z_]+)"', problem)
+    if missing:
+        return None, f"The card “{missing[1]}” is missing. The app needs it. Get it back with “Go back to these cards” under Versions, or add it anew."
+    return None, problem[:1].upper() + problem[1:] + "."
 
 
 def sign(word: str) -> str:

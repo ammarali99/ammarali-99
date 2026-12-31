@@ -179,7 +179,7 @@ const TESTS = {
     assert.deepEqual((await p.sent()).filter((c) => c.do !== "show"), [{ do: "share", yes: false }]);
     await p.key("nav-more");
     await p.key("help");
-    await p.waitForSelector("text=You aren't helping now. Nothing is sent.");
+    await p.waitForSelector("text=You aren't helping now. Nothing about your faults is sent.");
     assert.equal(await p.locator('main [data-k^="big"], main [data-k^="second"]').count(), 0, "no yes without a case to look at");
     const q = await open({ checked: true, help: { question: "what_helped" } });
     await q.key("text-Don't ask about this");
@@ -190,7 +190,7 @@ const TESTS = {
     const p = await open({ scenario: "light", checked: true, help: { question: "is_it_back", under: true } });
     assert.equal(await p.locator(".helped").count(), 0);
     await p.key("helped");
-    await p.says("Yesterday something was wrong");
+    await p.says("Something was wrong with your internet");
     await p.key("helped-not_yet");
     await p.waitForFunction(() => !document.querySelector("dialog").open && state.help.question === null);
     // While a check runs nothing of it is there.
@@ -206,6 +206,7 @@ const TESTS = {
     await p.key("nav-more");
     assert((await p.innerText("#page")).includes("The app also asks our server for newer advice"));
     await p.key("help");
+    assert.deepEqual(await p.locator("[data-case] .second").evaluateAll((all) => all.map((n) => n.getAttribute("aria-label").replace(/[\u2066-\u2069]/g, ""))), ["Delete 1: 2027-01-10", "Delete 2: 2027-01-10"], "for whoever only hears the page");
     for (const text of ["You're helping", "Zajil has learned something new (version 5).", "Waiting to be sent", "Sent so far: 2"]) {
       await p.waitForSelector(`text=${text}`);
     }

@@ -55,6 +55,35 @@ for (const [name, options] of Object.entries({
   await page.goto(`${address}/situations/none`);
   await look("message");
   wrong.splice(0, wrong.length, ...wrong.filter((w) => !w.includes("/situations/none: Failed to load resource")));  // That 404 is meant.
+  // The session ends while a card is being changed. What was typed comes along.
+  await page.goto(`${address}/cards/company_light`);
+  const title = `Typed on ${name}`, saved = (path) => page.waitForURL((url) => url.pathname === path);
+  await page.fill('[name="title en"]', title);
+  await context.clearCookies();
+  await page.click(".save button.main");
+  await page.waitForSelector("text=what you typed isn't lost");
+  await look("signed-out");
+  await page.fill("#name", "owner");
+  await page.fill("#password", password);
+  await page.click("button.main");
+  await page.waitForSelector("h1:text('Not saved yet')");
+  await look("again");
+  await page.click("button.main");
+  await saved("/cards");
+  if (!(await page.innerText("#company_light")).includes(title)) { wrong.push(`${name}: what was typed is gone`); }
+  // Another window was quicker.
+  const other = await context.newPage();
+  await Promise.all([page, other].map((p) => p.goto(`${address}/cards/company_light`)));
+  await other.fill('[name="title en"]', "The other window");
+  await other.click(".save button.main");
+  await other.close();
+  await page.fill('[name="title en"]', title);
+  await page.click(".save button.main");
+  await page.waitForSelector("text=changed in another window");
+  await look("conflict");
+  await page.click(".save button.main");
+  await saved("/cards");
+  wrong.splice(0, wrong.length, ...wrong.filter((w) => !/\/cards\/company_light: Failed to load resource.* (401|409)/.test(w)));  // These are meant too.
   await page.click("header button");
   await page.waitForURL(`${address}/sign-in`);
   await context.close();

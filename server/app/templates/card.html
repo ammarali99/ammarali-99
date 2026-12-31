@@ -24,9 +24,10 @@
 {% block main %}
 <p><a href="/cards">All cards</a></p>
 <h1>{% if new %}New card{% else %}{{ title }}{% endif %}</h1>
-{% if problem %}<p class="bad" role="alert">{{ problem }}</p>{% endif %}
+{% if problem %}<p class="bad" role="alert">{{ problem }}{% if other %} <a href="/cards/{{ card.id }}" target="_blank">See the other one</a>{% endif %}</p>{% endif %}
 <form method="post" action="{% if new %}/cards/new{% else %}/cards/{{ card.id }}{% endif %}">
 {{ hidden() }}
+<input type="hidden" name="seen" value="{{ seen }}"><input type="hidden" name="seen_place" value="{{ seen_place }}"><input type="hidden" name="before" value="{{ before }}">
 {% if new %}
 <input type="hidden" name="situation" value="{{ situation }}"><input type="hidden" name="router" value="{{ router }}">
 <div class="box">

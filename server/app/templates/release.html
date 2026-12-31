@@ -5,7 +5,7 @@
 <h1>Version {{ r.version }}</h1>
 <p>{{ r.why }}</p>
 {% if r.state == "ready" %}
-{% if late %}<p class="bad">A newer version is out already. Phones only go up, so this one can't be published any more.</p>{% else %}
+{% if late %}<p class="bad">A newer version is out already. Phones only go up, so this one can't be published any more. What you changed is still in your draft: <a href="/version">make a new version</a> from it.</p>{% else %}
 <ol class="steps">
 <li class="box done"><h2>Checked</h2><p>{{ r.checked.cards }} cards, {{ r.checked.tests }} tests, all fine.</p></li>
 <li class="box{% if r.signed %} done{% endif %}"><h2>Sign it on your own computer</h2>
