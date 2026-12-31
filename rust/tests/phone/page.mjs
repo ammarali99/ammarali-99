@@ -261,6 +261,118 @@ const TESTS = {
     assert.deepEqual(await p.evaluate(() => window.demoShell), { top: "#fffcf4", bottom: "#fffcf4", back: true });
     return p;
   },
+  async "on mobile data it asks first what should be fixed"() {
+    const p = await open({ scenario: "out" });
+    await p.key("big-check");
+    await p.says("What do you want to fix?");
+    assert(!(await p.sent()).some((c) => c.do === "check"), "nothing starts before the answer");
+    await p.back();
+    await p.waitForFunction(() => !document.querySelector("dialog").open);
+    await p.key("big-check");
+    await p.key("goal-home");
+    await p.says("Your Wi-Fi isn't in sight");
+    assert.deepEqual((await p.sent()).filter((c) => c.do === "check"), [{ do: "check", goal: "home" }]);
+    await p.waitForSelector("text=Bayt Umm Ali");
+    assert.equal(await p.textContent("#at-company"), "Internet company", "the wire at home, not the mobile company");
+    await p.key("answer-at_home-yes");
+    await p.says("The router or its Wi-Fi is probably off");
+    assert.equal(await p.textContent(".blame"), "Probably: the router");
+    assert.equal(await p.getAttribute("#at-router", "data-value"), "bad");
+    await p.key("second-check"); // The same question isn't asked twice.
+    await p.says("Your Wi-Fi isn't in sight");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "check", goal: "home" }]);
+    await p.key("answer-at_home-no");
+    await p.says("only be checked at home");
+    await p.key("text-Check something else");
+    await p.key("goal-mobile");
+    await p.says("Everything works");
+    assert.equal(await p.textContent("#at-company"), "Mobile company");
+    return p;
+  },
+  async "on Wi-Fi, in airplane mode, with a VPN and without a SIM card it doesn't ask"() {
+    const p = await open({ checked: true });
+    const phone = { connection: "none", airplane: false, vpn: false, sim: true, permissions: {} };
+    for (const [change, asks] of [[{ connection: "wifi" }, false], [{ airplane: true }, false], [{ connection: "mobile", vpn: true }, false], [{ sim: false }, false], [{}, true]]) {
+      const before = (await p.sent()).filter((c) => c.do === "check").length;
+      await p.evaluate((e) => window.receive(e), { type: "phone", ...phone, ...change });
+      await p.click('[data-k$="-check"]');
+      await p.waitForTimeout(700);
+      assert.equal((await p.sent()).filter((c) => c.do === "check").length - before, asks ? 0 : 1, JSON.stringify(change));
+      assert.equal(await p.locator("dialog[open]").count(), asks ? 1 : 0);
+    }
+    return p;
+  },
+  async "a question, its answer, who is at fault, and the message for the company"() {
+    const p = await open({ scenario: "light", checked: true, speed: 1 });
+    assert.equal(await p.title(), "No internet reaches your router");
+    assert.equal(await p.textContent(".blame"), "Not certain yet");
+    await p.evaluate(() => { for (let i = 0; i < 3; i += 1) { document.querySelector('[data-k="answer-light-red"]').click(); } });
+    await p.says("The fibre line has no signal");
+    assert.deepEqual((await p.sent()).filter((c) => c.do !== "show"), [{ do: "tell", scan_id: 1, question: "light", answer: "red" }], "tapped three times, sent once");
+    assert.equal(await p.textContent(".blame"), "Certain: the line or the fibre box");
+    assert.equal(await p.locator(".signs li").count(), 3);
+    await p.key("second-message");
+    await p.says("Message for the company");
+    assert((await p.textContent(".letter")).includes("The LOS light is red."));
+    await p.key("big-main");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "share_message" }]);
+    await p.back();
+    await p.says("The fibre line has no signal");
+    await p.click("#panel .text >> text=What does this mean?");
+    await p.waitForSelector("text=How Zajil knows");
+    assert.equal(await p.locator(".signs li").count(), 4);
+    await p.back();
+    await p.key("text-Change my answer");
+    await p.says("No internet reaches your router");
+    await p.key("answer-light-fine");
+    await p.says("probably at your internet company");
+    await p.key("big-main");
+    await p.says("Unplug");
+    await p.key("big-main");
+    await p.says("Send the ready message");
+    await p.key("second-message");
+    await p.says("Message for the company");
+    return p;
+  },
+  async "the Wi-Fi list: the button that leads there stands before the answers"() {
+    const p = await open({ scenario: "list", after: "not-yet", speed: 8 });
+    await p.key("big-check");
+    await p.key("goal-home");
+    await p.says("You're using mobile data");
+    const order = await p.locator('[data-k="big-main"], .answers button').evaluateAll((all) => all.map((n) => n.dataset.k));
+    assert.deepEqual(order, ["big-main", "answer-home_seen-yes", "answer-home_seen-no"]);
+    await p.key("text-Let the app look by itself");
+    await p.waitForFunction(() => window.demoSent.some((c) => c.do === "ask_permission" && c.what === "wifi_name"));
+    await p.waitForFunction(() => !document.querySelector("#panel").textContent.includes("Let the app look by itself"));
+    await p.key("big-main");
+    await p.click("dialog .big");
+    await p.says("Your turn");
+    await p.waitForSelector('[data-k="answer-home_seen-no"]'); // Not "not solved yet": the question goes on.
+    await p.key("answer-home_seen-no");
+    await p.says("isn't in sight");
+    return p;
+  },
+  async "a result without a connection counts only while there's still none"() {
+    const p = await open({ scenario: "list", checked: true, answers: { goal: "home" } });
+    assert.equal(await p.title(), "You're using mobile data");
+    await p.evaluate(() => window.receive({ type: "phone", connection: "wifi", wifi: null, signal: 3, internet: true, airplane: false, vpn: false, sim: true, permissions: {} }));
+    await p.says("Your phone says the internet works");
+    const q = await open({ scenario: "frozen", checked: true });
+    assert.equal(await q.title(), "The router is probably frozen");
+    await q.evaluate(() => window.receive({ type: "phone", connection: "none", internet: false, airplane: false, vpn: false, sim: false, permissions: {} }));
+    await q.says("Your phone isn't connected");
+    return p;
+  },
+  async "waiting for a router that may be starting"() {
+    const p = await open({ scenario: "frozen", speed: 8 });
+    await p.key("big-check");
+    await p.says("The router isn't answering yet");
+    assert.equal(await p.getAttribute("#tiles", "aria-valuenow"), "1");
+    assert.equal(await p.locator("text=less than a minute").count(), 0);
+    await p.says("The router is probably frozen");
+    assert.equal(await p.getAttribute("#at-router", "data-value"), "bad");
+    return p;
+  },
   async "odd events do no harm"() {
     const p = await open({ checked: true });
     await p.evaluate(() => { for (const e of [null, {}, { type: "toString" }, { type: "question", text: null }, { type: "phone" }, { type: "restore" }, { type: "check", stage: "new one" }, { type: "idle" }]) { window.receive(e); } });
@@ -270,11 +382,14 @@ const TESTS = {
 };
 
 /** Every screen in both languages, both looks and three sizes: nothing sticks out, nothing too small to touch, enough contrast. */
-const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], devices: ["nav-devices"], more: ["nav-more"], history: ["nav-more", "history"], share: ["share"], place: ["#at-company"], question: ["big-main"] };
+const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], devices: ["nav-devices"], more: ["nav-more"], history: ["nav-more", "history"], share: ["share"], place: ["#at-company"], question: ["big-main"],
+  goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [] };
+const PLAYED = { question: { scenario: "nowifi" }, devices: { scenario: "many" }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
+  ...Object.fromEntries(["fibre", "message", "fault"].map((k) => [k, { scenario: "light", answers: { light: "red" } }])) };
 async function look(name, options) {
-  const p = await open({ scenario: name === "question" ? "nowifi" : name === "devices" ? "many" : "provider", checked: name !== "start", calm: true, ...options });
+  const p = await open({ scenario: "provider", checked: name !== "start", calm: true, ...PLAYED[name], ...options });
   for (const k of SCREENS[name]) {
-    await (k === "about" ? p.click("#panel .text") : k.startsWith("#") ? p.locator(k).click() : p.key(k));
+    await (k === "about" ? p.locator("#panel .text").filter({ hasText: /What does this mean|ماذا يعني هذا/ }).click() : k.startsWith("#") ? p.locator(k).click() : p.key(k));
     await p.waitForTimeout(120);
   }
   const found = await p.evaluate(() => {

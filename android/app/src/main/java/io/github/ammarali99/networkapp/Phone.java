@@ -32,6 +32,9 @@ import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.telephony.SignalStrength;
+import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyManager;
 import android.util.Log;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -43,8 +46,10 @@ import java.time.LocalDate;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -329,9 +334,55 @@ final class Phone implements Engine.Shell {
         put(facts, "captive", seen.can(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL));
         put(facts, "link", link == null ? null : link(link, seen.kind.equals("wifi") && !seen.vpn));
         put(facts, "wifi", seen.kind.equals("wifi") ? wifiLink() : null);
-        put(facts, "networks", withNetworks && location.equals("granted") ? networksAround() : new JSONArray());
+        put(facts, "mobile", mobile());
+        put(facts, "networks", new JSONArray());
         put(facts, "location", location);
+        // How far "networks" can be trusted: a name that is missing means something only after a fresh look.
+        put(facts, "look", !withNetworks ? "not_asked" : !wifi.isWifiEnabled() ? "wifi_off"
+                : !allowed() ? "no_permission" : !locationIsOn() ? "location_off" : networksAround(facts));
         return facts;
+    }
+
+    /** The SIM card and the signal of mobile data, or null on a device without them. Needs no permission. */
+    private JSONObject mobile() throws JSONException {
+        if (!context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) {
+            return null;
+        }
+        TelephonyManager any = context.getSystemService(TelephonyManager.class);
+        if (any == null) {
+            return null;
+        }
+        // With two SIM cards: the one that is chosen for mobile data.
+        int chosen = SubscriptionManager.getDefaultDataSubscriptionId();
+        TelephonyManager telephony = SubscriptionManager.isValidSubscriptionId(chosen) ? any.createForSubscriptionId(chosen) : any;
+        JSONObject mobile = new JSONObject();
+        put(mobile, "sim", orNull(() -> sim(telephony.getSimState())));
+        put(mobile, "data_on", orNull(telephony::isDataEnabled));
+        put(mobile, "level", orNull(() -> {
+            SignalStrength signal = telephony.getSignalStrength();
+            return signal == null ? null : signal.getLevel();
+        }));
+        return mobile;
+    }
+
+    private static String sim(int state) {
+        return switch (state) {
+            case TelephonyManager.SIM_STATE_READY -> "ready";
+            case TelephonyManager.SIM_STATE_ABSENT -> "absent";
+            case TelephonyManager.SIM_STATE_PIN_REQUIRED, TelephonyManager.SIM_STATE_PUK_REQUIRED,
+                    TelephonyManager.SIM_STATE_NETWORK_LOCKED -> "locked";
+            default -> null;
+        };
+    }
+
+    /** Some makers ask for a permission where Android itself doesn't, or have no answer. Then nothing is known. */
+    private static <T> T orNull(Supplier<T> question) {
+        try {
+            return question.get();
+        } catch (RuntimeException e) { // A SecurityException is one too.
+            Log.i(TAG, "mobile: " + e.getClass().getSimpleName());
+            return null;
+        }
     }
 
     private static void put(JSONObject object, String key, Object value) throws JSONException {
@@ -457,13 +508,18 @@ final class Phone implements Engine.Shell {
         };
     }
 
-    /** Looks for Wi-Fi networks and waits up to 6 seconds. Android allows 4 looks in 2 minutes, then gives the last result. */
+    /**
+     * Looks for Wi-Fi networks, waits up to 6 seconds and puts them into the facts. Android allows 4 looks in 2 minutes, then
+     * gives the last result. Returns "fresh" only when Android says that it has just looked, else "old" or "failed".
+     */
     @SuppressWarnings("deprecation")
-    private JSONArray networksAround() throws JSONException {
+    private String networksAround(JSONObject facts) throws JSONException {
+        AtomicBoolean fresh = new AtomicBoolean();
         CountDownLatch done = new CountDownLatch(1);
         BroadcastReceiver ready = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
+                fresh.set(intent.getBooleanExtra(WifiManager.EXTRA_RESULTS_UPDATED, false));
                 done.countDown();
             }
         };
@@ -486,12 +542,14 @@ final class Phone implements Engine.Shell {
             }
         } catch (SecurityException e) {
             Log.w(TAG, "networks: not allowed");
+            fresh.set(false);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
             context.unregisterReceiver(ready);
         }
-        return found;
+        put(facts, "networks", found);
+        return fresh.get() ? "fresh" : found.length() > 0 ? "old" : "failed";
     }
 
     /* ---- The permission for the Wi-Fi's name, which Android calls "location" ---- */
@@ -551,6 +609,8 @@ final class Phone implements Engine.Shell {
             case "airplane" -> new String[] {Settings.ACTION_AIRPLANE_MODE_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS};
             case "network" -> new String[] {Settings.ACTION_WIRELESS_SETTINGS};
             case "vpn" -> new String[] {Settings.ACTION_VPN_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS};
+            case "mobile" -> new String[] {Settings.Panel.ACTION_INTERNET_CONNECTIVITY, Settings.ACTION_DATA_ROAMING_SETTINGS,
+                    Settings.ACTION_WIRELESS_SETTINGS};
             case "date" -> new String[] {Settings.ACTION_DATE_SETTINGS};
             case "data_usage" -> new String[] {Settings.ACTION_DATA_USAGE_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS};
             case "app" -> new String[] {Settings.ACTION_APPLICATION_DETAILS_SETTINGS};

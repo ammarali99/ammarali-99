@@ -8,9 +8,13 @@
 //! rollbacks (A4) from A6, and saves the report there. It never talks to the
 //! other engines, and uses no internet: every text is a template in this file.
 //!
-//! VERSION: 0.3.1
+//! VERSION: 0.4.0
 //!
 //! CHANGELOG
+//! 0.4.0 -- On a phone: A2's verdict comes first and takes the place of the problems
+//!          it explains. It says who is at fault, how sure that is and why, asks one
+//!          question if a look can tell more, and has a ready message for the
+//!          internet or mobile company. Nothing changes for a computer.
 //! 0.3.1 -- On a phone: a VPN or a setting that keeps this app offline, and other
 //!          steps for a clock that's wrong although it's set automatically. Simpler
 //!          words for lost messages, large messages, weak Wi-Fi, unsafe logins and
@@ -36,7 +40,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.3.1";
+pub const VERSION: &str = "0.4.0";
 
 /// The same text in both languages.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -632,6 +636,14 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 back(),
             ],
         ),
+        "phone_mobile_data_off" => (
+            t("Mobile data is off", "بيانات الموبايل مطفأة"),
+            t(
+                "The phone has no Wi-Fi now and may not use mobile data.",
+                "الهاتف بدون واي فاي الآن، ولا يُسمح له باستخدام بيانات الموبايل.",
+            ),
+            vec![t("Tap the switch next to Mobile data.", "اضغط المفتاح بجانب بيانات الموبايل."), back()],
+        ),
         "phone_fixed_address" => (
             t("The address of this phone was set by hand", "عنوان هذا الهاتف مضبوط يدوياً"),
             t(
@@ -937,6 +949,9 @@ pub fn describe_visit(rule: &str) -> Visit {
         }
         "wifi_radio_software_off" => (t("Turn Wi-Fi on", "تشغيل الواي فاي"), wifi()),
         "phone_not_connected" | "phone_on_mobile_data" => (t("Join your Wi-Fi", "الاتصال بشبكة الواي فاي"), wifi()),
+        "phone_mobile_data_off" => {
+            (t("Turn mobile data on", "تشغيل بيانات الموبايل"), t("Open internet settings", "افتح إعدادات الإنترنت"))
+        }
         "phone_fixed_address" => (t("Let the router give the address", "اجعل الراوتر يعطي العنوان تلقائياً"), wifi()),
         "phone_private_dns_broken" => (
             t("Set Private DNS to Automatic", "جعل DNS الخاص تلقائياً"),
@@ -1069,6 +1084,7 @@ pub fn describe_action(action: &str, what: &str, changes: &Value) -> Text {
         "visit_vpn" => t("Opened the VPN settings", "فتح إعدادات VPN"),
         "visit_network" => t("Opened the network settings", "فتح إعدادات الشبكة"),
         "visit_date" => t("Opened the date and time settings", "فتح إعدادات التاريخ والوقت"),
+        "visit_mobile" => t("Opened the internet settings", "فتح إعدادات الإنترنت"),
         "visit_data_usage" => t("Opened the data settings", "فتح إعدادات البيانات"),
         "flush_dns_cache" => t("Clear the remembered website addresses", "مسح عناوين المواقع المحفوظة"),
         "switch_dns" => {
@@ -1248,6 +1264,202 @@ pub fn describe_setting(category: &str, target: &str) -> Text {
     }
 }
 
+// ---- A2's verdict, on a phone ----
+
+/// A sign that a verdict comes from. None for those that say nothing to a person.
+pub fn describe_sign(sign: &str) -> Option<Text> {
+    let (en, ar) = match sign {
+        "on_wifi" => ("The phone is connected to the Wi-Fi.", "الهاتف متصل بالواي فاي."),
+        "off_wifi" => ("The phone isn't on a Wi-Fi now.", "الهاتف ليس على شبكة واي فاي الآن."),
+        "wifi_off" => ("Wi-Fi is switched off on this phone.", "الواي فاي مطفأ في هذا الهاتف."),
+        "home_visible" => ("A Wi-Fi you used before is in sight.", "توجد هنا شبكة استخدمتها من قبل."),
+        "told_home_seen" => ("Your Wi-Fi is in the phone's list.", "شبكتك موجودة في قائمة الهاتف."),
+        "home_missing" => ("The Wi-Fi you usually use isn't in sight.", "الشبكة التي تستخدمها عادةً غير ظاهرة."),
+        "told_home_unseen" => ("Your Wi-Fi isn't in the phone's list.", "شبكتك ليست في قائمة الهاتف."),
+        "others_visible" => ("Other Wi-Fi networks are in sight.", "توجد شبكات واي فاي أخرى ظاهرة."),
+        "sky_empty" => ("No Wi-Fi network is in sight.", "لا توجد أي شبكة واي فاي ظاهرة."),
+        "told_at_home" => ("You're at home.", "أنت في البيت."),
+        "told_away" => ("You aren't at home.", "أنت لست في البيت."),
+        "sim_absent" => ("The phone finds no SIM card.", "الهاتف لا يجد شريحة."),
+        "sim_locked" => ("The SIM card is locked.", "الشريحة مقفلة."),
+        "data_off" => ("Mobile data is switched off.", "بيانات الموبايل مطفأة."),
+        "signal_none" => ("There's no mobile signal.", "لا توجد إشارة موبايل."),
+        "signal_weak" => ("The mobile signal is weak.", "إشارة الموبايل ضعيفة."),
+        "signal_fine" => ("The mobile signal is good enough.", "إشارة الموبايل كافية."),
+        "portal" => ("Another page answers in place of the websites.", "تظهر صفحة أخرى بدلاً من المواقع."),
+        "router_answers" => ("The router answers.", "الراوتر يستجيب."),
+        "router_silent" => ("The router answers nothing at all.", "الراوتر لا يرد على أي شيء."),
+        "waited" => ("The app waited and asked again, without an answer.", "انتظر التطبيق وسأل مرة أخرى بدون رد."),
+        "router_absent" => ("Nothing is at the router's address.", "لا يوجد شيء على عنوان الراوتر."),
+        "just_started" => ("The router began to answer during this check.", "بدأ الراوتر يستجيب أثناء هذا الفحص."),
+        "wifi_strong" => ("The Wi-Fi signal is strong enough.", "إشارة الواي فاي كافية."),
+        "wifi_weak" => ("The Wi-Fi signal is weak.", "إشارة الواي فاي ضعيفة."),
+        "internet_down" => ("Nothing from the internet arrives.", "لا يصل أي شيء من الإنترنت."),
+        "link_down" => {
+            ("The router says its internet side isn't connected.", "يقول الراوتر إن جهة الإنترنت غير موصولة.")
+        }
+        "link_up" => ("The router says its internet side is connected.", "يقول الراوتر إن جهة الإنترنت موصولة."),
+        "wan_up" => ("The router says it's connected to the internet company.", "يقول الراوتر إنه متصل بشركة الإنترنت."),
+        "wan_down" => (
+            "The router says it has no connection to the internet company.",
+            "يقول الراوتر إنه غير متصل بشركة الإنترنت.",
+        ),
+        "told_red" => ("The LOS light is red.", "ضوء LOS أحمر."),
+        "told_no_red" => ("The LOS light isn't red.", "ضوء LOS ليس أحمر."),
+        "told_no_light" => ("The LOS light couldn't be found.", "لم يُعثر على ضوء LOS."),
+        "android_happy" => ("The phone itself says that the internet works.", "يقول الهاتف نفسه إن الإنترنت يعمل."),
+        _ => return None,
+    };
+    Some(t(en, ar))
+}
+
+/// Who is at fault, and how sure that is.
+pub fn describe_blame(who: &str, sure: &str) -> Text {
+    let who = match who {
+        "phone" => t("this phone", "هذا الهاتف"),
+        "router" => t("the router", "الراوتر"),
+        "line" => t("the line or the fibre box", "الخط أو جهاز الفايبر"),
+        "company" => t("the internet company", "شركة الإنترنت"),
+        "signal" => t("the mobile signal here", "إشارة الموبايل هنا"),
+        "bundle" => t("your data bundle", "باقة الإنترنت"),
+        "mobile" => t("the mobile company", "شركة الاتصالات"),
+        _ => t("", ""),
+    };
+    match sure {
+        "certain" if !who.en.is_empty() => t(format!("Certain: {}", who.en), format!("المؤكد: {}", who.ar)),
+        "probably" if !who.en.is_empty() => t(format!("Probably: {}", who.en), format!("على الأغلب: {}", who.ar)),
+        // Without a name: a guess would stay in people's heads.
+        _ => t("Not certain yet", "ليس مؤكداً بعد"),
+    }
+}
+
+/// A question that only a person can answer. `wifi` is the network that they used
+/// before, if the question is about it. The ids of the answers are A2's.
+pub fn describe_question(question: &str, wifi: &Value) -> Value {
+    let named = wifi.is_string();
+    let name = own(wifi);
+    let (text, about, answers) = match question {
+        "goal" => (
+            t("What do you want to fix?", "ماذا تريد أن تصلح؟"),
+            None,
+            vec![("home", t("Home internet", "إنترنت البيت")), ("mobile", t("Mobile data", "بيانات الموبايل"))],
+        ),
+        "home_seen" => (
+            t("Is your home Wi-Fi in the phone's list?", "هل شبكة بيتك موجودة في قائمة الهاتف؟"),
+            Some(t("Open the Wi-Fi settings and look.", "افتح إعدادات الواي فاي وانظر.")),
+            vec![("yes", t("Yes, it's there", "نعم، موجودة")), ("no", t("No, it isn't", "لا، غير موجودة"))],
+        ),
+        "at_home" => {
+            let mut answers = vec![("yes", t("Yes", "نعم")), ("no", t("No", "لا"))];
+            if named {
+                answers.push(("other", t("That isn't my home Wi-Fi", "هذه ليست شبكة بيتي")));
+            }
+            let about = t(
+                format!("The app doesn't see {name}, which you used before."),
+                format!("لا يرى التطبيق شبكة {name} التي استخدمتها من قبل."),
+            );
+            (t("Are you at home now?", "هل أنت في البيت الآن؟"), named.then_some(about), answers)
+        }
+        "light" => (
+            t("Is the LOS light on the fibre box red?", "هل ضوء LOS على جهاز الفايبر أحمر؟"),
+            Some(t("It's red when it shines or blinks red.", "يُعد أحمر إذا كان ثابتاً أو يومض.")),
+            vec![("red", t("Yes, red", "نعم، أحمر")), ("fine", t("No", "لا")), ("none", t("I can't find it", "لا أجده"))],
+        ),
+        _ => return Value::Null,
+    };
+    let answers: Vec<Value> = answers.iter().map(|(id, text)| json!({"id": id, "text": text})).collect();
+    json!({"id": question, "text": text, "about": about, "answers": answers})
+}
+
+/// A ready message for the internet or mobile company. It holds what was seen, and
+/// nothing about who sends it: no address and no name of a network.
+fn message_for(tell: &str, signs: &[Text], at: &str) -> Option<Text> {
+    let at = own(&json!(local_time(at)));
+    let lines = |pick: fn(&Text) -> &str| signs.iter().map(|s| format!("- {}\n", pick(s))).collect::<String>();
+    let (en, ar) = (lines(|s| &s.en), lines(|s| &s.ar));
+    match tell {
+        "company" => Some(t(
+            format!(
+                "Hello, my home internet isn't working. I checked it with an app at {at}:\n{en}Please check my line and \
+                 tell me when it will work again."
+            ),
+            format!("مرحباً، الإنترنت في بيتي لا يعمل. فحصته بتطبيق في {at}:\n{ar}أرجو فحص الخط وإخباري متى سيعود."),
+        )),
+        "mobile" => Some(t(
+            format!(
+                "Hello, the mobile data on my phone isn't working. I checked it at {at}:\n{en}Please check whether I still \
+                 have data and whether there's a fault in my area."
+            ),
+            format!(
+                "مرحباً، بيانات الموبايل في هاتفي لا تعمل. فحصتها في {at}:\n{ar}أرجو التأكد من رصيد الإنترنت ومن وجود عطل \
+                 في منطقتي."
+            ),
+        )),
+        _ => None,
+    }
+}
+
+/// Puts A2's verdict in the first place, instead of the problems that it explains.
+fn apply_verdict(report: &mut Value, verdict: &Value) {
+    let is_own = |p: &Value| p["finding_id"].is_string() && p["finding_id"] == verdict["finding_id"];
+    let mut problems = report["problems"].as_array().cloned().unwrap_or_default();
+    let own = problems.iter().find(|p| is_own(p)).cloned();
+    if own.as_ref().is_some_and(|p| p["solved"] == true) {
+        return; // A repair helped since then.
+    }
+    problems.retain(|p| !is_own(p) && !list(&verdict["covers"]).contains(&p["finding_id"]));
+    let mut first = own.unwrap_or_else(|| {
+        json!({
+            "finding_id": "verdict", "rule_id": "verdict", "severity": null, "fix_classification": "not-fixable",
+            "title": null, "meaning": null, "steps": [], "solved": false, "last_result": null, "technical": null,
+        })
+    });
+    first["severity"] = verdict["severity"].clone();
+    let text = &verdict["text"];
+    if text.is_object() {
+        first["title"] = text["title"].clone();
+        first["meaning"] = text["meaning"].clone();
+        first["steps"] = with_pictures(text["steps"].clone());
+    }
+    let signs: Vec<Text> = list(&verdict["signs"]).iter().filter_map(|s| describe_sign(s.as_str()?)).collect();
+    let ids: Vec<&str> = list(&verdict["signs"]).iter().filter_map(Value::as_str).collect();
+    let card = format!("card {}, library {}: {}", field(verdict, "card"), verdict["library"], ids.join(", "));
+    first["technical"] = json!(match first["technical"].as_str() {
+        Some(summary) => format!("{summary} ({card})"),
+        None => card,
+    });
+    first["verdict"] = json!({
+        "card": verdict["card"],
+        "who": verdict["who"],
+        "sure": verdict["sure"],
+        "blame": describe_blame(field(verdict, "who"), field(verdict, "sure")),
+        "signs": signs,
+        "button": verdict["button"],
+        "answered": verdict["answered"],
+        "question": describe_question(field(verdict, "question"), &verdict["wifi"]),
+        "message": message_for(field(verdict, "tell"), &signs, field(report, "scanned_at")),
+    });
+    problems.insert(0, first);
+    report["problems"] = json!(problems);
+
+    // What a person saw can move the place where the way stops.
+    let path = &mut report["facts"]["path"];
+    if let (Some(place), Some(path)) = (verdict["place"].as_str(), path.as_object_mut())
+        && path.contains_key(place)
+    {
+        let mut behind = false;
+        for (name, value) in path.iter_mut() {
+            if name == place {
+                (*value, behind) = (json!("bad"), true);
+            } else if behind {
+                *value = json!("unknown");
+            } else if *value == "bad" {
+                *value = json!("good");
+            }
+        }
+    }
+}
+
 // ---- The report ----
 
 /// Everything a report is made of.
@@ -1260,6 +1472,10 @@ pub struct Input<'a> {
     /// What was done after this scan and before the next one, newest first.
     pub fixes: Vec<Fix>,
     pub rollbacks: Vec<Snapshot>,
+    /// A2's verdict, if there is one. Only a phone has it.
+    pub verdict: Option<Value>,
+    /// What the person wants to fix while the phone isn't on a Wi-Fi: "home" or "mobile".
+    pub goal: Option<String>,
 }
 
 const SEVERITIES: [&str; 3] = ["critical", "warning", "info"];
@@ -1303,9 +1519,13 @@ pub fn build(mut input: Input) -> Value {
             ("wifi_band", wifi["band"].clone()),
             ("link_mbps", wifi["tx_rate_mbps"].clone()),
             ("path", way(scan)),
+            ("goal", json!(input.goal)),
         ] {
             report["facts"][key] = value;
         }
+    }
+    if let Some(verdict) = &input.verdict {
+        apply_verdict(&mut report, verdict);
     }
     judge(&mut report);
     report
@@ -1384,15 +1604,20 @@ fn taken_back(fix: &Fix, fixes: &[Fix], rollbacks: &[Snapshot]) -> bool {
     })
 }
 
+fn with_pictures(mut steps: Value) -> Value {
+    for step in steps.as_array_mut().into_iter().flatten() {
+        step["picture"] = json!(picture(field(step, "en")));
+    }
+    steps
+}
+
 fn problem(finding: &Value, fixes: &[Fix], rollbacks: &[Snapshot]) -> Value {
     let Explained { title, meaning, steps } = explain(finding);
     let last = fixes.iter().find(|f| f.finding_id == field(finding, "finding_id") && f.status != "reset");
     let back = last.is_some_and(|f| f.status == "fixed" && taken_back(f, fixes, rollbacks));
     let mut steps = json!(steps);
     if finding["evidence"]["device"] == "phone" {
-        for step in steps.as_array_mut().into_iter().flatten() {
-            step["picture"] = json!(picture(field(step, "en")));
-        }
+        steps = with_pictures(steps);
     }
     json!({
         "finding_id": finding["finding_id"],
@@ -1481,6 +1706,14 @@ pub fn make(db: &Path, key: &Path, scan_id: Option<i64>, gone: &[String]) -> Res
     let mut rollbacks = cache.snapshots(None, Some("rollback_event"), 1000)?;
     rollbacks.retain(|r| by_time(&r.created_at) == Some(scan.id));
     let findings = cache.findings(&FindingFilter { scan_id: Some(scan.id), ..Default::default() })?;
+    // A repair found out that the problem is gone, so the verdict on it is too.
+    let is_gone = |v: &Value| gone.iter().any(|id| v["finding_id"] == **id);
+    let verdict = cache.verdict(scan.id)?.filter(|v| !is_gone(v));
+    let off_wifi = ["mobile", "none"].iter().any(|c| scan.discovery["phone"]["checked"] == **c);
+    let goal = match verdict.as_ref().and_then(|v| v["goal"].as_str()) {
+        Some(goal) => Some(goal.to_string()),
+        None => cache.answers(scan.id)?["goal"].as_str().filter(|_| off_wifi).map(str::to_string),
+    };
     let mut report = build(Input {
         scan_id: scan.id,
         scanned_at: &scan.scanned_at,
@@ -1488,6 +1721,8 @@ pub fn make(db: &Path, key: &Path, scan_id: Option<i64>, gone: &[String]) -> Res
         findings,
         fixes,
         rollbacks,
+        verdict,
+        goal,
     });
     for p in report["problems"].as_array_mut().into_iter().flatten() {
         if gone.iter().any(|id| p["finding_id"] == **id) {
@@ -1542,6 +1777,12 @@ fn sections(report: &Value, lang: Lang) -> Vec<(String, Vec<String>)> {
                 continue;
             }
             let mut lines = vec![say(&p["meaning"], lang).to_string()];
+            // The question isn't for whom the report is sent to, and it can hold a
+            // network's name.
+            if p["verdict"].is_object() {
+                lines.push(say(&p["verdict"]["blame"], lang).to_string());
+                lines.extend(list(&p["verdict"]["signs"]).iter().map(|s| format!("- {}", say(s, lang))));
+            }
             lines.extend((!p["last_result"].is_null()).then(|| say(&p["last_result"], lang).to_string()));
             if !solved {
                 lines.extend(list(&p["steps"]).iter().enumerate().map(|(i, s)| format!("{}. {}", i + 1, say(s, lang))));
@@ -1710,7 +1951,16 @@ mod tests {
     fn report(findings: Vec<Value>, fixes: Vec<Fix>) -> Value {
         let scan = json!({"internet": {"reachable": true}, "devices": [{}, {}], "gateway": "192.168.1.1"});
         let at = "2026-12-30T10:00:00+00:00";
-        build(Input { scan_id: 1, scanned_at: at, scan: &scan, findings, fixes, rollbacks: vec![] })
+        build(Input {
+            scan_id: 1,
+            scanned_at: at,
+            scan: &scan,
+            findings,
+            fixes,
+            rollbacks: vec![],
+            verdict: None,
+            goal: None,
+        })
     }
 
     /// The names of A2's rules, read from its code.
@@ -1967,6 +2217,8 @@ mod tests {
             findings: vec![finding("interface_disabled", "warning")],
             fixes: vec![f],
             rollbacks: vec![event],
+            verdict: None,
+            goal: None,
         });
         assert_eq!(r["changes"][0]["kind"], "rollback", "the newest comes first");
         assert_eq!(r["problems"][0]["solved"], false, "the adapter is off again");
@@ -2036,5 +2288,194 @@ mod tests {
         let mut r = report(vec![], vec![]);
         r["scanned_at"] = json!("<script>");
         assert!(!to_html(&r, Lang::En).contains("<script>"));
+    }
+
+    /// Both languages, and nothing that a phone doesn't have.
+    fn for_a_phone(text: &Value, what: &str) {
+        let (en, ar) = (field(text, "en").to_lowercase(), field(text, "ar"));
+        assert!(!en.trim().is_empty() && ar.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c)), "{what}");
+        assert!(!["computer", "cable", "keyboard", "fn "].iter().any(|w| en.contains(w)), "{what}: {en}");
+        assert!(!["كمبيوتر", "كيبل", "لوحة المفاتيح"].iter().any(|w| ar.contains(w)), "{what}: {ar}");
+    }
+
+    /// The words in quotes in one part of A2's code.
+    fn words(start: &str, end: &str) -> Vec<&'static str> {
+        let source = include_str!("a2_rules.rs");
+        let part = &source[source.find(start).unwrap() + start.len()..];
+        part[..part.find(end).unwrap()].split('"').skip(1).step_by(2).collect()
+    }
+
+    #[test]
+    fn everything_in_a_verdict_has_words() {
+        for sign in words("const SIGNS", "];") {
+            match describe_sign(sign) {
+                Some(text) => for_a_phone(&json!(text), sign),
+                None => assert!(sign.starts_with("goal_"), "{sign}"),
+            }
+        }
+        assert!(describe_sign("moon").is_none());
+        for who in words("const WHO", "];") {
+            for sure in words("const SURE", "];") {
+                let blame = describe_blame(who, sure);
+                for_a_phone(&json!(blame), who);
+                assert_eq!(blame == describe_blame("", "unsure"), sure == "unsure", "{who} {sure}: names somebody");
+            }
+        }
+        for tell in words("const TELL", "];") {
+            let message = message_for(tell, &[t("Sign.", "علامة.")], "2026-12-30T10:00:00+00:00").unwrap();
+            for_a_phone(&json!(message), tell);
+            assert!(message.en.contains("\n- Sign.\nPlease ") && message.ar.contains("\n- علامة.\nأرجو "));
+        }
+        let library: Value = serde_json::from_str(include_str!("data/cards.json")).unwrap();
+        for card in list(&library["cards"]) {
+            let (id, text) = (field(card, "id"), &card["text"]);
+            if text.is_object() {
+                [&text["title"], &text["meaning"]]
+                    .into_iter()
+                    .chain(list(&text["steps"]))
+                    .for_each(|t| for_a_phone(t, id));
+            }
+            assert!(list(&card["show"]).iter().all(|s| describe_sign(s.as_str().unwrap()).is_some()), "{id}");
+        }
+    }
+
+    /// The answers on the buttons are the ones that A2 allows.
+    #[test]
+    fn every_question_has_words_and_a2s_answers() {
+        for (question, answers) in [
+            ("goal", vec!["home", "mobile"]),
+            ("at_home", vec!["yes", "no", "other"]),
+            ("home_seen", vec!["yes", "no"]),
+            ("light", vec!["red", "fine", "none"]),
+        ] {
+            let arm = format!("\"{question}\" => &[");
+            assert_eq!(words(&arm, "],"), answers, "A2 has other answers");
+            let q = describe_question(question, &json!("Home <b>\u{202E}"));
+            for_a_phone(&q["text"], question);
+            assert!(q["about"].is_null() == (question == "goal"));
+            let ids: Vec<&str> = list(&q["answers"]).iter().map(|a| field(a, "id")).collect();
+            assert_eq!(ids, answers);
+            list(&q["answers"]).iter().for_each(|a| for_a_phone(&a["text"], question));
+        }
+        let (named, unnamed) = (json!("My\u{202E}Home"), Value::Null);
+        assert!(field(&describe_question("at_home", &named)["about"], "ar").contains("\u{2068}MyHome\u{2069}"));
+        let q = describe_question("at_home", &unnamed);
+        assert!(q["about"].is_null() && list(&q["answers"]).len() == 2, "no name to say \"that isn't mine\" about");
+        assert!(describe_question("", &unnamed).is_null());
+    }
+
+    #[test]
+    fn a_verdict_comes_first_and_stands_for_what_it_explains() {
+        let scan = json!({
+            "internet": {"reachable": false}, "gateway": "192.168.1.1", "wifi_connection": {"ssid": "Secret"},
+            "gateway_latency": {"received": 0, "answers_tcp": false}, "phone": {"checked": "wifi", "validated": false},
+        });
+        let at = "2026-12-30T10:00:00+00:00";
+        let make = |verdict: Option<Value>, fixes: Vec<Fix>| {
+            let on_phone = |rule: &str, severity: &str| {
+                let mut f = finding(rule, severity);
+                f["evidence"] = json!({"device": "phone", "connection": "wifi"});
+                f
+            };
+            let findings = vec![
+                on_phone("wps_enabled", "info"),
+                on_phone("telnet_open", "warning"),
+                on_phone("gateway_unreachable", "critical"),
+            ];
+            build(Input {
+                scan_id: 1,
+                scanned_at: at,
+                scan: &scan,
+                findings,
+                fixes,
+                rollbacks: vec![],
+                verdict,
+                goal: None,
+            })
+        };
+        let rules =
+            |r: &Value| list(&r["problems"]).iter().map(|p| field(p, "rule_id").to_string()).collect::<Vec<_>>();
+        let text = json!({"title": {"en": "T", "ar": "ت"}, "meaning": {"en": "M", "ar": "م"},
+                          "steps": [{"en": "Unplug the router.", "ar": "خ"}]});
+        let verdict = |finding: Value, place: Value, text: &Value| {
+            json!({"library": 1, "card": "test_card", "who": "line", "sure": "certain", "place": place, "severity": "critical",
+                   "signs": ["told_red", "internet_down"], "finding_id": finding, "button": false, "question": "at_home",
+                   "answered": "light", "wifi": "Secret", "tell": "company", "covers": ["gateway_unreachable"], "goal": null,
+                   "text": text})
+        };
+        let before = make(None, vec![]);
+        assert_eq!(rules(&before), ["gateway_unreachable", "telnet_open", "wps_enabled"]);
+        assert_eq!(before["facts"]["path"]["router"], "bad");
+        assert!(before["problems"][0].get("verdict").is_none());
+
+        let r = make(Some(verdict(json!("gateway_unreachable"), json!("internet"), &text)), vec![]);
+        assert_eq!(rules(&r), ["gateway_unreachable", "telnet_open", "wps_enabled"]);
+        let p = &r["problems"][0];
+        assert_eq!((&p["title"]["en"], &p["steps"][0]["picture"]), (&json!("T"), &json!("plug")));
+        assert_eq!(p["technical"], "A2's words (card test_card, library 1: told_red, internet_down)");
+        assert_eq!(p["verdict"]["blame"]["en"], "Certain: the line or the fibre box");
+        assert_eq!(p["verdict"]["signs"][0]["en"], "The LOS light is red.");
+        assert_eq!((&p["verdict"]["answered"], &p["verdict"]["question"]["id"]), (&json!("light"), &json!("at_home")));
+        let path = json!({"phone": "good", "link": "good", "router": "good", "internet": "bad", "websites": "unknown"});
+        assert_eq!(r["facts"]["path"], path);
+        // The name is for the phone's owner only.
+        assert!(p["verdict"]["question"]["about"].to_string().contains("Secret"));
+        for lang in [Lang::En, Lang::Ar] {
+            let sent = to_text(&r, lang) + &to_html(&r, lang) + say(&p["verdict"]["message"], lang);
+            assert!(!sent.contains("Secret"));
+            assert!(
+                sent.contains(say(&p["verdict"]["blame"], lang)) && sent.contains(say(&p["verdict"]["signs"][0], lang))
+            );
+        }
+        assert!(!p["verdict"]["message"].to_string().contains("192.168"));
+
+        // One without a finding and without a place.
+        let r = make(Some(verdict(json!(null), json!(null), &text)), vec![]);
+        assert_eq!(rules(&r), ["verdict", "telnet_open", "wps_enabled"]);
+        assert_eq!((&r["problems"][0]["finding_id"], &r["problems"][0]["solved"]), (&json!("verdict"), &json!(false)));
+        assert_eq!(r["facts"]["path"], before["facts"]["path"]);
+        assert_eq!(r["status"], "problem");
+
+        // The finding's own words.
+        let r = make(Some(verdict(json!("gateway_unreachable"), json!(null), &json!(null))), vec![]);
+        assert_eq!(r["problems"][0]["title"], before["problems"][0]["title"]);
+
+        // Solved since then.
+        let solved = make(
+            Some(verdict(json!("gateway_unreachable"), json!("internet"), &text)),
+            vec![fix(1, "gateway_unreachable", "fixed")],
+        );
+        assert!(solved["problems"][0].get("verdict").is_none() && solved["problems"][0]["solved"] == true);
+        assert_eq!(solved["facts"]["path"], before["facts"]["path"]);
+    }
+
+    #[test]
+    fn the_verdict_and_the_goal_come_from_the_cache() {
+        let dir = std::env::temp_dir().join(format!("a5-verdict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, key) = (dir.join("c.db"), dir.join("c.key"));
+        let mut cache = Cache::open(&db, &key).unwrap();
+        let id = cache.write_scan(&json!({"phone": {"checked": "mobile"}}), None).unwrap();
+        let mut f = finding("phone_on_mobile_data", "info");
+        f["category"] = json!("wifi");
+        f["detected_at"] = json!("2026-12-30T10:00:00+00:00");
+        cache.write_findings(&[f], Some(id)).unwrap();
+        let r = |verdict: Value, gone: &[String]| {
+            cache.write_verdict(id, "x", &verdict).unwrap();
+            make(&db, &key, None, gone).unwrap().1
+        };
+        assert_eq!(r(json!(null), &[])["facts"]["goal"], json!(null));
+        let verdict = json!({"library": 1, "card": "x", "severity": "warning", "sure": "unsure", "signs": [], "covers": [],
+                             "finding_id": "phone_on_mobile_data", "goal": "home", "text": null});
+        let with = r(verdict.clone(), &[]);
+        assert_eq!((&with["facts"]["goal"], &with["problems"][0]["verdict"]["card"]), (&json!("home"), &json!("x")));
+        assert_eq!(with["status"], "attention");
+        let gone = r(verdict, &["phone_on_mobile_data".to_string()]);
+        assert!(gone["problems"][0]["solved"] == true && gone["problems"][0].get("verdict").is_none());
+        cache.write_answer(id, "goal", Some("mobile")).unwrap();
+        cache.write_verdict(id, "x", &Value::Null).unwrap();
+        assert_eq!(make(&db, &key, None, &[]).unwrap().1["facts"]["goal"], "mobile");
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

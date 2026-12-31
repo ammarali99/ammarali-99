@@ -37,7 +37,7 @@ final class Engine {
      * end             ""                "ok": undoes "begin"
      * retest          ""                "ok": Android tests the checked network again
      * open            a screen          "ok" if a settings screen opened. The names are in Phone.SCREENS:
-     *                                   wifi_panel wifi airplane network vpn date data_usage app
+     *                                   wifi_panel wifi airplane network mobile vpn date data_usage app
      * router          http://address    "ok" if a browser opened. Only for an address in a private network
      * ask_permission  "wifi_name"       "ok"; when the person has answered, signal("changed") follows
      * share           text              "ok" if Android's share sheet opened

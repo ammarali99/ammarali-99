@@ -5,6 +5,7 @@
 //!
 //!   a check:  A1 scans, A2 finds the problems, A5 reports, A3 does the repairs
 //!             that need no question, and A5 updates the report
+//!   an answer on a phone: A2 says again who is at fault, then A5. No new scan
 //!   a repair: A3 (which uses A4), then A5
 //!   a rollback: A3 (with what A4 found different), then A5
 //!
@@ -17,9 +18,13 @@
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.3.1
+//! VERSION: 0.4.0
 //!
 //! CHANGELOG
+//! 0.4.0 -- On a phone: a check can be for the internet at home or for mobile data, a
+//!          person can answer the app's questions about the latest check, and A2's
+//!          verdict is saved before every report. After joining a Wi-Fi the whole
+//!          check follows, not the short one. Nothing changes for a computer.
 //! 0.3.1 -- On a phone: the page hears that something changed before it hears how a
 //!          visit to the settings ended, and a report from before that is marked as
 //!          outdated until the next check. Two settings changed quickly after each
@@ -64,10 +69,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.3.1";
+pub const VERSION: &str = "0.4.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// From how many checks A2 learns which Wi-Fi is used every day.
+const USUAL_SCANS: u32 = 30;
 /// How long a question waits. No answer means no.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// How long closing waits for a repair. A stuck tool must not keep it for ever.
@@ -421,10 +428,20 @@ impl Manager {
     /// up data every time.
     pub fn check(&self, quick: bool, by_itself: bool) -> Done {
         let _busy = self.start()?;
-        self.check_now(quick, by_itself)
+        self.check_now(quick, by_itself, None)
     }
 
-    fn check_now(&self, quick: bool, by_itself: bool) -> Done {
+    /// A check on a phone for what the person wants to fix: "home" or "mobile".
+    pub fn check_for(&self, quick: bool, goal: Option<&str>) -> Done {
+        if goal.is_some_and(|g| !a2_rules::allowed_answers("goal").contains(&g)) {
+            return Err(Problem::from(format!("unknown goal {goal:?}")));
+        }
+        let _busy = self.start()?;
+        self.check_now(quick, false, goal)
+    }
+
+    fn check_now(&self, quick: bool, by_itself: bool, goal: Option<&str>) -> Done {
+        let goal = goal.filter(|_| self.on_phone());
         self.show(json!({"type": "check", "stage": "computer"}));
         let skip = Skip {
             traceroute: quick,
@@ -434,9 +451,17 @@ impl Manager {
             upnp: quick,
             dhcp_probe: quick,
             throughput: quick || by_itself,
+            wait: quick,
             ..Default::default()
         };
-        let Some(scan) = self.scan(skip)? else { return Ok(()) };
+        // Mobile data says nothing about the internet at home. If the phone turns out
+        // to be at home, the rest wasn't needed yet, and a real check follows.
+        let look = Skip { internet: true, devices: true, upnp: true, mdns: true, wait: true, ..skip };
+        let Some(mut scan) = self.scan(if goal == Some("home") { look } else { skip })? else { return Ok(()) };
+        if goal == Some("home") && !off_wifi(&scan) {
+            let Some(again) = self.scan(skip)? else { return Ok(()) };
+            scan = again;
+        }
 
         self.show(json!({"type": "check", "stage": "rules"}));
         let (findings, errors) = a2_rules::evaluate(&scan);
@@ -444,6 +469,9 @@ impl Manager {
         let source = format!("a1_discovery v{} (Rust)", a1_discovery::VERSION);
         let scan_id = cache.write_check(&scan, Some(&source), &findings)?;
         *locked(&self.results) = json!({});
+        if let Some(goal) = goal.filter(|_| off_wifi(&scan)) {
+            cache.write_answer(scan_id, "goal", Some(goal))?;
+        }
         if !errors.is_empty() {
             self.show(json!({"type": "error", "text": text(
                 "Some checks couldn't be judged, so the result may be incomplete.",
@@ -601,7 +629,10 @@ impl Manager {
             if status != Status::NotYet {
                 // What was behind it may show only now.
                 drop(lock);
-                self.check_now(true, false)?;
+                let goal = cache.answers(scan_id)?["goal"].as_str().map(str::to_string);
+                // The phone may be at home now, so there's a router to look at.
+                let joined = ["phone_on_mobile_data", "phone_not_connected", "wifi_radio_software_off"].contains(&rule);
+                self.check_now(!joined, false, goal.as_deref())?;
             }
         }
         Ok(status)
@@ -666,9 +697,45 @@ impl Manager {
         Ok(())
     }
 
+    /// What the person answered to a question about the latest check, or None to take
+    /// the answer back. A2 thinks again, with what the scan already found.
+    fn tell(&self, scan_id: i64, question: &str, answer: Option<&str>) -> Done {
+        let _busy = self.start()?;
+        let allowed = a2_rules::allowed_answers(question);
+        if allowed.is_empty() || answer.is_some_and(|a| !allowed.contains(&a)) {
+            return Err(Problem::from(format!("{answer:?} is no answer to {question:?}")));
+        }
+        let cache = self.cache()?;
+        if cache.scan_times(1)?.pop().is_none_or(|(latest, _)| latest != scan_id) {
+            return Err(Problem {
+                plain: text("There is a newer check. Look at its result first.", "يوجد فحص أحدث. انظر إلى نتيجته أولاً."),
+                technical: format!("check {scan_id} isn't the latest"),
+            });
+        }
+        cache.write_answer(scan_id, question, answer)?;
+        self.report(scan_id)?;
+        Ok(())
+    }
+
+    /// Lets A2 say who is at fault, from everything that A6 knows by now.
+    fn diagnose(&self, scan_id: i64) -> Result<(), String> {
+        let cache = self.cache()?;
+        let Some(scan) = cache.scan(scan_id)? else { return Ok(()) };
+        let mut usual = vec![];
+        if off_wifi(&scan.discovery) {
+            let earlier = cache.scans(USUAL_SCANS)?.into_iter().filter(|s| s.id < scan_id);
+            usual = a2_rules::usual_wifi(&earlier.map(|s| s.discovery).collect::<Vec<_>>());
+        }
+        let verdict = a2_rules::diagnose(&scan.discovery, &cache.answers(scan_id)?, &usual);
+        cache.write_verdict(scan_id, &format!("a2_rules v{} (Rust)", a2_rules::VERSION), &json!(verdict))
+    }
+
     /// Lets A5 write the report on a check again.
     fn report(&self, scan_id: i64) -> Result<Value, String> {
         check_folder(&self.folder)?;
+        if self.on_phone() {
+            self.diagnose(scan_id)?;
+        }
         let results = locked(&self.results).clone();
         let gone = results.as_object().into_iter().flatten().filter(|(_, r)| r["status"] == "already-gone");
         let gone: Vec<String> = gone.map(|(id, _)| id.clone()).collect();
@@ -740,7 +807,8 @@ impl Manager {
             let results = locked(&self.results);
             for p in report["problems"].as_array_mut().into_iter().flatten() {
                 let rule = p["rule_id"].as_str().unwrap_or_default();
-                let button = a3_fix::button(os, rule);
+                // The verdict can know that the settings won't help.
+                let button = a3_fix::button(os, rule).filter(|_| p["verdict"]["button"] != false);
                 let shown = button.map(|b| match b {
                     Button::Repair => ("repair", text("Fix", "إصلاح")),
                     Button::Visit(_) => ("visit", a5_report::describe_visit(rule).button),
@@ -832,6 +900,19 @@ impl Manager {
 
     /// The latest report, to save or send.
     pub fn export(&self, lang: Lang, page: bool) -> Result<String, String> {
+        let report = self.newest_report()?;
+        Ok(if page { a5_report::to_html(&report, lang) } else { a5_report::to_text(&report, lang) })
+    }
+
+    /// The ready message for the internet or mobile company, from the latest report.
+    pub fn message(&self, lang: Lang) -> Result<String, String> {
+        let report = self.newest_report()?;
+        let message = &report["problems"][0]["verdict"]["message"];
+        let message = message[if lang == Lang::Ar { "ar" } else { "en" }].as_str();
+        Ok(message.ok_or("the latest report has no message")?.into())
+    }
+
+    fn newest_report(&self) -> Result<Value, String> {
         let cache = self.cache()?;
         // The newest check may still be on its way to a report, also in another copy of this program.
         let mut report = None;
@@ -841,8 +922,7 @@ impl Manager {
                 break;
             }
         }
-        let report = report.ok_or("there is no report yet")?;
-        Ok(if page { a5_report::to_html(&report, lang) } else { a5_report::to_text(&report, lang) })
+        report.ok_or("there is no report yet".into())
     }
 
     // ---- Commands from the window ----
@@ -910,7 +990,14 @@ impl Manager {
                 technical: format!("{} on a phone", word("do")),
             }),
             "show" => Ok(()),
-            "check" => self.check(command["quick"] == true, false),
+            "check" => self.check_for(command["quick"] == true, command["goal"].as_str()),
+            "tell" if self.on_phone() => {
+                let answer = &command["answer"];
+                if !answer.is_null() && !answer.is_string() {
+                    return Err(Problem::from("the answer isn't a word".to_string()));
+                }
+                self.tell(number("scan_id")?, word("question"), answer.as_str())
+            }
             "fix" => self.fix(word("finding_id"), command["again"] == true).map(drop),
             "undo" => self.undo_after_asking(number("fix_id")?),
             "restore" => {
@@ -955,11 +1042,18 @@ impl Manager {
         // Not if a button was just quicker.
         let busy = if due { self.start().ok() } else { None };
         if busy.is_some() {
-            self.check_now(false, true)?;
+            self.check_now(false, true, None)?;
         }
         *locked(&self.pause) = None;
         Ok(busy.is_some())
     }
+}
+
+/// A phone that isn't on the Wi-Fi, so that only its owner knows what they want to
+/// fix. Behind a VPN it can't be told.
+fn off_wifi(scan: &Value) -> bool {
+    let phone = &scan["phone"];
+    phone["vpn"] != true && ["mobile", "none"].iter().any(|c| phone["checked"] == **c)
 }
 
 fn step_text(step: &Step) -> Text {
@@ -1393,7 +1487,20 @@ mod tests {
                 assert!(!blank(&t.en) && !blank(&t.ar) && !t.ar.contains(['\u{202E}', '\n']), "{about}: {t:?}");
             }
         }
-        let input = a5_report::Input { scan_id: 1, scanned_at: at, scan, findings, fixes: vec![], rollbacks: vec![] };
+        let answers = json!({"goal": "home", "at_home": "yes", "home_seen": 5, "light": "red"});
+        let verdict = a2_rules::diagnose(scan, &answers, &["MyHome".into()])
+            .or_else(|| a2_rules::diagnose(scan, &Value::Null, &[]));
+        assert!(verdict.is_none() || scan["phone"].is_object(), "{about}: a computer has no verdict");
+        let input = a5_report::Input {
+            scan_id: 1,
+            scanned_at: at,
+            scan,
+            findings,
+            fixes: vec![],
+            rollbacks: vec![],
+            verdict,
+            goal: None,
+        };
         let report = a5_report::build(input);
         for lang in [Lang::En, Lang::Ar] {
             assert!(!a5_report::to_text(&report, lang).is_empty());
@@ -1518,6 +1625,153 @@ mod tests {
             true
         }
         fn wait(&self, _: u64) {}
+    }
+
+    /// A phone whose settings do what the person wants. Remembers how it was scanned.
+    struct PhoneLike(Mutex<Vec<Value>>, Arc<Mutex<Vec<Skip>>>);
+
+    impl Machine for PhoneLike {
+        fn scan(&self, skip: Skip, _: &dyn Fn(&'static str)) -> Value {
+            self.1.lock().unwrap().push(skip);
+            let mut scans = self.0.lock().unwrap();
+            if scans.len() > 1 { scans.remove(0) } else { scans[0].clone() }
+        }
+        fn computer(&self) -> Box<dyn Computer> {
+            Box::new(Solved)
+        }
+        fn os(&self) -> Os {
+            Os::Android
+        }
+    }
+
+    struct Solved;
+
+    impl Computer for Solved {
+        fn os(&self) -> Os {
+            Os::Android
+        }
+        fn check(&self, _: &Value) -> Check {
+            Check::Gone
+        }
+        fn connection(&self) -> Connection {
+            Connection::Nothing
+        }
+        fn network(&self) -> Value {
+            Value::Null
+        }
+        fn working_dns(&self, _: &[String]) -> Vec<String> {
+            vec![]
+        }
+        fn current(&self, _: &Difference) -> Result<Value, String> {
+            Err("no".into())
+        }
+        fn change(&self, _: &Difference) -> Outcome {
+            Err("no".into())
+        }
+        fn one_off(&self, _: &Cache, _: &OneOff) -> Outcome {
+            Err("no".into())
+        }
+        fn is_admin(&self) -> bool {
+            true
+        }
+        fn wait(&self, _: u64) {}
+    }
+
+    #[test]
+    fn a_phone_is_checked_for_what_the_person_wants() {
+        let off = |checked: &str, more: Value| {
+            let mut scan = json!({"internet": {"reachable": null}, "phone": {"checked": checked, "wifi_on": true,
+                                  "mobile": {"sim": "ready"}, "look": "no_permission"}});
+            scan["phone"].as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            scan
+        };
+        let home = json!({"gateway": "192.168.1.1", "gateway_latency": {"received": 4}, "internet": {"reachable": false},
+                          "phone": {"checked": "wifi", "wifi_on": true}, "wifi_connection": {"ssid": "MyHome"}});
+        let run = |name: &str, scans: Vec<Value>, work: &dyn Fn(&Manager)| {
+            let folder = folder(name);
+            let skips = Arc::new(Mutex::new(vec![]));
+            let (m, _events) = open(&folder, PhoneLike(Mutex::new(scans), skips.clone()));
+            work(&m);
+            let report = m.state().unwrap()["report"].clone();
+            drop(m);
+            std::fs::remove_dir_all(folder).unwrap();
+            let skips: Vec<(bool, bool, bool)> =
+                skips.lock().unwrap().iter().map(|s| (s.internet, s.wait, s.traceroute)).collect();
+            let card = report["problems"][0]["verdict"]["card"].as_str().map(str::to_string);
+            (skips, card, report["facts"]["goal"].clone())
+        };
+        let (look, full, quick) = ((true, true, false), (false, false, false), (false, true, true));
+        let card = |name: &str| Some(name.to_string());
+
+        let r = run("goal-none", vec![off("mobile", json!({}))], &|m| m.check(false, false).ok().unwrap());
+        assert_eq!(r, (vec![full], card("choose_goal"), Value::Null));
+        let r = run("goal-home", vec![off("mobile", json!({}))], &|m| m.check_for(false, Some("home")).ok().unwrap());
+        assert_eq!(r, (vec![look], card("ask_home_seen"), json!("home")));
+        let r =
+            run("goal-mobile", vec![off("mobile", json!({}))], &|m| m.check_for(true, Some("mobile")).ok().unwrap());
+        assert_eq!(r, (vec![quick], None, json!("mobile")));
+        // It joined the Wi-Fi meanwhile, so everything can be checked, and no goal is needed.
+        let r = run("goal-joined", vec![home.clone()], &|m| m.check_for(false, Some("home")).ok().unwrap());
+        assert_eq!(r, (vec![look, full], card("ask_light"), Value::Null));
+
+        // After a visit the check goes on with the same goal...
+        let visit = |m: &Manager, rule: &str| {
+            let id = problem(&m.state().unwrap(), rule)["finding_id"].as_str().unwrap().to_string();
+            assert!(m.fix(&id, false).is_ok_and(|s| s == Status::AlreadyGone));
+        };
+        let data_off = json!({"mobile": {"sim": "ready", "data_on": false}});
+        let scans = vec![off("none", data_off), off("mobile", json!({}))];
+        let r = run("goal-visit", scans, &|m| {
+            m.check_for(true, Some("mobile")).ok().unwrap();
+            visit(m, "phone_mobile_data_off");
+        });
+        assert_eq!(r, (vec![quick, quick], None, json!("mobile")));
+        // ...and is a whole one if the phone may be at home now.
+        let r = run("goal-join", vec![off("none", json!({})), home], &|m| {
+            m.check_for(true, Some("home")).ok().unwrap();
+            visit(m, "phone_not_connected");
+        });
+        assert_eq!(r, (vec![(true, true, true), look, full], card("ask_light"), Value::Null));
+    }
+
+    /// The Wi-Fi of earlier checks is missed only by a phone that can look around.
+    #[test]
+    fn the_wifi_of_earlier_checks_is_remembered() {
+        let home = json!({"gateway": "192.168.1.1", "internet": {"reachable": true}, "phone": {"checked": "wifi"},
+                          "wifi_connection": {"ssid": "MyHome"}});
+        let away = json!({"wifi_networks": [{"ssid": "Shop"}], "internet": {"reachable": true},
+                          "phone": {"checked": "mobile", "wifi_on": true, "look": "fresh", "mobile": {"sim": "ready"}}});
+        let folder = folder("usual");
+        let (m, _events) = open(&folder, PhoneLike(Mutex::new(vec![home, away]), Default::default()));
+        m.check(true, false).ok().unwrap();
+        m.check_for(true, Some("home")).ok().unwrap();
+        let question = &m.state().unwrap()["report"]["problems"][0]["verdict"]["question"];
+        assert_eq!((&question["id"], question["answers"].as_array().unwrap().len()), (&json!("at_home"), 3));
+        assert!(question["about"]["ar"].as_str().unwrap().contains("MyHome"));
+        assert!(!m.export(Lang::En, false).unwrap().contains("MyHome"));
+        assert!(m.message(Lang::En).is_err());
+        drop(m);
+        let raw = std::fs::read(folder.join("network_cache.db")).unwrap();
+        assert!(!raw.windows(6).any(|w| w == b"MyHome"), "the name is never readable in the file");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_computer_has_no_verdict_and_no_questions() {
+        let folder = folder("no-verdict");
+        let (m, events) = open(&folder, Odd(adapter_off, || panic!("not needed")));
+        let _ = m.check_for(true, Some("home"));
+        let cache = m.cache().unwrap();
+        let id = cache.scan_times(1).unwrap()[0].0;
+        assert_eq!((cache.verdict(id).unwrap(), cache.answers(id).unwrap()), (None, json!({})));
+        let report = cache.report(id).unwrap().unwrap();
+        assert!(!report.to_string().contains("verdict") && report["facts"].get("goal").is_none());
+        m.handle(json!({"do": "tell", "scan_id": id, "question": "light", "answer": "red"}));
+        assert!(wait_for(&events, "error")["technical"].as_str().unwrap().contains("unknown command"));
+        drop(cache);
+        std::thread::sleep(Duration::from_millis(300)); // The job of that command ends.
+        drop(m);
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     fn adapter_off() -> Value {

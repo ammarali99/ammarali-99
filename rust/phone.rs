@@ -14,9 +14,13 @@
 //!
 //! Passwords are never kept on a phone, and nothing is ever changed by itself.
 //!
-//! VERSION: 0.1.1
+//! VERSION: 0.2.0
 //!
 //! CHANGELOG
+//! 0.2.0 -- Finds out who is at fault: the page can say what the person wants to fix and
+//!          what they see, and share a ready message for the internet company. The
+//!          line at the top says whether there's a SIM card. Mobile data that is
+//!          switched off is a problem with a button.
 //! 0.1.1 -- After a visit to the settings the check waits until the phone is connected
 //!          again. A check that's disturbed over and over ends with a message instead
 //!          of half a result. No problem of the Wi-Fi counts as solved on mobile data.
@@ -46,7 +50,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.1.1";
+pub const VERSION: &str = "0.2.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// A longer command can't come from our page.
@@ -271,6 +275,7 @@ impl Phone {
             "type": "phone", "connection": connection, "wifi": facts["wifi"]["ssid"],
             "signal": manager::a5_report::signal_bars(a1_discovery::phone::signal(&facts["wifi"])), "internet": internet,
             "airplane": facts["airplane"] == true, "vpn": facts["vpn"] == true,
+            "sim": facts["mobile"]["sim"] == "ready",
             "permissions": {"nearby": "not_needed", "wifi_name": facts["location"]},
         }))
     }
@@ -326,6 +331,9 @@ fn undecided(rule: &str, scan: &Value) -> Option<&'static str> {
         "wifi_radio_software_off" if checked == "none" && scan["phone"]["airplane"] == true => {
             Some("airplane mode is on now")
         }
+        "phone_mobile_data_off" if checked == "none" && scan["phone"]["airplane"] == true => {
+            Some("airplane mode is on now")
+        }
         "phone_not_connected" | "phone_on_mobile_data" | "phone_private_dns_broken" | "clock_not_synced"
             if checked == "none" =>
         {
@@ -358,7 +366,13 @@ impl Computer for PhoneComputer {
         let rule = finding["rule_id"].as_str().unwrap_or_default();
         // For these Android's own words are enough, and for the first ones no
         // connection has to be waited for.
-        let switches = ["phone_airplane_mode", "wifi_radio_software_off", "phone_data_saver", "vpn_active"];
+        let switches = [
+            "phone_airplane_mode",
+            "wifi_radio_software_off",
+            "phone_mobile_data_off",
+            "phone_data_saver",
+            "vpn_active",
+        ];
         let known = ["phone_not_connected", "phone_on_mobile_data", "proxy_configured", "dns_not_configured"];
         let skip = Skip {
             devices: true,
@@ -374,6 +388,7 @@ impl Computer for PhoneComputer {
             captive_portal: false,
             throughput: true,
             nat_type: true,
+            wait: true,
         };
         let scan = if switches.contains(&rule) {
             let facts = self.0.facts(false).ok_or("Android didn't say what the network looks like".to_string());
@@ -512,7 +527,7 @@ impl App {
         let Ok(command @ Value::Object(_)) = serde_json::from_str::<Value>(command) else { return };
         let word = |key: &str| command[key].as_str().unwrap_or_default();
         match word("do") {
-            "ask_permission" | "share_report" | "save_report" | "open" | "saved" | "save_failed" => {
+            "ask_permission" | "share_report" | "share_message" | "save_report" | "open" | "saved" | "save_failed" => {
                 let app = self.clone();
                 std::thread::spawn(move || {
                     if let Err(problem) = app.with_android(&command) {
@@ -537,6 +552,7 @@ impl App {
         let done = match (word("do"), word("what")) {
             ("ask_permission", "wifi_name") => self.phone.call("ask_permission", "wifi_name"),
             ("share_report", _) => self.phone.call("share", &self.manager.export(lang, false)?),
+            ("share_message", _) => self.phone.call("share", &self.manager.message(lang)?),
             ("save_report", _) => self.phone.call("save", &self.manager.export(lang, true)?),
             ("open", "app_settings") => self.phone.call("open", "app"),
             // Never an address from the page: only the router of the last check.
@@ -898,6 +914,13 @@ mod tests {
                 "good good unknown good good",
             ),
             (
+                "mobile data is off too",
+                with(alone(), json!({"mobile": {"sim": "ready", "data_on": false, "level": 3}})),
+                json!({}),
+                vec![("phone_not_connected", CRITICAL), ("phone_mobile_data_off", INFO)],
+                "good bad unknown unknown unknown",
+            ),
+            (
                 "Wi-Fi on, joined nothing",
                 alone(),
                 json!({}),
@@ -1210,6 +1233,77 @@ mod tests {
         }
     }
 
+    /// One of the situations in tests/phone/cases.json: its scan, and what A2 says.
+    fn judged(case: &Value, parts: &Value) -> (Value, Option<Value>) {
+        let put = |base: Value, changes: &Value| {
+            changes.as_array().unwrap().iter().fold(base, |base, change| {
+                let change = change.as_str().map_or(change, |part| &parts[part]);
+                assert!(change.is_object(), "{change}");
+                with(base, change.clone())
+            })
+        };
+        let scan = scan(&put(at_home(), &case["facts"]), put(all_good(), &case["found"]));
+        let usual: Vec<String> = serde_json::from_value(case["usual"].clone()).unwrap();
+        let verdict = a2_rules::diagnose(&scan, &case["answers"], &usual);
+        (scan, verdict)
+    }
+
+    /// Every situation gets exactly its card, and every card has a situation.
+    #[test]
+    fn every_card_is_a_case() {
+        let file: Value = serde_json::from_str(include_str!("tests/phone/cases.json")).unwrap();
+        let mut left: Vec<&str> = a2_rules::cards().collect();
+        for case in file["cases"].as_array().unwrap() {
+            let name = &case["name"];
+            let (scan, verdict) = judged(case, &file["parts"]);
+            let found = |key: &str| verdict.as_ref().map_or(Value::Null, |v| v[key].clone());
+            assert_eq!(found("card"), case["card"], "{name}");
+            left.retain(|card| case["card"] != *card);
+
+            let (findings, errors) = a2_rules::evaluate(&scan);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let report = manager::a5_report::build(manager::a5_report::Input {
+                scan_id: 1,
+                scanned_at: "2026-12-30T10:00:00+00:00",
+                scan: &scan,
+                findings,
+                fixes: vec![],
+                rollbacks: vec![],
+                verdict: verdict.clone(),
+                goal: None,
+            });
+            for lang in [Lang::En, Lang::Ar] {
+                let sent = manager::a5_report::to_text(&report, lang);
+                assert!(!["MyHome", "Office", "Next door"].iter().any(|n| sent.contains(n)), "{name}: {sent}");
+            }
+            let problems = report["problems"].as_array().unwrap();
+            let Some(verdict) = verdict else { continue };
+            let first = &problems[0]["verdict"];
+            assert_eq!(first["card"], case["card"], "{name}: the verdict comes first");
+            // Whoever isn't sure gives no name, and a button leads somewhere.
+            assert_eq!(first["blame"]["en"] == "Not certain yet", verdict["sure"] == "unsure", "{name}");
+            let rule = problems[0]["rule_id"].as_str().unwrap();
+            assert!(first["button"] == false || manager::a3_fix::button(Os::Android, rule).is_some(), "{name}: {rule}");
+            for covered in ["gateway_not_found", "gateway_unreachable", "internet_unreachable", "phone_not_connected"] {
+                assert!(problems[1..].iter().all(|p| p["rule_id"] != covered), "{name}: {covered} says it twice");
+            }
+            if !case["signs"].is_null() {
+                assert_eq!(verdict["signs"], case["signs"], "{name}");
+            }
+            assert_eq!(verdict["wifi"], case["wifi"], "{name}");
+            if let Some(path) = case["path"].as_str() {
+                let places = ["phone", "link", "router", "internet", "websites"];
+                let way = places.map(|p| report["facts"]["path"][p].as_str().unwrap()).join(" ");
+                assert_eq!(way, path, "{name}");
+            }
+            // Anything else in the answers changes nothing but the card, and never crashes.
+            for odd in [json!(null), json!([]), json!({"goal": 5, "light": {}, "x": "y"})] {
+                a2_rules::diagnose(&scan, &odd, &[]);
+            }
+        }
+        assert!(left.is_empty(), "no situation has these cards: {left:?}");
+    }
+
     /// Java should never send such facts, but a crash would be a poor answer.
     #[test]
     fn odd_facts_still_make_a_scan() {
@@ -1247,6 +1341,11 @@ mod tests {
             "/wifi/rssi",
             "/wifi/frequency",
             "/wifi/open",
+            "/look",
+            "/mobile",
+            "/mobile/sim",
+            "/mobile/data_on",
+            "/mobile/level",
             "/networks",
             "/networks/0",
             "/networks/0/ssid",
@@ -1256,10 +1355,13 @@ mod tests {
         ];
         for path in paths {
             for value in &odd {
-                let mut facts = at_home();
+                let mobile = json!({"sim": "ready", "data_on": true, "level": 3});
+                let mut facts = with(at_home(), json!({"look": "fresh", "mobile": mobile}));
                 *facts.pointer_mut(path).unwrap() = value.clone();
                 let scan = a1_discovery::phone::from_facts(&facts);
                 a2_rules::evaluate(&scan);
+                a2_rules::diagnose(&scan, value, &["MyHome".into()]);
+                a2_rules::usual_wifi(&[scan.clone(), value.clone()]);
                 manager::a5_report::way(&scan);
             }
         }
@@ -1556,6 +1658,109 @@ mod tests {
         assert!(events.recv_timeout(Duration::from_millis(500)).is_err());
     }
 
+    fn on_mobile_data() -> Value {
+        with(
+            airplane(),
+            json!({"airplane": false, "wifi_on": true, "checked": "mobile", "default": "mobile", "network": "7",
+                   "look": "no_permission", "mobile": {"sim": "ready", "data_on": true, "level": 3},
+                   "link": {"address": "10.23.4.5", "prefix": 30, "gateway": "10.23.4.6", "dns": []}}),
+        )
+    }
+
+    /// From the first question to the answer who is at fault, without a new scan.
+    #[test]
+    fn a_person_answers_questions() {
+        let (app, _, events) = app("tell", on_mobile_data(), true);
+        // The goal is known, so nothing goes over mobile data.
+        app.handle(r#"{"do":"check","goal":"home"}"#);
+        let state = wait_for(&events, "state");
+        let report = &state["report"];
+        let id = report["scan_id"].as_i64().unwrap();
+        assert_eq!((&report["facts"]["internet"], &report["facts"]["goal"]), (&Value::Null, &json!("home")));
+        let first = &report["problems"][0];
+        assert_eq!((&first["verdict"]["card"], &first["button"]["kind"]), (&json!("ask_home_seen"), &json!("visit")));
+        assert_eq!(
+            (&first["rule_id"], &first["verdict"]["answered"]),
+            (&json!("phone_on_mobile_data"), &json!("goal"))
+        );
+
+        let tell = |question: &str, answer: Value| {
+            app.handle(&json!({"do": "tell", "scan_id": id, "question": question, "answer": answer}).to_string());
+            let state = wait_for(&events, "state");
+            assert_eq!((&state["report"]["scan_id"], &state["checks"].as_array().unwrap().len()), (&json!(id), &1));
+            state["report"]["problems"][0].clone()
+        };
+        let p = tell("home_seen", json!("no"));
+        assert_eq!((&p["verdict"]["card"], &p["finding_id"]), (&json!("ask_at_home"), &json!("verdict")));
+        assert_eq!((&p["button"], &p["can_fix"]), (&Value::Null, &json!(false)));
+        assert_eq!(p["verdict"]["answered"], "home_seen");
+        let p = tell("at_home", json!("yes"));
+        assert_eq!((&p["verdict"]["card"], &p["verdict"]["who"]), (&json!("router_off_maybe"), &json!("router")));
+        assert_eq!(tell("at_home", json!("no"))["verdict"]["card"], "away", "another answer takes its place");
+        assert_eq!(tell("at_home", Value::Null)["verdict"]["card"], "ask_at_home", "taken back");
+        assert_eq!(tell("home_seen", json!("yes"))["verdict"]["card"], "home_in_sight");
+        assert_eq!(tell("goal", Value::Null)["verdict"]["card"], "choose_goal");
+
+        // Refused, and the report stays as it is.
+        for (scan, question, answer) in [
+            (json!(id - 1), "goal", json!("home")),
+            (json!(id + 1), "goal", json!("home")),
+            (json!(null), "goal", json!("home")),
+            (json!(id), "goal", json!("Home")),
+            (json!(id), "goal", json!(5)),
+            (json!(id), "light", json!({})),
+            (json!(id), "", json!("yes")),
+            (json!(id), "age", json!(null)),
+        ] {
+            let command = json!({"do": "tell", "scan_id": scan, "question": question, "answer": answer});
+            app.handle(&command.to_string());
+            assert!(!wait_for(&events, "error")["text"]["ar"].as_str().unwrap().is_empty(), "{command}");
+            let state = wait_for(&events, "state");
+            assert_eq!(state["report"]["problems"][0]["verdict"]["card"], "choose_goal", "{command}");
+        }
+        app.handle(r#"{"do":"check","goal":"money"}"#);
+        wait_for(&events, "error");
+        assert_eq!(wait_for(&events, "state")["checks"].as_array().unwrap().len(), 1);
+
+        // An answer belongs to its check. The next one asks again.
+        app.handle(r#"{"do":"check","goal":"home"}"#);
+        let state = wait_for(&events, "state");
+        assert_eq!(state["report"]["problems"][0]["verdict"]["card"], "ask_home_seen");
+        app.handle(&json!({"do": "tell", "scan_id": id, "question": "goal", "answer": "home"}).to_string());
+        assert!(wait_for(&events, "error")["technical"].as_str().unwrap().contains("isn't the latest"));
+    }
+
+    /// A red light, and what the internet company gets to read.
+    #[test]
+    fn a_ready_message_names_nobody() {
+        let (app, shell, events) = app("message", on_mobile_data(), true);
+        let folder = std::env::temp_dir().join(format!("phone-{}-message", std::process::id()));
+        let mut cache = Cache::open(&folder.join("network_cache.db"), &folder.join("network_cache.key")).unwrap();
+        let found = with(all_good(), serde_json::from_str(NO_INTERNET).unwrap());
+        let scan = scan(&with(at_home(), json!({"validated": false})), found);
+        let id = cache.write_check(&scan, None, &a2_rules::evaluate(&scan).0).unwrap();
+        app.handle(r#"{"do":"show"}"#);
+        let first = wait_for(&events, "state")["report"]["problems"][0]["verdict"].clone();
+        assert_eq!((&first["card"], &first["message"]), (&json!("ask_light"), &Value::Null));
+        app.handle(r#"{"do":"share_message"}"#);
+        assert!(wait_for(&events, "error")["technical"].as_str().unwrap().contains("no message"));
+
+        app.handle(&json!({"do": "tell", "scan_id": id, "question": "light", "answer": "red"}).to_string());
+        let first = wait_for(&events, "state")["report"]["problems"][0].clone();
+        assert_eq!(
+            (&first["verdict"]["card"], &first["rule_id"]),
+            (&json!("fibre_cut"), &json!("internet_unreachable"))
+        );
+        assert_eq!(first["verdict"]["blame"]["ar"], "المؤكد: الخط أو جهاز الفايبر");
+        for lang in [Lang::En, Lang::Ar] {
+            let message = app.manager.message(lang).unwrap();
+            assert!(message.contains("LOS"), "{message}");
+            assert!(!["MyHome", "192.168", "Next door"].iter().any(|private| message.contains(private)), "{message}");
+        }
+        app.with_android(&json!({"do": "share_message"})).ok().unwrap();
+        assert!(locked(&shell.calls)[0].starts_with("share مرحباً، الإنترنت في بيتي"), "in the page's language");
+    }
+
     #[test]
     fn the_router_page_is_only_the_checked_router() {
         let (app, shell, _) = app("router", airplane(), true);
@@ -1643,7 +1848,7 @@ mod tests {
             line(at_home()).unwrap(),
             json!({
                 "type": "phone", "connection": "wifi", "wifi": "MyHome", "signal": 3, "internet": true, "airplane": false,
-                "vpn": false, "permissions": {"nearby": "not_needed", "wifi_name": "granted"},
+                "vpn": false, "sim": false, "permissions": {"nearby": "not_needed", "wifi_name": "granted"},
             })
         );
         let internet = |facts| line(facts).unwrap()["internet"].clone();
@@ -1660,7 +1865,13 @@ mod tests {
             json!({"gateway": "192.168.1.1", "internet": {"reachable": true}, "clock_drift": {"synchronized": true}});
         for rule in a2_rules::PHONE_VISITS {
             // What Android says about its own switches needs no connection.
-            let own = ["phone_airplane_mode", "wifi_radio_software_off", "phone_data_saver", "vpn_active"];
+            let own = [
+                "phone_airplane_mode",
+                "wifi_radio_software_off",
+                "phone_mobile_data_off",
+                "phone_data_saver",
+                "vpn_active",
+            ];
             // Turning Wi-Fi off and on again leaves the phone alone for a moment.
             assert_eq!(undecided(rule, &on("none", json!({}))).is_none(), own.contains(&rule), "{rule}");
             assert!(undecided(rule, &on("wifi", connected.clone())).is_none(), "{rule}");
@@ -1687,6 +1898,7 @@ mod tests {
         // Airplane mode instead of Wi-Fi: one switch for another.
         let airplane = json!({"phone": {"airplane": true}});
         assert!(undecided("wifi_radio_software_off", &on("none", airplane.clone())).is_some());
+        assert!(undecided("phone_mobile_data_off", &on("none", airplane.clone())).is_some());
         assert!(undecided("wifi_radio_software_off", &on("wifi", airplane)).is_none());
         assert!(undecided("phone_vpn_lock", &on("wifi", json!({"internet": {"reachable": false}}))).is_some());
     }

@@ -22,7 +22,7 @@ iframe { border: 10px solid #0a1230; border-radius: 30px; width: 380px; height: 
 <iframe title="The app"></iframe>
 <script>
 const form = document.forms[0];
-const names = { good: "All good", slow: "Slow Wi-Fi", provider: "Internet company down", dns: "Names don't work (DNS)", portal: "Login page", airplane: "Airplane mode", nowifi: "Wi-Fi off", mobile: "Mobile data", many: "Many devices, hostile names", cutoff: "Repair is cut off", error: "Engine error" };
+const names = { good: "All good", slow: "Slow Wi-Fi", provider: "Internet company down", dns: "Names don't work (DNS)", portal: "Login page", airplane: "Airplane mode", nowifi: "Wi-Fi off", mobile: "Mobile data", light: "Who is at fault: the line or the company", frozen: "Who is at fault: the router", out: "Mobile data, home Wi-Fi not in sight", list: "Not connected, Wi-Fi list not seen", many: "Many devices, hostile names", cutoff: "Repair is cut off", error: "Engine error" };
 for (const [value, name] of Object.entries(names)) { form.scenario.append(new Option(name, value)); }
 async function play() {
   const page = await (await fetch("../../phone.html")).text(), begin = form.begin.value;

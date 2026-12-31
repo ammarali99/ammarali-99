@@ -2,7 +2,8 @@
 //! Android and the network are played by the script, one JSON object per line:
 //!   in:  {"do": ...} from the page, {"facts": {...}} what Android says from now on, {"signal": "resumed"}
 //!   out: {"event": {...}} for the page, {"call": ["open", "wifi"]} for Android
-//! `facts.found` is what A1's tests find, `facts.stage_ms` how long each part of a check takes.
+//! `facts.found` is what A1's tests find, `facts.stage_ms` how long each part of a check takes. With
+//! `found.gateway_latency.waited_s` the check waits for the router first, for 3 such parts.
 
 use super::*;
 use std::io::{BufRead, Write};
@@ -45,9 +46,15 @@ pub fn look_around(facts: &Value, skip: Skip, stage: &dyn Fn(&'static str)) -> V
         facts.as_object_mut().unwrap().shift_remove(key);
     }
     let mut scan = a1_discovery::phone::from_facts(&facts);
-    for name in ["computer", "devices", "wifi", "internet", "router"] {
-        stage(name);
-        std::thread::sleep(pause);
+    let waits = !skip.wait && !skip.internet && found["gateway_latency"]["waited_s"].is_number();
+    for name in ["computer", "starting", "starting", "starting", "devices", "wifi", "internet", "router"] {
+        if name != "starting" || waits {
+            stage(name);
+            std::thread::sleep(pause);
+        }
+    }
+    if skip.internet {
+        scan["internet"]["reachable"] = Value::Null;
     }
     if facts["checked"] == "none" {
         return scan;
@@ -66,8 +73,8 @@ pub fn look_around(facts: &Value, skip: Skip, stage: &dyn Fn(&'static str)) -> V
             scan[key] = value.clone();
         }
     }
-    if skip.internet {
-        scan["internet"]["reachable"] = Value::Null;
+    if !waits && let Some(latency) = scan["gateway_latency"].as_object_mut() {
+        latency.shift_remove("waited_s");
     }
     scan
 }

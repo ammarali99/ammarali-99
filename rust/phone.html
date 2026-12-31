@@ -131,6 +131,12 @@ h1:focus, h2:focus { outline: none; }
 .inner { max-width: 34rem; margin: 0 auto; padding: 1.125rem 1.25rem 1.5rem; display: flex; flex-direction: column; gap: .75rem; }
 .inner > .big, .inner > .second { margin-top: .25rem; }
 
+.blame { display: flex; align-items: center; gap: .625rem; font-weight: 700; }
+.signs li { position: relative; padding-inline-start: 1.375rem; line-height: 1.45; }
+.signs li + li { margin-top: .375rem; }
+.signs li::before { content: ""; position: absolute; inset-inline-start: .125rem; top: .4em; width: .625rem; height: .625rem; background: var(--tile-a); transform: rotate(45deg) scale(.8); }
+.letter { white-space: pre-wrap; border-top: 2px solid var(--line); padding-top: 1rem; }
+
 /* ---- Buttons: glazed, with an edge that goes down when pressed ---- */
 .big, .second { display: flex; align-items: center; justify-content: center; gap: .625rem; width: 100%; min-height: 60px; padding: .625rem 1.125rem;
   border-radius: 12px; font-size: 1.25rem; line-height: 1.25; font-weight: 700; text-align: center; overflow-wrap: anywhere; }
@@ -214,6 +220,8 @@ dt { color: var(--soft); } dd { margin: 0; overflow-wrap: anywhere; font-weight:
 .choice button { flex: 1 1 5.5rem; min-height: 56px; border: 2px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; align-items: center;
   justify-content: center; gap: .25rem; font-weight: 700; padding: .5rem; text-align: center; }
 .choice button[aria-checked=true] { border: 3px solid var(--ink); background: var(--paper-2); }
+.answers button { min-height: 60px; border-color: var(--ink); font-size: 1.125rem; line-height: 1.3; }
+.answers button:active { background: var(--paper-2); }
 .choice svg { width: 1.5rem; height: 1.5rem; }
 .choice button { position: relative; }
 .choice .tick { position: absolute; top: .375rem; inset-inline-end: .375rem; width: 1rem; height: 1rem; }
@@ -430,6 +438,7 @@ const WORDS = {
       internet: ["Now he flies out to the internet", "Do messages get there and come back?"],
       firewall: ["Back at your phone", "Is anything holding messages back?"],
       router: ["Now he asks your router", "What does it say about its own line?"],
+      starting: ["The router isn't answering yet", "It may just be starting. Zajil waits up to 2 minutes."],
       rules: ["Zajil is back", "He puts together what he saw."],
       repairs: ["He puts small things right", "Only what is safe and needs no question."],
     },
@@ -483,6 +492,9 @@ const WORDS = {
     w_meet: "This is Zajil", w_meet_text: "A homing pigeon always finds the way. When your internet stops, he finds out where, and what you can do.",
     w_facts: ["He explains it in plain words", "He asks before anything changes", "He works without internet too"], w_next: "Let's start",
     w_allow: "May he look around your network?", w_start: "Start the first check", ask_soon: "Android asks you now",
+    goal_title: "What do you want to fix?", goal_home: "Home internet", goal_home_text: "The Wi-Fi from your router", goal_mobile: "Mobile data", goal_mobile_text: "The internet from your SIM card", goal_other: "Check something else",
+    why_so: "How Zajil knows", change_answer: "Change my answer", look_itself: "Let the app look by itself",
+    message: "Message for the company", message_text: "Read it first. It has no address and no password in it.",
     trouble: "Something went wrong", menu: "Main menu",
   },
   ar: {
@@ -499,6 +511,7 @@ const WORDS = {
       internet: ["الآن يطير إلى الإنترنت", "هل تصل الرسائل وتعود؟"],
       firewall: ["عاد إلى هاتفك", "هل هناك ما يمنع الرسائل؟"],
       router: ["الآن يسأل الراوتر", "ماذا يقول الراوتر عن خطه؟"],
+      starting: ["الراوتر لا يستجيب بعد", "ربما بدأ التشغيل الآن. ينتظر زاجل حتى دقيقتين."],
       rules: ["عاد زاجل", "يجمع الآن كل ما رآه."],
       repairs: ["يصلح الأشياء الصغيرة", "فقط ما هو آمن ولا يحتاج إلى سؤالك."],
     },
@@ -552,6 +565,9 @@ const WORDS = {
     w_meet: "هذا زاجل", w_meet_text: "الحمام الزاجل يعرف طريقه دائماً. عندما يتوقف الإنترنت عندك، يعرف أين توقف وماذا يمكنك أن تفعل.",
     w_facts: ["يشرح لك بكلمات بسيطة", "يسألك قبل أن يتغير أي شيء", "يعمل حتى بدون إنترنت"], w_next: "هيا نبدأ",
     w_allow: "هل تسمح له أن ينظر حوله في شبكتك؟", w_start: "ابدأ أول فحص", ask_soon: "سيسألك أندرويد الآن",
+    goal_title: "ماذا تريد أن تصلح؟", goal_home: "إنترنت البيت", goal_home_text: "الواي فاي من الراوتر", goal_mobile: "بيانات الموبايل", goal_mobile_text: "الإنترنت من الشريحة", goal_other: "افحص شيئاً آخر",
+    why_so: "كيف عرف زاجل ذلك", change_answer: "تغيير إجابتي", look_itself: "اسمح للتطبيق أن ينظر بنفسه",
+    message: "رسالة إلى الشركة", message_text: "اقرأها أولاً. لا يوجد فيها عنوان ولا كلمة مرور.",
     trouble: "حدث خطأ ما", menu: "القائمة الرئيسية",
   },
 };
@@ -581,6 +597,8 @@ let tab = "home", pages = [], sheet = null, question = null, outcome = null, wel
 let agreed = null, job = null, fixing = null, undoing = null, cheer = false, wasBroken = false, lang = (navigator.language || "").startsWith("ar") ? "ar" : "en", manyDevices = false;
 /** After a tap, until the engine's first word about that job: a state that says "not busy" is then from before the tap. */
 let unheard = false, unheardTimer = null;
+/** When the last answer was sent, so that a second tap doesn't answer the next question. */
+let told = -Infinity;
 let look = "auto";
 try { look = localStorage.getItem("look") || "auto"; } catch { /* no storage: it follows the phone */ }
 
@@ -591,10 +609,10 @@ const can = (feature, usual) => { const f = state && state.features; return f &&
 const problems = () => ((state && state.report && state.report.problems) || []);
 /** Which problems belong to which place on the way, so that the picture and the words are about the same one. */
 const ABOUT = { phone: /airplane|clock|app_blocked|vpn_lock/, link: /wifi_weak|wifi_radio|not_connected/, router: /^gateway|fixed_address/, internet: /internet_unreachable|captive|throughput|vpn_active/, websites: /dns|proxy/ };
-const isAbout = (p, fault) => Boolean(fault && ABOUT[fault].test(p.rule_id));
-/** What needs a look: the worst first, and of those the one where the way stops. */
+const isAbout = (p, fault) => Boolean(fault && (p.verdict || ABOUT[fault].test(p.rule_id)));
+/** What needs a look: first who is at fault, then the worst, and of those the one where the way stops. */
 function unsolved() {
-  const fault = faultOf(way()), order = (p) => (p.severity === "critical" ? 0 : 2) + (isAbout(p, fault) ? 0 : 1);
+  const fault = faultOf(way()), order = (p) => (p.verdict ? -9 : 0) + (p.severity === "critical" ? 0 : 2) + (isAbout(p, fault) ? 0 : 1);
   return problems().filter((p) => !p.solved && p.severity !== "info").sort((a, b) => order(a) - order(b));
 }
 const problem = (id) => problems().find((p) => p.finding_id === id);
@@ -604,6 +622,7 @@ const EVENTS = {
   state(e) {
     const before = state;
     state = e;
+    told = -Infinity;
     lang = e.settings && e.settings.lang === "ar" ? "ar" : "en";
     if (e.settings && ["auto", "light", "dark"].includes(e.settings.look)) {
       look = e.settings.look;
@@ -681,6 +700,8 @@ function finish(before) {
   const p = fixing && problem(fixing), checked = job === "check";
   if (outcome && outcome.more) {
     outcome.more = false;
+  } else if (p && p.verdict && p.verdict.question && p.result && p.result.status === "not-yet") {
+    goHome(); // The question is the next step.
   } else if (p && p.result && p.result.status !== "needs-yes") {
     outcome = { id: fixing, status: p.result.status };
     cheer = ["fixed", "already-gone"].includes(p.result.status);
@@ -730,7 +751,29 @@ function start(command) {
   send(command);
   draw();
 }
-const check = () => start({ do: "check" });
+/** Without a Wi-Fi only the person knows which internet should be looked at. */
+const needsGoal = () => Boolean(phone && !phone.vpn && !phone.airplane && (phone.connection === "mobile" || (phone.connection === "none" && phone.sim)));
+const goalNow = () => (state && state.report && !isOld() ? state.report.facts.goal || null : null);
+function checkFor(goal) {
+  wasBroken = wasBroken && goal === goalNow(); // Mobile data that works doesn't mean that the internet at home does again.
+  start({ do: "check", goal });
+}
+function check() {
+  if (!needsGoal()) {
+    start({ do: "check" });
+  } else if (goalNow()) {
+    checkFor(goalNow());
+  } else if (!isBusy()) {
+    showSheet({ name: "goal" });
+  }
+}
+/** Answers a question about the last check. Null takes the answer back. */
+function tell(question, answer) {
+  if (!isBusy() && performance.now() - told > 1500) {
+    told = performance.now();
+    send({ do: "tell", scan_id: state.report.scan_id, question, answer });
+  }
+}
 const fix = (p) => start({ do: "fix", finding_id: p.finding_id, again: Boolean(p.result && p.result.status === "stopped") });
 function answer(yes) {
   if (question) {
@@ -842,14 +885,16 @@ const noNetwork = () => phone && (phone.airplane || phone.connection === "none")
 const outdated = () => Boolean(state && state.report && state.report.outdated);
 /** The last check looked at another network than the one the phone is on now, or before a change, so its result says nothing about now. */
 const isOld = () => { if (outdated()) { return true; } const then = state && state.report && state.report.facts.connection; return Boolean(then && phone && phone.connection && !noNetwork() && then !== phone.connection); };
-const onMobile = () => (phone ? phone.connection === "mobile" : Boolean(state && state.report && state.report.facts.connection === "mobile"));
+const onMobile = () => goalNow() !== "home" && (phone ? phone.connection === "mobile" : Boolean(state && state.report && state.report.facts.connection === "mobile"));
+/** Without any connection a result counts only if it's from such a moment and not from before a change. */
+const stillSo = (report) => Boolean(report && !outdated() && report.facts.connection === "none" && report.problems.some((p) => p.verdict && !p.solved));
 function way() {
   const unknown = Object.fromEntries(PLACES.map((p) => [p, "unknown"]));
   if ((now && now.type === "check") || (outcome && outcome.more)) {
     return unknown;
   }
   const report = state && state.report, repairing = isBusy();
-  if (noNetwork() && !repairing && !(report && !outdated() && report.facts.path && [report.facts.path.phone, report.facts.path.link].includes("bad"))) {
+  if (noNetwork() && !repairing && !stillSo(report) && !(report && !outdated() && report.facts.path && [report.facts.path.phone, report.facts.path.link].includes("bad"))) {
     return { ...unknown, ...(phone.airplane ? { phone: "bad" } : { phone: "good", link: "bad" }) };
   }
   if (report && !isOld()) {
@@ -870,6 +915,9 @@ const stops = (path) => ({ phone: path.phone, router: path.router === "unknown" 
 function verdict() {
   const report = state.report, path = report.facts.path || way(), top = unsolved()[0], fault = faultOf(path);
   const text = top ? say(top.meaning) : say(report.summary);
+  if (top && top.verdict) {
+    return { title: say(top.title), what: null, text };
+  }
   const title = (() => {
     if (report.status === "good") {
       return t("v_good");
@@ -975,7 +1023,7 @@ function drawNav(name) {
 /* ---- The picture ---- */
 const STAGES = ["computer", "devices", "wifi", "internet", "firewall", "router", "rules", "repairs"];
 const SPOTS = { tank: [211, 252, -1], phone: [134, 372, 1], router: [296, 349, -1], company: [99, 169, 1], sun: [206, 122, 1], away: [-60, 90, 1] };
-const TOURS = { computer: ["phone"], devices: ["phone", "tank", "router"], wifi: ["router", "phone"], internet: ["company", "sun"], firewall: ["phone"], router: ["router"],
+const TOURS = { computer: ["phone"], starting: ["router"], devices: ["phone", "tank", "router"], wifi: ["router", "phone"], internet: ["company", "sun"], firewall: ["phone"], router: ["router"],
   rules: ["tank"], repairs: ["router", "phone"] };
 const BREAKS = { phone: [36, 320], link: [197, 352], router: [262, 334], internet: [213, 220], websites: [168, 148] };
 const PERCH = { phone: "phone", link: "router", router: "phone", internet: "company", websites: "tank" };
@@ -1017,7 +1065,7 @@ function drawPicture() {
   }
   toggle($("scene"), "near", welcoming() && welcome === 1);
   drawLive();
-  drawTiles(checking ? STAGES.indexOf(now.stage) : -1);
+  drawTiles(checking ? STAGES.indexOf(now.stage === "starting" ? "computer" : now.stage) : -1); // It waits in the first stage.
   const next = checking ? `check-${now.stage}` : now ? (now.waiting ? "waiting" : "repair") : `rest-${fault}`;
   if (next !== mode) {
     mode = next;
@@ -1167,7 +1215,7 @@ function panel() {
   }
   if (now && now.type === "check") {
     const [title, text] = t("stage")[now.stage] || t("stage").rules;
-    return [...notes(), heading(title), para(now.text ? say(now.text) : text), para(t("check_time"), "soft"), can("stop", false) && !["rules", "repairs"].includes(now.stage) && second(t("stop"), () => send({ do: "stop" }))];
+    return [...notes(), heading(title), para(now.text ? say(now.text) : text), now.stage !== "starting" && para(t("check_time"), "soft"), can("stop", false) && !["rules", "repairs"].includes(now.stage) && second(t("stop"), () => send({ do: "stop" }))];
   }
   if (now && now.type === "repair") {
     return [...notes(), heading(t(now.waiting ? "waiting" : "repairing")), para(say(now.text))];
@@ -1185,7 +1233,7 @@ function panel() {
   }
   const report = state.report, checkButton = (label, main = true) => (main ? big : second)(label, check, { k: "check" });
   if (noNetwork()) {
-    const top = unsolved()[0], mine = top && !outdated() && report.facts.path && ["phone", "link"].includes(faultOf(report.facts.path));
+    const top = unsolved()[0], mine = stillSo(report) || top && !outdated() && report.facts.path && ["phone", "link"].includes(faultOf(report.facts.path));
     if (!mine) {
       const air = phone.airplane;
       return [...notes(), heading(t(air ? "v_airplane" : "v_none")), para(t(air ? "v_airplane_text" : "v_none_text")), checkButton(t("check"))];
@@ -1200,12 +1248,29 @@ function panel() {
   const { title, what, text } = verdict(), [top, ...others] = unsolved();
   const info = problems().filter((p) => !p.solved && p.severity === "info"), solved = problems().filter((p) => p.solved);
   const list = (ps) => el("ul", { class: "rows" }, ps.map((p) => el("li", {}, problemRow(p))));
-  return [...notes(), heading(title), what && el("h2", {}, what), para(text), top && actionButton(top), top && link(t("about"), () => go("problem", { id: top.finding_id })),
+  const other = needsGoal() && goalNow() && link(t("goal_other"), () => showSheet({ name: "goal" }));
+  return [...notes(), heading(title), ...(top && top.verdict ? verdictPanel(top, text) : [what && el("h2", {}, what), para(text), top && actionButton(top)]), top && link(t("about"), () => go("problem", { id: top.finding_id })),
     others.length > 0 && el("h2", { class: "group" }, t("also")), others.length > 0 && list(others),
-    top ? checkButton(t("again"), false) : checkButton(t("again")),
+    top ? checkButton(t("again"), false) : checkButton(t("again")), other,
     checkedAt,
     solved.length > 0 && fold(`${t("solved_list")} (${solved.length})`, "solved", list(solved)), info.length > 0 && fold(`${t("good_to_know")} (${info.length})`, "info", list(info)),
     row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share")];
+}
+
+/** Who is at fault, and how sure that is. Before the first answer there's nothing to say about it. */
+const blame = (p) => { const v = p.verdict; return v && v.blame && !(v.question && v.question.id === "goal") && el("p", { class: "blame" }, sign(v.who && v.sure !== "unsure" ? level(p) : "unknown"), el("span", {}, say(v.blame))); };
+const signs = (p, most) => el("ul", { class: "signs" }, p.verdict.signs.slice(0, most).map((s) => el("li", {}, say(s))));
+const messageButton = (p) => p.verdict && p.verdict.message && second(t("message"), () => go("message", { id: p.finding_id }), { k: "message" });
+function verdictPanel(p, text) {
+  const v = p.verdict, q = v.question, a = action(p), any = v.signs.length > 0, button = a && a.kind !== "guide" && actionButton(p);
+  const back = v.answered && v.answered !== "goal" && link(t("change_answer"), () => tell(v.answered, null));
+  if (!q) {
+    return [blame(p), para(text), any && signs(p, 3), actionButton(p), messageButton(p), back];
+  }
+  const allow = q.id === "home_seen" && phone && (phone.permissions || {}).wifi_name === "ask" && link(t("look_itself"), () => send({ do: "ask_permission", what: "wifi_name" }));
+  return [blame(p), para(text), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), button,
+    el("div", { class: "choice answers", role: "group", "aria-label": say(q.text) }, q.answers.map((o) => el("button", { "data-k": `answer-${q.id}-${o.id}`, click: () => tell(q.id, o.id) }, say(o.text)))),
+    allow, back, a && !button && second(a.label, a.click, { k: "guide" }), messageButton(p), any && fold(t("why_so"), "why", signs(p))];
 }
 
 function outcomePanel() {
@@ -1263,12 +1328,13 @@ const PAGES = {
     }
     const a = action(p), path = state.report.facts.path, value = path && unsolved()[0] === p ? faultOf(path) : null;
     const result = say(p.result ? p.result.text : p.last_result);
-    return [topbar(), inner(value && route(stops(path)), heading(say(p.title)), result && el("div", { class: "note" }, sign(p.solved ? "good" : "weak"), el("div", {}, el("p", {}, result))),
+    return [topbar(), inner(value && route(stops(path)), heading(say(p.title)), blame(p), result && el("div", { class: "note" }, sign(p.solved ? "good" : "weak"), el("div", {}, el("p", {}, result))),
       el("h2", { class: "group" }, t("means")), para(say(p.meaning)),
+      p.verdict && p.verdict.signs.length > 0 && el("h2", { class: "group" }, t("why_so")), p.verdict && p.verdict.signs.length > 0 && signs(p),
       !p.solved && a && el("h2", { class: "group" }, t("will")), !p.solved && a && para(t({ visit: "will_visit", repair: "will_repair", guide: "will_guide" }[a.kind])),
       !p.solved && a && a.kind !== "guide" && el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("promise"))),
       !p.solved && actionButton(p),
-      !p.solved && a && a.kind !== "guide" && p.steps.length > 0 && second(t("guide"), () => go("guide", { id, i: 0 })),
+      !p.solved && a && a.kind !== "guide" && p.steps.length > 0 && second(t("guide"), () => go("guide", { id, i: 0 })), messageButton(p),
       technical([p.technical, p.result && p.result.technical].filter(Boolean).join("\n\n"), id))];
   },
   guide(view) {
@@ -1282,27 +1348,22 @@ const PAGES = {
     const visit = art === "settings" && !p.solved && action(p, true), there = visit && visit.kind === "visit" && second(visit.label, () => { visit.click(); agreed = p.finding_id; }, { icon: "i-out", k: "there", disabled: isBusy() });
     return [topbar(), el("div", { class: "stage" }, ART[art]()), inner(el("p", { class: "count" }, t("step")(i + 1, n)), el("h1", { class: "step" }, say(step)),
       there, art === "plug" && clockBox(), p.router_page === true && state.map && state.map.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
-      art === "call" && second(t("send"), () => go("share")),
+      art === "call" && (messageButton(p) || second(t("send"), () => go("share"))),
       i < n - 1 ? big(t("next"), move(1)) : big(t("last"), check, { disabled: isBusy() }), i > 0 && link(t("before"), move(-1)))];
   },
   share() {
     if (!state || !state.report) {
       return gone();
     }
-    const copy = () => {
-      const box = el("textarea", { style: "position:fixed;opacity:0", readonly: true });
-      box.value = say(state.report_text);
-      document.body.append(box);
-      box.select();
-      const copied = document.execCommand("copy");
-      box.remove();
-      if (copied) {
-        toast(t("copied"));
-      }
-    };
+    const copy = () => copyText(say(state.report_text));
     return [topbar(), inner(heading(t("share")), para(t("share_text")), can("share", false) ? big(t("share_button"), () => send({ do: "share_report" })) : big(t("copy"), copy),
       can("share", false) && second(t("copy"), copy), can("save", true) && link(t("save"), () => send({ do: "save_report" })),
-      el("p", { class: "letter", style: "white-space:pre-wrap;border-top:2px solid var(--line);padding-top:1rem", dir: "auto" }, say(state.report_text)))];
+      letter(state.report_text))];
+  },
+  /* The ready message for the internet or mobile company. */
+  message({ id }) {
+    const p = problem(id), text = p && p.verdict && p.verdict.message, copy = () => copyText(say(text)), share = can("share", false);
+    return text ? [topbar(), inner(heading(t("message")), para(t("message_text")), share ? big(t("share_button"), () => send({ do: "share_message" })) : big(t("copy"), copy), share && second(t("copy"), copy), letter(text))] : gone();
   },
   history() {
     const all = (state && state.history) || [];
@@ -1346,6 +1407,18 @@ const PAGES = {
       state.version && el("p", { class: "soft" }, `${t("version")} `, el("bdi", {}, state.version)))];
   },
 };
+const letter = (text) => el("p", { class: "letter", dir: "auto" }, say(text));
+function copyText(text) {
+  const box = el("textarea", { style: "position:fixed;opacity:0", readonly: true });
+  box.value = text;
+  document.body.append(box);
+  box.select();
+  const copied = document.execCommand("copy");
+  box.remove();
+  if (copied) {
+    toast(t("copied"));
+  }
+}
 /** What was open isn't there any more, for example after a new check. */
 function gone() {
   queueMicrotask(() => { goHome(); draw(); });
@@ -1457,6 +1530,10 @@ function questionSheet() {
     big(say(q.yes) || t(kind === "undo" ? "yes_undo" : "yes"), () => answer(true), { icon: kind === "visit" ? "i-out" : null }), second(t(kind === "visit" ? "later" : "no"), () => answer(false))];
 }
 const SHEETS = {
+  goal() {
+    const choice = (goal, picture) => el("li", {}, row(pic(picture, "pic device"), t(`goal_${goal}`), t(`goal_${goal}_text`), () => checkFor(goal), `goal-${goal}`));
+    return [heading(t("goal_title")), el("ul", { class: "rows" }, choice("home", "d-router"), choice("mobile", "d-phone")), link(t("later"), goBack)];
+  },
   stop({ id }) {
     const path = way(), value = stops(path)[id], f = (state && state.report && state.report.facts) || {}, top = unsolved()[0], fault = faultOf(path);
     const mine = top && !isBusy() && !isOld() && isAbout(top, fault) && ({ phone: ["phone"], router: ["link", "router"], company: ["internet"], internet: ["websites"] }[id]).includes(fault);

@@ -11,9 +11,12 @@
 //! copied database, not a computer someone else controls. The Credential
 //! Manager needs the operating system's key store; A6 should move with it.
 //!
-//! VERSION: 0.7.1
+//! VERSION: 0.8.0
 //!
 //! CHANGELOG
+//! 0.8.0 -- Stores what a person answered to the app's questions, and A2's verdict
+//!          on a scan, in two new tables. Databases from older versions get them
+//!          when they're opened.
 //! 0.7.1 -- What was saved while the clock was ahead can still be read after it's
 //!          set right. Before, everything looked damaged then, and a new start put
 //!          the whole history aside.
@@ -43,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.7.1";
+pub const VERSION: &str = "0.8.0";
 
 pub const DEFAULT_DB: &str = "network_cache.db";
 pub const DEFAULT_KEY: &str = "network_cache.key";
@@ -90,6 +93,20 @@ CREATE TABLE IF NOT EXISTS fixes (
     payload BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS reports (
+    scan_id INTEGER PRIMARY KEY REFERENCES scans(id),
+    created_at TEXT NOT NULL,
+    source_version TEXT,
+    payload BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS answers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scan_id INTEGER NOT NULL REFERENCES scans(id),
+    created_at TEXT NOT NULL,
+    question TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    UNIQUE(scan_id, question)
+);
+CREATE TABLE IF NOT EXISTS verdicts (
     scan_id INTEGER PRIMARY KEY REFERENCES scans(id),
     created_at TEXT NOT NULL,
     source_version TEXT,
@@ -610,19 +627,60 @@ impl Cache {
         row.map(|payload| self.decrypt(&payload)).transpose()
     }
 
+    /// What the person answered to a question of the app about this scan. An answer
+    /// takes the place of an earlier one, and None takes it back.
+    pub fn write_answer(&self, scan_id: i64, question: &str, answer: Option<&str>) -> Result<(), String> {
+        let written = match answer {
+            Some(answer) => self.conn.execute(
+                "INSERT OR REPLACE INTO answers (scan_id, created_at, question, payload) VALUES (?1, ?2, ?3, ?4)",
+                params![scan_id, now_utc(), question, self.encrypt(&json!(answer))],
+            ),
+            None => self
+                .conn
+                .execute("DELETE FROM answers WHERE scan_id = ?1 AND question = ?2", params![scan_id, question]),
+        };
+        written.map(drop).map_err(|e| self.fail(e))
+    }
+
+    /// `{question: answer}`, the latest answer last.
+    pub fn answers(&self, scan_id: i64) -> Result<Value, String> {
+        let sql = "SELECT question, payload FROM answers WHERE scan_id = ?1 ORDER BY id";
+        let rows = self.query(sql, [scan_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        rows.into_iter().map(|(question, payload)| Ok((question, self.decrypt(&payload)?))).collect()
+    }
+
+    /// Stores A2's verdict on a scan, in place of an earlier one. Null means that
+    /// there is none.
+    pub fn write_verdict(&self, scan_id: i64, source_version: &str, verdict: &Value) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO verdicts (scan_id, created_at, source_version, payload) VALUES (?1, ?2, ?3, ?4)",
+                params![scan_id, now_utc(), source_version, self.encrypt(verdict)],
+            )
+            .map(drop)
+            .map_err(|e| self.fail(e))
+    }
+
+    pub fn verdict(&self, scan_id: i64) -> Result<Option<Value>, String> {
+        let sql = "SELECT payload FROM verdicts WHERE scan_id = ?1";
+        let row = self.query(sql, [scan_id], |r| r.get::<_, Vec<u8>>(0))?.pop();
+        Ok(row.map(|payload| self.decrypt(&payload)).transpose()?.filter(|v| !v.is_null()))
+    }
+
     /// Number and time of the latest scans, newest first, without reading them.
     pub fn scan_times(&self, limit: u32) -> Result<Vec<(i64, String)>, String> {
         self.query("SELECT id, scanned_at FROM scans ORDER BY id DESC LIMIT ?1", [limit], |r| r.try_into())
     }
 
-    /// Removes all but the newest `keep` scans, with their findings and reports.
+    /// Removes all but the newest `keep` scans, with all that belongs to them.
     /// What A3 and A4 did is always kept: undo needs it.
     pub fn remove_old_scans(&mut self, keep: u32) -> Result<usize, String> {
         let old = "(SELECT id FROM scans ORDER BY id DESC LIMIT -1 OFFSET ?1)";
         let mut remove = || -> rusqlite::Result<usize> {
             let tx = self.conn.transaction()?;
-            tx.execute(&format!("DELETE FROM reports WHERE scan_id IN {old}"), [keep])?;
-            tx.execute(&format!("DELETE FROM findings WHERE scan_id IN {old}"), [keep])?;
+            for table in ["reports", "verdicts", "answers", "findings"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE scan_id IN {old}"), [keep])?;
+            }
             tx.execute(&format!("UPDATE snapshots SET source_scan_id = NULL WHERE source_scan_id IN {old}"), [keep])?;
             let removed = tx.execute(&format!("DELETE FROM scans WHERE id IN {old}"), [keep])?;
             tx.commit()?;
@@ -642,6 +700,8 @@ impl Cache {
         for (id, _) in self.scan_times(u32::MAX)? {
             self.scan(id)?;
             self.report(id)?;
+            self.answers(id)?;
+            self.verdict(id)?;
         }
         self.findings(&FindingFilter::default())?;
         self.fixes(None, u32::MAX)?;
@@ -719,13 +779,29 @@ fn selftest_in(db: &Path, key: &Path) -> Result<(), String> {
     cache.finish_fix(fix_id, "fixed", &state)?;
     cache.write_report(scan_id, "selftest", &json!({}))?;
     cache.write_report(scan_id, "selftest", &state)?;
+    for (question, answer) in [("first", Some("x")), ("last", Some("x")), ("gone", Some("x")), ("gone", None)] {
+        cache.write_answer(scan_id, question, answer)?;
+    }
+    cache.write_answer(scan_id, "first", Some(SECRET))?;
+    cache.write_verdict(scan_id, "selftest", &Value::Null)?;
+    let no_verdict = cache.verdict(scan_id)?;
+    cache.write_verdict(scan_id, "selftest", &state)?;
 
     let scan = cache.scan(scan_id)?.ok_or("the scan wasn't found again")?;
     let found = cache.findings(&FindingFilter { scan_id: Some(scan_id), ..Default::default() })?;
     let snapshot = cache.snapshot(snapshot_id)?.ok_or("the snapshot wasn't found again")?;
     let fix = cache.fixes(Some("selftest_finding"), 1)?.pop().ok_or("the fix wasn't found again")?;
     let report = cache.report(scan_id)?.ok_or("the report wasn't found again")?;
+    let (answers, verdict) = (cache.answers(scan_id)?, cache.verdict(scan_id)?);
     drop(cache);
+    // As text, because the order counts.
+    let (answers, expected) = (answers.to_string(), json!({"last": "x", "first": SECRET}).to_string());
+    if answers != expected {
+        return Err("the answers came back different".into());
+    }
+    if no_verdict.is_some() || verdict.as_ref() != Some(&state) {
+        return Err("the verdict came back different".into());
+    }
     if report != state {
         return Err("the report came back different".into());
     }
@@ -1009,6 +1085,8 @@ mod tests {
             let scan = cache.write_scan(&json!({"n": i, "pad": "x".repeat(3000)}), None).unwrap();
             cache.write_findings(&[finding()], Some(scan)).unwrap();
             cache.write_report(scan, "v", &json!({"n": i})).unwrap();
+            cache.write_answer(scan, "q", Some("a")).unwrap();
+            cache.write_verdict(scan, "v", &json!({"n": i})).unwrap();
             cache.write_snapshot("t", "k", &json!({"n": i}), Some("why"), Some(scan)).unwrap();
             cache.start_fix("f", "r", "a", "fixed", &json!({"n": i})).unwrap();
         }
@@ -1017,8 +1095,12 @@ mod tests {
     fn read_all(cache: &Cache) -> Result<usize, String> {
         let scans = cache.scans(99)?;
         let reports: Vec<_> = scans.iter().map(|s| cache.report(s.id)).collect::<Result<_, _>>()?;
+        let answers: Vec<_> = scans.iter().map(|s| cache.answers(s.id)).collect::<Result<_, _>>()?;
+        let verdicts: Vec<_> = scans.iter().map(|s| cache.verdict(s.id)).collect::<Result<_, _>>()?;
         Ok(scans.len()
             + reports.iter().flatten().count()
+            + answers.iter().map(|a| a.as_object().unwrap().len()).sum::<usize>()
+            + verdicts.iter().flatten().count()
             + cache.findings(&FindingFilter::default())?.len()
             + cache.fixes(None, 99)?.len()
             + cache.snapshots(None, None, 99)?.len())
@@ -1038,7 +1120,7 @@ mod tests {
             let (cache, moved) = Cache::open_or_replace(&db, &key).unwrap_or_else(|e| panic!("{len} bytes: {e}"));
             // Only the last byte may be missed, and only if nothing was in it.
             let Some(moved) = moved else {
-                assert!(part == 11 && read_all(&cache) == Ok(10), "{len} of {} bytes went unnoticed", good_db.len());
+                assert!(part == 11 && read_all(&cache) == Ok(14), "{len} of {} bytes went unnoticed", good_db.len());
                 continue;
             };
             assert_eq!(read_all(&cache), Ok(0));
@@ -1064,12 +1146,12 @@ mod tests {
     #[test]
     fn a_damaged_row_is_found_at_the_start() {
         let mut blocked = Vec::new();
-        for table in ["scans", "findings", "reports", "snapshots", "fixes"] {
+        for table in ["scans", "findings", "reports", "snapshots", "fixes", "answers", "verdicts"] {
             for row in 1..=2 {
                 let t = Temp::new(&format!("row-{table}{row}"));
                 let (db, key) = t.paths();
                 fill(&mut Cache::open(&db, &key).unwrap());
-                let id = if table == "reports" { "scan_id" } else { "id" };
+                let id = if ["reports", "verdicts"].contains(&table) { "scan_id" } else { "id" };
                 let damage = format!("UPDATE {table} SET payload = zeroblob(100) WHERE {id} = {row}");
                 assert_eq!(connect(&db).unwrap().execute(&damage, []).unwrap(), 1);
                 let (cache, _) = Cache::open_or_replace(&db, &key).unwrap();
@@ -1113,15 +1195,37 @@ mod tests {
         let t = Temp::new("older");
         let (db, key) = t.paths();
         fill(&mut Cache::open(&db, &key).unwrap());
-        for missing in ["reports", "fixes"] {
+        for missing in ["verdicts", "answers", "reports", "fixes"] {
             connect(&db).unwrap().execute_batch(&format!("DROP TABLE {missing}")).unwrap();
             let (cache, moved) = Cache::open_or_replace(&db, &key).unwrap();
             assert!(moved.is_none() && cache.scans(9).unwrap().len() == 2);
             let latest = cache.scans(1).unwrap()[0].id;
             cache.write_report(latest, "v", &json!({})).unwrap();
             cache.start_fix("f", "r", "a", "fixed", &json!({})).unwrap();
+            cache.write_answer(latest, "q", Some("b")).unwrap();
+            cache.write_verdict(latest, "v", &json!({})).unwrap();
             assert!(read_all(&cache).is_ok());
         }
+    }
+
+    #[test]
+    fn answers_and_verdicts_go_with_their_scan() {
+        let t = Temp::new("answers");
+        let (db, key) = t.paths();
+        let mut cache = Cache::open(&db, &key).unwrap();
+        fill(&mut cache);
+        let ids: Vec<i64> = cache.scan_times(9).unwrap().iter().map(|(id, _)| *id).collect();
+        assert_eq!(cache.answers(ids[0]).unwrap(), json!({"q": "a"}));
+        assert_eq!((cache.answers(99).unwrap(), cache.verdict(99).unwrap()), (json!({}), None));
+        assert_eq!(cache.remove_old_scans(1).unwrap(), 1);
+        assert_eq!((cache.answers(ids[1]).unwrap(), cache.verdict(ids[1]).unwrap()), (json!({}), None));
+        assert_eq!(
+            (cache.answers(ids[0]).unwrap(), cache.verdict(ids[0]).unwrap().is_some()),
+            (json!({"q": "a"}), true)
+        );
+        cache.write_answer(ids[0], "q", None).unwrap();
+        cache.write_verdict(ids[0], "v", &Value::Null).unwrap();
+        assert_eq!((cache.answers(ids[0]).unwrap(), cache.verdict(ids[0]).unwrap()), (json!({}), None));
     }
 
     /// The first start, with a double click.

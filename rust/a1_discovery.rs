@@ -4,9 +4,13 @@
 //! the same keys in the same order, so A2 reads either version's export.
 //! It finds and reports; deciding what's wrong is A2's job.
 //!
-//! VERSION: 0.20.1
+//! VERSION: 0.21.0
 //!
 //! CHANGELOG
+//! 0.21.0 -- Asks the router over UPnP whether its internet side has a wire and a
+//!           signal, and what kind of line it is. On a phone: a router that doesn't
+//!           answer may just be starting, so it gets up to 90 seconds, and the scan
+//!           says whether anything is at its address at all.
 //! 0.20.1 -- On a phone: an answer that isn't protected no longer proves that the
 //!           internet works or what time it is while Android doubts the network.
 //! 0.20.0 -- Runs on an Android phone too (`phone`): what Android says takes the
@@ -49,7 +53,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use util::{Errors, Os};
 
-pub const VERSION: &str = "0.20.1";
+pub const VERSION: &str = "0.21.0";
 
 /// Which optional steps to leave out.
 #[derive(Default, Clone, Copy)]
@@ -68,6 +72,8 @@ pub struct Skip {
     pub nat_type: bool,
     /// Only on a phone: a short look at one problem doesn't need the devices.
     pub devices: bool,
+    /// Only on a phone: don't give a silent router time to start.
+    pub wait: bool,
 }
 
 fn warn(errors: &Errors) {
@@ -76,7 +82,8 @@ fn warn(errors: &Errors) {
     }
 }
 
-/// The stages of a scan, in order. Names for a progress display.
+/// The stages of a scan, in order. Names for a progress display. On a phone there
+/// is "starting" too, while it waits for a silent router.
 pub const STAGES: [&str; 6] = ["computer", "devices", "wifi", "internet", "firewall", "router"];
 
 /// Unwraps a (result, errors) pair after printing the errors.
@@ -2761,18 +2768,30 @@ pub mod lan {
         }
         // A bonus not every router offers, so its absence isn't an error.
         if let Some(traffic) = find_service(&doc, &base, &["WANCommonInterfaceConfig"]) {
-            for (action, field, key) in [
-                ("GetTotalBytesSent", "NewTotalBytesSent", "total_bytes_sent"),
-                ("GetTotalBytesReceived", "NewTotalBytesReceived", "total_bytes_received"),
-            ] {
-                if let Some(value) = soap_call(&traffic, action, until).and_then(|r| r.get(field).cloned()) {
-                    info.insert(key.into(), json!(value));
-                }
-            }
+            read_internet_side(&traffic, until, &mut info);
         }
         let notes = sanity_notes(&info);
         info.insert("notes".into(), json!(notes));
         Some(info)
+    }
+
+    /// The router's internet side: its wire, the kind of line, and the traffic.
+    fn read_internet_side(service: &(String, String), until: Instant, info: &mut Map<String, Value>) {
+        for (action, fields) in [
+            (
+                "GetCommonLinkProperties",
+                &[("NewPhysicalLinkStatus", "link_status"), ("NewWANAccessType", "access_type")][..],
+            ),
+            ("GetTotalBytesSent", &[("NewTotalBytesSent", "total_bytes_sent")]),
+            ("GetTotalBytesReceived", &[("NewTotalBytesReceived", "total_bytes_received")]),
+        ] {
+            let reply = soap_call(service, action, until).unwrap_or_default();
+            for (field, key) in fields {
+                if let Some(value) = reply.get(*field) {
+                    info.insert((*key).into(), json!(value));
+                }
+            }
+        }
     }
 
     /// Whether an address can only exist inside a private network.
@@ -3303,6 +3322,60 @@ pub mod lan {
             }
         }
 
+        /// Routers that say it, that say something odd, that refuse, and that
+        /// talk nonsense.
+        #[test]
+        fn what_the_router_says_about_its_internet_side() {
+            use std::io::{Read, Write};
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for stream in server.incoming() {
+                    let mut stream = stream.unwrap();
+                    stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                    let (mut asked, mut buf) = (String::new(), [0; 2000]);
+                    while !asked.contains("</s:Envelope>") {
+                        match stream.read(&mut buf) {
+                            Ok(len) if len > 0 => asked.push_str(&String::from_utf8_lossy(&buf[..len])),
+                            _ => break,
+                        }
+                    }
+                    let link = |status: &str| {
+                        format!(
+                            "<R><NewWANAccessType> Ethernet </NewWANAccessType><NewPhysicalLinkStatus>{status}\
+                             </NewPhysicalLinkStatus></R>"
+                        )
+                    };
+                    let about_the_link = asked.contains("GetCommonLinkProperties");
+                    let (code, body) = match asked.split(' ').nth(1).unwrap_or("") {
+                        _ if !about_the_link => ("200 OK", "<R><NewTotalBytesSent>7</NewTotalBytesSent></R>".into()),
+                        "/up" => ("200 OK", link(" Up\n")),
+                        "/odd" => ("200 OK", link("Perhaps")),
+                        "/empty" => ("200 OK", link(" ")),
+                        "/nonsense" => ("200 OK", "<R><New".into()),
+                        _ => ("500 Internal Server Error", "<R/>".into()),
+                    };
+                    let head =
+                        format!("HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all((head + &body).as_bytes());
+                }
+            });
+            for (page, link, access) in [
+                ("up", json!("Up"), json!("Ethernet")),
+                ("odd", json!("Perhaps"), json!("Ethernet")),
+                ("empty", json!(null), json!("Ethernet")),
+                ("nonsense", json!(null), json!(null)),
+                ("refuses", json!(null), json!(null)),
+            ] {
+                let mut info = Map::new();
+                read_internet_side(&(format!("{base}/{page}"), "x".into()), Instant::now() + UPNP_TIME, &mut info);
+                let info = Value::Object(info);
+                assert_eq!((&info["link_status"], &info["access_type"]), (&link, &access), "{page}");
+                assert_eq!(info["total_bytes_sent"], "7", "{page}: the rest is still asked");
+                assert!(link != json!(null) || info.get("link_status").is_none(), "missing, not null");
+            }
+        }
+
         #[test]
         fn a_device_that_redirects_or_never_stops_talking() {
             use std::io::{Read, Write};
@@ -3422,6 +3495,10 @@ pub mod probes {
 
     /// What answered a ping, and after how many milliseconds if that's known.
     struct Pong(Option<f64>);
+
+    pub fn answers_ping(os: Os, ip: &str) -> bool {
+        ping_once(os, ip).is_some()
+    }
 
     /// One ping through the OS tool, which needs no admin rights. None if the
     /// target itself didn't answer.
@@ -5330,6 +5407,10 @@ pub mod phone {
     const TEST_NAMES: [&str; 2] = ["example.com", "connectivitycheck.gstatic.com"];
     /// A clock this many seconds off makes safe websites refuse to open.
     const CLOCK_LIMIT: i64 = 300;
+    /// Most routers need 1 to 2 minutes to start, and somebody who just plugged
+    /// theirs in has already spent some of that.
+    const PATIENCE: Duration = Duration::from_secs(90);
+    const PAUSE: Duration = Duration::from_secs(3);
 
     /// The whole scan. `facts` is what the app's Java part read.
     pub fn run(facts: &Value, skip: Skip, stage: &dyn Fn(&'static str)) -> Value {
@@ -5338,9 +5419,18 @@ pub mod phone {
         let ip_of = |v: &Value| v.as_str().and_then(|ip| ip.parse::<Ipv4Addr>().ok());
         let (ip, router) = (ip_of(&scan["local_ip"]), ip_of(&scan["gateway"]));
         if let Some(router) = router {
-            scan["gateway_latency"] = probes::phone_latency(&router.to_string());
-            let answers = scan["gateway_latency"]["received"] != 0 || answers_tcp(router);
-            scan["gateway_latency"]["answers_tcp"] = json!(answers);
+            scan["gateway_latency"] = latency(router);
+            if scan["gateway_latency"]["answers_tcp"] == false {
+                scan["gateway_latency"]["present"] = json!(knock(&[router])[0] != Presence::Nobody);
+                if !skip.wait && !skip.internet && may_be_starting(facts) && !internet_works() {
+                    let answers = || probes::answers_ping(Os::Android, &router.to_string()) || answers_tcp(router);
+                    let (answers, waited) = wait_for(answers, PATIENCE, PAUSE, stage);
+                    if answers {
+                        scan["gateway_latency"] = latency(router);
+                    }
+                    scan["gateway_latency"]["waited_s"] = json!(waited);
+                }
+            }
         }
 
         stage("devices");
@@ -5402,6 +5492,47 @@ pub mod phone {
             (scan["upnp_gateway"], scan["upnp_errors"]) = (router, json!(errors));
         }
         scan
+    }
+
+    fn latency(router: Ipv4Addr) -> Value {
+        let mut latency = probes::phone_latency(&router.to_string());
+        latency["answers_tcp"] = json!(latency["received"] != 0 || answers_tcp(router));
+        latency
+    }
+
+    fn internet_works() -> bool {
+        probes::internet_reachability()["reachable"] == true
+    }
+
+    /// Whether waiting for a silent router can change anything: not if Android is
+    /// content, waits for somebody to sign in, or has nobody to ask.
+    pub(super) fn may_be_starting(facts: &Value) -> bool {
+        is_at_home(facts)
+            && facts["validated"] != true
+            && facts["captive"] != true
+            && facts["default"] != "none"
+            && facts["link"]["fixed_address"] != true
+    }
+
+    /// Asks again and again until there's an answer or no patience left. Returns
+    /// whether there was one, and the seconds it took. `stage` hears "starting" in
+    /// every round, which is also how the scan can be stopped.
+    pub(super) fn wait_for(
+        answers: impl Fn() -> bool,
+        patience: Duration,
+        pause: Duration,
+        stage: &dyn Fn(&'static str),
+    ) -> (bool, u64) {
+        let start = Instant::now();
+        loop {
+            stage("starting");
+            std::thread::sleep(pause);
+            let answers = answers();
+            if answers || start.elapsed() >= patience {
+                // At least 1, because 0 would mean that nobody waited.
+                return (answers, start.elapsed().as_secs().max(1));
+            }
+        }
     }
 
     /// Whether there's a router to look at. Behind a VPN it can't be seen.
@@ -5735,6 +5866,71 @@ pub mod phone {
         }
 
         #[test]
+        fn a_router_gets_time_to_start_but_not_forever() {
+            let tries = std::cell::Cell::new(0);
+            let stages = std::cell::Cell::new(0);
+            let stage = |name: &'static str| {
+                assert_eq!(name, "starting");
+                stages.set(stages.get() + 1);
+            };
+            let third = || {
+                tries.set(tries.get() + 1);
+                tries.get() == 3
+            };
+            let (short, none) = (Duration::from_millis(60), Duration::ZERO);
+            assert_eq!(wait_for(third, Duration::from_secs(9), none, &stage), (true, 1));
+            assert_eq!((tries.get(), stages.get()), (3, 3));
+            assert_eq!(wait_for(|| false, short, short / 3, &stage), (false, 1));
+            assert!((5..=7).contains(&stages.get()), "{}", stages.get());
+        }
+
+        #[test]
+        fn nobody_waits_without_a_reason() {
+            let facts = |more: Value| {
+                let mut facts = json!({
+                    "checked": "wifi", "default": "wifi", "validated": false, "captive": false, "vpn": false,
+                    "link": {"fixed_address": false},
+                });
+                facts.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                facts
+            };
+            assert!(may_be_starting(&facts(json!({}))));
+            assert!(may_be_starting(&facts(json!({"validated": null, "default": "mobile", "link": {}}))));
+            for more in [
+                json!({"checked": "mobile"}),
+                json!({"vpn": true}),
+                json!({"validated": true}),
+                json!({"captive": true}),
+                json!({"default": "none"}),
+                json!({"link": {"fixed_address": true}}),
+            ] {
+                assert!(!may_be_starting(&facts(more.clone())), "{more}");
+            }
+        }
+
+        /// A silent router, and nobody there at all. 127.x addresses always answer,
+        /// so this takes one from a range that is kept for examples.
+        #[test]
+        fn a_short_look_never_waits() {
+            let facts = json!({
+                "checked": "wifi", "default": "wifi", "validated": false, "captive": false, "vpn": false,
+                "link": {"address": "192.0.2.5", "prefix": 24, "gateway": "192.0.2.1"},
+            });
+            for skip in [
+                Skip { wait: true, internet: true, upnp: true, devices: true, ..Default::default() },
+                Skip { internet: true, upnp: true, devices: true, ..Default::default() },
+            ] {
+                let stages = std::cell::RefCell::new(vec![]);
+                let scan = run(&facts, skip, &|s| stages.borrow_mut().push(s));
+                assert!(!stages.borrow().contains(&"starting"));
+                let latency = &scan["gateway_latency"];
+                assert!(latency.get("waited_s").is_none());
+                // A network that answers for everybody would make this a router that's there.
+                assert!(latency["answers_tcp"] == true || latency["present"].is_boolean(), "{latency}");
+            }
+        }
+
+        #[test]
         fn who_is_there() {
             // Every 127.x address is this computer, which refuses or accepts.
             let hosts = [Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 9)];
@@ -5911,6 +6107,7 @@ fn main() -> ExitCode {
             captive_portal: args.no_captive_portal,
             throughput: args.no_throughput,
             nat_type: args.no_nat_type,
+            wait: false,
         },
         &|_| {},
     );

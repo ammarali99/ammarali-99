@@ -11,9 +11,18 @@
 //! A scan of a phone has a part called "phone": what Android says. There are
 //! rules only for that, and some of the others judge a phone differently.
 //!
-//! VERSION: 0.13.1
+//! On a phone A2 also says who is at fault: `diagnose` collects signs from the scan
+//! and from what the person answered, and takes the first card in data/cards.json
+//! whose signs are all there. A card is only data. What a sign means, and which
+//! signs exist, is decided here.
+//!
+//! VERSION: 0.14.0
 //!
 //! CHANGELOG
+//! 0.14.0 -- A verdict on a scan of a phone: who is at fault, how sure that is, the
+//!           signs it comes from, and one question if a look can tell more. A new
+//!           rule for mobile data that is switched off. Nothing changes for a
+//!           computer.
 //! 0.13.1 -- On a phone: says so when a VPN or a setting keeps this app offline, instead
 //!           of blaming the router. A VPN without internet and an address set by hand
 //!           are the main problem. A dead Private DNS server is always recognised.
@@ -37,14 +46,16 @@ pub mod a6_cache;
 
 use a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, to_ascii_json};
 use clap::Parser;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::LazyLock;
 
-pub const VERSION: &str = "0.13.1";
+pub const VERSION: &str = "0.14.0";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";
@@ -951,6 +962,18 @@ fn phone_not_on_wifi(scan: &Value) -> Findings {
     }
 }
 
+/// Without a Wi-Fi the phone could use mobile data, but may not. That can be on
+/// purpose, so it's only a note until somebody says that mobile data should work.
+fn phone_mobile_data(scan: &Value) -> Findings {
+    let Some(phone) = phone(scan) else { return vec![] };
+    let mobile = &phone["mobile"];
+    let off = checked(phone) == "none" && mobile["sim"] == "ready" && mobile["data_on"] == false;
+    if !off || phone["airplane"] == true || phone["vpn"] == true {
+        return vec![];
+    }
+    phone_finding("phone_mobile_data_off", "wan", INFO, phone, "Mobile data is switched off on this phone.")
+}
+
 /// An address typed in by hand is fine as long as it works. When neither the
 /// router nor the internet answers, it may be from another network.
 fn phone_fixed_address(scan: &Value) -> Findings {
@@ -1055,11 +1078,12 @@ fn phone_wifi_open(scan: &Value) -> Findings {
 
 /// Problems that the person solves in the phone's own settings. A3 has the screen
 /// for each.
-pub const PHONE_VISITS: [&str; 15] = [
+pub const PHONE_VISITS: [&str; 16] = [
     "phone_airplane_mode",
     "wifi_radio_software_off",
     "phone_not_connected",
     "phone_on_mobile_data",
+    "phone_mobile_data_off",
     "phone_fixed_address",
     "phone_private_dns_broken",
     "phone_data_saver",
@@ -1127,8 +1151,9 @@ fn for_a_phone(findings: &mut Findings, phone: &Value) {
 }
 
 /// Every rule, in the order findings are reported.
-const RULES: [fn(&Value) -> Findings; 34] = [
+const RULES: [fn(&Value) -> Findings; 35] = [
     phone_not_on_wifi,
+    phone_mobile_data,
     wifi_radio_off,
     interfaces,
     gateway_missing,
@@ -1219,6 +1244,386 @@ fn unexpected<'a>(
     keys.iter()
         .filter(move |k| fields.get(**k).is_some_and(|v| !v.is_null() && !ok(v)))
         .map(move |k| format!("'{k}' in this scan isn't {kind}, so the rules that need it were skipped"))
+}
+
+// ---- Who is at fault, on a phone ----
+
+/// A signal this weak loses so much that silence says nothing about the router.
+const WEAK_WIFI: f64 = -75.0;
+
+/// Every sign that a card can ask for, besides `problem:` and a rule: that problem
+/// was found and is more than a note.
+pub const SIGNS: [&str; 37] = [
+    "on_wifi",
+    "off_wifi",
+    "goal_home",
+    "goal_mobile",
+    "goal_open",
+    "wifi_off",
+    "home_visible",
+    "others_visible",
+    "home_missing",
+    "sky_empty",
+    "told_home_seen",
+    "told_home_unseen",
+    "told_at_home",
+    "told_away",
+    "told_red",
+    "told_no_red",
+    "told_no_light",
+    "sim_absent",
+    "sim_locked",
+    "data_off",
+    "signal_none",
+    "signal_weak",
+    "signal_fine",
+    "internet_down",
+    "portal",
+    "router_answers",
+    "router_silent",
+    "router_absent",
+    "waited",
+    "just_started",
+    "wifi_weak",
+    "wifi_strong",
+    "link_down",
+    "link_up",
+    "wan_up",
+    "wan_down",
+    "android_happy",
+];
+
+/// What a person can answer to a question of the app. Empty for a question that
+/// doesn't exist.
+pub fn allowed_answers(question: &str) -> &'static [&'static str] {
+    match question {
+        "goal" => &["home", "mobile"],
+        "at_home" => &["yes", "no", "other"],
+        "home_seen" => &["yes", "no"],
+        "light" => &["red", "fine", "none"],
+        _ => &[],
+    }
+}
+
+/// The Wi-Fi networks this phone used before, the likeliest home first: the most
+/// frequent, and of those the latest. `scans` are earlier ones, newest first. A
+/// network with a sign-in page or without a password is probably not at home.
+pub fn usual_wifi(scans: &[Value]) -> Vec<String> {
+    let mut names: Vec<(String, usize)> = Vec::new();
+    for scan in scans {
+        let Some(phone) = phone(scan) else { continue };
+        let at_home = checked(phone) == "wifi" && phone["vpn"] != true && text(&scan["gateway"]).is_some();
+        let public = scan["captive_portal"]["portal_detected"] == true || phone["wifi"]["open"] == true;
+        if let (true, false, Some(name)) = (at_home, public, text(&scan["wifi_connection"]["ssid"])) {
+            match names.iter_mut().find(|(n, _)| n == name) {
+                Some((_, times)) => *times += 1,
+                None => names.push((name.into(), 1)),
+            }
+        }
+    }
+    names.sort_by_key(|(_, times)| std::cmp::Reverse(*times)); // Keeps the newest first.
+    names.into_iter().map(|(name, _)| name).collect()
+}
+
+/// A network's name without what a router or an extender puts behind it for its
+/// second network.
+fn family(ssid: &str) -> String {
+    const APART: [char; 4] = [' ', '-', '_', '.'];
+    let mut name = ssid.trim().to_lowercase();
+    loop {
+        let band = ["5ghz", "2.4ghz", "2.4g", "5g"].iter().find_map(|end| name.strip_suffix(end));
+        // These can also be the end of an ordinary word.
+        let extender = ["ext", "extender", "plus"].iter().find_map(|end| name.strip_suffix(end));
+        let shorter = band.or(extender.filter(|name| name.ends_with(APART))).map(|name| name.trim_end_matches(APART));
+        match shorter.filter(|name| !name.is_empty()) {
+            Some(shorter) => name = shorter.into(),
+            None => return name,
+        }
+    }
+}
+
+/// The signs in a scan. What isn't known gives no sign, neither for nor against.
+fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<&'static str> {
+    let mut signs = Vec::new();
+    let mut mark = |is_so: bool, sign: &'static str| {
+        if is_so {
+            signs.push(sign);
+        }
+    };
+    let told = |is: &str| is.split_once('=').is_some_and(|(question, answer)| answers[question] == answer);
+    let down = Internet::of(scan) == Internet::Down;
+
+    let on_wifi = at_home(phone);
+    let off_wifi = phone["vpn"] != true && ["mobile", "none"].contains(&checked(phone));
+    mark(on_wifi, "on_wifi");
+    mark(off_wifi, "off_wifi");
+    let answered = told("goal=home") || told("goal=mobile");
+    // Without a SIM card nobody means mobile data.
+    let only_home = checked(phone) == "none" && phone["mobile"]["sim"] != "ready";
+    mark(off_wifi && (told("goal=home") || !answered && only_home), "goal_home");
+    mark(off_wifi && told("goal=mobile"), "goal_mobile");
+    mark(off_wifi && !answered && !only_home, "goal_open");
+    mark(phone["wifi_on"] == false, "wifi_off");
+
+    // An old list proves nothing: the router may have been on then.
+    let fresh = phone["look"] == "fresh";
+    let around: Vec<&str> = list(&scan["wifi_networks"]).iter().filter_map(|n| text(&n["ssid"])).collect();
+    let home_visible = fresh && usual.iter().any(|home| around.iter().any(|n| family(n) == family(home)));
+    let others_visible = fresh && !around.is_empty() && !around.contains(&"(hidden)");
+    mark(home_visible, "home_visible");
+    mark(others_visible, "others_visible");
+    let missing = others_visible && !home_visible && !usual.is_empty() && !told("at_home=other");
+    mark(missing, "home_missing");
+    mark(fresh && list(&scan["wifi_networks"]).is_empty(), "sky_empty");
+
+    mark(told("home_seen=yes"), "told_home_seen");
+    mark(told("home_seen=no"), "told_home_unseen");
+    mark(told("at_home=yes"), "told_at_home");
+    mark(told("at_home=no"), "told_away");
+    mark(told("light=red"), "told_red");
+    mark(told("light=fine"), "told_no_red");
+    mark(told("light=none"), "told_no_light");
+
+    let mobile = &phone["mobile"];
+    mark(mobile["sim"] == "absent", "sim_absent");
+    mark(mobile["sim"] == "locked", "sim_locked");
+    mark(mobile["data_on"] == false, "data_off");
+    let level = mobile["level"].as_i64();
+    mark(level == Some(0), "signal_none");
+    mark(level == Some(1), "signal_weak");
+    mark(level.is_some_and(|l| l >= 2), "signal_fine");
+
+    mark(down, "internet_down");
+    mark(scan["captive_portal"]["portal_detected"] == true, "portal");
+
+    let latency = &scan["gateway_latency"];
+    let router = on_wifi && text(&scan["gateway"]).is_some();
+    let silent = router && !router_answers(scan);
+    let waited = latency["waited_s"].as_f64().is_some_and(|s| s > 0.0);
+    mark(router && !silent, "router_answers");
+    mark(silent, "router_silent");
+    mark(silent && latency["present"] == false, "router_absent");
+    mark(silent && waited, "waited");
+    mark(router && !silent && waited, "just_started");
+    let signal = scan["wifi_connection"]["signal_dbm"].as_f64().filter(|_| checked(phone) == "wifi");
+    mark(signal.is_some_and(|dbm| dbm <= WEAK_WIFI), "wifi_weak");
+    mark(signal.is_some_and(|dbm| dbm > WEAK_WIFI), "wifi_strong");
+
+    // Many routers say "Down" only because they have no address yet, so that
+    // counts only if nothing else they say speaks against it.
+    let upnp = &scan["upnp_gateway"];
+    let (status, address) = (text(&upnp["connection_status"]), text(&upnp["external_ip"]));
+    let real = address.is_some_and(|ip| ip.parse().is_ok_and(|ip: IpAddr| !ip.is_unspecified()));
+    let connected = status == Some("Connected");
+    let link_down = upnp["link_status"] == "Down" && !connected && !real;
+    mark(link_down, "link_down");
+    mark(upnp["link_status"] == "Up", "link_up");
+    mark(connected && real, "wan_up");
+    mark(!link_down && (status.is_some() && !connected || address.is_some() && !real), "wan_down");
+    mark(phone["validated"] == true && down, "android_happy");
+    signs
+}
+
+const WHO: [&str; 7] = ["phone", "router", "line", "company", "signal", "bundle", "mobile"];
+const SURE: [&str; 3] = ["certain", "probably", "unsure"];
+const PLACES: [&str; 5] = ["phone", "link", "router", "internet", "websites"];
+const TELL: [&str; 2] = ["company", "mobile"];
+
+/// Those findings that a verdict stands for: they say where the way stops, and it
+/// says why.
+const COVERED: [&str; 8] = [
+    "gateway_not_found",
+    "gateway_unreachable",
+    "internet_unreachable",
+    "phone_on_mobile_data",
+    "phone_not_connected",
+    "wifi_radio_software_off",
+    "phone_mobile_data_off",
+    "captive_portal",
+];
+
+/// A text in both languages.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Both {
+    en: String,
+    ar: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CardText {
+    title: Both,
+    meaning: Both,
+    steps: Vec<Both>,
+}
+
+/// One verdict and the signs it needs: all of `all`, one of `any` unless that's
+/// empty, and none of `none`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Card {
+    pub id: String,
+    all: Vec<String>,
+    any: Vec<String>,
+    none: Vec<String>,
+    /// The problem it goes with: the first of these that was found.
+    finding: Vec<String>,
+    who: Option<String>,
+    sure: String,
+    /// Where the way to the internet stops.
+    place: Option<String>,
+    severity: String,
+    /// The signs that a person gets to see.
+    show: Vec<String>,
+    button: bool,
+    question: Option<String>,
+    /// Whom the ready message is for.
+    tell: Option<String>,
+    /// None: the finding's own words.
+    text: Option<CardText>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Library {
+    format: u32,
+    version: u32,
+    pub cards: Vec<Card>,
+}
+
+static LIBRARY: LazyLock<Library> =
+    LazyLock::new(|| Library::read(include_str!("data/cards.json")).expect("a test reads the app's own cards"));
+
+impl Library {
+    /// Refuses the whole library if anything in it isn't understood: half of one
+    /// could blame the wrong one.
+    pub fn read(json: &str) -> Result<Library, String> {
+        const FORMAT: u32 = 1;
+        if json.len() > 256 * 1024 {
+            return Err("the library is too large".into());
+        }
+        let library: Library = serde_json::from_str(json).map_err(|e| format!("this isn't a library: {e}"))?;
+        if library.format != FORMAT {
+            return Err(format!("the library has format {}, not {FORMAT}", library.format));
+        }
+        if library.cards.is_empty() || library.cards.len() > 200 {
+            return Err(format!("the library has {} cards", library.cards.len()));
+        }
+        for (i, card) in library.cards.iter().enumerate() {
+            let twice = library.cards[..i].iter().any(|c| c.id == card.id);
+            let problem = if twice { Some("is there twice".into()) } else { card.problem() };
+            if let Some(problem) = problem {
+                return Err(format!("card {:?} {problem}", card.id));
+            }
+        }
+        Ok(library)
+    }
+}
+
+impl Card {
+    /// What's wrong with it, if anything.
+    fn problem(&self) -> Option<String> {
+        let word = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+        let known = |s: &str| SIGNS.contains(&s) || s.strip_prefix("problem:").is_some_and(word);
+        let within = |value: &Option<String>, all: &[&str]| value.as_deref().is_none_or(|v| all.contains(&v));
+        let unknown_sign = [&self.all, &self.any, &self.none].into_iter().flatten().find(|s| !known(s));
+        let unknown_show = self.show.iter().find(|s| !SIGNS.contains(&s.as_str()));
+        if let Some(sign) = unknown_sign.or(unknown_show) {
+            return Some(format!("has the unknown sign {sign:?}"));
+        }
+        let words = within(&self.who, &WHO)
+            && SURE.contains(&self.sure.as_str())
+            && within(&self.place, &PLACES)
+            && [CRITICAL, WARNING].contains(&self.severity.as_str())
+            && within(&self.tell, &TELL)
+            && self.question.as_deref().is_none_or(|q| !allowed_answers(q).is_empty());
+        if !words || !word(&self.id) || !self.finding.iter().all(|rule| word(rule)) {
+            return Some("has an unknown word".into());
+        }
+        if self.all.is_empty() && self.any.is_empty() {
+            return Some("needs no signs at all".into());
+        }
+        // The certain blame of nobody, or a button for no problem.
+        if self.who.is_none() && self.sure != "unsure" || self.button && self.finding.is_empty() {
+            return Some("contradicts itself".into());
+        }
+        match &self.text {
+            None if self.finding.is_empty() => return Some("has no words".into()),
+            None => {}
+            Some(text) => {
+                let empty = |b: &Both| b.en.trim().is_empty() || b.ar.trim().is_empty();
+                if [&text.title, &text.meaning].into_iter().chain(&text.steps).any(empty) {
+                    return Some("isn't in both languages".into());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Who is at fault, how sure that is, and why. None if nothing stops the phone, and
+/// always for the scan of a computer. `answers` is what the person said about this
+/// scan, `usual` comes from `usual_wifi`.
+pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value> {
+    let phone = phone(scan)?;
+    let (findings, _) = evaluate(scan);
+    let signs = signs(scan, phone, answers, usual);
+    let is_rule = |f: &Value, rule: &str| f["rule_id"] == rule;
+    let holds = |sign: &String| match sign.strip_prefix("problem:") {
+        Some(rule) => findings.iter().any(|f| is_rule(f, rule) && f["severity"] != INFO),
+        None => signs.contains(&sign.as_str()),
+    };
+    let own = |card: &Card| card.finding.iter().find_map(|rule| findings.iter().find(|f| is_rule(f, rule)));
+    let card = LIBRARY.cards.iter().find(|card| {
+        card.all.iter().all(holds)
+            && (card.any.is_empty() || card.any.iter().any(holds))
+            && !card.none.iter().any(holds)
+            && (card.text.is_some() || own(card).is_some())
+    })?;
+    let finding = own(card).map(|f| &f["finding_id"]);
+    // Not every problem of a card with a button has a screen in the settings.
+    let button = card.button && own(card).is_some_and(|f| f["fix_classification"] != FIX_NONE);
+    // An adapter counts as Wi-Fi above, but a person knows the difference.
+    let true_words = |s: &str| s != "on_wifi" || checked(phone) == "wifi";
+    let covers = findings.iter().filter(|f| {
+        f["rule_id"].as_str().is_some_and(|r| COVERED.contains(&r)) || finding.is_some_and(|id| *id == f["finding_id"])
+    });
+    let both = |b: &Both| json!({"en": b.en, "ar": b.ar});
+    let known = |(question, answer): &(&String, &Value)| {
+        answer.as_str().is_some_and(|a| allowed_answers(question.as_str()).contains(&a))
+    };
+    let goal = match () {
+        _ if signs.contains(&"goal_home") => Some("home"),
+        _ if signs.contains(&"goal_mobile") => Some("mobile"),
+        _ => None,
+    };
+    let asks_for_a_name = card.question.as_deref() == Some("at_home") && signs.contains(&"home_missing");
+    Some(json!({
+        "library": LIBRARY.version,
+        "card": card.id,
+        "who": card.who,
+        "sure": card.sure,
+        "place": card.place,
+        "severity": card.severity,
+        "signs": card.show.iter().filter(|s| holds(s) && true_words(s)).collect::<Vec<_>>(),
+        "finding_id": finding,
+        "button": button,
+        "question": card.question,
+        "answered": answers.as_object().and_then(|a| a.iter().rfind(known)).map(|(question, _)| question),
+        "wifi": usual.first().filter(|_| asks_for_a_name),
+        "tell": card.tell,
+        "covers": covers.map(|f| &f["finding_id"]).collect::<Vec<_>>(),
+        "goal": goal,
+        "text": card.text.as_ref().map(|t| json!({
+            "title": both(&t.title), "meaning": both(&t.meaning), "steps": t.steps.iter().map(both).collect::<Vec<_>>(),
+        })),
+    }))
+}
+
+/// The ids of the app's own cards, for the tests.
+pub fn cards() -> impl Iterator<Item = &'static str> {
+    LIBRARY.cards.iter().map(|c| c.id.as_str())
 }
 
 // ---- The program: options and printing ----
@@ -1319,6 +1724,15 @@ fn run(args: &Args) -> Result<(), String> {
             Ok(n) => println!("\nCached {n} finding(s) into A6, linked to scan id {id}"),
             Err(e) => failed.push(format!("--cache: failed to save the findings: {e}")),
         }
+        if phone(&scan).is_some() {
+            let written = cache.answers(*id).and_then(|answers| {
+                let source = format!("a2_rules v{VERSION} (Rust)");
+                cache.write_verdict(*id, &source, &json!(diagnose(&scan, &answers, &[])))
+            });
+            if let Err(e) = written {
+                failed.push(format!("--cache: failed to save the verdict: {e}"));
+            }
+        }
     }
     if let Some(path) = &args.json {
         let text = to_ascii_json(&json!({"findings": findings, "errors": errors}));
@@ -1397,5 +1811,165 @@ mod tests {
         assert_eq!(ids(), ids());
         assert_ne!(finding_id("a", "b:c"), finding_id("a", "b"));
         assert_eq!(finding_id("x", "\u{0}\u{202E}\u{634}").len(), 12);
+    }
+
+    /// Every sign in the code is in the list, and the other way round.
+    #[test]
+    fn the_signs_are_the_ones_in_the_list() {
+        let source = include_str!("a2_rules.rs");
+        let start = source.find("fn signs(").unwrap();
+        let code = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let marked: Vec<&str> =
+            code.split("mark(").skip(1).filter_map(|part| part.split(");").next()?.split('"').nth_back(1)).collect();
+        assert_eq!(marked, SIGNS);
+    }
+
+    #[test]
+    fn a_library_with_a_mistake_is_refused() {
+        let good = include_str!("data/cards.json");
+        assert_eq!(Library::read(good).unwrap().cards.len(), 37);
+        let with = |change: &dyn Fn(&mut Value)| {
+            let mut library: Value = serde_json::from_str(good).unwrap();
+            change(&mut library);
+            Library::read(&library.to_string())
+        };
+        assert!(with(&|_| {}).is_ok());
+        let title = |l: &mut Value| l["cards"][4]["text"]["title"].as_object_mut().unwrap().clear();
+        let bad: [&dyn Fn(&mut Value); 20] = [
+            &|l| l["format"] = json!(2),
+            &|l| l["more"] = json!(1),
+            &|l| l["cards"] = json!([]),
+            &|l| l["cards"][1]["id"] = json!("airplane"),
+            &|l| l["cards"][1]["id"] = json!("Not a word"),
+            &|l| l["cards"][5]["all"][0] = json!("goal_hoem"),
+            &|l| l["cards"][5]["show"][0] = json!("problem:vpn_active"),
+            &|l| l["cards"][5]["none"] = json!(["problem:"]),
+            &|l| l["cards"][4]["all"] = json!([]),
+            &|l| l["cards"][0]["who"] = json!("neighbour"),
+            &|l| l["cards"][0]["who"] = json!(null),
+            &|l| l["cards"][0]["sure"] = json!("perhaps"),
+            &|l| l["cards"][0]["severity"] = json!("info"),
+            &|l| l["cards"][6]["place"] = json!("moon"),
+            &|l| l["cards"][4]["question"] = json!("age"),
+            &|l| l["cards"][0]["tell"] = json!("police"),
+            &|l| l["cards"][4]["text"]["title"]["ar"] = json!(" "),
+            &title,
+            &|l| l["cards"][4]["text"] = json!(null),
+            &|l| l["cards"][4]["button"] = json!(true),
+        ];
+        for (i, change) in bad.iter().enumerate() {
+            assert!(with(change).is_err(), "mistake {i} wasn't noticed");
+        }
+        let many = |l: &mut Value| {
+            let card = l["cards"][0].clone();
+            l["cards"] = json!((0..201).map(|_| card.clone()).collect::<Vec<_>>());
+        };
+        assert!(with(&many).is_err());
+        for junk in ["", "[]", "{}", "null", &good[..good.len() / 2], &" ".repeat(300_000)] {
+            assert!(Library::read(junk).is_err());
+        }
+    }
+
+    /// Nobody outside the home is blamed for certain because of what a program saw.
+    #[test]
+    fn the_cards_claim_no_more_than_they_know() {
+        let source = include_str!("a2_rules.rs");
+        for card in &LIBRARY.cards {
+            let seen_by_a_person = card.all.iter().chain(&card.any).any(|s| s.starts_with("told_"));
+            if card.who.as_deref().is_some_and(|w| ["line", "company"].contains(&w)) && card.sure == "certain" {
+                assert!(seen_by_a_person, "{}", card.id);
+            }
+            if let (Some(text), "certain") = (&card.text, card.sure.as_str()) {
+                assert!(!text.title.en.contains("probably") && !text.title.ar.contains("الأغلب"), "{}", card.id);
+            }
+            if let (Some(text), "probably") = (&card.text, card.sure.as_str()) {
+                let hedged = text.title.en.contains("probably") && text.title.ar.contains("الأغلب");
+                // These titles only say what was seen.
+                assert!(
+                    hedged || ["no_sim", "mobile_no_signal", "mobile_weak"].contains(&card.id.as_str()),
+                    "{}",
+                    card.id
+                );
+            }
+            // Not sure: nobody is said to be broken.
+            if let (Some(text), "unsure") = (&card.text, card.sure.as_str()) {
+                for word in ["is broken", "is frozen", "is off", "probably"] {
+                    let title = &text.title.en;
+                    assert!(!title.contains(word) || title.starts_with("Perhaps"), "{}: {title}", card.id);
+                }
+            }
+            let problems =
+                [&card.all, &card.any, &card.none].into_iter().flatten().filter_map(|s| s.strip_prefix("problem:"));
+            for rule in problems.chain(card.finding.iter().map(String::as_str)) {
+                assert!(source.contains(&format!("\"{rule}\"")) || rule == "wifi_radio_software_off", "{rule}");
+            }
+            for sign in &card.show {
+                assert!(!sign.starts_with("goal_"), "{}: {sign} has no words", card.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_computer_gets_no_verdict() {
+        let mut scan = json!({
+            "gateway": "192.168.1.1", "internet": {"reachable": false},
+            "gateway_latency": {"target": "192.168.1.1", "sent": 4, "received": 0, "loss_percent": 100.0},
+        });
+        assert_eq!(evaluate(&scan).0.len(), 3, "it has problems");
+        for answers in [json!({}), json!({"goal": "home", "light": "red"}), json!(null)] {
+            assert_eq!(diagnose(&scan, &answers, &["MyHome".into()]), None);
+        }
+        scan["phone"] = json!({"checked": "wifi"});
+        assert_eq!(diagnose(&scan, &json!({}), &[]).unwrap()["card"], "router_starting");
+        for odd in [json!(null), json!([]), json!("x"), json!({"phone": []}), json!({"phone": {}, "upnp_gateway": 7})] {
+            diagnose(&odd, &odd, &[]);
+        }
+    }
+
+    #[test]
+    fn names_of_one_home() {
+        for (a, b) in [
+            ("MyHome", "MyHome_5G"),
+            ("MyHome", "myhome-5GHz"),
+            ("MyHome_2.4G", "MyHome 5G"),
+            ("MyHome", "MyHome_EXT"),
+            ("MyHome-5G", "MyHome_5G_EXT"),
+            ("MyHome Plus", "MyHome"),
+            ("بيت أم علي", "بيت أم علي 5G"),
+            ("5G", " 5g "),
+        ] {
+            assert_eq!(family(a), family(b));
+        }
+        for (a, b) in [("MyHome", "MyHome2"), ("Cont", "Context"), ("Sur", "Surplus"), ("5G", "Plus"), ("", "_5G")] {
+            assert_ne!(family(a), family(b), "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn the_wifi_of_every_day() {
+        let scan = |name: &str| {
+            json!({"gateway": "192.168.1.1", "wifi_connection": {"ssid": name}, "captive_portal": {"portal_detected": false},
+                   "phone": {"checked": "wifi", "vpn": false, "wifi": {"open": false}}})
+        };
+        let with = |name: &str, path: &str, value: Value| {
+            let mut scan = scan(name);
+            *scan.pointer_mut(path).unwrap() = value;
+            scan
+        };
+        let scans = [
+            with("Hotel", "/captive_portal/portal_detected", json!(true)),
+            with("Park", "/phone/wifi/open", json!(true)),
+            with("Tunnel", "/phone/vpn", json!(true)),
+            with("Stuck", "/gateway", json!(null)),
+            with("Nameless", "/wifi_connection/ssid", json!(null)),
+            with("Mobile", "/phone/checked", json!("mobile")),
+            json!({"gateway": "192.168.1.1", "wifi_connection": {"ssid": "Computer"}}),
+            scan("Office"),
+            scan("Friend"),
+            scan("Home"),
+            scan("Home"),
+        ];
+        assert_eq!(usual_wifi(&scans), ["Home", "Office", "Friend"]);
+        assert!(usual_wifi(&[]).is_empty() && usual_wifi(&[json!(null), json!({"phone": 5})]).is_empty());
     }
 }

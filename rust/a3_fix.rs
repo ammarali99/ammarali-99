@@ -22,9 +22,10 @@
 //! screen where the person can do it, waits for them to come back, and checks
 //! again. Nothing is changed by A3 itself, so there's nothing to undo.
 //!
-//! VERSION: 0.4.1
+//! VERSION: 0.5.0
 //!
 //! CHANGELOG
+//! 0.5.0 -- One more settings screen on a phone: mobile data.
 //! 0.4.1 -- Two more settings screens on a phone: the VPN that must be on, and what
 //!          this app may use.
 //! 0.4.0 -- For Android: "take me there" (a visit to a settings screen), the result
@@ -61,7 +62,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.4.1";
+pub const VERSION: &str = "0.5.0";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;
@@ -110,6 +111,7 @@ pub enum Screen {
     PrivateDns,
     Date,
     DataUsage,
+    Mobile,
     /// What Android allows this app.
     App,
 }
@@ -125,6 +127,7 @@ impl Screen {
             Screen::PrivateDns => "network",
             Screen::Date => "date",
             Screen::DataUsage => "data_usage",
+            Screen::Mobile => "mobile",
             Screen::App => "app",
         }
     }
@@ -139,6 +142,7 @@ impl Screen {
             Screen::PrivateDns => "visit_network",
             Screen::Date => "visit_date",
             Screen::DataUsage => "visit_data_usage",
+            Screen::Mobile => "visit_mobile",
             Screen::App => "visit_app",
         }
     }
@@ -468,6 +472,7 @@ pub fn button(os: Os, rule: &str) -> Option<Button> {
         "phone_private_dns_broken" => Screen::PrivateDns,
         "clock_not_synced" => Screen::Date,
         "phone_data_saver" => Screen::DataUsage,
+        "phone_mobile_data_off" => Screen::Mobile,
         _ => return None,
     };
     Some(Button::Visit(screen))
