@@ -143,7 +143,7 @@ running anywhere yet. The app is in `rust/`, one file per engine, the server in
 
 | File | Version | What it is |
 |---|---|---|
-| `a1_discovery.rs` | 0.22.0 | A1 |
+| `a1_discovery.rs` | 0.22.1 | A1 |
 | `router.rs` | 0.3.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Also restarts it, with its password, for A3 on a phone. Only tried with pretend routers |
 | `a2_rules.rs` | 0.16.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 39 cards in `data/cards.json` |
 | `a3_fix.rs` | 0.6.1 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and can restart the router |
@@ -155,7 +155,7 @@ running anywhere yet. The app is in `rust/`, one file per engine, the server in
 | `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them to restart the router |
 | `manager.rs` | 0.6.0 | Starts each engine in order |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
-| `phone.rs` + `phone.html` | 0.4.1 | The Android app: the same engines as one library, and the page the customer sees |
+| `phone.rs` + `phone.html` | 0.4.2 | The Android app: the same engines as one library, and the page the customer sees |
 
 **Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
 app is a small Java shell in `android/` around `phone.rs`. Its look is new: a

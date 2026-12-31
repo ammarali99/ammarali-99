@@ -21,9 +21,10 @@
 //! If the app was built with the address of our server, a person can agree to share finished
 //! faults, and newer advice comes from there (`a7_sync.rs`). Nothing else ever leaves the phone.
 //!
-//! VERSION: 0.4.1
+//! VERSION: 0.4.2
 //!
 //! CHANGELOG
+//! 0.4.2 -- Only in that app for our tests: the emulator's router can also say which one it is.
 //! 0.4.1 -- Only in the app for our tests on an emulator: the emulator's own Wi-Fi, which has no
 //!          password, can count as one that has. Without that the restart can't be tried there.
 //! 0.4.0 -- Helping others: the page asks what helped, shows exactly what would be sent, and
@@ -76,7 +77,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.4.1";
+pub const VERSION: &str = "0.4.2";
 
 const PAGE: &str = include_str!("phone.html");
 /// A longer command can't come from our page.
@@ -173,7 +174,8 @@ impl Phone {
         #[allow(unused_mut)]
         let mut facts = serde_json::from_str(&facts).ok().filter(Value::is_object)?;
         #[cfg(feature = "test-server")]
-        close_wifi_of_emulator(&mut facts, &self.folder);
+        a1_discovery::lan::ASKS_EMULATORS_ROUTER
+            .store(close_wifi_of_emulator(&mut facts, &self.folder), std::sync::atomic::Ordering::SeqCst);
         Some(facts)
     }
 
@@ -1010,13 +1012,15 @@ impl Phone {
 /// Only in the app for our tests on an emulator. The Wi-Fi of an emulator has no password, so the
 /// app rightly never restarts a router there. With this file in the app's folder that Wi-Fi counts
 /// as one with a password. Only an emulator has a router at this address. check_apk.sh looks for
-/// the file's name in every app, so no other app can have this.
+/// the file's name in every app, so no other app can have this. Returns whether the door is open.
 #[cfg(any(test, feature = "test-server"))]
-fn close_wifi_of_emulator(facts: &mut Value, folder: &Path) {
+fn close_wifi_of_emulator(facts: &mut Value, folder: &Path) -> bool {
     let file = folder.join(std::hint::black_box("test-door-closed-wifi"));
-    if facts["wifi"]["open"] == true && facts["link"]["gateway"] == "10.0.2.2" && file.exists() {
+    let opens = facts["wifi"]["open"] == true && facts["link"]["gateway"] == "10.0.2.2" && file.exists();
+    if opens {
         facts["wifi"]["open"] = json!(false);
     }
+    opens
 }
 
 // ---- A model for AI1 ----
@@ -2648,9 +2652,10 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let emulator =
             with(at_home_without_internet(), json!({"wifi": {"open": true}, "link": {"gateway": "10.0.2.2"}}));
-        let close = |facts: &Value| {
-            let mut facts = facts.clone();
-            close_wifi_of_emulator(&mut facts, &folder);
+        let close = |before: &Value| {
+            let (before, mut facts) = (before.clone(), before.clone());
+            let opens = close_wifi_of_emulator(&mut facts, &folder);
+            assert_eq!(opens, facts != before);
             facts
         };
         assert_eq!(close(&emulator), emulator, "without the file");

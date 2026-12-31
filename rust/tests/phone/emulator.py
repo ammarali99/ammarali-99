@@ -311,36 +311,56 @@ page = Page()
 # ---- What a person does ----
 def start(connect=True):
     text = sh(f"am start -W -n {WINDOW}")
-
-    nudged, stuck = time.time(), 0
+    nudged = time.time()
 
     def in_front():
-        nonlocal nudged, stuck
-        if on_top() == APP:
-            if APP in focus():
-                return True
-            # Android has started it but still gives the keys to the home screen. Starting it again and again would only
-            # keep it from settling, so that is done seldom.
-            if time.time() - nudged < 15:
-                return False
-            stuck += 1
-            home = re.match(r"[\w.]*launcher[\w.]*", focus())
-            if stuck > 1 and home:
-                # The home screen hangs, not our app: Android has already told ours that it's in front.
-                print(f"      note: {home[0]} doesn't let go of the keys, and is started anew")
-                sh(f"am force-stop {home[0]}")
-            sh("input keyevent KEYCODE_HOME")
-        nudged = time.time()
-        # Something of a phone that has just been started lies over it: the lock, the first set-up, a late home screen.
-        sh("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
-        sh(f"am start -W -n {WINDOW}")
+        nonlocal nudged
+        front = focus()
+        if on_top() == APP and front.startswith(APP):
+            return True
+        # When Android has just started, its own home screen sometimes doesn't answer in time, and a message about that lies
+        # over everything. About our own app it stays, and this fails.
+        hung = re.match(r"Application Not Responding: ([\w.]+)", front)
+        if hung and hung[1] != APP:
+            print(f"      note: {hung[1]} didn't answer in time, and is closed with Android's message about it")
+            sh(f"am force-stop {hung[1]}")
+        if on_top() != APP or time.time() - nudged > 15:
+            nudged = time.time()
+            # Something of a phone that has just been started lies over it: the lock, the first set-up.
+            sh("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
+        if on_top() != APP:
+            sh(f"am start -W -n {WINDOW}")
+        # Ours is on top. Now it has to get the keys by itself: on a phone nobody helps it.
         return False
 
-    # After the start of a phone its home screen can hold on to the keys for more than a minute.
-    until("our window in front", 150, in_front, every=2)
+    try:
+        until("our window in front", 150, in_front, every=2)
+    except TimeoutError:
+        who_has_the_keys()
+        raise
     if connect:
         page.connect()
     return text
+
+
+def who_has_the_keys():
+    """Our window doesn't get the keys and the taps. This decides whose fault it is: whether ours is drawn at all, what
+    Android waits for, and whether an app of Android's own gets them."""
+    def show(what, command):
+        print("".join(f"      {what}: {line.strip()[:240]}\n" for line in sh(command).splitlines() if line.strip()), end="")
+
+    show("windows", "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp'")
+    show("input", "dumpsys input | grep -A 2 -E 'FocusedApplications|FocusedWindows|FocusRequests'")
+    for window in sh("dumpsys window windows").split("Window #"):
+        if f"{APP}/" in window.split("\n")[0]:
+            told = re.findall(r"mHasSurface=\w+|mDrawState=\w+|isVisible=\w+|isOnScreen=\w+|mViewVisibility=\w+|\bfl=[A-Z_ ]+", window)
+            print(f"      our window: {', '.join(dict.fromkeys(told)) or 'nothing is said about it'}")
+    show("last hang", "dumpsys window lastanr | grep -E 'no ANR|ANR time|at fault|Reason'")
+    sh("am start -W -a android.settings.SETTINGS")
+    try:
+        print(f"      Android's settings get the keys: {until('the settings', 20, lambda: 'settings' in focus().lower() and focus())}")
+    except TimeoutError:
+        print(f"      Android's settings don't get the keys either: {focus() or 'nobody has them'}")
 
 
 def on_top():
@@ -413,7 +433,9 @@ def network(kind, seconds=60):
 
 
 def focus():
-    found = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([^}]+)\}", sh("dumpsys window"))
+    """The window that has the keys. Not from the whole of "dumpsys window": after a program hung, that begins for two hours
+    with how everything was at that moment, and so with the window that had the keys then."""
+    found = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([^}]+)\}", sh("dumpsys window displays"))
     return found[1] if found else ""
 
 
@@ -782,12 +804,6 @@ def answers_here(port):
     print(f"      note: port {port} of this computer, asked from the phone's shell: {(text.splitlines() or ['no answer'])[0][:120]}")
 
 
-def ask_the_router(on):
-    """The app keeps a password only for a router that says which one it is, over UPnP. That question goes to everybody
-    on the network, and the emulator passes such ones on to nobody. So it's sent straight to the router."""
-    sh(f"su 0 iptables -w -t nat -{'I' if on else 'D'} OUTPUT -p udp -d 239.255.255.250 --dport 1900 -j DNAT --to-destination 10.0.2.2:1900")
-
-
 def is_hidden():
     """Whether Android leaves the app out of screenshots and the list of recent apps. None if it can't be told here."""
     windows = [w for w in sh("dumpsys window windows").split("Window #") if f"{APP}/" in w.split("\n")[0]]
@@ -911,7 +927,6 @@ def open_wifi():
         return
     try:
         sh("svc data disable")
-        ask_the_router(True)
         with Router("tenda") as router:
             answers_here(80)
             problem = cut_off_at_home()
@@ -922,7 +937,6 @@ def open_wifi():
             time.sleep(10)
             say(router.asked() == (0, 0, 0), "and none was sent", router.asked())
     finally:
-        ask_the_router(False)
         after_a_cut()
 
 
@@ -938,14 +952,12 @@ def at_home_with(family):
     """A home with this router and no mobile data. At the end everything is as it was."""
     try:
         sh("svc data disable")
-        ask_the_router(True)
         open_door()
         with Router(family) as router:
             answers_here(80)
             yield router
     finally:
         sh("cmd connectivity airplane-mode disable")
-        ask_the_router(False)
         after_a_cut()
 
 
@@ -960,11 +972,14 @@ def offers_restart(problem, router):
 
 
 def which_one(question, router):
-    """Whether the router could say over UPnP which one it is. Only then the app keeps its password."""
-    known = question["can_remember"]
-    if not known:
-        not_tried("the saved password and Android's Keystore",
-                  f"the router's word over UPnP which one it is doesn't get through this emulator; the router was asked {router.count('ask UPnP')} times")
+    """Whether the router could say over UPnP which one it is. Only then the app keeps its password. That question goes to
+    everybody on the network, and an emulator passes such ones on to nobody. So with our door open the app also asks the
+    router's address."""
+    known, asked = question["can_remember"], router.count("ask UPnP")
+    if known or asked:
+        say(known, "the router says which one it is, so its password can be kept", f"asked {asked} times")
+    else:
+        not_tried("the saved password and Android's Keystore", "the question which router it is never came through this emulator")
     return known
 
 
@@ -1280,6 +1295,9 @@ def settled():
     except TimeoutError as e:
         print(f"      note: {e}; {wifi_state()}")
     print(f"      note: ready {time.time() - began:.0f} s after its start, load {busy()}, Android is up for {sh('cut -d. -f1 /proc/uptime')} s")
+    # Our app isn't even installed yet.
+    hung = sh("dumpsys window lastanr | grep -E 'at fault|Reason|mCurrentFocus'")
+    print("".join(f"      note: Android itself hung before: {line.strip()[:240]}\n" for line in hung.splitlines()), end="")
 
 
 def install(apk):

@@ -298,7 +298,7 @@ def answer_upnp(router):
             own = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             own.connect(sender)
             where = f"http://{router.args.says or own.getsockname()[0]}:{router.args.port}/upnp.xml"
-            own.send(f"HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nLOCATION: {where}\r\n\r\n".encode())
+            server.sendto(f"HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nLOCATION: {where}\r\n\r\n".encode(), sender)
             own.close()
 
 

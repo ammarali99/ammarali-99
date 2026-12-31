@@ -4,9 +4,11 @@
 //! the same keys in the same order, so A2 reads either version's export.
 //! It finds and reports; deciding what's wrong is A2's job.
 //!
-//! VERSION: 0.22.0
+//! VERSION: 0.22.1
 //!
 //! CHANGELOG
+//! 0.22.1 -- Only in the app for our tests on an emulator: the question who speaks UPnP can also
+//!           go straight to the emulator's router, because an emulator passes on none to everybody.
 //! 0.22.0 -- Recognises the router without a password (`router`, see router.rs), and
 //!           `--router-check` prints what it found. UPnP devices also tell their
 //!           model, and a number made from their unique name. New keys are at the
@@ -60,7 +62,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use util::{Errors, Os};
 
-pub const VERSION: &str = "0.22.0";
+pub const VERSION: &str = "0.22.1";
 
 /// Which optional steps to leave out.
 #[derive(Default, Clone, Copy)]
@@ -2608,6 +2610,11 @@ pub mod lan {
     /// For one whole UPnP check, however many devices answer.
     const UPNP_TIME: Duration = Duration::from_secs(15);
 
+    /// Only in the app for our tests on an emulator, and only while the door for them is open
+    /// (`close_wifi_of_emulator` in phone.rs): the emulator's router is asked at its address too.
+    #[cfg(feature = "test-server")]
+    pub static ASKS_EMULATORS_ROUTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     /// Asks the LAN "who speaks UPnP?" and returns who answered, with the address
     /// of its description.
     fn ssdp_locations(target: &str) -> Vec<(Ipv4Addr, String)> {
@@ -2617,6 +2624,10 @@ pub mod lan {
         let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else { return vec![] };
         if socket.send_to(request.as_bytes(), "239.255.255.250:1900").is_err() {
             return vec![];
+        }
+        #[cfg(feature = "test-server")]
+        if ASKS_EMULATORS_ROUTER.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = socket.send_to(request.as_bytes(), "10.0.2.2:1900");
         }
         read_ssdp(&listen(&socket, LAN_TIMEOUT))
     }
