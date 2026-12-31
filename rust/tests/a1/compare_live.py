@@ -25,6 +25,8 @@ CHECKS = [
     "dns_suffix_search_list", "vpn_interfaces", "driver_info", "routing_table", "hosts_file",
     "system_proxy_config", "ipv6_status", "clock_drift",
 ]
+# Keys that only the Rust version has, at the end: why.
+NEW = {"router": "which router this is; built after the Python version was finished"}
 
 
 def newest(pattern):
@@ -70,7 +72,7 @@ def main():
     python, rust = scans["python"], scans["rust"]
     for scan in (python, rust):
         scan["clock_drift"].pop("note")  # an explanation, worded differently
-    if list(python) != list(rust):
+    if [*python, *NEW] != list(rust):
         sys.exit("FAILED: the two exports don't have the same keys")
     same = [c for c in CHECKS if python[c] == rust[c]]
     print(f"{len(same)} of {len(CHECKS)} checks identical")

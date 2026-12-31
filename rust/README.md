@@ -9,16 +9,16 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.21.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
-| A2 Rule Engine | `a2_rules.rs` v0.14.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
-| A3 Fix Engine | `a3_fix.rs` v0.5.0 | New, no Python version. See below |
+| A1 Discovery | `a1_discovery.rs` v0.22.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.2.0, which [recognises the router](#recognising-the-router) |
+| A2 Rule Engine | `a2_rules.rs` v0.15.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
+| A3 Fix Engine | `a3_fix.rs` v0.6.0 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A5 Report Generator | `a5_report.rs` v0.4.0 | New. Explains everything in plain English and Arabic |
-| A6 Encrypted Cache | `a6_cache.rs` v0.8.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers and verdicts |
+| A5 Report Generator | `a5_report.rs` v0.5.0 | New. Explains everything in plain English and Arabic |
+| A6 Encrypted Cache | `a6_cache.rs` v0.9.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers and verdicts |
 | Credential Manager | `credential_manager.rs` v0.2.1 | New. Keeps router logins. Nothing uses them yet |
-| Manager | `manager.rs` v0.4.0 | New. Starts each engine when it's its turn |
+| Manager | `manager.rs` v0.5.0 | New. Starts each engine when it's its turn |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
-| Phone app | `phone.rs` + `phone.html` v0.2.0 | New. The same on Android |
+| Phone app | `phone.rs` + `phone.html` v0.3.0 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `Cargo.toml`, which lists the libraries; and the tests. Engines that
@@ -66,6 +66,7 @@ still checks, but most repairs don't work.
 One engine at a time:
 
     target/release/a1_discovery --cache       # scan and save
+    target/release/a1_discovery --router-check  # which router is this? A short text to send
     target/release/a2_rules --cache           # judge the latest saved scan
     target/release/a4_rollback --diff         # what changed since the latest saved scan
     target/release/a4_rollback --rollback     # put it back (add --dry-run to only look)
@@ -134,6 +135,9 @@ screen, says what to do there, and checks again when the person comes back. For 
 changes anything itself, so there's no undo and no going back to an earlier check. It keeps no router logins either.
 Hardware addresses, the firewall and the DHCP search can't be seen on Android; the scan leaves them out.
 
+**Router check.** More > Router check shows which router it is, and can send that as a short text. The page says that the
+app can't repair the router by itself yet.
+
 ### Who is at fault
 
 After a check on a phone, the first thing people read is whose fault it is: the phone, the router, the line to the
@@ -186,6 +190,31 @@ own crashes always count.
 - A firewall of the phone's maker that swallows only the answers, and not what the app sends, looks like a silent router.
 - A Wi-Fi with a wrong clock and no trust from Android gets no word about the clock: nothing trustworthy tells the time.
 - Checks don't run by themselves in the background.
+
+## Recognising the router
+
+`router.rs` finds out the brand, model and family of the router without a password. A1 saves it as `router` in the scan; on
+a phone only while it's on Wi-Fi or a cable, without a VPN. No rule and no repair uses it yet: restarting a router from the
+phone is being built, and until a family in `router.rs` is marked `ready`, `supported` is always false.
+
+It asks the gateway's private address on port 80 and nothing else: `/`, `/login.html`, `/index.html`, one ordinary page that
+the front page leads to on the same router, and the three questions with which a TP-Link shows its public key before a login.
+It never logs in. At most two questions run at a time, each reply is cut at 128 KB, and everything together takes 8 seconds
+at most.
+
+In a short check on a phone it's asked too, but never if it's silent.
+
+- **certain** is about the brand: two signs from different places (UPnP, a name on its page, something only this brand's
+  login does) and none against it. If two brands show up, no brand is given.
+- **family** is how the router would be spoken to later: `tenda_ac`, `tenda_n`, `tplink_gdpr`, `tplink_luci`, `tplink_c80`.
+  `FAMILIES` has more of them, which nothing recognises yet. `kind` is for the variants of a family, and still empty.
+- **id** tells two routers of one model apart. It's a part of the SHA-256 of the router's UPnP name, never the name itself.
+- **The router check** is the text a tester sends. It's made from `router` alone, so it has no Wi-Fi name, passwords,
+  addresses or serial numbers. It's in English for everybody, because it's for us.
+
+**Nothing here has been tried on a real router.** It's tested with pretend ones only. These parts are guesses: the address of
+the C80 question, that a Tenda AC's page itself holds `/login/Auth` or leads to `/main.html`, that a Tenda's model name tells
+its family, and that a page shows the firmware before the login. A wrong guess leaves a field empty or "not certain".
 
 ## What changed from the Python version
 
@@ -311,5 +340,6 @@ it on all three systems. It needs `cargo build --features self-test`, which is n
 Python's standard library covered most of this; Rust's is smaller, so the modules use a few common libraries. All are compiled
 into the program, so there is still nothing to install: `clap` (options), `serde`/`serde_json` (JSON), `regex`,
 `roxmltree` (UPnP replies), `ureq` (HTTP), `socket2` and `dns-lookup` (network sockets and names), `mac_address`,
-`getrandom`, `sha2` (finding ids), `chrono` (times), `rusqlite` with `fernet` (the encrypted cache), and on Windows
+`getrandom`, `sha2` (finding ids), `aes`, `base64`, `cbc`, `hmac`, `md-5`, `rsa` and `sha1` (only for the logins of routers, whose
+own pages want these; the app's files are locked by `fernet`), `chrono` (times), `rusqlite` with `fernet` (the encrypted cache), and on Windows
 `winreg` and `windows-sys` (settings that have no command). The window uses `wry` and `tao`, and `rfd` for the save dialog.

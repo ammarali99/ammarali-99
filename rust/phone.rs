@@ -14,9 +14,11 @@
 //!
 //! Passwords are never kept on a phone, and nothing is ever changed by itself.
 //!
-//! VERSION: 0.2.0
+//! VERSION: 0.3.0
 //!
 //! CHANGELOG
+//! 0.3.0 -- A page that shows which router this is, and can send that to us. In the
+//!          making: restarting the router.
 //! 0.2.0 -- Finds out who is at fault: the page can say what the person wants to fix and
 //!          what they see, and share a ready message for the internet company. The
 //!          line at the top says whether there's a SIM card. Mobile data that is
@@ -50,7 +52,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// A longer command can't come from our page.
@@ -409,6 +411,7 @@ impl Computer for PhoneComputer {
             throughput: true,
             nat_type: true,
             wait: true,
+            router: true,
         };
         let scan = if switches.contains(&rule) {
             let facts = self.0.facts(false).ok_or("Android didn't say what the network looks like".to_string());
@@ -547,7 +550,8 @@ impl App {
         let Ok(command @ Value::Object(_)) = serde_json::from_str::<Value>(command) else { return };
         let word = |key: &str| command[key].as_str().unwrap_or_default();
         match word("do") {
-            "ask_permission" | "share_report" | "share_message" | "save_report" | "open" | "saved" | "save_failed" => {
+            "ask_permission" | "share_report" | "share_router_check" | "share_message" | "save_report" | "open"
+            | "saved" | "save_failed" => {
                 let app = self.clone();
                 std::thread::spawn(move || {
                     if let Err(problem) = app.with_android(&command) {
@@ -573,8 +577,13 @@ impl App {
             ("ask_permission", "wifi_name") => self.phone.call("ask_permission", "wifi_name"),
             ("share_report", _) => self.phone.call("share", &self.manager.export(lang, false)?),
             ("share_message", _) => self.phone.call("share", &self.manager.message(lang, &command["scan_id"])?),
+            ("share_router_check", _) => match self.manager.router_check()? {
+                Some(text) => self.phone.call("share", &text),
+                None => None,
+            },
             ("save_report", _) => self.phone.call("save", &self.manager.export(lang, true)?),
             ("open", "app_settings") => self.phone.call("open", "app"),
+            ("open", "wifi") => self.phone.call("open", Screen::WifiPanel.name()),
             // Never an address from the page: only the router of the last check.
             ("open", "router") => match self.manager.router_page()? {
                 Some(address) => self.phone.call("router", &address),
@@ -1670,6 +1679,7 @@ mod tests {
         };
         calls(json!({"do": "ask_permission", "what": "wifi_name"}), "ask_permission wifi_name");
         calls(json!({"do": "open", "what": "app_settings"}), "open app");
+        calls(json!({"do": "open", "what": "wifi"}), "open wifi_panel");
         calls(json!({"do": "share_report"}), "share توجد مشكلة في شبكتك");
         calls(json!({"do": "save_report"}), "save <!DOCTYPE html>");
         app.handle(r#"{"do":"saved","path":"a.html"}"#);
@@ -1683,6 +1693,7 @@ mod tests {
             json!({"do": "open", "what": "airplane"}),
             json!({"do": "ask_permission", "what": "camera"}),
             json!({"do": "save_failed", "why": "x"}),
+            json!({"do": "share_router_check"}),
             json!({"do": "undo", "fix_id": 1}),
             json!({"do": "restore", "scan_id": 1, "put_back": true}),
             json!({"do": "save_login", "device": "x", "username": "x", "password": "x"}),

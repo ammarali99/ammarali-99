@@ -4,9 +4,13 @@
 //! the same keys in the same order, so A2 reads either version's export.
 //! It finds and reports; deciding what's wrong is A2's job.
 //!
-//! VERSION: 0.21.0
+//! VERSION: 0.22.0
 //!
 //! CHANGELOG
+//! 0.22.0 -- Recognises the router without a password (`router`, see router.rs), and
+//!           `--router-check` prints what it found. UPnP devices also tell their
+//!           model, and a number made from their unique name. New keys are at the
+//!           end, and no rule reads them.
 //! 0.21.0 -- Asks the router over UPnP whether its internet side has a wire and a
 //!           signal, and what kind of line it is. On a phone: a router that doesn't
 //!           answer may just be starting, so it gets up to 90 seconds, and the scan
@@ -42,6 +46,8 @@
 
 #[path = "a6_cache.rs"]
 pub mod a6_cache;
+#[path = "router.rs"]
+pub mod router;
 
 use a6_cache::to_ascii_json;
 use a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY};
@@ -54,7 +60,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use util::{Errors, Os};
 
-pub const VERSION: &str = "0.21.0";
+pub const VERSION: &str = "0.22.0";
 
 /// Which optional steps to leave out.
 #[derive(Default, Clone, Copy)]
@@ -75,6 +81,8 @@ pub struct Skip {
     pub devices: bool,
     /// Only on a phone: don't give a silent router time to start.
     pub wait: bool,
+    /// Don't find out which router it is.
+    pub router: bool,
 }
 
 fn warn(errors: &Errors) {
@@ -436,6 +444,13 @@ pub fn run_discovery(os: Os, skip: Skip, stage: &dyn Fn(&'static str)) -> Value 
             println!("  {:<15} {} ({})", show(&d["ip"]), show(&d["friendly_name"]), show(&d["manufacturer"]));
         }
     }
+    let mut recognised = Value::Null;
+    if let (Some(ip), false) = (router_ip, skip.upnp || skip.router) {
+        println!("\nRecognising the router (no password needed)...");
+        recognised = router::identify(ip, &json!(upnp));
+        let sure = if recognised["certain"] == true { "" } else { " (not certain)" };
+        println!("  {} {}{sure}", show(&recognised["brand"]), show(&recognised["model"]));
+    }
 
     println!("\nReading IPv6 status...");
     let (ipv6, ipv6_errors) = shown(system::ipv6_status(os, !offline, &extra));
@@ -515,6 +530,7 @@ pub fn run_discovery(os: Os, skip: Skip, stage: &dyn Fn(&'static str)) -> Value 
         "clock_drift_errors": clock_errors,
         "dns_cache": dns_cache,
         "dns_cache_errors": dns_cache_errors,
+        "router": recognised,
     });
     if let (Value::Object(results), Value::Object(more)) = (&mut results, more) {
         results.extend(more);
@@ -2852,6 +2868,12 @@ pub mod lan {
         notes
     }
 
+    /// The first 16 hex digits of the SHA-256.
+    fn short_hash(text: &str) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text).iter().take(8).map(|b| format!("{b:02x}")).collect()
+    }
+
     /// Every UPnP device on the LAN: TVs, printers, media boxes, routers.
     pub fn upnp_devices() -> (Vec<Value>, Errors) {
         let until = Instant::now() + UPNP_TIME;
@@ -2870,6 +2892,10 @@ pub mod lan {
                 "device_type": field("deviceType"),
                 "friendly_name": field("friendlyName"),
                 "manufacturer": field("manufacturer"),
+                "model_name": field("modelName").map(|name| super::router::clean(&name)),
+                "model_number": field("modelNumber").map(|number| super::router::clean(&number)),
+                // The name itself can hold the hardware address.
+                "udn_hash": field("UDN").map(|udn| short_hash(&udn)),
             }))
         };
         let devices: Vec<Value> = parallel_map(&locations, 8, describe).into_iter().flatten().collect();
@@ -5400,7 +5426,7 @@ pub mod icmp {
 pub mod phone {
     use super::local::Net;
     use super::util::*;
-    use super::{Skip, icmp, lan, local, probes, wifi};
+    use super::{Skip, icmp, lan, local, probes, router, wifi};
     use chrono::{DateTime, FixedOffset, Utc};
     use serde_json::{Value, json};
     use socket2::{Domain, Socket, Type};
@@ -5505,8 +5531,13 @@ pub mod phone {
 
         stage("router");
         if router.is_some() && !skip.upnp {
-            let (router, errors) = lan::upnp_gateway(router);
-            (scan["upnp_gateway"], scan["upnp_errors"]) = (router, json!(errors));
+            let (told, errors) = lan::upnp_gateway(router);
+            (scan["upnp_gateway"], scan["upnp_errors"]) = (told, json!(errors));
+        }
+        // Also in a short check, but a silent one isn't asked.
+        let awake = scan["gateway_latency"]["answers_tcp"] == true;
+        if let (Some(ip), false) = (router.filter(|_| awake), skip.router) {
+            scan["router"] = router::identify(ip, &scan["upnp_devices"]);
         }
         scan
     }
@@ -5639,6 +5670,7 @@ pub mod phone {
             "upnp_devices_errors": [],
             "clock_drift": clock_drift(None),
             "phone": phone,
+            "router": null,
         })
     }
 
@@ -6142,6 +6174,9 @@ struct Args {
     /// Skip the public address / NAT type check
     #[arg(long)]
     no_nat_type: bool,
+    /// Only find out which router this is, without a password, and print it to send to us
+    #[arg(long)]
+    router_check: bool,
     /// Also save this scan in the encrypted local cache (A6)
     #[arg(long)]
     cache: bool,
@@ -6153,8 +6188,23 @@ struct Args {
     cache_key: PathBuf,
 }
 
+/// The router check alone, without a scan. Nothing is saved.
+fn router_check(os: Os) -> ExitCode {
+    let gateway = local::default_gateway(os, local::local_ip_and_subnet(os).0);
+    let Some(ip) = gateway.and_then(|ip| ip.parse().ok()) else {
+        eprintln!("No router was found. Connect this computer to the router first.");
+        return ExitCode::FAILURE;
+    };
+    let scan = json!({"router": router::identify(ip, &json!(lan::upnp_devices().0))});
+    println!("{}", router::check_text(&scan, &format!("a1_discovery {VERSION}"), None).unwrap_or_default());
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.router_check {
+        return router_check(Os::current());
+    }
     let results = run_discovery(
         Os::current(),
         Skip {
@@ -6172,6 +6222,7 @@ fn main() -> ExitCode {
             throughput: args.no_throughput,
             nat_type: args.no_nat_type,
             wait: false,
+            router: args.no_upnp,
         },
         &|_| {},
     );

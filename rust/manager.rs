@@ -18,9 +18,12 @@
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.4.0
+//! VERSION: 0.5.0
 //!
 //! CHANGELOG
+//! 0.5.0 -- The page gets what the last check found out about the router, and the
+//!          text of the router check to send. In the making: the button, the question
+//!          and the password for restarting the router from a phone.
 //! 0.4.0 -- On a phone: a check can be for the internet at home or for mobile data, a
 //!          person can answer the app's questions about the latest check, and A2's
 //!          verdict is saved before every report. After joining a Wi-Fi the whole
@@ -52,6 +55,7 @@ mod credential_manager;
 
 use a3_fix::a4_rollback::Comparison;
 use a3_fix::a4_rollback::a1_discovery::a6_cache::{Cache, Fix, Scan};
+use a3_fix::a4_rollback::a1_discovery::router;
 use a3_fix::a4_rollback::a1_discovery::util::Os;
 use a3_fix::a4_rollback::a1_discovery::{self, Skip};
 use a3_fix::a4_rollback::diff::Difference;
@@ -69,7 +73,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -197,6 +201,37 @@ pub fn just_woke_up(before: SystemTime, after: SystemTime) -> bool {
     after.duration_since(before).is_ok_and(|passed| passed > Duration::from_secs(90))
 }
 
+/// What the person typed for the router. It goes to A3 and nowhere else.
+struct Typed {
+    name: String,
+    password: String,
+    /// Whether to keep it, once the router took it.
+    remember: bool,
+}
+
+/// So that it never ends up in a message by accident.
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Typed(hidden)")
+    }
+}
+
+/// The answer to a question of the app.
+#[derive(Debug, Default)]
+struct Answer {
+    yes: bool,
+    typed: Option<Typed>,
+}
+
+/// A question that waits for its answer.
+struct Open {
+    send: Sender<Answer>,
+    /// Only the question about the router takes a password.
+    takes_password: bool,
+    /// Without one, a yes isn't an answer yet.
+    needs_password: bool,
+}
+
 /// Shows something in the window. Called from any thread.
 pub type Emit = Box<dyn Fn(Value) + Send + Sync>;
 
@@ -221,7 +256,7 @@ pub struct Manager {
     /// Until when no check starts by itself.
     pause: Mutex<Option<Instant>>,
     /// Where the answer to the open question goes.
-    answer: Mutex<Option<Sender<bool>>>,
+    answer: Mutex<Option<Open>>,
     /// How the last repair of each problem ended, for what A6 doesn't record,
     /// such as "the problem was already gone".
     results: Mutex<Value>,
@@ -415,7 +450,7 @@ impl Manager {
     /// right after this.
     pub fn finish(&self) {
         self.closing.store(true, Ordering::SeqCst);
-        self.handle_answer(false);
+        self.handle_answer(Answer::default());
         let end = Instant::now() + CLOSE_LIMIT;
         while self.changing.load(Ordering::SeqCst) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(200));
@@ -423,10 +458,26 @@ impl Manager {
         self.closing.store(false, Ordering::SeqCst);
     }
 
-    fn handle_answer(&self, yes: bool) {
-        if let Some(send) = locked(&self.answer).take() {
-            let _ = send.send(yes);
+    fn handle_answer(&self, mut answer: Answer) {
+        let mut open = locked(&self.answer);
+        let Some(question) = open.as_ref() else { return };
+        if !question.takes_password {
+            answer.typed = None;
         }
+        if answer.yes && question.needs_password && answer.typed.is_none() {
+            return; // Still open: the page asks for it.
+        }
+        if let Some(question) = open.take() {
+            let _ = question.send.send(answer);
+        }
+    }
+
+    /// The page's `answer`. An empty password is none.
+    fn read_answer(command: &Value) -> Answer {
+        let word = |key: &str| command[key].as_str().unwrap_or_default().to_string();
+        let typed = Typed { name: word("name"), password: word("password"), remember: command["remember"] == true };
+        let yes = command["yes"] == true;
+        Answer { yes, typed: Some(typed).filter(|typed| yes && !typed.password.is_empty()) }
     }
 
     // ---- The jobs ----
@@ -463,7 +514,7 @@ impl Manager {
         };
         // Mobile data says nothing about the internet at home. If the phone turns out
         // to be at home, the rest wasn't needed yet, and a real check follows.
-        let look = Skip { internet: true, devices: true, upnp: true, mdns: true, wait: true, ..skip };
+        let look = Skip { internet: true, devices: true, upnp: true, mdns: true, wait: true, router: true, ..skip };
         let Some(mut scan) = self.scan(if goal == Some("home") { look } else { skip })? else { return Ok(()) };
         if goal == Some("home") && !off_wifi(&scan) {
             let Some(again) = self.scan(skip)? else { return Ok(()) };
@@ -622,6 +673,16 @@ impl Manager {
             Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {} }.try_again(finding_id)?;
         }
         let rule = finding["rule_id"].as_str().unwrap_or_default();
+        if let Some(scan) = cache.scan(scan_id)?.filter(|_| self.on_phone()) {
+            let report = cache.report(scan_id)?.unwrap_or_default();
+            let first = &report["problems"][0];
+            let verdict = if first["finding_id"] == finding_id { &first["verdict"] } else { &Value::Null };
+            let blocked = self.restart_blocked(&cache, &scan.discovery)?;
+            let offers = a3_fix::offers(self.machine.os(), rule, verdict, &scan.discovery, blocked);
+            if offers.first().is_some_and(|offer| offer.button == Button::Restart) {
+                return self.restart_router(&cache, finding, &scan.discovery);
+            }
+        }
         let status = self.repair(&cache, finding, &|step| match step.work {
             Work::Visit(_) => self.ask_to_visit(finding),
             _ => self.ask(json!({"type": "question", "kind": "change", "text": step_text(step), "undo": false})),
@@ -645,6 +706,49 @@ impl Manager {
         Ok(status)
     }
 
+    /// Why the router of this check may not be restarted now: "twice" or "tries". The
+    /// limits aren't built yet, and neither is what they would stop.
+    fn restart_blocked(&self, _cache: &Cache, _scan: &Value) -> Result<Option<&'static str>, String> {
+        Ok(None)
+    }
+
+    /// Whether the password of this router is saved. None is saved yet.
+    fn has_router_login(&self, _scan: &Value) -> bool {
+        false
+    }
+
+    /// Asks, with the password if there's none saved, and lets A3 restart the router.
+    /// Only the question is built: A3 doesn't restart anything yet, and what was typed
+    /// is forgotten here.
+    fn restart_router(&self, cache: &Cache, finding: &Value, scan: &Value) -> Result<Status, Problem> {
+        let saved = self.has_router_login(scan);
+        let words = a5_report::describe_restart();
+        let question = json!({
+            "type": "question", "kind": "restart", "undo": false,
+            "text": words.what, "about": words.about, "yes": words.button,
+            "router": router::name(&scan["router"]), "saved": saved,
+            "asks_name": router::asks_name(&scan["router"]), "name": "admin",
+        });
+        let answer = self.ask_for(question, true, !saved);
+        let Some(typed) = answer.typed.filter(|_| answer.yes) else { return Ok(Status::NeedsYes) };
+        let username = if typed.name.trim().is_empty() { "admin".into() } else { typed.name };
+        let login = router::Login { username, password: typed.password };
+        let computer = self.machine.computer();
+        let engine = Engine { pc: computer.as_ref(), cache, ask: &|_| false, say: &|_| {} };
+        let (status, reason) = engine.restart_router(finding, scan, &login)?;
+        let (id, text) = (&finding["finding_id"], a5_report::describe_restart_end(&reason));
+        let result = json!({"status": status.name(), "text": text, "technical": reason});
+        locked(&self.results)[id.as_str().unwrap_or_default()] = result;
+        self.show(self.state()?);
+        self.show(json!({"type": "visited", "finding_id": id, "status": status.name(), "text": text}));
+        Ok(status)
+    }
+
+    /// Removes the saved password of the latest check's router. There's none yet.
+    fn forget_router(&self) -> Done {
+        Ok(())
+    }
+
     /// Asks before sending the customer to the phone's settings, and says what to
     /// do there.
     fn ask_to_visit(&self, finding: &Value) -> bool {
@@ -657,18 +761,22 @@ impl Manager {
 
     /// Shows a question and waits for the answer.
     fn ask(&self, question: Value) -> bool {
+        self.ask_for(question, false, false).yes
+    }
+
+    fn ask_for(&self, question: Value, takes_password: bool, needs_password: bool) -> Answer {
         let (send, receive) = channel();
-        *locked(&self.answer) = Some(send);
+        *locked(&self.answer) = Some(Open { send, takes_password, needs_password });
         // Looked at after `answer` is ready: closing does it the other way round.
         if self.closing.load(Ordering::SeqCst) {
             *locked(&self.answer) = None;
-            return false;
+            return Answer::default();
         }
         self.show(question);
-        let yes = receive.recv_timeout(ANSWER_LIMIT).unwrap_or(false);
+        let answer = receive.recv_timeout(ANSWER_LIMIT).unwrap_or_default();
         *locked(&self.answer) = None;
         self.show(json!({"type": "question", "text": null}));
-        yes
+        answer
     }
 
     pub fn undo(&self, fix_id: i64) -> Done {
@@ -800,7 +908,7 @@ impl Manager {
         let cache = self.cache()?;
         let checks: Vec<Value> =
             cache.scan_times(30)?.into_iter().map(|(id, at)| json!({"id": id, "at": at})).collect();
-        let (mut report, mut map) = (Value::Null, Value::Null);
+        let (mut report, mut map, mut router_check) = (Value::Null, Value::Null, Value::Null);
         let os = self.machine.os();
         if let Some(scan) = cache.scans(1)?.pop() {
             // Missing if the app was closed in the middle of a check.
@@ -809,20 +917,37 @@ impl Manager {
                 None => self.report(scan.id)?,
             };
             let results = locked(&self.results);
+            let blocked = self.restart_blocked(&cache, &scan.discovery)?;
+            let its_router = &scan.discovery["router"];
             for p in report["problems"].as_array_mut().into_iter().flatten() {
                 let rule = p["rule_id"].as_str().unwrap_or_default();
-                // The verdict can know that the settings won't help.
-                let button = a3_fix::button(os, rule).filter(|_| p["verdict"]["button"] != false);
+                let offers = a3_fix::offers(os, rule, &p["verdict"], &scan.discovery, blocked);
+                let button = offers.first().map(|offer| offer.button);
+                // A restart that would be offered, also if it's blocked now.
+                let restarts = p["verdict"]["restart"] == true && its_router["supported"] == true;
+                let restarts = self.on_phone() && restarts && button.is_none_or(|b| b == Button::Restart);
                 let shown = button.map(|b| match b {
                     Button::Repair => ("repair", text("Fix", "إصلاح")),
                     Button::Visit(_) => ("visit", a5_report::describe_visit(rule).button),
+                    Button::Restart => ("restart", a5_report::describe_restart().button),
                 });
                 p["router_page"] = json!(IN_ROUTER.contains(&rule) && router_page(&scan.discovery).is_some());
                 p["can_fix"] = json!(button.is_some());
+                if restarts {
+                    let why = blocked.map(|why| json!({"id": why, "text": a5_report::describe_blocked(why)}));
+                    p["restart"] = json!({
+                        "router": router::name(its_router), "saved": self.has_router_login(&scan.discovery),
+                        "asks_name": router::asks_name(its_router), "blocked": why,
+                    });
+                }
                 p["button"] = json!(shown.map(|(kind, label)| json!({"kind": kind, "label": label})));
                 p["result"] = results[p["finding_id"].as_str().unwrap_or_default()].clone();
             }
             map = network_map(&scan.discovery);
+            router_check = router::for_page(&scan.discovery, &self.app_name(), last_trouble(&cache, &scan.discovery)?);
+            if router_check.is_object() {
+                router_check["saved"] = json!(self.has_router_login(&scan.discovery));
+            }
             if self.on_phone() {
                 // The person changed something in the settings after this check.
                 let changed =
@@ -861,6 +986,7 @@ impl Manager {
             "report_text": text,
             "report": report,
             "map": map,
+            "router_check": router_check,
             "checks": checks,
             "history": a5_report::history(&self.db(), &self.key(), 50, &a3_fix::undoable(&cache)?)?,
             "logins": logins,
@@ -902,6 +1028,18 @@ impl Manager {
         Ok(self.cache()?.scans(1)?.pop().and_then(|scan| router_page(&scan.discovery)))
     }
 
+    fn app_name(&self) -> String {
+        format!("Network App {}", self.machine.version())
+    }
+
+    /// The text of the router check, if the last check saw a router.
+    pub fn router_check(&self) -> Result<Option<String>, String> {
+        let cache = self.cache()?;
+        let Some(scan) = cache.scans(1)?.pop() else { return Ok(None) };
+        let last = last_trouble(&cache, &scan.discovery)?;
+        Ok(router::check_text(&scan.discovery, &self.app_name(), last))
+    }
+
     /// The latest report, to save or send.
     pub fn export(&self, lang: Lang, page: bool) -> Result<String, String> {
         let report = self.newest_report()?;
@@ -938,7 +1076,7 @@ impl Manager {
     /// Does what the window asks, on a thread of its own, and shows the result.
     pub fn handle(self: &Arc<Self>, command: Value) {
         if command["do"] == "answer" {
-            return self.handle_answer(command["yes"] == true);
+            return self.handle_answer(Manager::read_answer(&command));
         }
         if command["do"] == "stop" {
             // Only A1's part of a check: a repair is never cut off.
@@ -1014,6 +1152,7 @@ impl Manager {
                 Ok(())
             }
             "settings" => self.change_settings(command),
+            "forget_router" if self.on_phone() => self.forget_router(),
             "close_notice" => {
                 *locked(&self.notice) = None;
                 Ok(())
@@ -1066,6 +1205,15 @@ fn off_wifi(scan: &Value) -> bool {
 
 fn step_text(step: &Step) -> Text {
     a5_report::describe_action(step.action, &step.what, &json!(step.changes()))
+}
+
+/// Why the last restart of this check's router didn't happen.
+fn last_trouble(cache: &Cache, scan: &Value) -> Result<Option<router::Trouble>, String> {
+    if !scan["router"].is_object() {
+        return Ok(None);
+    }
+    let key = router::key(scan["gateway"].as_str().unwrap_or_default(), &scan["router"]);
+    a3_fix::last_trouble(cache, &key)
 }
 
 /// Problems that are solved in the router's own page.
@@ -1410,6 +1558,7 @@ mod tests {
             "devices": [{"ip": "192.168.1.9", "hostname": n, "vendor": n, "mac": "x", "open_ports": [23]},
                         {"ip": "192.168.1.1"}],
             "upnp_devices": [{"ip": "192.168.1.1", "friendly_name": n}],
+            "router": {"brand": n, "model": n, "firmware": n, "family": n, "certain": true, "evidence": [n]},
             "channel_recommendation": {"2.4ghz": {"recommended_channel": 6}},
             "dns_servers": ["192.168.1.1"], "dns_scan_errors": [],
             "dns_resolution": {"any_working": false, "servers_tested": [{"server": n}]},
@@ -1518,6 +1667,7 @@ mod tests {
             assert!(!page.contains("<script") && !marks, "{about}: {page}");
         }
         network_map(scan);
+        let _ = router::for_page(scan, "x", None).to_string();
         rules
     }
 
@@ -1683,6 +1833,79 @@ mod tests {
             true
         }
         fn wait(&self, _: u64) {}
+    }
+
+    /// What the page gets for a restart, once a card asks for one and the router is
+    /// supported. Until then it gets nothing of this.
+    #[test]
+    fn the_restart_button_its_question_and_its_password() {
+        let secret = "Zq7!geheim";
+        let router = json!({"brand": "TP-Link", "model": "TL-WR840N", "firmware": null, "family": "tplink_gdpr",
+                            "kind": "pkcs1", "certain": true, "evidence": [], "supported": true, "id": null});
+        let scan = json!({"gateway": "192.168.1.1", "gateway_latency": {"received": 4}, "router": router,
+                          "internet": {"reachable": false}, "phone": {"checked": "wifi", "wifi_on": true, "network": "7"}});
+        let folder = folder("restart");
+        let (m, events) = open(&folder, PhoneLike(Mutex::new(vec![scan]), Default::default()));
+        m.check(true, false).ok().unwrap();
+        let state = m.state().unwrap();
+        let first = &state["report"]["problems"][0];
+        assert!(first["verdict"]["restart"] == false && first["button"].is_null() && first.get("restart").is_none());
+        assert_eq!(
+            (&state["router_check"]["supported"], &state["router_check"]["saved"]),
+            (&json!(true), &json!(false))
+        );
+
+        // As a card will say it one day.
+        let cache = m.cache().unwrap();
+        let mut report = cache.report(1).unwrap().unwrap();
+        report["problems"][0]["verdict"]["restart"] = json!(true);
+        cache.write_report(1, "test", &report).unwrap();
+        let state = m.state().unwrap();
+        let first = &state["report"]["problems"][0];
+        let label = json!({"en": "Restart the router", "ar": "أعد تشغيل الراوتر"});
+        assert_eq!((&first["button"], &first["can_fix"]), (&json!({"kind": "restart", "label": label}), &json!(true)));
+        assert_eq!(
+            first["restart"],
+            json!({"router": "TP-Link TL-WR840N", "saved": false, "asks_name": true, "blocked": null})
+        );
+
+        while events.try_recv().is_ok() {}
+        let fix = json!({"do": "fix", "finding_id": first["finding_id"]});
+        m.handle(fix.clone());
+        let question = wait_for(&events, "question");
+        for (key, value) in [
+            ("kind", json!("restart")),
+            ("yes", label),
+            ("router", json!("TP-Link TL-WR840N")),
+            ("saved", json!(false)),
+            ("asks_name", json!(true)),
+            ("name", json!("admin")),
+        ] {
+            assert_eq!(question[key], value, "{key}");
+        }
+        // A yes without a password leaves the question open.
+        m.handle(json!({"do": "answer", "yes": true, "password": "", "name": "admin", "remember": true}));
+        assert!(events.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_eq!(m.state().unwrap()["now"], question);
+        m.handle(json!({"do": "answer", "yes": true, "password": secret, "name": "admin", "remember": true}));
+        let mut said = vec![];
+        while said.iter().filter(|e: &&Value| e["type"] == "state").count() < 2 {
+            said.push(events.recv_timeout(Duration::from_secs(20)).unwrap());
+        }
+        let visited = said.iter().find(|e| e["type"] == "visited").unwrap();
+        assert_eq!((&visited["status"], &visited["finding_id"]), (&json!("failed"), &fix["finding_id"]));
+        assert!(!json!(said).to_string().contains(secret));
+        assert!(!format!("{:?}", Manager::read_answer(&json!({"yes": true, "password": secret}))).contains(secret));
+        assert!(cache.fixes(None, 9).unwrap().is_empty(), "nothing was done, so nothing is in the history");
+
+        // No is an answer without a password, and what's typed with it is dropped.
+        m.handle(fix);
+        wait_for(&events, "question");
+        m.handle(json!({"do": "answer", "yes": false, "password": secret}));
+        wait_for(&events, "state");
+        m.run(&json!({"do": "forget_router"})).ok().unwrap();
+        drop((m, cache));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

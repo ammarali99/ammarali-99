@@ -11,9 +11,11 @@
 //! copied database, not a computer someone else controls. The Credential
 //! Manager needs the operating system's key store; A6 should move with it.
 //!
-//! VERSION: 0.8.0
+//! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.9.0 -- A repair that takes minutes, such as a restart of the router, can note how
+//!          far it is while it's running.
 //! 0.8.0 -- Stores what a person answered to the app's questions, and A2's verdict
 //!          on a scan, in two new tables. Databases from older versions get them
 //!          when they're opened.
@@ -46,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.8.0";
+pub const VERSION: &str = "0.9.0";
 
 pub const DEFAULT_DB: &str = "network_cache.db";
 pub const DEFAULT_KEY: &str = "network_cache.key";
@@ -574,6 +576,19 @@ impl Cache {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Notes how far a running fix is. Changes its details and nothing else, and only
+    /// while it has no end: an error means that it isn't noted, so the caller stops.
+    pub fn note_fix(&self, id: i64, details: &Value) -> Result<(), String> {
+        let noted = self
+            .conn
+            .execute(
+                "UPDATE fixes SET payload = ?1 WHERE id = ?2 AND finished_at IS NULL",
+                params![self.encrypt(details), id],
+            )
+            .map_err(|e| self.fail(e))?;
+        if noted == 1 { Ok(()) } else { Err(format!("fix {id} isn't running")) }
+    }
+
     /// Records how a fix ended, or that it was undone.
     pub fn finish_fix(&self, id: i64, status: &str, details: &Value) -> Result<(), String> {
         self.conn
@@ -1009,6 +1024,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_running_fix_can_note_how_far_it_is() {
+        let t = Temp::new("note");
+        let (db, key) = t.paths();
+        let cache = Cache::open(&db, &key).unwrap();
+        let id = cache.start_fix("f", "r", "restart_router", "started", &json!({"phase": "signing_in"})).unwrap();
+        let before = cache.fixes(None, 1).unwrap().pop().unwrap();
+        cache.note_fix(id, &json!({"phase": "sending"})).unwrap();
+        let after = cache.fixes(None, 1).unwrap().pop().unwrap();
+        assert_eq!(after.details["phase"], "sending");
+        assert_eq!((after.status, after.started_at, after.finished_at), (before.status, before.started_at, None));
+        assert!(cache.note_fix(id + 1, &json!({})).is_err(), "there's no such fix");
+        cache.finish_fix(id, "fixed", &json!({"phase": "done"})).unwrap();
+        assert!(cache.note_fix(id, &json!({})).is_err(), "it's over");
+        assert_eq!(cache.fixes(None, 1).unwrap()[0].details["phase"], "done");
     }
 
     #[test]

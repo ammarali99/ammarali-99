@@ -65,20 +65,31 @@ name = "manager"
 path = "manager.rs"
 
 [dependencies]
+# For talking to routers in their own way (router.rs): aes, base64, cbc, hmac, md-5,
+# rsa, sha1. Routers ask for old kinds. The app's own files are locked by fernet.
+aes = "0.8.4"
+base64 = "0.22"
+cbc = { version = "0.1.2", features = ["alloc"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive"] }
 dns-lookup = "4.0"
 # "danger_timestamps": to read what was saved while the clock was wrong. See `unlock` in a6_cache.rs.
 fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto", "fernet_danger_timestamps"] }
 getrandom = "0.3"
+# The same again, as `rsa` wants it.
+getrandom-04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+hmac = "0.12.1"
 jni = { version = "0.22", optional = true }
 mac_address = "1.2"
+md-5 = "0.11.0"
 regex = "1.13"
 rfd = { version = "0.18", default-features = false, features = ["gtk3"], optional = true }
 roxmltree = "0.21"
 rusqlite = { version = "0.44", features = ["bundled"] }
+rsa = { version = "0.10.0", default-features = false, features = ["getrandom", "hazmat", "pkcs1v15"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.11.0"
 sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
 tao = { version = "0.38", optional = true }

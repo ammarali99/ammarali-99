@@ -22,9 +22,11 @@
 //! screen where the person can do it, waits for them to come back, and checks
 //! again. Nothing is changed by A3 itself, so there's nothing to undo.
 //!
-//! VERSION: 0.5.0
+//! VERSION: 0.6.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- In the making: restarting the router from a phone. `offers` says what may
+//!          be done about a problem now. Nothing restarts anything yet.
 //! 0.5.0 -- One more settings screen on a phone: mobile data.
 //! 0.4.1 -- Two more settings screens on a phone: the VPN that must be on, and what
 //!          this app may use.
@@ -53,6 +55,7 @@ pub mod a2_rules;
 
 use a2_rules::{FIX_AUTO, FIX_NONE, INFO, SEVERITIES};
 use a4_rollback::a1_discovery::a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix, now_utc};
+use a4_rollback::a1_discovery::router::{self, Login, Trouble};
 use a4_rollback::a1_discovery::util::Os;
 use a4_rollback::diff::Difference;
 use a4_rollback::{Outcome, actions, same};
@@ -62,7 +65,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;
@@ -148,6 +151,19 @@ impl Screen {
     }
 }
 
+/// Where a router that was told to restart is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RouterState {
+    /// The phone is on no Wi-Fi.
+    Away,
+    /// It's on another network, or behind a VPN.
+    Elsewhere,
+    /// On its Wi-Fi, but the router doesn't answer.
+    Silent,
+    /// It answers, and it's the same one.
+    Back,
+}
+
 /// Everything A3 reads from or does to the computer. Separate from the engine,
 /// so that the tests can use a pretend computer that breaks on purpose.
 pub trait Computer {
@@ -166,6 +182,21 @@ pub trait Computer {
     /// Opens a settings screen and returns when the person is back in the app.
     fn visit(&self, _: Screen) -> Outcome {
         Err("there are no such screens here".into())
+    }
+    /// One login and one restart, see `router::restart`. `router` is `scan["router"]`,
+    /// and `network` the number of the network it has to be on, `scan["phone"]["network"]`.
+    fn restart_router(
+        &self,
+        _router: &Value,
+        _network: &Value,
+        _login: &Login,
+        _signed_in: &dyn Fn() -> bool,
+    ) -> Result<(), Trouble> {
+        Err(Trouble::NotUnderstood)
+    }
+    /// One look at whether that router is there.
+    fn router_state(&self, _router: &Value, _network: &Value) -> RouterState {
+        RouterState::Away
     }
 }
 
@@ -407,6 +438,15 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect()
 }
 
+/// Why the last restart of this router didn't happen, if it didn't. `key` is
+/// `router::key()`. Every restart notes that in its details as `router.key`, and how it
+/// ended as `reason`.
+pub fn last_trouble(cache: &Cache, key: &str) -> Result<Option<Trouble>, String> {
+    let restarts = cache.fixes(None, 200)?.into_iter().filter(|f| f.action == RESTART_ROUTER);
+    let mut its = restarts.filter(|f| router::is_same(text(&f.details["router"], "key"), key));
+    Ok(its.next().and_then(|f| Trouble::from_name(text(&f.details, "reason"))))
+}
+
 // ---- Which fix goes with which problem ----
 
 /// One thing A3 can do about a problem.
@@ -454,9 +494,46 @@ pub enum Button {
     Repair,
     /// A3 shows the person where to do it.
     Visit(Screen),
+    /// A3 restarts the router. Only on a phone.
+    Restart,
 }
 
-/// None means there are only steps for a person.
+/// The action's name in A6.
+pub const RESTART_ROUTER: &str = "restart_router";
+/// How long a restart takes everybody off the internet, as the person is told.
+const RESTART_SECONDS: u32 = 180;
+
+/// One thing that A3 may do about a problem now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Offer {
+    /// A fixed word: "repair" on a computer, on a phone the action's name in A6.
+    pub action: &'static str,
+    pub button: Button,
+    /// Whether it needs the router's password, typed or saved.
+    pub needs_password: bool,
+    /// For about how long nobody at home has internet.
+    pub offline_s: u32,
+}
+
+/// What may be done about a problem, best first: the safe list. The page draws its
+/// button from it, and whatever else chooses one day may only choose from it. `verdict`
+/// is that of the report, or null. `blocked` is why the router may not be restarted now.
+pub fn offers(os: Os, rule: &str, verdict: &Value, scan: &Value, blocked: Option<&str>) -> Vec<Offer> {
+    // The verdict can know that the settings won't help.
+    let own = button(os, rule).filter(|_| verdict["button"] != false).map(|button| Offer {
+        action: phone_step(rule).filter(|_| os == Os::Android).map_or("repair", |step| step.action),
+        button,
+        needs_password: false,
+        offline_s: 0,
+    });
+    let allowed = os == Os::Android && verdict["restart"] == true && scan["router"]["supported"] == true;
+    let restart =
+        Offer { action: RESTART_ROUTER, button: Button::Restart, needs_password: true, offline_s: RESTART_SECONDS };
+    own.into_iter().chain((allowed && blocked.is_none()).then_some(restart)).collect()
+}
+
+/// What a problem's own repair is. None means there are only steps for a person.
+/// Never `Restart`: for that `offers` has to know the router and the verdict.
 pub fn button(os: Os, rule: &str) -> Option<Button> {
     if os != Os::Android {
         return REPAIRS.contains(&rule).then_some(Button::Repair);
@@ -486,6 +563,7 @@ fn phone_step(rule: &str) -> Option<Step> {
             let what = format!("Open the phone's settings ({})", screen.name().replace('_', " "));
             Step { action: screen.action(), what, work: Work::Visit(screen) }
         }
+        Button::Restart => return None,
     })
 }
 
@@ -932,6 +1010,12 @@ impl Engine<'_> {
         details["message"] = json!(message);
         self.cache.finish_fix(id, status.name(), &details)?;
         Ok((status, message))
+    }
+
+    /// Restarts the router, after a yes. The text is why it didn't work, as `Trouble`
+    /// or this engine names it. Not built yet: it does nothing, so it saves nothing.
+    pub fn restart_router(&self, _finding: &Value, _scan: &Value, _login: &Login) -> Result<(Status, String), String> {
+        Ok((Status::Failed, Trouble::NotUnderstood.name().into()))
     }
 
     /// Joining a network takes some seconds, so this looks more than once.
@@ -1906,6 +1990,63 @@ mod tests {
         assert_eq!(button(Os::Android, "phone_android_unsure"), Some(Button::Repair));
         assert_eq!(button(Os::Windows, "clock_not_synced"), Some(Button::Repair));
         assert_eq!(button(Os::Windows, "captive_portal"), None);
+    }
+
+    /// A restart is offered only on a phone, for a router that the app can restart, and
+    /// after what the problem has of its own.
+    #[test]
+    fn a_restart_is_offered_only_when_all_agrees() {
+        let (yes, no) = (json!({"button": false, "restart": true}), json!({"button": false, "restart": false}));
+        let scan = |supported: Value| json!({"router": {"supported": supported}});
+        let names = |os, rule, verdict: &Value, scan: &Value, blocked| {
+            offers(os, rule, verdict, scan, blocked).iter().map(|o| o.action).collect::<Vec<_>>()
+        };
+        let down = "internet_unreachable";
+        let known = scan(json!(true));
+        assert_eq!(names(Os::Android, down, &yes, &known, None), [RESTART_ROUTER]);
+        let offer = offers(Os::Android, down, &yes, &known, None)[0];
+        assert!(offer.button == Button::Restart && offer.needs_password && offer.offline_s == 180);
+        for (os, verdict, scan, blocked) in [
+            (Os::Windows, &yes, &known, None),
+            (Os::Android, &no, &known, None),
+            (Os::Android, &Value::Null, &known, None),
+            (Os::Android, &yes, &scan(json!(false)), None),
+            (Os::Android, &yes, &json!({"router": null}), None),
+            (Os::Android, &yes, &json!({}), None),
+            (Os::Android, &yes, &known, Some("twice")),
+        ] {
+            assert!(offers(os, down, verdict, scan, blocked).is_empty(), "{os:?} {verdict} {scan} {blocked:?}");
+        }
+        let own = json!({"button": true, "restart": true});
+        let rule = "phone_private_dns_broken";
+        assert_eq!(names(Os::Android, rule, &own, &known, None), ["visit_network", RESTART_ROUTER]);
+        // Everything else is as `button` says.
+        for rule in a2_rules::PHONE_VISITS {
+            let offer = offers(Os::Android, rule, &Value::Null, &known, None);
+            assert_eq!(offer.iter().map(|o| Some(o.button)).collect::<Vec<_>>(), [button(Os::Android, rule)]);
+            assert!(!offer[0].needs_password && offer[0].action == phone_step(rule).unwrap().action);
+        }
+        assert_eq!(names(Os::Windows, "clock_not_synced", &Value::Null, &known, None), ["repair"]);
+    }
+
+    #[test]
+    fn the_last_trouble_is_that_of_the_same_router() {
+        with_cache("trouble", |cache| {
+            let (here, there) = ("192.168.1.1|tenda_ac|AC10|-", "192.168.0.1|tenda_ac|AC10|-");
+            assert_eq!(last_trouble(cache, here), Ok(None));
+            for (key, reason) in [(here, "wrong_password"), (there, "busy")] {
+                let details = json!({"router": {"key": key}});
+                let id = cache.start_fix("f", "internet_unreachable", RESTART_ROUTER, STARTED, &details).unwrap();
+                cache.finish_fix(id, "failed", &json!({"router": {"key": key}, "reason": reason})).unwrap();
+            }
+            assert_eq!(last_trouble(cache, here), Ok(Some(Trouble::WrongPassword)));
+            // One that worked, or is still running, is no trouble.
+            cache
+                .start_fix("f", "internet_unreachable", RESTART_ROUTER, STARTED, &json!({"router": {"key": here}}))
+                .unwrap();
+            assert_eq!(last_trouble(cache, here), Ok(None));
+            assert_eq!(last_trouble(cache, there), Ok(Some(Trouble::Busy)));
+        });
     }
 
     /// Every guided problem either gets a fix or tells the person what to do.

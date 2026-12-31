@@ -16,9 +16,11 @@
 //! whose signs are all there. A card is only data. What a sign means, and which
 //! signs exist, is decided here.
 //!
-//! VERSION: 0.14.0
+//! VERSION: 0.15.0
 //!
 //! CHANGELOG
+//! 0.15.0 -- In the making: a verdict says whether a restart of the router can help
+//!           (`restart`). No card says so yet.
 //! 0.14.0 -- A verdict on a scan of a phone: who is at fault, how sure that is, the
 //!           signs it comes from, and one question if a look can tell more. A new
 //!           rule for mobile data that is switched off. The phone is no longer
@@ -56,7 +58,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub const VERSION: &str = "0.14.0";
+pub const VERSION: &str = "0.15.0";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";
@@ -1634,6 +1636,8 @@ pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value
         "signs": card.show.iter().filter(|s| holds(s) && true_words(s)).collect::<Vec<_>>(),
         "finding_id": finding,
         "button": button,
+        // Whether a restart of the router can help. No card says so yet.
+        "restart": false,
         "question": card.question,
         "answered": answers.as_object().and_then(|a| a.iter().rfind(known)).map(|(question, _)| question),
         "wifi": usual.first().filter(|_| asks_for_a_name),

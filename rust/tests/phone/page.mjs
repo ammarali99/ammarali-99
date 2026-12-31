@@ -218,6 +218,40 @@ const TESTS = {
     await p.waitForSelector("text=network-report-2026-12-30.html");
     return p;
   },
+  async "the router check: each answer, honest, and shared"() {
+    for (const [router, title, unsure] of [[{}, "Your router: Tenda AC10", 0], [{ brand: "TP-Link", model: null, certain: false }, "Your router: TP-Link", 1],
+      [{ brand: null, model: null, certain: false }, "Zajil doesn't know this router yet", 0], [{ brand: null, model: "HG8245H", certain: false }, "Your router: HG8245H", 1]]) {
+      const p = await open({ checked: true, router });
+      await p.key("nav-more");
+      await p.key("router");
+      assert.equal((await p.title()).trim(), title);
+      assert.equal(await p.locator("text=isn't completely sure").count(), unsure);
+      assert.equal(await p.locator("text=can't repair the router by itself yet").count(), 1);
+      assert((await p.textContent("#page .letter")).startsWith("Router check\n"));
+      await p.key("big-main");
+      assert.deepEqual((await p.sent()).slice(-1), [{ do: "share_router_check" }]);
+      await p.back();
+      await p.says("More");
+      assert.deepEqual(p.wrong, []);
+      await p.context().close();
+    }
+    for (const [story, words] of [[{ checked: false }, "start a check"], [{ checked: true, router: null }, "didn't get to a router"], [{ checked: true, scenario: "mobile" }, "didn't get to a router"]]) {
+      const p = await open(story);
+      await p.key("nav-more");
+      await p.key("router");
+      await p.says("No router checked yet");
+      assert.equal(await p.locator(`text=${words}`).count(), 1);
+      assert.equal(await p.locator("text=can't repair the router by itself yet").count(), 1);
+      assert.equal(await p.locator(".letter").count(), 0);
+      await p.context().close();
+    }
+    const p = await open({ checked: true, router: { brand: "<b>x</b>\u202E", model: "A".repeat(300) } });
+    await p.key("nav-more");
+    await p.key("router");
+    assert.equal(await p.locator("#page h1 b").count(), 0);
+    assert((await p.title()).length < 80);
+    return p;
+  },
   async "tells the shell its colours and about Back"() {
     for (const dark of [false, true]) {
       const p = await open({ scenario: "nowifi", checked: true, dark, calm: true });
@@ -394,9 +428,9 @@ const TESTS = {
 };
 
 /** Every screen in both languages, both looks and three sizes: nothing sticks out, nothing too small to touch, enough contrast. */
-const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], devices: ["nav-devices"], more: ["nav-more"], history: ["nav-more", "history"], share: ["share"], place: ["#at-company"], question: ["big-main"],
+const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], devices: ["nav-devices"], more: ["nav-more"], history: ["nav-more", "history"], router: ["nav-more", "router"], "no router": ["nav-more", "router"], share: ["share"], place: ["#at-company"], question: ["big-main"],
   goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [] };
-const PLAYED = { question: { scenario: "nowifi" }, devices: { scenario: "many" }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
+const PLAYED = { question: { scenario: "nowifi" }, devices: { scenario: "many" }, "no router": { router: null }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
   ...Object.fromEntries(["fibre", "message", "fault"].map((k) => [k, { scenario: "light", answers: { light: "red" } }])) };
 async function look(name, options) {
   const p = await open({ scenario: "provider", checked: name !== "start", calm: true, ...PLAYED[name], ...options });

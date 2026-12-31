@@ -142,16 +142,17 @@ in `rust/`, one file per engine:
 
 | File | Version | What it is |
 |---|---|---|
-| `a1_discovery.rs` | 0.21.0 | A1 |
-| `a2_rules.rs` | 0.14.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 39 cards in `data/cards.json` |
-| `a3_fix.rs` | 0.5.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again |
+| `a1_discovery.rs` | 0.22.0 | A1 |
+| `router.rs` | 0.2.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Only tried with pretend routers. Restarting the router is being built here |
+| `a2_rules.rs` | 0.15.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 39 cards in `data/cards.json` |
+| `a3_fix.rs` | 0.6.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again |
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
-| `a5_report.rs` | 0.4.0 | A5, English and Arabic |
-| `a6_cache.rs` | 0.8.0 | A6 |
+| `a5_report.rs` | 0.5.0 | A5, English and Arabic |
+| `a6_cache.rs` | 0.9.0 | A6 |
 | `credential_manager.rs` | 0.2.1 | Encrypted router logins. Nothing uses them yet |
-| `manager.rs` | 0.4.0 | Starts each engine in order |
+| `manager.rs` | 0.5.0 | Starts each engine in order |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
-| `phone.rs` + `phone.html` | 0.2.0 | The Android app: the same engines as one library, and the page the customer sees |
+| `phone.rs` + `phone.html` | 0.3.0 | The Android app: the same engines as one library, and the page the customer sees |
 
 **Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
 app is a small Java shell in `android/` around `phone.rs`. Its look is new: a

@@ -8,9 +8,10 @@
 //! rollbacks (A4) from A6, and saves the report there. It never talks to the
 //! other engines, and uses no internet: every text is a template in this file.
 //!
-//! VERSION: 0.4.0
+//! VERSION: 0.5.0
 //!
 //! CHANGELOG
+//! 0.5.0 -- In the making: the words for restarting the router from a phone.
 //! 0.4.0 -- On a phone: A2's verdict comes first and takes the place of the problems
 //!          it explains. It says who is at fault, how sure that is and why, asks one
 //!          question if a look can tell more, and has a ready message for the
@@ -40,7 +41,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 
 /// The same text in both languages.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -934,6 +935,49 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
     Some(Explained { title, meaning, steps })
 }
 
+/// The question before the app restarts the router.
+pub struct Restart {
+    /// The button, and the yes.
+    pub button: Text,
+    pub what: Text,
+    /// What it means for the people at home.
+    pub about: Text,
+}
+
+pub fn describe_restart() -> Restart {
+    Restart {
+        button: t("Restart the router", "أعد تشغيل الراوتر"),
+        what: t("Restart the router now?", "هل تريد إعادة تشغيل الراوتر الآن؟"),
+        about: t(
+            "Everyone on this Wi-Fi will be offline for about 3 minutes. No setting is changed.",
+            "سينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. لن يتغير أي إعداد.",
+        ),
+    }
+}
+
+/// How a restart ended, or why there was none. `reason` is a word of `Trouble`, or one
+/// of A3's own. The others still need their words.
+pub fn describe_restart_end(_reason: &str) -> Text {
+    t(
+        "The app doesn't know this router well enough. Restart it by hand.",
+        "لا يعرف التطبيق هذا الراوتر جيداً. أعد تشغيله بنفسك.",
+    )
+}
+
+/// Why the app won't restart this router now. `why` is "twice" or "tries".
+pub fn describe_blocked(why: &str) -> Text {
+    match why {
+        "tries" => t(
+            "The password was wrong 3 times. To be safe, the app waits until tomorrow.",
+            "كانت كلمة المرور خاطئة 3 مرات. للأمان ينتظر التطبيق حتى الغد.",
+        ),
+        _ => t(
+            "The app has restarted this router twice today. More won't help.",
+            "أعاد التطبيق تشغيل الراوتر مرتين اليوم. المزيد لن يفيد.",
+        ),
+    }
+}
+
 /// What a button on a phone says, and what the person will do there.
 pub struct Visit {
     pub what: Text,
@@ -1440,6 +1484,7 @@ fn apply_verdict(report: &mut Value, verdict: &Value) {
         "blame": describe_blame(field(verdict, "who"), field(verdict, "sure")),
         "signs": signs,
         "button": verdict["button"],
+        "restart": verdict["restart"] == true,
         "answered": verdict["answered"],
         "question": describe_question(field(verdict, "question"), &verdict["wifi"]),
         "message": message_for(field(verdict, "tell"), &signs, field(report, "scanned_at")),

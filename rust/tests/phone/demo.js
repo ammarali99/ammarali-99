@@ -159,11 +159,17 @@
       facts: { local_ip: "192.168.1.5", router: path.router === "good" ? "192.168.1.1" : null, internet, dns_working: path.websites === "good", devices: 7, wifi: phone.wifi, download_mbps: story.mbps || 14.2, connection: phone.connection, signal: phone.signal, goal: phone.connection === "wifi" ? null : answers.goal || null,
         wifi_band: "5 GHz", link_mbps: 390, path } };
   };
+  const checkText = (brand, model) => `Router check\nBrand: ${brand || "unknown"}\nModel: ${model || "unknown"}\nFirmware: not shown without a password\nFamily: unknown\nKind: unknown\nCertain: no\nApp can restart it: no\nSigns:\n- the front page leads to /login.html\nApp: Network App 0.1.2`;
+  /** options.router: null = none was seen. */
+  const routerCheck = () => {
+    const { brand, model, certain } = { brand: "Tenda", model: "AC10", certain: true, ...options.router };
+    return options.router === null || story.devices && !story.devices.length ? null : { brand, model, certain, supported: false, saved: false, text: checkText(brand, model) };
+  };
   const state = () => ({
     type: "state", busy, admin: true, windows: false, notice: options.notice || null, platform: "android", version: "0.1.0", features: { restore: false, logins: false, auto_check: false, save: true, share: true }, settings: { ...settings }, now,
     report, report_text: report ? Object.fromEntries(["en", "ar"].map((l) => [l, `${report.headline[l]}\n${report.summary[l]}\n\n${report.problems.map((p) => `${p.title[l]}\n${p.meaning[l]}\n${p.steps.map((s, i) => `${i + 1}. ${s[l]}`).join("\n")}`).join("\n\n")}\n\n${iso("192.168.1.1")}`])) : { en: "", ar: "" },
     map: report && { local_ip: "192.168.1.5", router: report.facts.router, internet: report.facts.internet, wifi: phone.wifi, second_router: false, devices: (story.devices || few).map((d) => ({ mac: null, router: false, this: false, ...d })) },
-    checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [],
+    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [],
   });
   const show = (event) => { now = event; emit(event); };
   const end = () => { busy = false; now = null; emit(state()); };
@@ -253,7 +259,7 @@
     close_notice() { options.notice = null; emit(state()); },
     save_report() { emit({ type: "saved", path: "network-report-2026-12-30.html" }); },
     async ask_permission({ what }) { await wait(900); phone.permissions[what] = "granted"; emit({ type: "phone", ...phone }); },
-    share_report() {}, share_message() {}, open() {},
+    share_report() {}, share_router_check() {}, share_message() {}, open() {},
   };
   if (options.checked) {
     report = makeReport();

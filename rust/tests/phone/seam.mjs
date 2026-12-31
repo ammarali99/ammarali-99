@@ -27,6 +27,7 @@ const GOOD = {
     gateway_latency: { target: "192.168.1.1", sent: 10, received: 10, loss_percent: 0, avg_ms: 4, jitter_ms: 2, answers_tcp: true }, internet: { reachable: true, checks: [] },
     dns_resolution: { servers_tested: [{ server: "192.168.1.1", working: true }], any_working: true, raw_working: true }, captive_portal: { portal_detected: false, status_code: 204, error: null },
     clock_drift: { synchronized: true, offset_seconds: 1 }, throughput: { mbps: 21.5 }, pool_usage: { subnet: "192.168.1.0/24", percent_used: 2.4, used: 6, total_usable: 254 }, devices: [device(1, null, [53, 80]), device(23), device(40)],
+    router: { brand: "Tenda", model: "AC10", firmware: null, family: "tenda_ac", certain: true, evidence: ["UPnP says the maker is Tenda", "its page names Tenda"], supported: false },
   },
 };
 const phone = (facts, ...found) => merge(merge(GOOD, facts), { found: found.reduce(merge, {}) });
@@ -224,6 +225,9 @@ async function everyWord(p, lang) {
   await look("more");
   await p.key("history");
   assert(await look("history") > 0);
+  await p.evaluate(() => { goHome(); tab = "more"; draw(); });
+  await p.key("router");
+  await look("router check");
   await p.evaluate(() => { goHome(); draw(); });
   assert.deepEqual([...new Set(wrong)], []);
 }
@@ -405,6 +409,29 @@ const TESTS = {
     await sleep(300);
     const [share, save] = p.engine.calls;
     assert(share[0] === "share" && share[1].includes("No internet reaches your router") && share[1].includes("- The router answers.") && save[0] === "save" && save[1].includes("<html lang=\"en\""));
+    return p;
+  },
+  async "the router check is shared, with nothing of the network in it"() {
+    const p = await checked(phone({ location: "granted", wifi: { ssid: LONG } }, { upnp_gateway: { external_ip: "5.62.1.9", notes: [] } }));
+    await p.key("nav-more");
+    await p.key("router");
+    await p.says("الراوتر عندك: Tenda AC10");
+    await p.key("big-main");
+    await sleep(300);
+    const [what, text] = p.engine.calls.at(-1);
+    assert.deepEqual([what, text], ["share", await p.textContent("#page .letter")]);
+    assert.match(text, /^Router check\nBrand: Tenda\nModel: AC10\n[^]*App: Network App [\d.]+$/);
+    assert(!text.includes(LONG) && !text.includes("5.62") && !text.includes("192.168"), text);
+    // On mobile data there's no router to tell about.
+    p.engine.write({ facts: phone(MOBILE) });
+    const from = p.engine.events.length;
+    p.engine.write({ do: "check" });
+    await p.engine.done(from);
+    await p.says("لم يُفحص أي راوتر بعد");
+    const calls = p.engine.calls.length;
+    p.engine.write({ do: "share_router_check" });
+    await p.engine.until((e) => e.type === "error", from);
+    assert.equal(p.engine.calls.length, calls);
     return p;
   },
   async "damaged results, then a new start"() {

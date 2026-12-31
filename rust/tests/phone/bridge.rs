@@ -64,6 +64,7 @@ pub fn look_around(facts: &Value, skip: Skip, stage: &dyn Fn(&'static str)) -> V
             "devices" | "pool_usage" => skip.devices || scan["gateway"].is_null(),
             "gateway_latency" => scan["gateway"].is_null(),
             "upnp_gateway" => skip.upnp,
+            "router" => skip.router || scan["gateway_latency"]["answers_tcp"] != true,
             "throughput" => skip.throughput || facts["metered"] == true,
             "internet" | "dns_resolution" | "clock_drift" => skip.internet,
             "captive_portal" => skip.internet && facts["captive"] != true,

@@ -481,6 +481,11 @@ const WORDS = {
     p_wifi_text: "Android calls this \"location\", because a Wi-Fi name can tell where somebody is. The app doesn't use or keep your position. Everything else works without it.",
     p_yes: "Allowed", p_no: "Not allowed", app_settings: "Open the app's settings", version: "Version",
     share: "Send the result", share_text: "This is what the other person will read. Your Wi-Fi password isn't in it; the app doesn't know it.", share_button: "Choose who to send it to", copy: "Copy the text", copied: "Copied. You can paste it in a message.", save: "Save as a file", saved: "Saved:",
+    rc: "Router check", rc_why: "Which router is this?", rc_known: "Your router:", rc_maybe: "Zajil isn't completely sure, because the router says little about itself. That's normal.",
+    rc_unknown: "Zajil doesn't know this router yet", rc_unknown_text: "That's no fault of the router. If you send us this check, we can teach him.",
+    rc_none: "No router checked yet", rc_first: "Connect to your Wi-Fi and start a check. Then you see here which router you have.", rc_unseen: "The last check didn't get to a router. That's normal on mobile data or with a VPN. Connect to your Wi-Fi and check again.",
+    rc_honest: "The app can't repair the router by itself yet. For now it shows you what to do, step by step.", rc_help: "Sending this helps us build it. Nothing is sent before you choose who gets it.",
+    rc_text: "This is what the other person will read. Your Wi-Fi's name, passwords and addresses aren't in it.",
     live_wifi: "Wi-Fi", live_to: "Connected to", live_connected: "Connected to Wi-Fi", live_mobile: "On mobile data", live_cable: "Connected by cable", live_none: "Not connected", live_air: "Airplane mode",
     bars: (n) => `signal ${n} of 4`,
     at: {
@@ -554,6 +559,11 @@ const WORDS = {
     p_wifi_text: "يسمي أندرويد هذا \"الموقع\"، لأن اسم الواي فاي قد يدل على المكان. لا يستخدم التطبيق موقعك ولا يحفظه، وكل شيء آخر يعمل بدون ذلك.",
     p_yes: "مسموح", p_no: "غير مسموح", app_settings: "افتح إعدادات التطبيق", version: "الإصدار",
     share: "أرسل النتيجة", share_text: "هذا ما سيقرؤه الشخص الآخر. كلمة مرور الواي فاي ليست فيه، فالتطبيق لا يعرفها.", share_button: "اختر لمن ترسلها", copy: "انسخ النص", copied: "تم النسخ. يمكنك لصقه في رسالة.", save: "احفظها كملف", saved: "تم الحفظ:",
+    rc: "فحص الراوتر", rc_why: "ما نوع هذا الراوتر؟", rc_known: "الراوتر عندك:", rc_maybe: "زاجل ليس متأكداً تماماً، لأن الراوتر لا يقول الكثير عن نفسه. هذا طبيعي.",
+    rc_unknown: "لا يعرف زاجل هذا الراوتر بعد", rc_unknown_text: "هذا ليس عطلاً في الراوتر. إذا أرسلت لنا هذا الفحص، نستطيع أن نعلّمه.",
+    rc_none: "لم يُفحص أي راوتر بعد", rc_first: "اتصل بالواي فاي عندك وابدأ فحصاً، وسترى هنا نوع الراوتر.", rc_unseen: "لم يصل آخر فحص إلى راوتر. هذا طبيعي على بيانات الموبايل أو مع VPN. اتصل بالواي فاي عندك وافحص مرة أخرى.",
+    rc_honest: "لا يستطيع التطبيق إصلاح الراوتر بنفسه بعد. حالياً يريك ما يمكنك فعله خطوة بخطوة.", rc_help: "إرسال هذا الفحص يساعدنا على بناء ذلك. لا يُرسل شيء قبل أن تختار من يستلمه.",
+    rc_text: "هذا ما سيقرؤه الشخص الآخر. ليس فيه اسم الواي فاي ولا كلمات المرور ولا العناوين.",
     live_wifi: "الواي فاي", live_to: "متصل بشبكة", live_connected: "متصل بالواي فاي", live_mobile: "على بيانات الموبايل", live_cable: "متصل بكيبل", live_none: "غير متصل", live_air: "وضع الطيران",
     bars: (n) => `الإشارة ${n} من 4`,
     at: {
@@ -1371,6 +1381,18 @@ const PAGES = {
     const p = problem(id), text = p && p.verdict && p.verdict.message, copy = () => copyText(say(text)), share = can("share", false);
     return text ? [topbar(), inner(heading(t("message")), para(t("message_text")), share ? big(t("share_button"), () => send({ do: "share_message", scan_id: state.report.scan_id })) : big(t("copy"), copy), share && second(t("copy"), copy), letter(text))] : gone();
   },
+  router() {
+    const r = state && state.router_check;
+    if (!r) {
+      return [topbar(), inner(heading(t("rc_none")), para(t(state && state.report ? "rc_unseen" : "rc_first")), big(t("check"), check, { disabled: isBusy() }), para(t("rc_honest"), "soft"))];
+    }
+    const name = tidy([r.brand, r.model].filter(Boolean).join(" ")), copy = () => copyText(r.text);
+    // The text is for whoever builds the app, so it's the same in every language.
+    return [topbar(), inner(heading(name ? [t("rc_known"), " ", el("bdi", {}, name)] : t("rc_unknown")), name ? !r.certain && para(t("rc_maybe")) : para(t("rc_unknown_text")),
+      el("div", { class: "note" }, sign("unknown"), el("div", {}, el("p", {}, t("rc_honest")))), para(t("rc_help")),
+      can("share", false) ? big(t("share_button"), () => send({ do: "share_router_check" })) : big(t("copy"), copy), can("share", false) && second(t("copy"), copy),
+      para(t("rc_text"), "soft"), el("p", { class: "letter", style: "white-space:pre-wrap;border-top:2px solid var(--line);padding-top:1rem", dir: "ltr", lang: "en" }, String(r.text)))];
+  },
   history() {
     const all = (state && state.history) || [];
     return [topbar(), inner(heading(t("history")), ...notes(), all.length ? el("ul", { class: "rows" }, all.map((h) => el("li", { "data-status": h.status },
@@ -1406,7 +1428,8 @@ const PAGES = {
       }),
       can("auto_check", true) && choices(t("auto"), s.check_every_hours, Object.entries(t("every")).map(([h, text]) => [Number(h), text]), (hours) => { s.check_every_hours = hours; send({ do: "settings", check_every_hours: hours }); draw(); }),
       el("ul", { class: "rows", style: "margin-top:.5rem" }, el("li", {}, row(pic("p-diary", "pic"), t("history"), t("history_text"), () => go("history"), "history")),
-        state.report && el("li", {}, row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share"))),
+        state.report && el("li", {}, row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share")),
+        el("li", {}, row(pic("d-router", "pic device"), t("rc"), t("rc_why"), () => go("router"), "router"))),
       (permission("nearby", "", "") || permission("wifi_name", "", "")) && el("h2", {}, t("permissions")),
       el("ul", { class: "rows" }, permission("nearby", t("p_nearby"), t("may_look_text")), permission("wifi_name", t("p_wifi"), t("p_wifi_text"))),
       el("h2", {}, t("privacy")), el("div", { class: "row" }, pic("p-lock", "pic"), el("div", {}, t("privacy_text"))),
