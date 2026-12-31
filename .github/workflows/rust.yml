@@ -106,6 +106,24 @@ jobs:
             !rust/target/release/*.d
             !rust/target/release/*.pdb
 
+  # Looks up every library that we build in in the public list of known security holes, and fails if one has any.
+  # It only prints. A warning is no failure: "unmaintained" is known for chrono, which has no newer version.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/cargo-audit
+          key: cargo-audit-0.23.0-${{ runner.os }}
+      - run: rustup update stable && rustup default stable
+      # Does nothing if it's there already.
+      - run: cargo install cargo-audit --version 0.23.0 --locked --root ~/cargo-audit
+      - run: ~/cargo-audit/bin/cargo-audit audit --file rust/Cargo.lock
+
   # Opens the real window and clicks through it. A job of its own, so that it
   # runs at the same time as the tests above.
   window:

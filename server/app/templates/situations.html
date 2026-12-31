@@ -22,7 +22,7 @@
 {% if g.known %}<progress max="{{ g.known }}" value="{{ g.solved }}" aria-label="Solved"></progress>{% endif %}
 <p class="small">{% if g.known %}{{ (100 * g.solved / g.known) | round | int }}% solved{% else %}Nobody said how it ended{% endif %}{% for h in g.helped[:3] %}{{ ": " if loop.first else ", " }}{{ plain.HELPED.get(h.what, h.what) }} ({{ h.n }}){% endfor %}</p>
 <p>{% if only == "all" and g.state != "new" %}<span class="chip">{{ plain.STATES[g.state] }}</span> {% endif %}{% for r in g.routers[:4] %}<span class="chip">{{ r.what }} {{ r.n }}</span> {% endfor %}
-{% if g.presort %}<span class="chip good">helper: {{ g.presort.pick or "none fits" }}</span>{% endif %}</p>
+{% if g.presort %}<span class="chip good">suggested by the app's rules: {{ g.presort.pick or "none fits" }}</span>{% endif %}</p>
 {% if g.note %}<p class="small"><b>Note:</b> {{ g.note }}</p>{% endif %}
 </div>
 </a>

@@ -199,16 +199,17 @@ impl Brand {
 }
 
 /// How each maker writes its models. A7 has the same list for the server, and a test in
-/// manager.rs compares them.
+/// manager.rs compares them. Only groups of letters that exist, so that a serial number that
+/// stands in place of the model gets into no case.
 pub const MODELS: [(&str, &str); 5] = [
-    ("Tenda", r"(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[A-Z]{1,3}| Pro)?(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?"),
+    ("Tenda", r"(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[DEGLMRSU]| Pro)?(?:\s?[vV]\d{1,2}(?:\.\d)?)?"),
     (
         "TP-Link",
-        r"(?:Archer [A-Z]{1,3}\d{1,4}[A-Z]{0,3}|TL-[A-Z]{1,4}\d{2,5}[A-Z]{0,3}|Deco [A-Z]{1,2}\d{1,3})(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?",
+        r"(?:Archer (?:A|AX|AXE|BE|C|D|GE|GX|MR|NX|VR)\d{1,4}(?:HP|[UX])?|TL-(?:ER|MR|R|W|WA|WDR|WPA|WR|XDR)\d{3,4}(?:AC|HP|N|ND|RE|VPN|X)?|Deco (?:BE|E|HX|M|P|PX|S|W|X|XE)\d{1,3})(?:\s?[vV]\d{1,2}(?:\.\d)?)?",
     ),
-    ("Mercusys", r"(?:MW|AC|MR)\d{2,4}[A-Z]{0,3}"),
-    ("Huawei", r"(?:HG|HS|EG|DG|WS|AX)\d{1,4}[A-Z]?\d{0,2}[A-Z]{0,2}"),
-    ("ZTE", r"(?:ZXHN )?[FH]\d{3,4}[A-Z]{0,2}\d?"),
+    ("Mercusys", r"(?:MW|AC|MR)\d{2,4}(?:BE|G|HP|R|RE|X)?"),
+    ("Huawei", r"(?:(?:HG|HS|EG|DG)\d{3,4}(?:[A-Z]\d?)?|WS\d{3,4}|AX\d)"),
+    ("ZTE", r"(?:ZXHN )?[FH]\d{3,4}(?:[A-Z]|V\d)?"),
 ];
 
 /// "AC1200" and "N300" are speeds that also stand on the box.
@@ -2204,11 +2205,30 @@ mod tests {
     fn a_case_holds_no_text_of_the_router() {
         let model = |brand: &str, text: Value| for_case(&json!({"brand": brand, "model": text}))["model"].clone();
         for (brand, good) in [
-            ("Tenda", vec!["AC10", "F3", "N301", "AC10U V1.0", "FH1202", "AC6 Pro"]),
-            ("TP-Link", vec!["TL-WR840N", "Archer C6 v2", "Deco M4", "TL-WR841N v11", "TL-MR6400"]),
-            ("Mercusys", vec!["MW305R", "AC12G", "MR70X"]),
-            ("Huawei", vec!["HG8145V5", "HG8245H", "EG8145V5", "HG532", "WS5200", "AX3"]),
-            ("ZTE", vec!["ZXHN F670L", "F660", "H168N", "ZXHN H108N"]),
+            ("Tenda", vec!["AC10", "F3", "N301", "AC10U V1.0", "FH1202", "AC6 Pro", "W308R", "TX27 Pro", "W15E"]),
+            (
+                "TP-Link",
+                vec![
+                    "TL-WR840N",
+                    "Archer C6 v2",
+                    "Deco M4",
+                    "TL-WR841N v11",
+                    "TL-MR6400",
+                    "Archer C5400X",
+                    "Archer AXE75",
+                    "Archer C58HP",
+                    "TL-WR842ND v2",
+                    "TL-WR902AC v3",
+                    "TL-WDR4300",
+                    "TL-WA854RE",
+                    "TL-WR1502X",
+                    "TL-R600VPN",
+                    "Deco XE75 V1.0",
+                ],
+            ),
+            ("Mercusys", vec!["MW305R", "AC12G", "MR70X", "MR47BE", "MW330HP"]),
+            ("Huawei", vec!["HG8145V5", "HG8245H", "EG8145V5", "HG532", "WS5200", "AX3", "HG8145X6", "DG8045"]),
+            ("ZTE", vec!["ZXHN F670L", "F660", "H168N", "ZXHN H108N", "F609V3", "ZXHN H3601"]),
         ] {
             for text in good {
                 assert_eq!(model(brand, json!(text)), text, "{brand}");
@@ -2221,6 +2241,12 @@ mod tests {
                 json!("AC10 a4:2b:b0:11:22:33"),
                 json!("F660 07701234567"),
                 json!("AC1200"),
+                json!("TL-QXZK48213ABC v17.93"),
+                json!("TL-WR48213ABC"),
+                json!("AC10U V17.93"),
+                json!("HG4821Q93XZ"),
+                json!("F4821QX9"),
+                json!("MW4821QXZ"),
                 json!("٣"),
                 json!("AC٣"),
                 json!(""),

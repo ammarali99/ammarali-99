@@ -66,8 +66,6 @@ pub const CASE_STATES: [&str; 6] = ["open", "asking", "waiting", "sent", "refuse
 const CASE_OVER: [&str; 3] = ["sent", "refused", "dropped"];
 /// So many of each kind that is over are kept, to show them.
 const KEEP_CASES: u32 = 20;
-/// The library in use and the one before it.
-const KEEP_LIBRARIES: u32 = 2;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS scans (
@@ -787,16 +785,15 @@ impl Cache {
         rows.into_iter().map(|(case, payload)| Ok(CaseRow { payload: self.decrypt(&payload)?, ..case })).collect()
     }
 
-    /// Stores a library of cards as it came, with its signature. Only the two with the
-    /// highest versions stay.
-    pub fn write_library(&self, version: u32, signed: &[u8]) -> Result<(), String> {
+    /// Stores a library of cards as it came, with its signature. Of the others only the one with
+    /// the version `second` stays: which ones still count isn't a question of the number alone.
+    pub fn write_library(&self, version: u32, signed: &[u8], second: Option<u32>) -> Result<(), String> {
         let blob = self.fernet.encrypt(signed).into_bytes();
         let store = || -> rusqlite::Result<()> {
             let tx = self.conn.unchecked_transaction()?;
             let sql = "INSERT OR REPLACE INTO libraries (version, got_at, payload) VALUES (?1, ?2, ?3)";
             tx.execute(sql, params![version, now_utc(), blob])?;
-            let old = "SELECT version FROM libraries ORDER BY version DESC LIMIT -1 OFFSET ?1";
-            tx.execute(&format!("DELETE FROM libraries WHERE version IN ({old})"), [KEEP_LIBRARIES])?;
+            tx.execute("DELETE FROM libraries WHERE version NOT IN (?1, ifnull(?2, ?1))", params![version, second])?;
             tx.commit()
         };
         store().map_err(|e| self.fail(e))
@@ -970,7 +967,7 @@ fn selftest_in(db: &Path, key: &Path) -> Result<(), String> {
 
     cache.write_advice(scan_id, "selftest", &state)?;
     cache.write_case(None, "open", &state)?;
-    cache.write_library(1, SECRET.as_bytes())?;
+    cache.write_library(1, SECRET.as_bytes(), None)?;
     cache.keep("selftest", &state)?;
 
     let scan = cache.scan(scan_id)?.ok_or("the scan wasn't found again")?;
@@ -1302,7 +1299,7 @@ mod tests {
             cache.start_fix("f", "r", "a", "fixed", &json!({"n": i})).unwrap();
             cache.write_advice(scan, "v", &json!({"n": i})).unwrap();
             cache.write_case(None, "open", &json!({"n": i})).unwrap();
-            cache.write_library(i + 1, b"signed").unwrap();
+            cache.write_library(i + 1, b"signed", Some(i)).unwrap();
             cache.keep(["share", "sync"][i as usize], &json!({"n": i})).unwrap();
         }
     }
@@ -1429,7 +1426,7 @@ mod tests {
             cache.write_answer(latest, "q", Some("b")).unwrap();
             cache.write_verdict(latest, "v", &json!({})).unwrap();
             cache.write_case(None, "open", &json!({})).unwrap();
-            cache.write_library(9, b"x").unwrap();
+            cache.write_library(9, b"x", Some(2)).unwrap();
             cache.write_advice(latest, "v", &json!({})).unwrap();
             cache.keep("share", &json!({})).unwrap();
             assert!(read_all(&cache).is_ok());
@@ -1511,19 +1508,22 @@ mod tests {
     }
 
     #[test]
-    fn the_two_newest_libraries_are_kept_as_they_came() {
+    fn a_library_and_its_second_choice_are_kept_as_they_came() {
         let t = Temp::new("libraries");
         let (db, key) = t.paths();
         let cache = Cache::open(&db, &key).unwrap();
         assert_eq!(cache.libraries().unwrap(), []);
         // Any bytes, also such that are no text.
-        cache.write_library(4, b"four").unwrap();
-        cache.write_library(6, &[0, 255, 10]).unwrap();
-        cache.write_library(5, b"five").unwrap();
+        cache.write_library(4, b"four", None).unwrap();
+        cache.write_library(6, &[0, 255, 10], Some(4)).unwrap();
+        cache.write_library(5, b"five", Some(6)).unwrap();
         assert_eq!(cache.libraries().unwrap(), [(6, vec![0, 255, 10]), (5, b"five".to_vec())]);
-        cache.write_library(5, b"again").unwrap();
-        cache.write_library(u32::MAX, b"last").unwrap();
+        cache.write_library(5, b"again", Some(6)).unwrap();
+        cache.write_library(u32::MAX, b"last", Some(6)).unwrap();
         assert_eq!(cache.libraries().unwrap(), [(u32::MAX, b"last".to_vec()), (6, vec![0, 255, 10])]);
+        // One with a lower number can be the only one that still counts.
+        cache.write_library(7, b"seven", None).unwrap();
+        assert_eq!(cache.libraries().unwrap(), [(7, b"seven".to_vec())]);
     }
 
     #[test]

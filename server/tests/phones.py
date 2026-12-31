@@ -191,7 +191,7 @@ class Pretend:
         self._server, self._keys, self.clock = server, cards.read_keys(keys), clock
         self._rules = cards.Rules(A2_RULES, os.environ.get("A7_SYNC", str(Path(__file__).parent / "stand_in/a7_sync")))
         built_in = json.loads((RUST / "data/cards.json").read_bytes())
-        self._library = cards.write(built_in["cards"], built_in["version"], self._rules.format)
+        self._library, self._from_spare = cards.write(built_in["cards"], built_in["version"], self._rules.format), False
         self._told, self._case, self._waiting, self._agreed, self._last_try, self._card = [], None, [], False, None, None
 
     close = reopen = lambda self: None
@@ -256,8 +256,10 @@ class Pretend:
                 cards.check_signed(answer.content, library, self._keys)
             except cards.NotSigned:
                 return
-            if json.loads(library)["version"] > self.cards_version() and not self._rules.check(library, []).get("problem"):
-                self._library = library
+            # The spare key wins over the first one, whatever the numbers. Otherwise only up, and at most 1000 at once.
+            spare, step = cards.signer(answer.content, library, self._keys) != self._keys[0].public_bytes_raw().hex(), json.loads(library)["version"] - self.cards_version()
+            if (spare > self._from_spare or spare == self._from_spare and 0 < step <= 1000) and not self._rules.check(library, []).get("problem"):
+                self._library, self._from_spare = library, spare
 
     def cards_version(self):
         return json.loads(self._library)["version"]

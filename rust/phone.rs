@@ -26,7 +26,8 @@
 //! CHANGELOG
 //! 0.4.0 -- Helping others: the page asks what helped, shows exactly what would be sent, and
 //!          sends it only after a yes. None of it is there if the app was built without the
-//!          address of our server. Tests can set the clock.
+//!          address of our server. Tests can set the clock. Under the verdict stands what to
+//!          try next, one step at a time, and in the end whom to call.
 //! 0.3.1 -- A saved password goes to a router only if that says which one it is, and it's
 //!          the one that took it. No password is sent over a Wi-Fi of which Android
 //!          doesn't say that it has one. While the router's password is on the screen,
@@ -990,8 +991,9 @@ impl Phone {
     }
 }
 
-// ---- The smart helper (AI1) ----
-// Not built yet. Owner C, step34-plan.md 8 and 11.
+// ---- A model for AI1 ----
+// There's none: AI1 picks with a rule of its own (ai1_advisor.rs). These places are kept free
+// for one, step34-plan.md 8 and 11.
 
 impl Phone {
     /// What Android says this phone is capable of.
@@ -1016,11 +1018,10 @@ impl Phone {
     }
 }
 
-/// What Engine.java calls in the process of the smart helper, which has no `App`.
+/// What Engine.java would call in the process of a model, which has no `App`.
 #[cfg(feature = "phone")]
 mod java_helper {
     use super::java::Nothing;
-    use super::manager::ai1_advisor;
     use jni::EnvUnowned;
     use jni::objects::{JClass, JString};
 
@@ -1028,13 +1029,9 @@ mod java_helper {
     extern "system" fn Java_io_github_ammarali99_networkapp_Engine_think<'a>(
         mut env: EnvUnowned<'a>,
         _: JClass<'a>,
-        job: JString<'a>,
+        _job: JString<'a>,
     ) -> JString<'a> {
-        env.with_env(|env| {
-            let job = job.try_to_string(env)?;
-            ai1_advisor::think(&job).map_or(Ok(JString::null()), |answer| env.new_string(answer))
-        })
-        .resolve::<Nothing>()
+        env.with_env(|_| Ok::<_, jni::errors::Error>(JString::null())).resolve::<Nothing>()
     }
 }
 

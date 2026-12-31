@@ -12,7 +12,7 @@
 <label class="tick"><input type="checkbox" name="sure" value="yes" required> Yes. My draft is replaced by these cards.</label><button>Go back</button></form></details></td></tr>
 </table></div>
 <div class="box"><h2>For the next version of the app</h2><p>Put the published cards and your own tests into the repository, so that the next app has them built in.</p>
-<div class="row">{% if used != built_in.version %}<a class="button" href="/versions/{{ used }}/cards.json">cards.json</a>{% endif %}<a class="button" href="/tests.json">My tests ({{ owns }})</a></div></div>
+<div class="row">{% if used != built_in.version %}<a class="button" href="/versions/{{ used }}/cards.json">cards.json</a>{% endif %}<a class="button" href="/tests">My tests ({{ owns }})</a></div></div>
 <div class="box"><h2>What happened here</h2><table>
 {% for d in diary %}<tr><td class="small when">{{ d.at.strftime("%d.%m. %H:%M") }}</td><td>{{ d.what }}</td></tr>{% endfor %}
 </table></div>

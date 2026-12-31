@@ -4,12 +4,15 @@
    { scenario, lang, welcomed, speed (1 = like real life, 20 = fast), checked (start with a finished check), after ("fixed", "not-yet", ...),
      router: { supported, saved, asks_name, can_remember, wifi_unknown, ... } (what the app knows about the router), blocked ("twice", "tries"), join (the phone leaves the Wi-Fi during a restart),
      help: { share: true | false | null, question: "is_it_back" | "what_helped" | null, newest: true, waiting: 1, sent: 2, library: 5, is_new: true, under: true } (helping others; without it the app has no server) }
+   With `by_hand`, "check" or "restart", every step of that lasts until the test calls window.demoNext(), however slow the computer is.
+     next: "own" | "card" | "do" | "ask" | "check" | "end" | "nobody" (what AI1 suggests under the verdict, in the words of A5; "own" is the verdict's own question or button)
    A restart of the router ends as `after` says, with one of the words in ENDS. The password that works is "geheim", any other is wrong. */
 (() => {
   const T = (en, ar) => ({ en, ar });
   const iso = (s) => `\u2068${s}\u2069`;
   const options = { scenario: "good", lang: "en", welcomed: true, speed: 1, checked: false, after: null, ...window.DEMO };
   const wait = (ms) => new Promise((done) => setTimeout(done, ms / options.speed));
+  const pass = (what, ms) => (options.by_hand === what ? new Promise((done) => { window.demoNext = done; }) : wait(ms));
   const restart = T("Unplug the router for 30 seconds, plug it back in, and wait 2 minutes.", "افصل الراوتر عن الكهرباء لمدة 30 ثانية، ثم أعد تشغيله وانتظر دقيقتين.");
   const back = T("Come back to this app.", "عُد إلى هذا التطبيق.");
   const visit = (en, ar) => ({ kind: "visit", label: T(en, ar) });
@@ -161,7 +164,7 @@
     const both = (text) => T(iso(text), iso(text)), r = (label, value, note = null) => ({ label, value, note }), how = HELPED[c.solved_by];
     return [r(T("Day", "اليوم"), both(c.day)), r(T("Router", "الراوتر"), both("TP-Link TL-WR840N (tplink_gdpr)")), r(T("What the app saw", "ما رآه التطبيق"), T([SIGNS.internet_down.en, SIGNS.on_wifi.en, "Problem: There is no internet", SIGNS.router_answers.en, SIGNS.told_no_red.en].join("\n"),
       [SIGNS.internet_down.ar, SIGNS.on_wifi.ar, "مشكلة: لا يوجد إنترنت", SIGNS.router_answers.ar, SIGNS.told_no_red.ar].join("\n"))), r(T("Its verdict", "حكمه"), T(`Probably: the internet company (card ${iso(c.card)})`, `على الأغلب: شركة الإنترنت (البطاقة ${iso(c.card)})`)),
-    r(T("What was tried", "ما جُرّب"), T("Restarted the router: it didn't help", "أُعيد تشغيل الراوتر: لم يفد ذلك")), r(T("The helper's suggestion", "اقتراح المساعد"), T("Nothing", "لا شيء")), r(T("How it ended", "كيف انتهى"), how ? T(`Solved. ${how.en}`, `انتهت المشكلة. ${how.ar}`) : T("Not solved", "لم تُحل المشكلة")),
+    r(T("What was tried", "ما جُرّب"), T("Restarted the router: it didn't help", "أُعيد تشغيل الراوتر: لم يفد ذلك")), r(T("What the app suggested", "ما اقترحه التطبيق"), T("Nothing", "لا شيء")), r(T("How it ended", "كيف انتهى"), how ? T(`Solved. ${how.en}`, `انتهت المشكلة. ${how.ar}`) : T("Not solved", "لم تُحل المشكلة")),
     r(T("App version", "إصدار التطبيق"), both(c.app)), r(T("Card version", "إصدار البطاقات"), both(String(c.library))), r(T("Random number", "رقم عشوائي"), both(`${c.id} (1)`), T("Only so that nothing is counted twice. It's new for each case.", "فقط كي لا يُحسب شيء مرتين. وهو جديد لكل حالة."))];
   };
   let finished = help && help.newest ? aCase("paid") : null, waitingCases = help ? Array.from({ length: help.waiting }, (_, i) => ({ id: 11 + i, case: aCase(["paid", "company"][i % 2]) })) : [];
@@ -195,10 +198,24 @@
         message: card.message ? T(`Hello, my home internet isn't working. I checked it with an app at 30 December, 14:20:\n${lines.map((l) => `- ${l.en}`).join("\n")}\nPlease check my line and tell me when it will work again.`,
           `مرحباً، الإنترنت في بيتي لا يعمل. فحصته بتطبيق في 30 ديسمبر 14:20:\n${lines.map((l) => `- ${l.ar}`).join("\n")}\nأرجو فحص الخط وإخباري متى سيعود.`) : null } };
   };
+  const NEXT = T("What to try next", "الخطوة التالية"), next = (kind, more) => ({ kind, head: NEXT, text: null, steps: [], question: null, button: null, message: null, own: false, action: null, pick: kind, ...more });
+  const suggested = () => ({
+    own: next("ask", { own: true }), ask: next("ask", { title: QUESTIONS.light[0], question: { id: "light", text: QUESTIONS.light[0], about: QUESTIONS.light[1], answers: Object.entries(QUESTIONS.light[2]).map(([id, text]) => ({ id, text })) } }),
+    card: next("card", { head: T("What to try next. Perhaps:", "الخطوة التالية. ربما:"), title: T("The wire between the router and the fibre box is probably loose", "السلك بين الراوتر وجهاز الفايبر غير موصول جيداً على الأغلب"),
+      text: T("This is only a guess, but it's quick to look at.", "هذا مجرد احتمال، لكن التأكد منه سريع."),
+      steps: [T("Push both ends of that wire in firmly, and see that the fibre box has power.", "ثبّت طرفي هذا السلك جيداً، وتأكد أن جهاز الفايبر موصول بالكهرباء."), call] }),
+    do: next("do", { title: RESTART, button: RESTART, action: "restart_router", text: T("Everyone on this Wi-Fi will be offline for about 3 minutes. No setting is changed.", "سينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. لن يتغير أي إعداد.") }),
+    check: next("check", { title: T("Check everything once more", "افحص كل شيء مرة أخرى"), text: T("The last check was only a short one. A whole one sees more.", "كان الفحص الأخير قصيراً. الفحص الكامل يرى أكثر.") }),
+    end: next("end", { head: null, title: T("There's nothing left to try here", "لم يبقَ شيء نجربه هنا"), text: T("Call your internet company now, or send them the ready message.", "اتصل الآن بشركة الإنترنت، أو أرسل إليها الرسالة الجاهزة.") }),
+    nobody: next("end", { head: null, title: T("There's nothing left to try here", "لم يبقَ شيء نجربه هنا"), text: T("If this Wi-Fi is yours, call your internet company. If not, ask the people it belongs to.", "إذا كانت هذه الشبكة لك، فاتصل بشركة الإنترنت. وإلا فاسأل أصحابها.") }),
+  }[options.next]);
   const placed = (path, place) => Object.fromEntries(Object.keys(path).map((k, i, all) => [k, !place ? path[k] : i < all.indexOf(place) ? (path[k] === "bad" ? "good" : path[k]) : i === all.indexOf(place) ? "bad" : "unknown"]));
   const makeReport = () => {
     const verdict = diagnose(), path = solvedAll ? good : placed(story.path, verdict && CARDS[verdict.verdict.card].place), found = story.problems.map((k) => ({ finding_id: `f-${k}`, fix_classification: "guided-fix", last_result: null, technical: `${PROBLEMS[k].rule_id}: evidence for ${k}`, ...PROBLEMS[k],
       can_fix: Boolean(PROBLEMS[k].button), solved: results[k] === "fixed", result: results[k] ? { status: results[k], text: STATUS[results[k]], technical: `A3: ${results[k]}` } : null }));
+    if (verdict && options.next) {
+      verdict.advice = suggested();
+    }
     const list = verdict ? [verdict, ...found] : found;
     const left = list.filter((p) => !p.solved && p.severity !== "info"), internet = path.internet === "good" || path.internet === "weak";
     const status = left.some((p) => p.severity === "critical") ? "problem" : left.length ? "attention" : "good";
@@ -228,7 +245,7 @@
     answers = phone.connection !== "wifi" && goal ? { goal } : {};
     for (const [stage, ms] of [["computer", 1500], ...(options.scenario === "frozen" ? [["starting", 9000]] : []), ["devices", 5000], ["wifi", 3500], ["internet", 7000], ["router", 3000], ["rules", 1500]]) {
       show({ type: "check", stage });
-      await wait(ms);
+      await pass("check", ms);
       if (story.after === "error" && stage === "internet") {
         emit({ type: "error", text: T("The check stopped before it was finished. Try again, or restart the app.", "توقف الفحص قبل أن يكتمل. حاول مرة أخرى أو أعد تشغيل البرنامج."), technical: "A1 stopped unexpectedly" });
         return end();
@@ -247,7 +264,7 @@
     if (!given.yes) {
       return end();
     }
-    const step = async (name, ms, more = {}) => { show({ type: "repair", finding_id, text: more.join ? LEFT : DOING[name], step: name, since: 0, join: false, ...more }); await wait(ms); };
+    const step = async (name, ms, more = {}) => { show({ type: "repair", finding_id, text: more.join ? LEFT : DOING[name], step: name, since: 0, join: false, ...more }); await pass("restart", ms); };
     await step("signing_in", 2500);
     ended = !its.saved && given.password !== "geheim" ? "wrong_password" : ENDS[options.after] ? options.after : "solved";
     its.saved = ended === "wrong_password" ? false : its.saved || given.remember;

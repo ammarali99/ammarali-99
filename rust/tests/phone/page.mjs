@@ -37,6 +37,20 @@ async function open({ size = [360, 800], dark = false, font = 100, calm = false,
   page.says = (text) => page.waitForFunction((x) => [...document.querySelectorAll("dialog[open] h1, main:not([hidden]) h1")].some((h) => h.textContent.replaceAll("\u2060", "").includes(x)), text);
   page.sent = () => page.evaluate(() => window.demoSent);
   page.back = () => page.evaluate(() => history.back());
+  /** With `by_hand`: the pretend engine takes its next step. */
+  page.next = () => page.evaluate(() => window.demoNext());
+  /** The clock goes on from the `from` seconds that the engine said, however slow this computer is, and it's never missing, whatever else is drawn. */
+  page.clock = async (from) => {
+    await page.evaluate(() => { window.without = 0; window.watch = new MutationObserver(() => { window.without += document.getElementById("since") ? 0 : 1; }); window.watch.observe(document.querySelector("#panel"), { childList: true, subtree: true }); });
+    for (let last = -1, i = 0; i < 2; i += 1) {
+      const [text, passed] = await page.evaluate(() => [document.getElementById("since").textContent, (performance.now() - heardAt) / 1000]), [, minutes, seconds] = text.match(/^(\d+):(\d\d)$/), shown = 60 * minutes + Number(seconds);
+      assert(shown > last && shown >= from && shown <= from + passed, `${text} is wrong, ${passed} seconds after ${from}`);
+      last = shown;
+      await page.evaluate(() => { window.receive({ type: "phone", ...phone, connection: "mobile", wifi: null }); draw(); });
+      await page.waitForFunction((x) => document.getElementById("since").textContent !== x, text);
+    }
+    assert.equal(await page.evaluate(() => { window.watch.disconnect(); return window.without; }), 0, "the clock was gone for a moment");
+  };
   return page;
 }
 
@@ -75,12 +89,13 @@ const TESTS = {
     return p;
   },
   async "a check shows its steps and ends"() {
-    const p = await open({ speed: 6 });
+    const p = await open({ by_hand: "check" });
     await p.key("big-check");
-    for (const words of ["Zajil starts at your phone", "Now he looks around", "listens to your Wi-Fi", "flies out to the internet", "asks your router"]) {
+    for (const words of ["Zajil starts at your phone", "Now he looks around", "listens to your Wi-Fi", "flies out to the internet", "asks your router", "Zajil is back"]) {
       await p.says(words);
+      assert.equal(await p.getAttribute("#tiles", "role"), "progressbar");
+      await p.next();
     }
-    assert.equal(await p.getAttribute("#tiles", "role"), "progressbar");
     await p.says("Everything works");
     assert.equal(await p.getAttribute("#tiles", "role"), null);
     return p;
@@ -360,7 +375,7 @@ const TESTS = {
     return p;
   },
   async "restart the router: the password, the waiting, solved"() {
-    const p = await open({ scenario: "restart", checked: true, speed: 5, answers: { light: "fine" }, router: { model: "<b>Archer</b> C6" } });
+    const p = await open({ scenario: "restart", checked: true, speed: 25, by_hand: "restart", answers: { light: "fine" }, router: { model: "<b>Archer</b> C6" } });
     assert.equal(await p.textContent('[data-k="big-main"]'), "Restart the router");
     assert.equal(await p.locator('#panel [data-k="second-guide"]').count(), 1, "the steps stay");
     await p.key("big-main");
@@ -397,11 +412,14 @@ const TESTS = {
     const seen = () => p.evaluate(() => document.documentElement.outerHTML + [...document.querySelectorAll("input, textarea")].map((n) => n.value) + JSON.stringify([state, now, phone, news, outcome, errors, queue, sheet, pages]) + JSON.stringify({ ...localStorage }) + JSON.stringify(history.state) + location);
     assert(!(await seen()).includes("geheim"));
     assert.equal(await p.locator(".clock").count(), 0, "nothing was sent yet");
+    await p.next();
     await p.waitForSelector("text=This takes about 3 minutes");
-    assert.match(await p.textContent("#since"), /^0:0\d$/);
+    await p.clock(0);
     assert.equal(await p.locator("#panel button").count(), 0, "what was sent can't be taken back");
+    await p.next();
     await p.waitForSelector("text=The router is back");
-    assert.match(await p.textContent("#since"), /^1:5\d$/);
+    await p.clock(110);
+    await p.next();
     await p.says("Solved!");
     await p.waitForSelector("text=the internet works again");
     assert(!(await seen()).includes("geheim"));
@@ -526,20 +544,26 @@ const TESTS = {
     }
   },
   async "restart the router: the phone left the Wi-Fi, and a page opened in the middle"() {
-    const p = await open({ scenario: "restart", checked: true, speed: 8, join: true, router: { saved: true } });
+    const p = await open({ scenario: "restart", checked: true, speed: 25, by_hand: "restart", join: true, router: { saved: true } });
     await p.key("second-restart");
     await p.click("dialog .big");
+    await p.says("Zajil is on it");
+    await p.next();
+    await p.waitForSelector("text=This takes about 3 minutes");
+    await p.next();
     await p.waitForSelector("text=The phone left your Wi-Fi");
     await p.says("Your turn");
     await p.key("big-wifi");
     assert.deepEqual((await p.sent()).slice(-1), [{ do: "open", what: "wifi" }]);
+    await p.next();
+    await p.waitForSelector("text=The router is back");
+    await p.next();
     await p.says("Solved!");
     const q = await open({ scenario: "restart", checked: true });
     const event = { type: "repair", finding_id: "verdict", text: { en: "The router is restarting.", ar: "x" }, step: "restarting", since: 83, join: false };
     await q.evaluate((now) => window.receive({ ...state, busy: true, now }), event);
     await q.says("Zajil is on it");
-    assert.match(await q.textContent("#since"), /^1:2[3-5]$/);
-    await q.waitForFunction(() => document.getElementById("since").textContent === "1:26");
+    await q.clock(83);
     // The question may be open too, and a state that tells it again leaves what is typed.
     const asks = { type: "question", kind: "restart", text: { en: "Restart?", ar: "x" }, yes: null, router: null, saved: false, asks_name: true };
     const r = await open({ scenario: "restart", checked: true });
@@ -680,6 +704,63 @@ const TESTS = {
     await p.says("Message for the company");
     return p;
   },
+  async "what to try next: one step, its button, and what it asks for"() {
+    let p;
+    const its = async (next, more = {}) => {
+      p = await open({ scenario: "restart", checked: true, answers: { light: "none" }, next, ...more });
+      assert.equal(await p.locator("#panel .big").count() + (await p.locator("#panel .answers").count() ? 1 : 0), 1, `${next}: one thing to do`);
+      const blame = await p.locator(".next").allInnerTexts();
+      assert(!/Certain:|Probably:/.test(blame.join()), "a suggestion blames nobody");
+      return (await p.locator("#panel .big").allInnerTexts()).join();
+    };
+    // The verdict's own button and question stay where they are, with a line above.
+    assert.equal(await its("own"), "Restart the router");
+    assert.deepEqual([await p.innerText('[data-k="next"]'), await p.locator(".next").count()], ["What to try next", 0]);
+    await its("own", { answers: {} });
+    const order = await p.locator('#panel [data-k="next"], #asked, #panel .answers').evaluateAll((all) => all.map((n) => n.dataset.k || n.id || n.className));
+    assert.deepEqual(order, ["next", "asked", "choice answers"]);
+
+    assert.equal(await its("card"), "Check again");
+    assert.match(await p.innerText(".next"), /^What to try next\. Perhaps:\s+The wire between[^]*1\s+Push both ends[^]*Check again$/);
+    assert.deepEqual([await p.locator('[data-k$="-check"]').count(), await p.locator('[data-k="second-restart"]:enabled').count(), await p.locator('[data-k="second-message"]').count()], [1, 1, 1], "the rest stays within reach");
+    await p.key("big-check");
+    assert.deepEqual((await p.sent()).at(-1), { do: "check" });
+
+    assert.equal(await its("check"), "Check again");
+    await p.key("big-check");
+    assert.deepEqual((await p.sent()).at(-1), { do: "check" }, "a whole one");
+
+    assert.equal(await its("do"), "Restart the router");
+    await p.key("big-next");
+    assert.deepEqual((await p.sent()).at(-1), { do: "fix", finding_id: "verdict", again: false, action: "restart_router" });
+    await p.says("Restart the router now?");
+
+    assert.equal(await its("ask"), "");
+    await p.key("answer-light-red");
+    assert.deepEqual((await p.sent()).at(-1), { do: "tell", scan_id: 1, question: "light", answer: "red" });
+
+    assert.equal(await its("end"), "Message for the company");
+    assert(!(await p.innerText(".next")).includes("What to try next"));
+    assert.equal(await p.locator('[data-k="second-message"]').count(), 0, "not twice");
+    assert.equal(await p.locator('[data-k="second-check"]').count(), 1);
+    await p.key("big-message");
+    await p.says("Message for the company");
+
+    // Nobody can be named: then somebody has to see the whole report.
+    p = await open({ scenario: "frozen", checked: true, next: "nobody" });
+    await p.key("big-send");
+    await p.says("Send the result");
+    return p;
+  },
+  async "what to try next: a visit that didn't help leads to it"() {
+    const p = await open({ scenario: "list", checked: true, answers: { goal: "home" }, after: "not-yet", next: "check" });
+    await p.evaluate(() => { const r = structuredClone(state); r.report.problems[0].verdict.question = null; window.receive(r); });
+    await p.key("second-visit");
+    await p.click("dialog .big");
+    await p.waitForSelector('[data-k="news"]');
+    assert.equal(await p.locator("#panel h1").innerText().then((x) => x.includes("Not solved")), false);
+    return p;
+  },
   async "the Wi-Fi list: the button that leads there stands before the answers"() {
     const p = await open({ scenario: "list", after: "not-yet", speed: 8 });
     await p.key("big-check");
@@ -730,11 +811,13 @@ const TESTS = {
 /** Every screen in both languages, both looks and three sizes: nothing sticks out, nothing too small to touch, enough contrast. */
 const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], devices: ["nav-devices"], more: ["nav-more"], history: ["nav-more", "history"], router: ["nav-more", "router"], "no router": ["nav-more", "router"], share: ["share"], place: ["#at-company"], question: ["big-main"],
   password: ["big-main"], saved: ["big-main"], restart: ["about"], "restart question": [], "restart blocked": [], "router can": ["nav-more", "router"], waiting: ["big-main", "answer"], join: ["big-main", "answer"], failed: ["big-main", "answer"], "wrong password": ["big-main", "answer"],
+  "next, own": [], "next, a card": [], "next, a repair": [], "next, the end": [],
   goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [], helped: [], "helped, a sheet": ["helped"], "share a case": ["share-case", "fold-raw-newest"], helping: ["nav-more", "help", "fold-sent"], "not helping": ["nav-more", "help"] };
 const CAN = { scenario: "restart", answers: { light: "fine" } };
 const PLAYED = { password: { ...CAN, router: { asks_name: true, wifi_unknown: true } }, saved: { ...CAN, router: { saved: true } }, restart: CAN, "restart question": { scenario: "restart" }, "restart blocked": { ...CAN, blocked: "tries" }, "router can": { router: { supported: true, saved: true } },
   waiting: { ...CAN, router: { saved: true }, speed: 1 }, join: { ...CAN, router: { saved: true } }, failed: { ...CAN, router: { saved: true }, after: "not_understood", speed: 100 }, "wrong password": { ...CAN, after: "wrong_password", router: { saved: true }, speed: 100 },
   helped: { scenario: "light", help: { question: "is_it_back" } }, "helped, a sheet": { scenario: "light", help: { question: "is_it_back", under: true } }, "share a case": { help: { newest: true } }, helping: { help: { share: true, waiting: 1, sent: 1, library: 5, is_new: true } }, "not helping": { help: { newest: true } },
+  "next, own": { scenario: "light", next: "own" }, "next, a card": { ...CAN, next: "card" }, "next, a repair": { ...CAN, next: "do" }, "next, the end": { ...CAN, next: "end" },
   question: { scenario: "nowifi" }, devices: { scenario: "many" }, "no router": { router: null }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
   ...Object.fromEntries(["fibre", "message", "fault"].map((k) => [k, { scenario: "light", answers: { light: "red" } }])) };
 async function look(name, options) {
@@ -786,17 +869,21 @@ for (const name of Object.keys(SCREENS)) {
 }
 
 let failed = 0;
-await Promise.all(Object.entries(TESTS).map(async ([name, run], i) => {
-  await new Promise((r) => setTimeout(r, i * 150));
-  try {
-    const page = await run();
-    if (page) {
-      assert.deepEqual(page.wrong, []);
+const waiting = Object.entries(TESTS); // A few at a time: the pretend engine doesn't wait for a computer that is too busy to look.
+await Promise.all(Array.from({ length: 6 }, async () => {
+  for (let next = waiting.shift(); next; next = waiting.shift()) {
+    const [name, run] = next;
+    try {
+      const page = await run();
+      if (page) {
+        assert.deepEqual(page.wrong, []);
+        await page.context().close();
+      }
+      console.log(`ok    ${name}`);
+    } catch (e) {
+      failed += 1;
+      console.log(`FAIL  ${name}\n      ${String(e.message).slice(0, 700)}`);
     }
-    console.log(`ok    ${name}`);
-  } catch (e) {
-    failed += 1;
-    console.log(`FAIL  ${name}\n      ${String(e.message).slice(0, 700)}`);
   }
 }));
 await browser.close();

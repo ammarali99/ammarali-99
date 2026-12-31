@@ -85,22 +85,18 @@ services:
       db: {condition: service_healthy}
     logging: *logging
 
-  # The nightly sorting by the smart helper. Only with: docker compose --profile ai up -d
+  # Sorts the situations every night by the app's own rule. Needs no AI model and little memory. If it's off, only the sorting is missing.
   presort:
     image: zajil-server
-    profiles: [ai]
     restart: unless-stopped
     command: ["python", "-m", "app.presort", "--nightly"]
-    environment:
-      <<: *settings
-      MODEL_FILE: /model/gemma-4-E2B-it.litertlm
-      MODEL_LIBRARY: /model/liblitert-lm.so
-    volumes: ["./model:/model:ro"]
+    environment: *settings
     networks: [inside]
     read_only: true
     tmpfs: ["/tmp:size=64m"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    mem_limit: 300m
     depends_on: [app]
     logging: *logging
 

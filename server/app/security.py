@@ -4,6 +4,7 @@ headers of the web page. Only Python's own library, so that setup.py runs withou
 import hashlib
 import hmac
 import ipaddress
+import re
 import secrets
 import threading
 import time
@@ -48,9 +49,15 @@ def new_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def token_hash(token: str) -> str:
-    """The database only knows this, so a stolen copy of it opens nothing."""
-    return hashlib.sha256(token.encode()).hexdigest()
+def is_token(token: str) -> bool:
+    """Whether it could be one of ours at all. Asked before the database is."""
+    return re.fullmatch("[A-Za-z0-9_-]{43}", token) is not None
+
+
+def token_hash(token: str, admin_hash: str) -> str:
+    """The database only knows this, so a stolen copy of it opens nothing. With a new password all of them change, so
+    whoever was signed in with the old one is out."""
+    return hashlib.sha256(f"{token} {admin_hash}".encode()).hexdigest()
 
 
 def hidden_word(token: str) -> str:
@@ -75,7 +82,7 @@ class Tries:
         """`right` does the checking. None: too many wrong ones, nothing was checked. One at a time, so that a
         hundred at once don't slip through."""
         with self._lock:
-            now, who = self._clock(), _number(self._key, address)
+            now, who = self._clock(), _number(self._key, _home_of(address))
             self._wrong = [(t, w) for t, w in self._wrong if now - t < self.SECONDS]
             its = sum(w == who for _, w in self._wrong)
             if its >= self.MOST or len(self._wrong) >= self.IN_ALL and who not in self._known:
@@ -91,7 +98,7 @@ class Limits:
     """How often one address may ask in an hour. An address is never kept: only a number made from it with a random
     key, and both are thrown away."""
 
-    ADDRESSES = 200_000  # More than these are no real phones: start over instead of filling the memory.
+    ADDRESSES = 200_000  # More than these are no real phones. Then new ones wait for the next hour, instead of all starting over.
 
     def __init__(self, clock=time.time):
         self._clock, self._lock, self._hour, self._day = clock, threading.Lock(), None, None
@@ -102,24 +109,43 @@ class Limits:
         with self._lock:
             if self._day != now // 86400:
                 self._day, self._key = now // 86400, secrets.token_bytes(32)
-            if self._hour != now // 3600 or len(self._counts) >= self.ADDRESSES:
+            if self._hour != now // 3600:
                 self._hour, self._counts = now // 3600, {}
-            who = _number(self._key, address, what)
-            self._counts[who] = self._counts.get(who, 0) + 1
-            return self._counts[who] <= most
+            # Somebody with a /48 of IPv6 has 65,536 homes. All of them together get half as much again as one.
+            asked = [(_number(self._key, _home_of(address), what), most)]
+            if block := _block_of(address):
+                asked.append((_number(self._key, block, what), most * 3 // 2))
+            new = sum(who not in self._counts for who, _ in asked)
+            full = new and len(self._counts) + new > self.ADDRESSES
+            if full or any(self._counts.get(who, 0) >= its_most for who, its_most in asked):
+                return False
+            for who, _ in asked:
+                self._counts[who] = self._counts.get(who, 0) + 1
+            return True
 
 
-def _number(key: bytes, address: str, what: str = "") -> bytes:
+def _number(key: bytes, home: str, what: str = "") -> bytes:
     """Stands for an address. Without the key, which is only in memory, nobody can find out which."""
-    return hmac.new(key, f"{what} {_home_of(address)}".encode(), hashlib.sha256).digest()[:16]
+    return hmac.new(key, f"{what} {home}".encode(), hashlib.sha256).digest()[:16]
+
+
+def _read(address: str):
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return None
+    return ip.version == 6 and ip.ipv4_mapped or ip
 
 
 def _home_of(address: str) -> str:
     """With IPv6 every home has a whole block of addresses, so the block counts."""
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
+    ip = _read(address)
+    if ip is None:
         return "unknown"
-    if ip.version == 6 and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
     return str(ip) if ip.version == 4 else str(ipaddress.ip_network((ip, 64), strict=False))
+
+
+def _block_of(address: str) -> str | None:
+    """The /48 around an IPv6 address: what one customer can get from many companies for the asking."""
+    ip = _read(address)
+    return None if ip is None or ip.version == 4 else str(ipaddress.ip_network((ip, 48), strict=False))

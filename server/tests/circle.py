@@ -17,7 +17,7 @@ import httpx
 import phones
 import postgres
 from browser import sign_page
-from conftest import A2_RULES, PASSWORD, Browser, case, keys
+from conftest import A2_RULES, PASSWORD, RUST, Browser, case, keys
 from phones import MARKERS
 from running import server
 
@@ -38,6 +38,7 @@ class Owner(Browser):
         answer = self.client.post("/sign-in", data={"name": "owner", "password": PASSWORD}, headers={"Origin": address})
         assert answer.status_code == 303, answer.text
         self.client.headers["Cookie"] = answer.headers["set-cookie"].split(";")[0]
+        self.signed_last = RUST / "data/cards.json"
 
     def publish(self, folder: Path, why: str) -> int:
         """From the clean check to the published version, with sign.html in between. Returns the number."""
@@ -48,8 +49,9 @@ class Owner(Browser):
         version = int(page.rsplit("/", 1)[1])
         unsigned, signed = folder / f"cards-{version}.json", folder / f"cards-{version}.signed.json"
         unsigned.write_bytes(self.client.get(f"{page}/cards.json").content)
-        done = sign_page("sign", KEY_PASSWORD, folder / "cards-key.json", unsigned, signed)
-        assert done["name"] == signed.name and not done["bad"], done
+        done = sign_page("sign", KEY_PASSWORD, folder / "cards-key.json", unsigned, signed, self.signed_last)
+        assert done["name"] == signed.name and not done["bad"] and not done["loud"] and any("(subscription)" in c for c in done["changes"]), done
+        self.signed_last = signed
         self.send(f"{page}/signed", file=(signed.name, signed.read_bytes()))
         self.send(f"{page}/publish")
         assert "Published." in self.text

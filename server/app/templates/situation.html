@@ -19,7 +19,7 @@
 {% if used.text %}<p>{{ used.text.meaning.en }}</p>{% else %}<p class="soft">This card uses the app's own words for the problem.</p>{% endif %}
 <p class="small">To blame: {{ plain.WHO.get(used.who, used.who) }} ({{ plain.SURE.get(used.sure, used.sure) | lower }})</p>
 {% else %}<p>No card fits these signs.</p>{% endif %}
-{% if s.presort %}<p class="small">The helper on this server suggests: <span class="id">{{ s.presort.pick or "none of the cards" }}</span></p>{% endif %}
+{% if s.presort %}<p class="small">Suggested by the app's rules: <span class="id">{{ s.presort.pick or "none of the cards" }}</span></p>{% endif %}
 </div>
 </div>
 
@@ -56,7 +56,7 @@
 {% for m in models %}<tr><td class="soft">Model {{ m.what }}</td><td class="n">{{ m.n }}</td></tr>{% endfor %}
 </table><p class="small soft">A model is only shown from {{ few }} cases on.</p></div>
 {{ counts("When", months, none) }}
-{% if picks | rejectattr("what", "none") | list %}{{ counts("What the helper on the phones suggested", picks, {none: "Nothing"}) }}{% endif %}
+{% if picks | rejectattr("what", "none") | list %}{{ counts("What the app on the phones suggested", picks, {none: "Nothing"}) }}{% endif %}
 </div>
 
 <form class="box" method="post" action="/situations/{{ s.key }}">

@@ -5,10 +5,13 @@ sender's address is used for the limits, in memory only, and goes nowhere else."
 
 import hashlib
 import json
+import logging
 import re
 import threading
+import time
 from datetime import date
 
+import psycopg
 from fastapi import APIRouter, Request
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
@@ -20,10 +23,11 @@ CASE_MOST = 8 * 1024
 # For one address. A phone sends at most one case and one question an hour, but a mobile company, and often an internet
 # company too, puts hundreds or thousands of customers behind one address, and after a big fault they all come at once.
 # So these are numbers of phones. A question costs next to nothing. And 24 * 500 cases are still not a whole day's,
-# so one address alone can never shut out all others.
+# so one address alone can never shut out all others. Nor can a /48 of IPv6, which gets half as much again (see Limits).
 CASES_AN_HOUR, QUESTIONS_AN_HOUR, CASES_A_DAY = 500, 3000, 20_000
 
 router = APIRouter()
+log = logging.getLogger("server")
 
 
 # ---- What a case may hold: the table in 4.2 of the plan ----
@@ -178,6 +182,9 @@ async def take_case(request: Request):
     app = request.app.state
     if not app.limits.allow("case", address(request), CASES_AN_HOUR):
         return JSONResponse({}, 429)
+    # A web page elsewhere can send other types from its visitors' browsers without asking. This one it can't.
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        return JSONResponse({}, 415)
     try:
         case = app.case_check.read(await request.body())  # main.py stops a body over the limit.
     except Refused as e:
@@ -205,15 +212,48 @@ def give_cards(request: Request, have: str = ""):
     if not re.fullmatch(r"\d{1,5}", have, re.ASCII):
         return JSONResponse({"field": "have"}, 422)
     with app.db.open() as c:
-        newer = c.execute("SELECT signed FROM releases WHERE state = 'published' AND version > %s "
-                          "ORDER BY version DESC LIMIT 1", [int(have)]).fetchone()
-    if newer is None:
+        newest = c.execute("SELECT version, signed, signed_by FROM releases WHERE state = 'published' "
+                           "ORDER BY version DESC LIMIT 1").fetchone()
+        fits = newest and (newest["version"] > int(have) or replaces_foreign(app, c, newest, int(have)))
+    if not fits:
         return Response(status_code=204)
-    return Response(newer["signed"], media_type="application/json")
+    return Response(newest["signed"], media_type="application/json")
+
+
+def replaces_foreign(app, c, newest: dict, have: int) -> bool:
+    """Whether the phone may have cards that somebody else made with a stolen key, under a number above all of ours. To a phone,
+    cards signed with the spare key are better than any signed with the first one, whatever their number. So it gets ours."""
+    if not newest["signed_by"] or have <= max(newest["version"], app.repo_library["version"]):
+        return False
+    changed = newest["signed_by"] != app.keys[0].public_bytes_raw().hex() or c.execute(
+        "SELECT 1 FROM releases WHERE signed_by <> %s AND version < %s LIMIT 1", [newest["signed_by"], newest["version"]]).fetchone()
+    # One of ours that isn't handed out any more, but signed with the same key: the phone would keep that.
+    ours = c.execute("SELECT 1 FROM releases WHERE version = %s AND signed_by = %s", [have, newest["signed_by"]]).fetchone()
+    return bool(changed) and not ours
+
+
+class Health:
+    """Asks the database only every few seconds, however many ask here."""
+
+    SECONDS = 5
+
+    def __init__(self, db, clock=time.monotonic):
+        self._db, self._clock, self._lock, self._until, self._fine = db, clock, threading.Lock(), None, False
+
+    def fine(self) -> bool:
+        with self._lock:
+            if self._until is None or self._clock() >= self._until:
+                try:
+                    with self._db.open() as c:
+                        c.execute("SELECT 1")
+                    self._fine = True
+                except psycopg.Error as e:
+                    self._fine = False
+                    log.error("the database: %s", type(e).__name__)
+                self._until = self._clock() + self.SECONDS
+            return self._fine
 
 
 @router.get("/health")
 def health(request: Request):
-    with request.app.state.db.open() as c:
-        c.execute("SELECT 1")
-    return {"ok": True}
+    return {"ok": True} if request.app.state.health.fine() else JSONResponse({}, 500)

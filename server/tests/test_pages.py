@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 
 import postgres
@@ -22,6 +23,10 @@ def test_pages_on_a_phone_and_on_a_computer(pg):
         # httpx doesn't send a "Secure" cookie over http; browsers do for this computer.
         signed_in = owner.client.post("/sign-in", data={"name": "owner", "password": PASSWORD}, headers={"Origin": address})
         owner.client.headers["Cookie"] = signed_in.headers["set-cookie"].split(";")[0]
+        owner.open("/")
+        path = re.search(r"/situations/\w+", owner.answer.text)[0]
+        owner.open(path)
+        owner.send(path, "right")
         owner.open("/cards/vpn")
         owner.send("/cards/vpn", "save", **{"who": "phone", "place": "5"})
         owner.open("/version")
@@ -30,8 +35,8 @@ def test_pages_on_a_phone_and_on_a_computer(pg):
         owner.send("/cards/ask_light", "save", place="34")
         assert "fail" in owner.text
         done = subprocess.run(["node", HERE / "pages.mjs", address, PASSWORD, *filter(None, [os.environ.get("PICTURES")])],
-                              capture_output=True, text=True, timeout=300)
+                              capture_output=True, text=True, timeout=600)
         assert done.returncode == 0, done.stderr[-3000:]
         found = json.loads(done.stdout)
-        assert found["wrong"] == [] and found["seen"] == 4 * 13
+        assert found["wrong"] == [] and found["seen"] == 7 * 14
     assert program.said == ""  # Not a word in the log.

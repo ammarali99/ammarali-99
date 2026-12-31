@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Is the smart helper's model good enough? Asks it about the unsure situations of picks.json.
 
-  try_model.py --check                        only looks at picks.json: no model, exit code 1 if something is wrong
+  try_model.py --check                        only looks at picks.json and by_hand.json: exit code 1 if something is wrong
+  try_model.py --write                        makes by_hand.json, what the rule of the app picks, after a change of `by_hand`
   try_model.py --rules                        what simple rules without a model would pick
   try_model.py --show 3 (or H3)               prints a question as the model gets it, in every way of asking
   try_model.py --model F.litertlm --way why   the trial. Needs: pip install litert-lm-api==0.21.0
@@ -28,6 +29,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CARDS = HERE.parent.parent / "data" / "cards.json"
+BY_HAND = HERE / "by_hand.json"
 
 # ---- The question, as in 11.4 ----
 
@@ -517,7 +519,9 @@ def by_kind(*kinds):
 
 
 def by_hand(s):
-    """The best simple rule. Written with situations 1 to 40 in view, before the held-out ones were judged."""
+    """The best simple rule. Written with situations 1 to 40 in view, before the held-out ones were judged.
+    The app has the same one: `pick` in rust/ai1_advisor.rs. What this one picks is kept in by_hand.json, and a test
+    there compares the two."""
     offered = s["choices"]
     signs, ends = set(s["signs"]), {t["what"]: t["end"] for t in s["tried"]}
 
@@ -538,6 +542,9 @@ def by_hand(s):
     # With a weak signal the silence says nothing about the router.
     if "router_silent" in signs and "wifi_weak" in signs:
         return "none"
+    # The router is connected to the company, so what doesn't answer, or answers with a page of its own, comes after it.
+    if "wan_up" in signs and (best := first_of("card:company_up")):
+        return best
     # What can be looked at in the house, then the company if there's no light that could tell.
     light = signs & {"told_no_red", "told_no_light"}
     if light and (best := first_of("card:wire_loose", "card:link_down")):
@@ -563,6 +570,12 @@ def sets(picks):
     """The two sets with their numbers, without the situations in which nobody is asked."""
     for title, part, mark in (("Situations 1-40", "situations", ""), ("HELD OUT H1-H20", "held_out", "H")):
         yield title, [(f"{mark}{n}", s) for n, s in enumerate(picks[part], 1) if s["choices"]]
+
+
+def picks_by_hand(picks):
+    """What the rule picks in all 60 situations, for the test of the Rust rule."""
+    lines = [json.dumps([s["name"], by_hand(s)], ensure_ascii=False) for s in picks["situations"] + picks["held_out"]]
+    return "[\n" + ",\n".join(lines) + "\n]\n"
 
 
 def rules():
@@ -746,6 +759,7 @@ def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--check", action="store_true")
     args.add_argument("--rules", action="store_true")
+    args.add_argument("--write", action="store_true", help="make by_hand.json again")
     args.add_argument("--show", metavar="N")
     args.add_argument("--model", metavar="FILE")
     args.add_argument("--way", choices=WAYS, default="plain")
@@ -756,8 +770,13 @@ def main():
     args = args.parse_args()
     if args.worker:
         return worker(args.worker, args.cache)
+    if args.write:
+        BY_HAND.write_text(picks_by_hand(load()[0]), encoding="utf-8")
+        return 0
     if args.check:
         wrong = check(*load())
+        if BY_HAND.read_text(encoding="utf-8") != picks_by_hand(load()[0]):
+            wrong.append("by_hand.json: it's old. Make it again with --write")
         print("\n".join(wrong) or "picks.json is in order")
         return 1 if wrong else 0
     if args.rules:

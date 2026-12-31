@@ -131,7 +131,8 @@ class Engine {
   async kill() { this.program.kill("SIGKILL"); await this.gone; running.delete(this); }
 }
 
-async function open(facts, { folder, server, welcomed = true, lang, size = [360, 760], font = 16, calm = true } = {}) {
+/** `slow`: so many milliseconds pass before the engine hears a tap, as on a busy phone. */
+async function open(facts, { folder, server, welcomed = true, lang, size = [360, 760], font = 16, calm = true, slow = 0 } = {}) {
   const engine = new Engine(facts, folder, server);
   await engine.ready;
   if (welcomed) {
@@ -144,7 +145,7 @@ async function open(facts, { folder, server, welcomed = true, lang, size = [360,
   p.on("console", (m) => ["error", "warning"].includes(m.type()) && p.wrong.push(m.text()));
   p.on("pageerror", (e) => p.wrong.push(`${e} ${e.stack}`));
   await p.route("**/*", (route) => (route.request().url() === HOME ? route.fulfill({ contentType: "text/html; charset=utf-8", body: html.replaceAll("NONCE", "seam") }) : route.abort()));
-  await p.exposeFunction("toEngine", (command) => engine.write(JSON.parse(command)));
+  await p.exposeFunction("toEngine", async (command) => { await sleep(slow); engine.write(JSON.parse(command)); });
   await p.addInitScript(() => { window.ipc = { postMessage: (s) => window.toEngine(s), drawn() {} }; });
   engine.page = p;
   if (font !== 16) {
@@ -164,7 +165,7 @@ async function checked(facts, options = {}) {
   const p = await open(facts, options), from = p.engine.events.length;
   await p.key("big-check");
   if (asksFirst(facts)) {
-    await p.says("ماذا تريد أن تصلح؟");
+    await p.says(options.lang === "en" ? "What do you want to fix?" : "ماذا تريد أن تصلح؟");
     await p.key(`goal-${options.goal || "mobile"}`);
   }
   p.state = await p.engine.done(from);
@@ -197,6 +198,51 @@ async function unseen(p) {
   const seen = JSON.stringify([p.engine.events, p.engine.calls, p.engine.router]) + files.join() + p.engine.errors + await p.content() + await p.evaluate(() => JSON.stringify([...document.querySelectorAll("input")].map((n) => n.value)));
   assert(files.length > 2 && !forms.some((form) => seen.includes(form)), "the password is somewhere");
 }
+
+/* ---- What to try next: whole stories, with everything that the customer sees ---- */
+const ACCESS = { location: "granted", wifi: { ssid: "MyHome" } }; // The app knows the Wi-Fi's name.
+const RED = "Is the LOS light on the fibre box red?", LIGHT = "Yes, red / No / I can't find it", AGAIN = "Check again", STEPS = "Show me step by step", END = "There's nothing left to try here", LETTER = "Message for the company";
+/** The heading, what to try next, "?" if that's only a guess, and the button or the answers. */
+const seen = (p) => p.evaluate(() => {
+  const text = (n) => (n ? n.textContent.replaceAll("\u2060", "").replace(/[\u2068\u2069]/g, "") : null), one = (s) => document.querySelector(`#panel ${s}`);
+  const next = one(".next"), own = one('[data-k="next"]'), answers = [...document.querySelectorAll("#panel .answers button")], bigs = document.querySelectorAll("#panel .big");
+  const button = answers.length ? answers.map(text).join(" / ") : bigs.length === 1 ? text(bigs[0]) : `${bigs.length} big buttons`;
+  const step = next ? text(next.querySelector("h2")) : own ? text(one("#asked")) || button : null;
+  return [text(one("h1")), step && next && /Perhaps/.test(text(next.querySelector(".group"))) ? `${step}?` : step, button];
+});
+async function sees(p, ...expected) {
+  await p.waitForFunction((title) => document.querySelector("#panel h1").textContent.replaceAll("\u2060", "") === title, expected[0], { timeout: 30000 }).catch(() => {});
+  await sleep(100);
+  assert.deepEqual(await seen(p), expected);
+  const words = await p.panel();
+  assert(!OTHER.en.test(words) && !/smart|\bAI\b/i.test(words), words);
+  const step = expected[1];
+  if (step && step !== END) {
+    p.steps = p.steps || [];
+    assert(!p.steps.includes(step), `twice: ${step}`);
+    p.steps.push(step);
+  }
+}
+/** The person did what it says, and checks again. */
+async function checksAgain(p, facts) {
+  const from = p.engine.events.length;
+  if (facts) { p.engine.write({ facts }); }
+  await p.click('#panel [data-k$="-check"]');
+  p.state = await p.engine.done(from);
+}
+/** Goes to the phone's settings and comes back. */
+async function visits(p, facts) {
+  await p.click("#panel .big");
+  await p.click("dialog .big");
+  await p.engine.until((e) => e.waiting && !e.told);
+  await sleep(150);
+  p.engine.events.filter((e) => e.waiting).forEach((e) => { e.told = true; });
+  const from = p.engine.events.length;
+  p.engine.away(facts);
+  p.state = await p.engine.done(from);
+}
+const begins = (facts, goal) => checked(facts, { lang: "en", ...(goal ? { goal } : {}) });
+const FIXED = phone(ACCESS), NOTHING = { validated: false, ...ACCESS };
 
 /* ---- Our server, for helping others: it takes every case and has no newer cards ---- */
 async function ourServer() {
@@ -305,15 +351,17 @@ async function everyWord(p, lang) {
 
 const TESTS = {
   async "first start in Arabic: nothing in between but the check"() {
-    const p = await open(phone({ stage_ms: 300 }), { welcomed: false, calm: false });
+    const p = await open(phone({ stage_ms: 300 }), { welcomed: false, calm: false, slow: 400 });
     assert.equal(await p.getAttribute("html", "dir"), "rtl");
     await p.key("ar");
     await p.says("هذا زاجل");
-    await p.evaluate(() => { window.titles = []; new MutationObserver(() => { const h = document.querySelector("#panel h1"); if (h && h.textContent !== window.titles.at(-1)) { window.titles.push(h.textContent); } }).observe(document.querySelector("#panel"), { childList: true, subtree: true }); });
+    await p.evaluate(() => { window.titles = []; new MutationObserver(() => { const h = document.querySelector("#panel h1"); if (h && !welcoming() && h.textContent !== window.titles.at(-1)) { window.titles.push(h.textContent); } }).observe(document.querySelector("#panel"), { childList: true, subtree: true }); });
     await p.key("big-main");
     await p.says(FINE);
     const titles = await p.evaluate(() => window.titles);
-    assert(titles.length >= 6 && titles.slice(1, -1).every((t) => /زاجل|الآن/.test(t)), titles.join(" > "));
+    // From the tap until the engine's first word: something happens, and nothing is claimed yet. Then every step of the check,
+    // one after the other, and the result.
+    assert.deepEqual(titles, ["لحظة من فضلك…", "يبدأ زاجل من هاتفك", "الآن ينظر حوله في شبكتك", "الآن يستمع إلى الواي فاي", "الآن يطير إلى الإنترنت", "الآن يسأل الراوتر", "عاد زاجل", FINE]);
     return p;
   },
   async "take me there: solved, and it's in the history without an undo"() {
@@ -710,6 +758,178 @@ const TESTS = {
     await p.says("تم حل المشكلة");
     assert.deepEqual([p.engine.router, existsSync(`${p.engine.folder}/credentials.vault`)], [["login admin", "login boss", "restart"], false]);
     await unseen(p);
+    return p;
+  },
+  async "next: the line is cut"() {
+    const cut = phone(NOTHING, DOWN), p = await begins(cut);
+    await sees(p, "No internet reaches your router", RED, LIGHT);
+    await p.key("answer-light-red");
+    await sees(p, "The fibre line has no signal", null, STEPS);
+    await checksAgain(p);
+    await sees(p, "The fibre line has no signal", END, LETTER);
+    assert((await p.panel()).includes("Call your internet company now"));
+    await p.key("big-message");
+    await p.says("Message for the company");
+    assert.match(await p.textContent("#page .letter"), /LOS light is red[^]*Please check my line/);
+    await p.evaluate(() => { goHome(); draw(); });
+    await checksAgain(p, FIXED);
+    await p.says("It works again");
+    return p;
+  },
+  async "next: the router is frozen"() {
+    const p = await begins(phone(NOTHING, DOWN, SILENT, WAITED));
+    await sees(p, "The router is probably frozen", null, STEPS);
+    await checksAgain(p); // The person unplugged it.
+    await sees(p, "The router is probably frozen", END, LETTER);
+    await p.key("big-message");
+    await p.key("big-main");
+    await sleep(200);
+    const [what, text] = p.engine.calls.at(-1);
+    assert(what === "share" && /my home internet isn't working[^]*The router answers nothing at all/.test(text), text);
+    await p.evaluate(() => { goHome(); draw(); });
+    await checksAgain(p, FIXED);
+    await p.says("It works again");
+    return p;
+  },
+  async "next: the subscription isn't paid"() {
+    const pay = phone({ ...NOTHING, captive: true }, DOWN, { captive_portal: { portal_detected: true, status_code: 302, error: null } }, UPNP("Up", "Connected", "100.64.3.2")), p = await begins(pay);
+    await sees(p, "This network wants you to sign in first", "Open Wi-Fi settings", "Open Wi-Fi settings");
+    await visits(p);
+    await sees(p, "This network wants you to sign in first", "The problem is probably at your internet company?", AGAIN);
+    assert((await p.innerText(".next")).includes("Your router is connected to the company"), "it said so");
+    assert((await p.innerText('[data-k="news"]')).length > 10, "it says that the visit didn't help");
+    await checksAgain(p);
+    await sees(p, "This network wants you to sign in first", END, "Send this result to someone");
+    assert((await p.panel()).includes("If this Wi-Fi is yours, call your internet company."));
+    await checksAgain(p, FIXED);
+    await p.says("It works again");
+    return p;
+  },
+  async "next: the internet company is down"() {
+    const p = await begins(merge(stuck({}, false), ACCESS));
+    await sees(p, "No internet reaches your router", RED, LIGHT);
+    await p.key("answer-light-fine");
+    await sees(p, "The problem is probably at your internet company", null, "Restart the router");
+    const from = p.engine.events.length;
+    await p.key("big-main");
+    await p.fill('[data-k="router-password"]', SECRET);
+    await p.click("dialog .big");
+    await p.engine.until((e) => e.type === "visited" && e.status === "no-help", from);
+    await p.engine.done(from);
+    await sees(p, "The problem is probably at your internet company", "The wire between the router and the fibre box is probably loose?", AGAIN);
+    const wire = await p.innerText(".next");
+    assert(!wire.includes("Unplug"), "that was just done");
+    assert(wire.includes("only a guess") && !wire.includes("The router says"), "it never said that");
+    await checksAgain(p);
+    await sees(p, "The problem is probably at your internet company", END, LETTER);
+    await checksAgain(p);
+    await sees(p, "The problem is probably at your internet company", END, LETTER);
+    assert.deepEqual(p.engine.router, ["login admin", "restart"]);
+    return p;
+  },
+  async "next: the phone isn't on the home Wi-Fi"() {
+    const p = await begins(phone({ ...SEEN, wifi: { ssid: "MyHome" }, networks: around }));
+    const out = phone({ ...MOBILE, ...SIM, ...SEEN, networks: around });
+    p.engine.away(out);
+    await p.says("Your phone says the internet works");
+    await p.click('[data-k$="-check"]');
+    await p.key("goal-home");
+    await sees(p, "A Wi-Fi you used before is in sight", null, "Open Wi-Fi settings");
+    await visits(p, out);
+    await sees(p, "Not solved yet", null, STEPS);
+    await p.click("#panel .second"); // Try again.
+    await p.click("dialog .big");
+    await sleep(300);
+    p.engine.away(phone({ ...SEEN, wifi: { ssid: "MyHome" }, networks: around }));
+    await p.says("Solved!");
+    p.state = await p.engine.done(p.engine.events.length - 1);
+    await p.key("big-main");
+    await p.says("Everything works");
+    return p;
+  },
+  async "next: a VPN, and the line behind it"() {
+    const p = await begins(phone({ ...NOTHING, vpn: true }, DOWN));
+    await sees(p, "A VPN is on, and nothing gets through", "Open VPN settings", "Open VPN settings");
+    await visits(p);
+    await sees(p, "Not solved yet", null, STEPS);
+    await p.key("text-Close");
+    await sees(p, "A VPN is on, and nothing gets through", null, "Open VPN settings");
+    await visits(p, phone(NOTHING, DOWN));
+    await p.waitForSelector("text=Next problem");
+    await p.key("big-main");
+    await sees(p, "No internet reaches your router", RED, LIGHT);
+    await p.key("answer-light-none"); // The check after a visit was only a quick one.
+    await sees(p, "The line or the internet company", "Check everything once more", AGAIN);
+    await checksAgain(p);
+    await sees(p, "The line or the internet company", "The wire between the router and the fibre box is probably loose?", AGAIN);
+    await checksAgain(p);
+    await sees(p, "The line or the internet company", "The problem is probably at your internet company?", AGAIN);
+    await checksAgain(p);
+    await sees(p, "The line or the internet company", END, LETTER);
+    return p;
+  },
+  async "next: the hotspot of another phone"() {
+    const p = await begins(phone({ ...NOTHING, metered: true }, DOWN));
+    await sees(p, "This Wi-Fi seems to come from another phone", null, STEPS);
+    await checksAgain(p);
+    await sees(p, "This Wi-Fi seems to come from another phone", END, "Send this result to someone");
+    assert((await p.panel()).includes("Ask whoever owns the other phone"));
+    await checksAgain(p, phone({ ...ACCESS, metered: true }));
+    await p.says("It works again");
+    return p;
+  },
+  async "next: the sign-in page of a cafe"() {
+    const cafe = phone({ validated: false, captive: true, location: "granted", wifi: { ssid: "Cafe", open: true } }, DOWN, { captive_portal: { portal_detected: true, status_code: 302, error: null } }), p = await begins(cafe);
+    await sees(p, "This network wants you to sign in first", "Open Wi-Fi settings", "Open Wi-Fi settings");
+    await visits(p);
+    await sees(p, "Not solved yet", null, STEPS);
+    await p.key("text-Close");
+    await checksAgain(p);
+    await sees(p, "This network wants you to sign in first", END, "Send this result to someone");
+    assert((await p.panel()).includes("ask the people it belongs to"));
+    assert.equal(await p.locator('[data-k="second-visit"]:enabled').count(), 1, "signing in is still possible");
+    await p.key("second-visit");
+    await p.click("dialog .big");
+    await sleep(300);
+    p.engine.away(phone({ location: "granted", wifi: { ssid: "Cafe", open: true } }));
+    await p.says("Solved!");
+    return p;
+  },
+  async "next: the mobile data is used up"() {
+    const p = await begins(phone({ ...MOBILE, ...SIM, validated: false }, DOWN), "mobile");
+    await sees(p, "Mobile data gets nothing through", null, STEPS);
+    await checksAgain(p);
+    await sees(p, "Mobile data gets nothing through", END, LETTER);
+    assert((await p.panel()).includes("Call your mobile company now"));
+    await p.key("big-message");
+    assert.match(await p.textContent("#page .letter"), /the mobile data on my phone isn't working/);
+    await p.evaluate(() => { goHome(); draw(); });
+    await checksAgain(p, phone({ ...MOBILE, ...SIM }));
+    await p.says("It works again");
+    return p;
+  },
+  async "next: after a restart that took long"() {
+    const p = await begins(merge(stuck({ states: ["silent"] }), ACCESS));
+    await sees(p, "No internet reaches your router", RED, LIGHT);
+    await p.key("second-restart");
+    await p.fill('[data-k="router-password"]', SECRET);
+    await p.click("dialog .big");
+    await p.waitForSelector("text=The router is restarting");
+    p.engine.write({ facts: { ...phone(ALONE), router_plays: { states: ["silent"] } } });
+    await p.engine.until((e) => e.type === "visited" && e.status === "unconfirmed");
+    await p.engine.done(p.engine.events.length - 1).catch(() => {});
+    await sleep(500);
+    p.steps = []; // The router was off since then, so the light is looked at again.
+    await checksAgain(p, merge(stuck({}, false), { ...ACCESS, network: "10" }));
+    await sees(p, "No internet reaches your router", RED, LIGHT);
+    await p.key("answer-light-none");
+    await sees(p, "The line or the internet company", "The router has only just started?", AGAIN);
+    await checksAgain(p);
+    await sees(p, "The line or the internet company", "The wire between the router and the fibre box is probably loose?", AGAIN);
+    await checksAgain(p);
+    await sees(p, "The line or the internet company", "The problem is probably at your internet company?", AGAIN);
+    await checksAgain(p);
+    await sees(p, "The line or the internet company", END, LETTER);
     return p;
   },
   async "helping: the case is shown first, and sent letter for letter after a yes"() {

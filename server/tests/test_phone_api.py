@@ -6,15 +6,15 @@ import time
 
 import postgres
 import pytest
-from conftest import GOOD_CASE, KEY, case
+from conftest import GOOD_CASE, KEY, SPARE, case, keys
 from starlette.testclient import TestClient
 
-from app import phone_api, security
+from app import cards, phone_api, security
 
 
 def send(phone, what):
     body = what if isinstance(what, bytes) else json.dumps(what).encode()
-    return phone.post("/v1/cases", content=body)
+    return phone.post("/v1/cases", content=body, headers={"Content-Type": "application/json"})
 
 
 def test_a_case_arrives_as_it_is(phone, db):
@@ -118,7 +118,30 @@ def test_size(phone, app):
     assert send(phone, fits + b" " * (8192 - len(fits))).status_code == 202
     assert send(phone, fits + b" " * (8193 - len(fits))).status_code == 413
     # Without saying before how much will come.
-    assert phone.post("/v1/cases", content=(b" " * 1000 for _ in range(100))).status_code == 413
+    assert phone.post("/v1/cases", content=(b" " * 1000 for _ in range(100)), headers={"Content-Type": "application/json"}).status_code == 413
+
+
+def test_only_json(phone, db):
+    """The other types are those that any web page can send from its visitors' browsers."""
+    body = json.dumps(GOOD_CASE).encode()
+    for kind in (None, "", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "text/plain; application/json", "application/jsonx", "application/json, text/plain"):
+        assert phone.post("/v1/cases", content=body, headers={"Content-Type": kind} if kind is not None else {}).status_code == 415, kind
+    with db.open() as c:
+        assert c.execute("SELECT count(*) AS n FROM cases").fetchone()["n"] == 0
+    assert phone.post("/v1/cases", content=body, headers={"Content-Type": "Application/JSON; charset=utf-8"}).status_code == 202
+
+
+def test_health_asks_the_database_only_now_and_then(app, phone, monkeypatch):
+    now, asked, real = [1000.0], [], app.state.db.open
+    app.state.health = phone_api.Health(app.state.db, clock=lambda: now[0])
+    monkeypatch.setattr(app.state.db, "open", lambda: asked.append(1) or real())
+    assert {phone.get("/health").status_code for _ in range(50)} == {200} and len(asked) == 1
+    monkeypatch.setattr(app.state.db, "_url", "postgresql://nobody@/nothing?host=/nowhere")
+    now[0] += 6
+    assert {phone.get("/health").status_code for _ in range(50)} == {500} and len(asked) == 2
+    monkeypatch.undo()
+    now[0] += 6
+    assert phone.get("/health").json() == {"ok": True}
 
 
 def test_other_addresses_and_methods_say_nothing(phone):
@@ -177,6 +200,30 @@ def test_limits_dont_fill_the_memory(monkeypatch):
     assert len(limits._counts) <= 100
 
 
+def test_when_the_table_is_full_nobody_starts_over(monkeypatch):
+    """Otherwise somebody with many addresses gets a fresh start whenever he likes."""
+    monkeypatch.setattr(security.Limits, "ADDRESSES", 10)
+    now = [1_800_000_000.0]
+    limits = security.Limits(clock=lambda: now[0])
+    assert [limits.allow("case", "203.0.113.7", 2) for _ in range(3)] == [True, True, False]
+    assert [limits.allow("case", f"10.0.0.{i}", 2) for i in range(12)] == [True] * 9 + [False] * 3
+    assert not limits.allow("case", "203.0.113.7", 2) and limits.allow("case", "10.0.0.1", 2), "those that are known go on as before"
+    now[0] += 3600
+    assert limits.allow("case", "203.0.113.7", 2)
+
+
+def test_a_block_of_ipv6(monkeypatch):
+    limits = security.Limits()
+    one_home = [limits.allow("case", f"2001:db8:0:1::{i:x}", 10) for i in range(20)]
+    assert one_home.count(True) == 10
+    others = [limits.allow("case", f"2001:db8:0:{i:x}::1", 10) for i in range(2, 40)]
+    assert others == [True] * 5 + [False] * 33, "what a home was refused doesn't count against its neighbours"
+    assert len(limits._counts) == 7, "and the refused ones take no memory"
+    assert limits.allow("case", "2001:db8:1::1", 10) and limits.allow("cards", "2001:db8:0:9::1", 10)
+    # Not even a whole block can use up the day of all the others.
+    assert 24 * phone_api.CASES_AN_HOUR * 3 // 2 < phone_api.CASES_A_DAY
+
+
 def test_a_day_is_full(phone, app, db, monkeypatch):
     monkeypatch.setattr(phone_api, "CASES_A_DAY", 3)
     assert [send(phone, case()).status_code for _ in range(4)] == [202, 202, 202, 429]
@@ -186,9 +233,10 @@ def test_a_day_is_full(phone, app, db, monkeypatch):
 
 # ---- Cards for phones ----
 
-def publish(db, version, state="published", signed=b"signed"):
+def publish(db, version, state="published", signed=b"signed", key=None):
     with db.open() as c:
-        c.execute("INSERT INTO releases (version, library, signed, state, why, made_at) VALUES (%s, 'x', %s, %s, '', now())", [version, signed, state])
+        c.execute("INSERT INTO releases (version, library, signed, state, why, made_at, signed_by) VALUES (%s, 'x', %s, %s, '', now(), %s)",
+                  [version, signed, state, key and key.public])
 
 
 def test_only_newer_published_cards_are_given(phone, db):
@@ -197,6 +245,21 @@ def test_only_newer_published_cards_are_given(phone, db):
     publish(db, 7, "ready"), publish(db, 6, "stopped"), publish(db, 5, signed=b"five"), publish(db, 4, signed=b"four")
     assert (ask(3).status_code, ask(3).content, ask(3).headers["content-type"]) == (200, b"five", "application/json")
     assert [ask(n).status_code for n in (4, 5, 6, 99999)] == [200, 204, 204, 204]
+
+
+def test_cards_signed_with_the_spare_key_go_to_phones_with_foreign_ones(phone, app, db):
+    """Somebody has stolen the first key and gave phones a library with a high number. The spare key wins there, so these phones must get it."""
+    ask = lambda have: phone.get(f"/v1/cards?have={have}").status_code
+    publish(db, 4, key=KEY), publish(db, 5, key=KEY)
+    assert [ask(n) for n in (3, 4, 5, 6, 900, 99999)] == [200, 200, 204, 204, 204, 204], "with the first key a higher number stays higher"
+    publish(db, 6, key=SPARE), publish(db, 7, "stopped", key=SPARE), publish(db, 8, "stopped", key=KEY)
+    assert [ask(n) for n in (3, 5, 6)] == [200, 200, 204]
+    assert [ask(n) for n in (7, 8, 9, 900, 99999)] == [204, 200, 200, 200, 200], "7 is ours and signed with the spare key too: a phone keeps it"
+    # After the next pair of keys old phones still need it.
+    app.state.keys = cards.read_keys(f"{SPARE.public},{keys.Key().public}")
+    assert [ask(n) for n in (5, 6, 900)] == [200, 204, 200]
+    app.state.repo_library = {**app.state.repo_library, "version": 12}
+    assert [ask(n) for n in (10, 12, 13)] == [204, 204, 200], "a newer app has newer cards of ours built in"
 
 
 @pytest.mark.parametrize("have", ["", "x", "-1", "1.0", "100000", "٣", "3;drop table cases"])

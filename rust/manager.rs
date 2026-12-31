@@ -29,6 +29,9 @@
 //!          the person can agree to share it. A thread of its own talks with the server, at
 //!          most once an hour and never during a check or a repair, and newer cards are used
 //!          from the next check on. Whatever goes wrong there never touches a check.
+//!          On a phone AI1 suggests one next step under a verdict that isn't sure, or after
+//!          a repair that didn't help, and never the same twice for one fault. An answer
+//!          about the light or about being at home also counts for the next check.
 //! 0.5.1 -- A saved router password is used only for a router that says which one it is,
 //!          and only for such a one the app offers to keep it. Saved logins that can't be
 //!          opened for a moment aren't deleted any more by just looking at the page.
@@ -658,6 +661,7 @@ impl Manager {
         let source = format!("a1_discovery v{} (Rust)", a1_discovery::VERSION);
         let scan_id = cache.write_check(&scan, Some(&source), &findings)?;
         *locked(&self.results) = json!({});
+        *locked(&self.advising.quick) = quick.then_some(scan_id);
         if let Some(goal) = goal.filter(|_| off_wifi(&scan)) {
             cache.write_answer(scan_id, "goal", Some(goal))?;
         }
@@ -667,6 +671,7 @@ impl Manager {
             // So that nobody is told to do it again.
             cache.write_answer(scan_id, a2_rules::RESTARTED, Some("yes"))?;
         }
+        self.aside(|| self.keep_answers(&cache, scan_id, restarted));
         if !errors.is_empty() {
             self.show(json!({"type": "error", "text": text(
                 "Some checks couldn't be judged, so the result may be incomplete.",
@@ -806,6 +811,11 @@ impl Manager {
     /// One problem from the latest check, after a click on Fix. `again` allows
     /// a repair that was stopped for repeating.
     pub fn fix(&self, finding_id: &str, again: bool) -> Result<Status, Problem> {
+        self.fix_with(finding_id, again, None)
+    }
+
+    /// `chosen` is the action to take. A3 has to offer it now. None: the first that it offers.
+    fn fix_with(&self, finding_id: &str, again: bool, chosen: Option<&str>) -> Result<Status, Problem> {
         let _busy = self.start()?;
         let lock = self.start_changing()?;
         let cache = self.cache()?;
@@ -824,7 +834,13 @@ impl Manager {
             let first = &report["problems"][0];
             let verdict = if first["finding_id"] == finding_id { &first["verdict"] } else { &Value::Null };
             let blocked = a3_fix::blocked(&cache, &scan.discovery)?;
-            let offers = a3_fix::offers(self.machine.os(), rule, verdict, &scan.discovery, blocked);
+            let mut offers = a3_fix::offers(self.machine.os(), rule, verdict, &scan.discovery, blocked);
+            if let Some(chosen) = chosen {
+                offers.retain(|offer| offer.action == chosen);
+                if offers.is_empty() {
+                    return Err(Problem::from(format!("{chosen} isn't offered now")));
+                }
+            }
             if offers.first().is_some_and(|offer| offer.button == Button::Restart) {
                 return self.restart_router(&cache, finding, &scan, lock);
             }
@@ -1299,7 +1315,14 @@ impl Manager {
         if !scan_id.is_i64() || report["scan_id"] != *scan_id {
             return Err(newer_check(scan_id));
         }
-        let message = &report["problems"][0]["verdict"]["message"];
+        let mut message = report["problems"][0]["verdict"]["message"].clone();
+        if message.is_null()
+            && let Some(scan_id) = scan_id.as_i64()
+        {
+            // For whoever is to be called when nothing is left to try.
+            let advice = self.aside(|| self.advice_for_page(&self.cache()?, scan_id));
+            message = advice["message"].clone();
+        }
         let message = message[if lang == Lang::Ar { "ar" } else { "en" }].as_str();
         Ok(message.ok_or_else(|| "the latest report has no message".to_string())?.into())
     }
@@ -1520,7 +1543,7 @@ impl Manager {
         let Some(server) = &self.helping.server else { return Ok(()) };
         // The first that A2 takes stays. The built-in one wins if it's newer.
         let stored = self.with_store(|store| a7_sync::stored_libraries(server, store));
-        let _ = stored.map(|all| all.iter().any(|library| a2_rules::install(library).is_ok()));
+        let _ = stored.map(|all| all.iter().any(|cards| a2_rules::install(&cards.library, cards.by_spare).is_ok()));
 
         let (bell, rings) = channel();
         *locked(&self.helping.bell) = Some(bell);
@@ -1584,7 +1607,9 @@ impl Manager {
             Ok(a7_sync::sync(&server, store, now, a2_rules::library_version(), &a2_rules::check))
         })?;
         match round {
-            Ok(a7_sync::Synced { library: Some(library), .. }) => a2_rules::install(&library).map(drop),
+            Ok(a7_sync::Synced { library: Some(cards), .. }) => {
+                a2_rules::install(&cards.library, cards.by_spare).map(drop)
+            }
             // Silent: the next round tries again.
             Ok(_) | Err(a7_sync::Trouble::Offline | a7_sync::Trouble::Refused) => Ok(()),
             Err(trouble) => {
@@ -1725,14 +1750,41 @@ impl Manager {
     }
 }
 
-// ---- The smart helper (AI1) ----
-// Not built yet. Owner C, step34-plan.md 8 and 11.
+// ---- What to try next (AI1) ----
+
+/// How many earlier checks can belong to one fault, and for how long.
+const SAME_FAULT: (u32, chrono::TimeDelta) = (20, chrono::TimeDelta::hours(24));
+/// How long an answer also counts for the next check.
+const STILL_TRUE: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+/// After such an end the router can only be restarted by hand.
+const BY_HAND: [router::Trouble; 2] = [router::Trouble::NotUnderstood, router::Trouble::Refused];
 
 /// What AI1's part has to remember while the app runs.
 #[derive(Default)]
-struct Advising {}
+struct Advising {
+    /// The last check, if it was a quick one.
+    quick: Mutex<Option<i64>>,
+}
+
+/// What happened in the earlier checks of the same fault.
+#[derive(Default)]
+struct Past {
+    checks: Vec<i64>,
+    /// What AI1 picked in them.
+    picked: Vec<String>,
+    /// The cards that they ended with.
+    cards: Vec<String>,
+}
+
+/// Whether `then` was at most this long before `now`. Both are times of A6.
+fn within(then: &str, now: &str, limit: chrono::TimeDelta) -> bool {
+    let time = |at: &str| DateTime::parse_from_rfc3339(at).ok();
+    let (Some(then), Some(now)) = (time(then), time(now)) else { return false };
+    (chrono::TimeDelta::zero()..=limit).contains(&(now - then))
+}
 
 impl Manager {
+    /// Nothing to start: AI1 needs no thread.
     fn start_advising(self: &Arc<Self>) -> Result<(), String> {
         Ok(())
     }
@@ -1741,32 +1793,202 @@ impl Manager {
         Ok(())
     }
 
-    fn ai_after_report(&self, _scan_id: i64) -> Result<(), String> {
+    fn ai_after_report(&self, scan_id: i64) -> Result<(), String> {
+        self.advise(scan_id)
+    }
+
+    fn ai_after_repair(&self, scan_id: i64, _action: &str, _status: Status) -> Result<(), String> {
+        self.advise(scan_id)
+    }
+
+    /// Lets AI1 pick the next step for this check, and writes it into A6 and into the case. Null
+    /// if there's nothing to suggest, so that an older suggestion goes.
+    fn advise(&self, scan_id: i64) -> Result<(), String> {
+        let cache = self.cache()?;
+        let Some(scan) = cache.scan(scan_id)? else { return Ok(()) };
+        let advice = self.next_step(&cache, &scan)?;
+        let source = format!("ai1_advisor v{} (Rust)", ai1_advisor::VERSION);
+        cache.write_advice(scan_id, &source, &advice)?;
+        if self.helping.server.is_none() || !advice.is_object() || advice["pick"] == ai1_advisor::NONE {
+            return Ok(());
+        }
+        let usual = usual_wifi(&cache, &scan)?;
+        let Some(place) = a2_rules::place(&scan.discovery, &cache.answers(scan_id)?, &usual) else { return Ok(()) };
+        self.with_store(|store| a7_sync::cases::note_advice(store, &place, &advice))
+    }
+
+    fn next_step(&self, cache: &Cache, scan: &Scan) -> Result<Value, String> {
+        let report = cache.report(scan.id)?.unwrap_or_default();
+        // The first problem has no verdict if there's no fault, or if a repair has helped.
+        let (first, verdict) = (&report["problems"][0], cache.verdict(scan.id)?.unwrap_or_default());
+        if first["verdict"].is_null() || verdict.is_null() {
+            return Ok(Value::Null);
+        }
+        let (answers, usual) = (cache.answers(scan.id)?, usual_wifi(cache, scan)?);
+        let signs = a2_rules::signs_of(&scan.discovery, &answers, &usual);
+        let place = a2_rules::place(&scan.discovery, &answers, &usual);
+        let past = place.map_or(Ok(Past::default()), |place| self.past_of(cache, scan, &place, &usual))?;
+
+        let its = |fix: &Fix| {
+            let check = fix.details["scan_id"].as_i64();
+            check.is_some_and(|id| id == scan.id || past.checks.contains(&id))
+        };
+        let mut fixes: Vec<Fix> = cache.fixes(None, 200)?.into_iter().filter(its).collect();
+        fixes.reverse(); // Oldest first.
+        let tried: Vec<Value> = fixes
+            .iter()
+            .filter(|fix| a7_sync::cases::TRIED.contains(&&*fix.action))
+            .filter(|fix| a7_sync::cases::ENDS.contains(&&*fix.status))
+            .map(|fix| json!({"what": fix.action, "end": fix.status}))
+            .collect();
+        let by_hand = fixes.iter().rfind(|fix| fix.action == a3_fix::RESTART_ROUTER).is_some_and(|fix| {
+            let reason = &fix.details["reason"];
+            *reason == a3_fix::STILL_ON || BY_HAND.iter().any(|trouble| *reason == trouble.name())
+        });
+        let offers: Vec<&str> = self
+            .offers_for(cache, scan, first)?
+            .iter()
+            .map(|offer| offer.action)
+            .filter(|action| !(by_hand && *action == a3_fix::RESTART_ROUTER))
+            .collect();
+        let advice = ai1_advisor::advise(&ai1_advisor::Situation {
+            signs: &signs,
+            verdict: &verdict,
+            offers: &offers,
+            nearly: &a2_rules::nearly(&signs),
+            tried: &tried,
+            quick: *locked(&self.advising.quick) == Some(scan.id),
+            picked: &past.picked,
+            again: past.cards.iter().any(|card| verdict["card"] == **card),
+        });
+        let restarted = tried.iter().rev().any(|t| t["what"] == a3_fix::RESTART_ROUTER && (t["end"] == "no-help"));
+        Ok(advice.map_or(Value::Null, |advice| {
+            let known = ai1_advisor::is_true(&advice.pick, &signs);
+            json!({"known": known, "pick": advice.pick, "sure": advice.sure.name(), "model": ai1_advisor::PICKER, "tell": advice.tell,
+                   "restarted": restarted})
+        }))
+    }
+
+    /// What A3 offers for the first problem of the report right now.
+    fn offers_for(&self, cache: &Cache, scan: &Scan, first: &Value) -> Result<Vec<a3_fix::Offer>, String> {
+        let rule = first["rule_id"].as_str().unwrap_or_default();
+        let blocked = a3_fix::blocked(cache, &scan.discovery)?;
+        Ok(a3_fix::offers(self.machine.os(), rule, &first["verdict"], &scan.discovery, blocked))
+    }
+
+    /// The earlier checks of the fault that this check found: at the same place, not long ago,
+    /// and never without a fault in between.
+    fn past_of(&self, cache: &Cache, scan: &Scan, place: &str, usual: &[String]) -> Result<Past, String> {
+        let (many, long) = SAME_FAULT;
+        let mut past = Past::default();
+        // What was picked at the end of a restart nobody saw: the next check came at once.
+        let restarted = |id: i64| Ok::<_, String>(cache.answers(id)?[a2_rules::RESTARTED].is_string());
+        let mut unseen = restarted(scan.id)?;
+        for earlier in cache.scans(many)?.into_iter().filter(|earlier| earlier.id < scan.id) {
+            if !within(&earlier.scanned_at, &scan.scanned_at, long) {
+                break;
+            }
+            if a2_rules::place(&earlier.discovery, &cache.answers(earlier.id)?, usual).as_deref() != Some(place) {
+                continue; // Another network says nothing about this one.
+            }
+            let Some(verdict) = cache.verdict(earlier.id)? else { break };
+            past.checks.push(earlier.id);
+            past.cards.extend(verdict["card"].as_str().map(String::from));
+            let advice = cache.advice(earlier.id)?.unwrap_or_default();
+            past.picked.extend(advice["pick"].as_str().filter(|_| !unseen).map(String::from));
+            unseen = restarted(earlier.id)?;
+        }
+        Ok(past)
+    }
+
+    /// Answers to questions that would only be asked again: what the person said a moment ago
+    /// about the same fault still counts. `restarted`: the app has just restarted the router.
+    fn keep_answers(&self, cache: &Cache, scan_id: i64, restarted: bool) -> Result<(), String> {
+        let mut latest = cache.scans(3)?.into_iter().skip_while(|scan| scan.id != scan_id);
+        let (Some(scan), Some(last)) = (latest.next(), latest.next()) else { return Ok(()) };
+        if !within(&last.scanned_at, &scan.scanned_at, STILL_TRUE) || cache.verdict(last.id)?.is_none() {
+            return Ok(());
+        }
+        let (now, then) = (cache.answers(scan_id)?, cache.answers(last.id)?);
+        let usual = usual_wifi(cache, &scan)?;
+        let its = a2_rules::place(&scan.discovery, &now, &usual);
+        if its.is_none() || its != a2_rules::place(&last.discovery, &then, &usual) {
+            return Ok(());
+        }
+        // The phone was somewhere else in between.
+        let left = [router::Trouble::Stopped.name(), a3_fix::OTHER_NETWORK];
+        let been_away = |fix: &Fix| {
+            fix.details["scan_id"] == last.id && left.iter().any(|reason| fix.details["reason"] == **reason)
+        };
+        if cache.fixes(None, 20)?.iter().any(been_away) {
+            return Ok(());
+        }
+        // That the person isn't at home has probably changed: otherwise they wouldn't look again.
+        if off_wifi(&scan.discovery)
+            && let Some(answer) = then["at_home"].as_str().filter(|answer| *answer != "no")
+        {
+            cache.write_answer(scan_id, "at_home", Some(answer))?;
+        }
+        if scan.discovery["internet"]["reachable"] == false
+            && !off_wifi(&scan.discovery)
+            && let Some(answer) = then["light"].as_str()
+        {
+            // After a second restart it's time to look at the light again.
+            let before = latest.next().map(|scan| cache.answers(scan.id)).transpose()?.unwrap_or_default();
+            if !(restarted && before["light"] == answer) {
+                cache.write_answer(scan_id, "light", Some(answer))?;
+            }
+        }
         Ok(())
     }
 
-    fn ai_after_repair(&self, _scan_id: i64, _action: &str, _status: Status) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// The command "ai".
+    /// The command "ai". It's for a model, and there's none.
     fn ai_command(&self, command: &Value) -> Done {
         Err(Problem::from(format!("unknown command {}", command["do"])))
     }
 
     /// The command "fix" with an `action` of its own, that A3 has to offer at this moment.
     fn fix_chosen(&self, command: &Value) -> Done {
-        Err(Problem::from(format!("{} isn't offered now", command["action"])))
+        let (Some(finding_id), Some(action)) = (command["finding_id"].as_str(), command["action"].as_str()) else {
+            return Err(Problem::from(format!("{} isn't offered now", command["action"])));
+        };
+        self.fix_with(finding_id, command["again"] == true, Some(action)).map(drop)
     }
 
-    /// `ai` in the state. Null: this phone can't have it.
+    /// `ai` in the state. Null: this phone has no model.
     fn ai_for_page(&self, _cache: &Cache) -> Result<Value, String> {
         Ok(Value::Null)
     }
 
-    /// `problems[0].advice` in the state. Null: there's none.
-    fn advice_for_page(&self, _cache: &Cache, _scan_id: i64) -> Result<Value, String> {
-        Ok(Value::Null)
+    /// `problems[0].advice` in the state: A5's words for what AI1 suggests, with `pick`, `action`
+    /// for a repair, and `own` if the report shows that very question or button already. Null:
+    /// there's none.
+    fn advice_for_page(&self, cache: &Cache, scan_id: i64) -> Result<Value, String> {
+        let advice = cache.advice(scan_id)?.unwrap_or_default();
+        let (Some(pick), Some(scan)) = (advice["pick"].as_str(), cache.scan(scan_id)?) else { return Ok(Value::Null) };
+        let report = cache.report(scan_id)?.unwrap_or_default();
+        let (first, verdict) = (&report["problems"][0], cache.verdict(scan_id)?.unwrap_or_default());
+        if first["verdict"].is_null() || verdict.is_null() {
+            return Ok(Value::Null);
+        }
+        let offers = self.offers_for(cache, &scan, first)?;
+        let (kind, id) = pick.split_once(':').unwrap_or((pick, ""));
+        if kind == "do" && !offers.iter().any(|offer| offer.action == id) {
+            return Ok(Value::Null); // Something has changed since then.
+        }
+        let own = match kind {
+            "ask" => verdict["question"] == id,
+            "do" => verdict["question"].is_null() && offers.first().is_some_and(|offer| offer.action == id),
+            _ => false,
+        };
+        let card = (kind == "card").then_some(id).and_then(a2_rules::card_text).unwrap_or_default();
+        let rule = first["rule_id"].as_str().unwrap_or_default();
+        let mut said = a5_report::describe_advice(&advice, &card, &verdict, rule, &scan.scanned_at);
+        if said.is_object() {
+            (said["pick"], said["own"]) = (json!(pick), json!(own));
+            said["action"] = json!((kind == "do").then_some(id));
+        }
+        Ok(said)
     }
 }
 
@@ -3152,8 +3374,8 @@ mod tests {
         assert_eq!(router::FAMILIES.map(|family| family.name), a2_rules::FAMILIES);
     }
 
-    /// Without a server, and as long as the smart helper isn't built, nobody sees them, and
-    /// what a page could ask of them does nothing.
+    /// Without a server, and without a model, nobody sees them, and what a page could ask of
+    /// them does nothing. A repair that A3 doesn't offer now neither.
     #[test]
     fn what_is_not_there_does_nothing() {
         let folder = folder("aside");
@@ -3164,13 +3386,17 @@ mod tests {
         m.leaving();
         let state = m.state().unwrap();
         assert!(state["help"].is_null() && state["ai"].is_null());
-        assert!(first(&state)["restart"].is_object() && first(&state).get("advice").is_none());
+        assert!(first(&state)["restart"].is_object());
         for command in [
             json!({"do": "share", "yes": true}),
             json!({"do": "case_answer", "case": 1, "answer": "paid"}),
             json!({"do": "case_drop", "case": 1}),
             json!({"do": "ai", "what": "get"}),
-            json!({"do": "fix", "finding_id": first(&state)["finding_id"], "action": "restart_router"}),
+            json!({"do": "fix", "finding_id": first(&state)["finding_id"], "action": "visit_wifi"}),
+            json!({"do": "fix", "finding_id": first(&state)["finding_id"], "action": "Restart_router"}),
+            json!({"do": "fix", "finding_id": first(&state)["finding_id"], "action": 5}),
+            json!({"do": "fix", "finding_id": "another", "action": "restart_router"}),
+            json!({"do": "fix", "action": "restart_router"}),
         ] {
             drain(&events);
             m.handle(command.clone());
@@ -3197,6 +3423,176 @@ mod tests {
         let folder = computer.folder.clone();
         drop(computer);
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    // ---- What to try next (AI1) ----
+
+    /// What the report suggests: {"pick","own"} and whom to call.
+    fn suggested(state: &Value) -> (&str, bool, &str) {
+        let advice = &first(state)["advice"];
+        let message = advice["message"]["en"].as_str().unwrap_or_default();
+        let whom = if message.contains("home internet") { "company" } else { message };
+        (advice["pick"].as_str().unwrap_or("nothing"), advice["own"] == true, whom)
+    }
+
+    /// The check that a person starts.
+    fn whole(h: &Helper, internet: bool) -> Value {
+        h.home.internet.store(internet, Ordering::SeqCst);
+        h.m.check(false, false).ok().unwrap();
+        h.m.state().unwrap()
+    }
+
+    /// Without a light that could tell: the question, the restart, the wire, the company, and
+    /// then the end. Never the same again, and the case knows it too.
+    #[test]
+    fn each_check_suggests_the_next_step_until_nothing_is_left() {
+        let web = Web::new(|_| reply("204 N", b""));
+        let h = Helper::new("next", Some(web.server(&[&key(1)])));
+        let state = whole(&h, false);
+        assert_eq!(suggested(&state), ("ask:light", true, "company"));
+        let id = state["report"]["scan_id"].as_i64().unwrap();
+        h.m.tell(id, "light", Some("none")).ok().unwrap();
+        let state = h.m.state().unwrap();
+        assert_eq!(suggested(&state), ("do:restart_router", true, "company"));
+
+        // The button of the suggestion: A3 asks as always.
+        let fix = json!({"do": "fix", "finding_id": first(&state)["finding_id"],
+                         "action": first(&state)["advice"]["action"]});
+        drain(&h.events);
+        h.m.handle(fix.clone());
+        let question = wait_for(&h.events, "question");
+        assert_eq!(question["kind"], "restart");
+        h.m.handle(json!({"do": "answer", "yes": true, "password": SECRET}));
+        assert_eq!(visited(&until_over(&h.events)).0, "no-help");
+
+        let state = h.m.state().unwrap();
+        let verdict = &first(&state)["verdict"];
+        assert_eq!((&verdict["card"], &verdict["answered"]), (&json!("line_or_company"), &json!("light")));
+        assert_eq!(suggested(&state), ("card:wire_loose", false, "company"));
+        let steps = first(&state)["advice"]["steps"].to_string();
+        assert!(steps.contains("Push both ends") && !steps.contains("Unplug"), "that was just done: {steps}");
+        let refused = h.says(fix);
+        assert!(refused.iter().any(|e| e["type"] == "error") && !refused.iter().any(|e| e["type"] == "question"));
+
+        assert_eq!(suggested(&whole(&h, false)), ("card:company_up", false, "company"));
+        for _ in 0..2 {
+            let state = whole(&h, false);
+            assert_eq!(suggested(&state), ("none", false, "company"));
+            assert_eq!(first(&state)["advice"]["kind"], "end");
+        }
+        assert_eq!(h.home.restarts.load(Ordering::SeqCst), 1);
+
+        let cache = h.m.cache().unwrap();
+        let latest = cache.scan_times(9).unwrap();
+        let advice = cache.advice(latest[2].0).unwrap().unwrap();
+        assert_eq!(
+            (&advice["model"], &advice["pick"], &advice["sure"]),
+            (&json!("rules-1"), &json!("card:company_up"), &json!("medium"))
+        );
+        let case = cache.cases(None, 9).unwrap().remove(0).payload["case"].clone();
+        assert_eq!(case["ai"], json!({"model": "rules-1", "pick": "card:company_up", "sure": "medium"}));
+
+        // It worked in between, so the next fault is a new one.
+        assert_eq!(first(&whole(&h, true)), &Value::Null);
+        assert_eq!(suggested(&whole(&h, false)), ("ask:light", true, "company"));
+        h.end();
+    }
+
+    /// Whoever doesn't press the button, or can't, gets the next step at the next check.
+    #[test]
+    fn a_step_that_nobody_takes_is_not_suggested_for_ever() {
+        let h = Helper::new("not-taken", None);
+        let state = whole(&h, false);
+        h.m.tell(state["report"]["scan_id"].as_i64().unwrap(), "light", Some("none")).ok().unwrap();
+        assert_eq!(suggested(&h.m.state().unwrap()).0, "do:restart_router");
+        let picks: Vec<String> = (0..3).map(|_| suggested(&whole(&h, false)).0.to_string()).collect();
+        assert_eq!(picks, ["card:wire_loose", "card:company_up", "none"]);
+        assert!(first(&h.m.state().unwrap())["can_fix"] == true, "the button of the verdict stays");
+        h.end();
+    }
+
+    /// Only the app itself makes a quick check. It says so before it guesses.
+    #[test]
+    fn a_quick_check_is_followed_by_a_whole_one() {
+        let h = Helper::new("quick", None);
+        let state = h.check(false);
+        h.m.tell(state["report"]["scan_id"].as_i64().unwrap(), "light", Some("none")).ok().unwrap();
+        assert_eq!(suggested(&h.m.state().unwrap()).0, "do:restart_router");
+        assert_eq!(suggested(&h.check(false)).0, "check:full");
+        assert_eq!(suggested(&whole(&h, false)).0, "card:wire_loose");
+        h.end();
+    }
+
+    /// The router never restarted, so nobody is told to press the same button again.
+    #[test]
+    fn a_router_that_can_only_be_restarted_by_hand() {
+        let h = Helper::new("by-hand", None);
+        let state = whole(&h, false);
+        let id = state["report"]["scan_id"].as_i64().unwrap();
+        h.m.tell(id, "light", Some("none")).ok().unwrap();
+        for (reason, next) in [("still_on", "card:wire_loose"), ("busy", "do:restart_router")] {
+            let cache = h.m.cache().unwrap();
+            let fix = cache.start_fix(
+                first(&state)["finding_id"].as_str().unwrap(),
+                "internet_unreachable",
+                a3_fix::RESTART_ROUTER,
+                "started",
+                &json!({"scan_id": id}),
+            );
+            let details = json!({"scan_id": id, "reason": reason});
+            cache.finish_fix(fix.unwrap(), "failed", &details).unwrap();
+            h.m.advise(id).unwrap();
+            assert_eq!(suggested(&h.m.state().unwrap()).0, next, "{reason}");
+        }
+        h.end();
+    }
+
+    #[test]
+    fn an_answer_of_a_moment_ago_counts_for_the_next_check() {
+        let h = Helper::new("kept-answer", None);
+        let answers = |h: &Helper| {
+            let cache = h.m.cache().unwrap();
+            cache.answers(cache.scan_times(1).unwrap()[0].0).unwrap()
+        };
+        let state = whole(&h, false);
+        h.m.tell(state["report"]["scan_id"].as_i64().unwrap(), "light", Some("fine")).ok().unwrap();
+        let state = whole(&h, false);
+        assert_eq!(answers(&h), json!({"light": "fine"}));
+        let verdict = &first(&state)["verdict"];
+        assert_eq!(
+            (&verdict["card"], &verdict["answered"]),
+            (&json!("company_light"), &json!("light")),
+            "and can be changed"
+        );
+        // Another router, another home.
+        *h.home.id.lock().unwrap() = Some("fedcba9876543210");
+        *h.home.wifi.lock().unwrap() = "Somewhere".into();
+        whole(&h, false);
+        assert_eq!(answers(&h), json!({}));
+        // It worked in between.
+        let id = h.m.cache().unwrap().scan_times(1).unwrap()[0].0;
+        h.m.tell(id, "light", Some("red")).ok().unwrap();
+        whole(&h, true);
+        whole(&h, false);
+        assert_eq!(answers(&h), json!({}));
+
+        for (then, now, still) in [
+            ("2026-12-31T10:00:00+00:00", "2026-12-31T10:59:00+00:00", true),
+            ("2026-12-31T10:00:00+00:00", "2026-12-31T11:01:00+00:00", false),
+            ("2026-12-31T10:00:00+00:00", "2026-12-31T09:59:00+00:00", false), // The clock was set back.
+            ("", "2026-12-31T09:59:00+00:00", false),
+        ] {
+            assert_eq!(within(then, now, STILL_TRUE), still, "{then} {now}");
+        }
+        h.end();
+    }
+
+    /// A7 opens no case for the cards that AI1 has nothing to say about.
+    #[test]
+    fn the_cards_without_a_fault_are_the_same_for_both() {
+        assert_eq!(ai1_advisor::NO_FAULT, a7_sync::cases::NO_CASE);
+        assert_eq!(ai1_advisor::PICKER, a7_sync::cases::RULE);
+        assert!(a7_sync::cases::PICKS.contains(&ai1_advisor::NONE));
     }
 
     // ---- Helping others (A7) ----
@@ -3672,9 +4068,11 @@ mod tests {
         ];
         let _alone = locked(&CARDS);
         let version = a2_rules::library_version();
-        let all = bad.map(|(name, change)| (name, cards(90_000, change)));
+        let all = bad.map(|(name, change)| (name, cards(version + 1, change)));
         let old = ("not newer", cards(1, |_| ()));
-        for (name, library) in all.into_iter().chain([old]) {
+        // With it nothing newer could ever follow.
+        let huge = ("a huge number", cards(99_999, |_| ()));
+        for (name, library) in all.into_iter().chain([old, huge]) {
             let file = signed(&key(1), &library);
             let web = Web::new(move |_| reply("200 OK", &file));
             let h = Helper::new("help-bad", Some(web.server(&[&key(1)])));
@@ -3695,7 +4093,7 @@ mod tests {
     fn newer_cards_come_and_stay() {
         let _alone = locked(&CARDS);
         let with_new = |version: u32| cards(version, |_| ());
-        let file = signed(&key(2), &with_new(200));
+        let file = signed(&key(1), &with_new(200));
         let web = Web::new(move |first| {
             let have: u32 = first.split_once("have=").unwrap().1.split(' ').next().unwrap().parse().unwrap();
             if have < 200 { reply("200 OK", &file) } else { reply("204 N", b"") }
@@ -3719,11 +4117,11 @@ mod tests {
 
         // Closed between saving and using: only A6 knows of number 201. Number 202 is damaged.
         let cache = h.m.cache().unwrap();
-        cache.write_library(201, &signed(&key(1), &with_new(201))).unwrap();
+        cache.write_library(201, &signed(&key(1), &with_new(201)), Some(200)).unwrap();
         let mut damaged = signed(&key(1), &with_new(202));
         let middle = damaged.len() / 2;
         damaged[middle] ^= 1;
-        cache.write_library(202, &damaged).unwrap();
+        cache.write_library(202, &damaged, Some(201)).unwrap();
         drop(cache);
         let h = h.again(server);
         h.m.start_helpers();
@@ -3732,7 +4130,7 @@ mod tests {
         // One that isn't from us, and one that is older than the app's own.
         let cache = h.m.cache().unwrap();
         for file in [signed(&key(3), &with_new(203)), signed(&key(1), &cards(2, |_| ()))] {
-            cache.write_library(203, &file).unwrap();
+            cache.write_library(203, &file, Some(201)).unwrap();
             h.m.start_helping().unwrap();
             assert_eq!(a2_rules::library_version(), 201);
         }
@@ -3740,10 +4138,49 @@ mod tests {
         h.end();
     }
 
+    /// The first key is stolen, and somebody else's cards have the highest number. As soon as our server has cards
+    /// signed with the spare key, they're used, now and after the next start.
+    #[test]
+    fn the_spare_key_brings_our_cards_back() {
+        let _alone = locked(&CARDS);
+        // The app's own cards, whatever another test left.
+        let own = a2_rules::install(a2_rules::BUILT_IN.as_bytes(), true).unwrap();
+        let answer: Arc<Mutex<Vec<u8>>> = Default::default();
+        let given = answer.clone();
+        let web = Web::new(move |_| reply("200 OK", &given.lock().unwrap()));
+        let server = Some(web.server(&[&key(1), &key(2)]));
+        let h = Helper::new("help-spare", server.clone());
+        h.check(true);
+        let round = |by: u8, version: u32| {
+            *answer.lock().unwrap() = signed(&key(by), &cards(version, |_| ()));
+            h.later(2);
+            h.m.sync().unwrap();
+            a2_rules::library_version()
+        };
+        assert_eq!(round(1, 99_999), own, "no such jump");
+        assert_eq!((round(1, own + 1000), round(1, own + 2000)), (own + 1000, own + 2000));
+        assert_eq!(round(2, own + 1), own + 1, "ours");
+        assert_eq!(round(1, own + 1001), own + 1, "never again from that key");
+        // At the next start A2 begins with the app's own.
+        a2_rules::install(a2_rules::BUILT_IN.as_bytes(), true).unwrap();
+        let h = h.again(server);
+        h.m.start_helping().unwrap();
+        assert_eq!(a2_rules::library_version(), own + 1);
+        a2_rules::install(a2_rules::BUILT_IN.as_bytes(), true).unwrap();
+        h.end();
+    }
+
     /// The thread waits for the end of a check, and ends together with the app.
     #[test]
     fn the_server_is_asked_after_a_check() {
-        let web = Web::new(|_| reply("204 N", b""));
+        let slow = Arc::new(AtomicBool::new(false));
+        let answers_slowly = slow.clone();
+        let web = Web::new(move |_| {
+            if answers_slowly.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            reply("204 N", b"")
+        });
         let h = Helper::new("help-thread", Some(web.server(&[&key(1)])));
         h.m.start_helpers();
         let wait = |n: usize| {
@@ -3766,11 +4203,20 @@ mod tests {
         h.m.ring();
         std::thread::sleep(Duration::from_millis(700));
         assert!(web.got().is_empty());
+        // The app ends in the middle of this round: the server was asked and hasn't answered yet. So the thread
+        // still holds the manager, for as long as the round takes and no longer.
+        slow.store(true, Ordering::SeqCst);
         drop(busy);
         assert_eq!(wait(1).len(), 1);
         let gone = Arc::downgrade(&h.m);
-        h.end();
-        assert!(gone.upgrade().is_none());
+        let Helper { folder, m, .. } = h;
+        drop(m);
+        let end = Instant::now() + Duration::from_secs(30);
+        while gone.strong_count() > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(gone.strong_count(), 0);
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     fn adapter_off() -> Value {

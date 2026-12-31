@@ -137,11 +137,25 @@ class NotSigned(Exception):
 
 
 def read_keys(text: str) -> list[Ed25519PublicKey]:
-    """CARDS_KEYS: public keys of 64 hex digits, with a comma between them."""
+    """CARDS_KEYS: public keys of 64 hex digits, with a comma between them. First the one in use, then the spare one, as in the app."""
     keys = [k.strip() for k in text.split(",") if k.strip()]
-    if not keys or any(len(k) != 64 for k in keys):
+    if not 1 <= len(keys) <= 2 or any(len(k) != 64 for k in keys):
         raise ValueError("CARDS_KEYS must be one or two public keys of 64 letters and digits, with a comma between them")
     return [Ed25519PublicKey.from_public_bytes(bytes.fromhex(k)) for k in keys]
+
+
+def signer(upload: bytes, library: bytes, keys: list[Ed25519PublicKey]) -> str:
+    """The public key that these cards were signed with. For a file that `check_signed` has read."""
+    signature = base64.b64decode(json.loads(upload)["signature"])
+    return next(key.public_bytes_raw().hex() for key in keys if _fits(key, signature, library))
+
+
+def _fits(key: Ed25519PublicKey, signature: bytes, library: bytes) -> bool:
+    try:
+        key.verify(signature, SIGNED_TEXT + library)
+    except InvalidSignature:
+        return False
+    return True
 
 
 def check_signed(upload: bytes, library: bytes, keys: list[Ed25519PublicKey]) -> bytes:
@@ -159,11 +173,7 @@ def check_signed(upload: bytes, library: bytes, keys: list[Ed25519PublicKey]) ->
     if its_library != library:
         raise NotSigned("This file holds other cards than the ones that were checked here. "
                         "Download them again, sign them, and upload that file.")
-    for key in keys:
-        try:
-            key.verify(signature, SIGNED_TEXT + library)
-        except InvalidSignature:
-            continue
+    if any(_fits(key, signature, library) for key in keys):
         # Written anew, so that nothing else can hide in it.
         return json.dumps({"format": 1, "library": base64.b64encode(library).decode(),
                            "signature": base64.b64encode(signature).decode()}).encode()

@@ -2,19 +2,18 @@
 # situations of rust/tests/ai/picks.json, in five ways of asking (WAYS in try_model.py), and a larger model to compare.
 # The answers are in the notices on the run's page. The run is green whatever a model says, and red only if a trial
 # couldn't be made.
+#
+# The app has no model: both models picked worse than its simple rule (rust/ai1_advisor.rs). So this only runs by hand,
+# for another model or another way of asking.
 name: AI model
 
 on:
-  push:
-    paths:
-      - "rust/tests/ai/**"
-      - ".github/workflows/ai-model.yml"
-  workflow_dispatch:
+  workflow_dispatch: # Only by hand.
 
 permissions:
   contents: read
 
-# A newer push replaces the trial of the older one.
+# A newer trial replaces the older one.
 concurrency:
   group: ai-model-${{ github.ref }}
   cancel-in-progress: true

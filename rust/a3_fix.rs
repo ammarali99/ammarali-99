@@ -1004,9 +1004,9 @@ pub const SOLVED: &str = "solved";
 pub const WORKS: &str = "works";
 pub const NO_INTERNET: &str = "no_internet";
 pub const NOT_BACK: &str = "not_back";
-const OTHER_NETWORK: &str = "other_network";
+pub const OTHER_NETWORK: &str = "other_network";
 const VPN_ON: &str = "vpn_on";
-const STILL_ON: &str = "still_on";
+pub const STILL_ON: &str = "still_on";
 const CUT_OFF: &str = "cut_off";
 /// Why the button is missing, as `blocked` says it.
 pub const BLOCKED: [&str; 4] = ["twice", "tries", "locked", NOT_BACK];

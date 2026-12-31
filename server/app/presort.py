@@ -1,5 +1,6 @@
-"""Once a night the smart helper looks at new situations and says which of our cards could fit, so that the list can be sorted by it.
-Off unless compose.yaml is started with the profile "ai". It never changes a card or what the owner has decided.
+"""Once a night the app's own rule for the next step (`ai1_advisor`, the same one as on phones) looks at new situations and says which of our
+cards could fit, so that the list can be sorted by it. It needs no AI model and next to no time. It never changes a card or what the
+owner has decided, and if it doesn't work, only the sorting is missing.
 
     python -m app.presort            now, once
     python -m app.presort --nightly  every night at 1:00 UTC, for ever"""
@@ -23,8 +24,8 @@ from .db import Database
 from .main import Settings
 
 log = logging.getLogger("presort")
-A_NIGHT = 200  # Situations, the most frequent first. A small machine needs up to a minute for each.
-SECONDS = 180
+A_NIGHT = 5000  # Situations, the most frequent first.
+SECONDS = 10    # For one of them. It takes far less than one.
 
 
 def ask(command: list[str], signs: list[str], cards_file: str) -> dict | None:
@@ -51,7 +52,7 @@ def sort_once(db: Database, state, command: list[str]) -> int:
         waiting = c.execute("SELECT s.key, s.signs FROM situations s JOIN cases c ON c.situation = s.key WHERE s.state = 'new' AND "
                             "(s.presort IS NULL OR (s.presort->>'version')::int IS DISTINCT FROM %s) GROUP BY s.key "
                             "ORDER BY count(*) DESC, s.key LIMIT %s", [used["version"], A_NIGHT]).fetchall()
-    known, answered, failed = {card["id"] for card in used["cards"]}, 0, 0
+    known, answers, failed = {card["id"] for card in used["cards"]}, [], 0
     with tempfile.TemporaryDirectory() as folder:
         cards_file = Path(folder, "cards.json")
         cards_file.write_bytes(in_bytes(state, **used))
@@ -59,14 +60,14 @@ def sort_once(db: Database, state, command: list[str]) -> int:
             answer = ask(command, situation["signs"], str(cards_file))
             if answer is None or answer["pick"] and answer["pick"].startswith("card:") and answer["pick"][5:] not in known:
                 failed += 1
-                if failed >= 3 and not answered:
-                    raise RuntimeError("the helper doesn't answer")
+                if failed >= 3 and not answers:
+                    raise RuntimeError("ai1_advisor doesn't answer")
                 continue
-            answered += 1
-            with db.open() as c:
-                c.execute("UPDATE situations SET presort = %s WHERE key = %s AND state = 'new'",
-                          [Jsonb({**answer, "version": used["version"]}), situation["key"]])
-    return answered
+            answers.append([Jsonb({**answer, "version": used["version"]}), situation["key"]])
+    # All at the end, so that no phone has to wait for a row meanwhile.
+    with db.open() as c, c.cursor() as cursor:
+        cursor.executemany("UPDATE situations SET presort = %s WHERE key = %s AND state = 'new'", answers)
+    return len(answers)
 
 
 class State:
@@ -78,7 +79,7 @@ class State:
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     settings = Settings.from_environment()
-    command = [os.environ.get("AI1_ADVISOR", "ai1_advisor"), "--ask", "-", "--model", os.environ["MODEL_FILE"], "--library-file", os.environ["MODEL_LIBRARY"]]
+    command = [os.environ.get("AI1_ADVISOR", "ai1_advisor"), "--ask", "-"]
     while True:
         if "--nightly" in sys.argv:
             now = datetime.now(UTC)

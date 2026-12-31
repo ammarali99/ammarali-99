@@ -242,6 +242,11 @@ dt { color: var(--soft); } dd { margin: 0; overflow-wrap: anywhere; font-weight:
 .case dd { white-space: pre-line; }
 .case dd + dt { margin-top: .625rem; padding-top: .625rem; border-top: 2px solid var(--line); }
 
+/* What to try next: one step, set apart from the verdict above it. */
+.next { display: flex; flex-direction: column; gap: .75rem; margin: .5rem 0 .25rem; padding: 1rem; border: 3px solid var(--tile-a); border-radius: 12px; }
+.next .group { margin: 0; }
+.next h2 { overflow-wrap: anywhere; }
+
 /* More */
 .choice { display: flex; flex-wrap: wrap; gap: .625rem; }
 .choice button { flex: 1 1 5.5rem; min-height: 56px; border: 2px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; align-items: center;
@@ -762,11 +767,13 @@ function begin() {
   }
 }
 function finish(before) {
+  let still = null;
   const p = fixing && problem(fixing), checked = job === "check";
   if (outcome && outcome.more) {
     outcome.more = false;
-  } else if (p && p.verdict && p.verdict.question && p.result && p.result.status === "not-yet") {
-    goHome(); // The question is the next step.
+  } else if (p && p.verdict && (p.verdict.question || p.advice) && p.result && p.result.status === "not-yet") {
+    goHome(); // The question, or what to try next, is the next step.
+    still = p.advice ? p.result.text : null;
   } else if (p && p.result && p.result.status !== "needs-yes") {
     outcome = { id: fixing, status: p.result.status };
     cheer = ["fixed", "already-gone"].includes(p.result.status);
@@ -786,6 +793,7 @@ function finish(before) {
   if (!checked || state && state.report && state.report.status === "good") {
     news = null;
   }
+  news = still || news;
   now = job = fixing = undoing = null;
   waiting = false;
   agreed = null;
@@ -844,7 +852,8 @@ function tell(question, answer) {
     send({ do: "tell", scan_id: state.report.scan_id, question, answer });
   }
 }
-const fix = (p) => start({ do: "fix", finding_id: p.finding_id, again: Boolean(p.result && p.result.status === "stopped") });
+/** `action`: another one than the first that the engine offers for this problem. */
+const fix = (p, action) => start({ do: "fix", finding_id: p.finding_id, again: Boolean(p.result && p.result.status === "stopped"), ...(action ? { action } : {}) });
 function answer(yes) {
   if (question) {
     const typed = yes && login && !question.saved ? { password: login.password.value, name: login.name.value, remember: question.can_remember === true && login.remember.checked } : {};
@@ -1347,9 +1356,9 @@ function panel() {
   const info = problems().filter((p) => !p.solved && p.severity === "info"), solved = problems().filter((p) => p.solved);
   const list = (ps) => el("ul", { class: "rows" }, ps.map((p) => el("li", {}, problemRow(p))));
   const other = needsGoal() && goalNow() && link(t("goal_other"), () => showSheet({ name: "goal" }));
-  return [...notes(), ...followUp("first"), heading(title), ...(top && top.verdict ? verdictPanel(top, text) : [what && el("h2", {}, what), para(text), top && actionButton(top)]), top && link(t("about"), () => go("problem", { id: top.finding_id })), ...advice(top),
+  return [...notes(), ...followUp("first"), heading(title), ...(top && top.verdict ? verdictPanel(top, text) : [what && el("h2", {}, what), para(text), top && actionButton(top)]), top && link(t("about"), () => go("problem", { id: top.finding_id })),
     others.length > 0 && el("h2", { class: "group" }, t("also")), others.length > 0 && list(others),
-    top ? checkButton(t("again"), false) : checkButton(t("again")), other,
+    top ? !checksNow(top) && checkButton(t("again"), false) : checkButton(t("again")), other,
     checkedAt,
     solved.length > 0 && fold(`${t("solved_list")} (${solved.length})`, "solved", list(solved)), info.length > 0 && fold(`${t("good_to_know")} (${info.length})`, "info", list(info)),
     row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share"), ...followUp("under")];
@@ -1358,16 +1367,22 @@ function panel() {
 /** Who is at fault, and how sure that is. Before the first answer there's nothing to say about it. */
 const blame = (p) => { const v = p.verdict; return v && v.blame && !(v.question && v.question.id === "goal") && el("p", { class: "blame" }, sign(v.who && v.sure !== "unsure" ? level(p) : "unknown"), el("span", {}, say(v.blame))); };
 const signs = (p, most) => el("ul", { class: "signs" }, p.verdict.signs.slice(0, most).map((s) => el("li", {}, say(s))));
-const messageButton = (p) => p.verdict && p.verdict.message && second(t("message"), () => go("message", { id: p.finding_id }), { k: "message" });
+/** The ready message is for whom the verdict names, or for whom to call when nothing is left to try. */
+const messageOf = (p) => (p && p.verdict && (p.verdict.message || (p.advice && p.advice.message))) || null;
+const messageButton = (p) => messageOf(p) && second(t("message"), () => go("message", { id: p.finding_id }), { k: "message" });
 function verdictPanel(p, text) {
   const v = p.verdict, q = v.question, a = action(p), any = v.signs.length > 0, button = a && a.kind !== "guide" && actionButton(p);
   const back = v.answered && v.answered !== "goal" && link(t("change_answer"), () => tell(v.answered, null));
   const restarts = button && a.kind === "restart", guide = () => go("guide", { id: p.finding_id, i: 0 });
+  if (nextStep(p)) {
+    return [blame(p), para(text), any && fold(t("why_so"), "why", signs(p)), blocked(p), advice(p), button && !(restarts && nextStep(p).action === "restart_router") && second(a.label, a.click, { icon: a.icon, k: a.kind, disabled: isBusy() }),
+      p.steps.length > 0 && link(t("guide"), guide), !isEnd(p) && messageButton(p), back];
+  }
   if (!q) {
-    return [blame(p), para(text), any && signs(p, 3), blocked(p), actionButton(p), restarts && p.steps.length > 0 && second(t("guide"), guide, { k: "guide" }), messageButton(p), back];
+    return [blame(p), para(text), any && signs(p, 3), blocked(p), button && nextLine(p), actionButton(p), restarts && p.steps.length > 0 && second(t("guide"), guide, { k: "guide" }), messageButton(p), back];
   }
   const allow = q.id === "home_seen" && phone && (phone.permissions || {}).wifi_name === "ask" && link(t("look_itself"), () => send({ do: "ask_permission", what: "wifi_name" }));
-  return [blame(p), para(text), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), !restarts && button,
+  return [blame(p), para(text), nextLine(p), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), !restarts && button,
     el("div", { class: "choice answers", role: "group", "aria-label": say(q.text) }, q.answers.map((o) => el("button", { "data-k": `answer-${q.id}-${o.id}`, click: () => tell(q.id, o.id) }, say(o.text)))),
     blocked(p), restarts && second(a.label, a.click, { k: "restart", disabled: isBusy() }), restarts && p.steps.length > 0 && link(t("guide"), guide), allow, back, a && !button && second(a.label, a.click, { k: "guide" }), any && fold(t("why_so"), "why", signs(p))];
 }
@@ -1477,7 +1492,7 @@ const PAGES = {
   },
   /* The ready message for the internet or mobile company. */
   message({ id }) {
-    const p = problem(id), text = p && p.verdict && p.verdict.message, copy = () => copyText(say(text)), share = can("share", false);
+    const p = problem(id), text = messageOf(p), copy = () => copyText(say(text)), share = can("share", false);
     return text ? [topbar(), inner(heading(t("message")), para(t("message_text")), share ? big(t("share_button"), () => send({ do: "share_message", scan_id: state.report.scan_id })) : big(t("copy"), copy), share && second(t("copy"), copy), letter(text))] : gone();
   },
   router() {
@@ -1818,11 +1833,28 @@ PAGES.help = () => {
     para(t("help_cards")(version), "soft"))];
 };
 
-/* ---- The smart helper (AI1). Not built yet: owner C, step34-plan.md 11.5 and 12. The words of it belong here too. ---- */
+/* ---- What to try next (AI1). The words come from the engine. ---- */
+/** The page of a model, which isn't built: the row that leads here only shows if the engine has one. */
 Object.assign(WORDS.en, { ai: "Smart helper" });
 Object.assign(WORDS.ar, { ai: "المساعد الذكي" });
-/** What it suggests for the main problem, between the verdict and "Check again". `p` can be missing. */
-const advice = (p) => [];
+/** The suggestion that needs a place of its own. Often it's the verdict's own question or button: then those are enough. */
+const nextStep = (p) => { const a = p && p.verdict && !p.solved && p.advice; return a && !a.own && !p.verdict.question ? a : null; };
+const isEnd = (p) => Boolean(nextStep(p) && nextStep(p).kind === "end");
+/** Whether the big button in it already says "Check again". */
+const checksNow = (p) => Boolean(nextStep(p) && ["card", "check"].includes(nextStep(p).kind));
+/** Above the verdict's own question or button, if that's what to do next. */
+const nextLine = (p) => p.advice && p.advice.own === true && el("h2", { class: "group", "data-k": "next" }, say(p.advice.head));
+function advice(p) {
+  const a = nextStep(p), q = a.question, main = {
+    card: () => big(t("again"), check, { k: "check", disabled: isBusy() }),
+    check: () => big(t("again"), check, { k: "check", disabled: isBusy() }),
+    do: () => big(say(a.button), () => fix(p, a.action), { k: "next", disabled: isBusy(), icon: a.action === "restart_router" ? null : "i-out" }),
+    end: () => (messageOf(p) ? big(t("message"), () => go("message", { id: p.finding_id }), { k: "message" }) : big(t("send"), () => go("share"), { k: "send" })),
+    ask: () => el("div", { class: "choice answers", role: "group", "aria-label": say(q.text) }, q.answers.map((o) => el("button", { "data-k": `answer-${q.id}-${o.id}`, click: () => tell(q.id, o.id) }, say(o.text)))),
+  }[a.kind];
+  return el("section", { class: "next", "data-next": a.kind }, a.head && el("p", { class: "group" }, say(a.head)), el("h2", {}, say(a.title)), para(say(a.text)), q && para(say(q.about), "soft"),
+    a.steps.length > 0 && el("ol", { class: "sheet-steps" }, a.steps.map((s, i) => el("li", {}, el("b", { "aria-hidden": "true" }, String(i + 1)), el("span", {}, say(s))))), main && main());
+}
 PAGES.ai = () => gone();
 
 /* ---- Start ---- */

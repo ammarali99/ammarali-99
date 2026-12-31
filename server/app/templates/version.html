@@ -4,7 +4,7 @@
 {% macro trouble(problem) %}{% set card, words = plain.trouble(problem) %}{% if card %}The card <a href="/cards/{{ card }}" class="id">{{ card }}</a> {% endif %}{{ words }}{% endmacro %}
 {% block main %}
 <h1>New version</h1>
-{% if changed %}<p class="bad" role="alert">The draft was changed in another window after you opened this page. No version was made. Look at the changes again.</p>{% endif %}
+{% if problem %}<p class="bad" role="alert">No version was made. {{ problem }}</p>{% endif %}
 <div class="box"><h2>What changes compared with version {{ used }}</h2>
 {% if changes %}<table>
 {% for d in changes %}<tr><td><b>{{ d.title }}</b> <span class="id">{{ d.id }}</span>{% if d.fields %}<br><small class="soft">{% for f in d.fields %}{{ plain.FIELDS.get(f, f) }}{% if not loop.last %}, {% endif %}{% endfor %}</small>{% endif %}</td><td class="n"><span class="chip warn">{{ d.kind }}</span></td></tr>{% endfor %}
@@ -30,6 +30,7 @@
 <p>Should get: <b>{{ card(t.expected_title, t.card) }}</b><br>Gets now: <b>{{ card(t.got_title, t.got) }}</b></p>
 <p class="small soft">{{ t.signs | map("sign_words") | join(" · ") }}</p>
 {% if t.why %}<p class="small">Changed before: {{ t.why }}</p>{% endif %}
+{% if t.source == "owner" %}<p class="small">This test is from you. A mistake? <a href="/tests#test-{{ t.id }}">Take it back</a></p>{% endif %}
 <details><summary>Change what this test expects</summary>
 <form method="post" action="/version/tests">{{ hidden() }}<input type="hidden" name="test" value="{{ t.id }}"><input type="hidden" name="got" value="{{ t.got or "" }}">
 <p class="small soft">Only if the new answer is really the better one. Otherwise change the cards.</p>
@@ -40,7 +41,11 @@
 {% if changes and checked.ok %}
 <form class="box" method="post" action="/version">{{ hidden() }}<input type="hidden" name="seen" value="{{ seen }}">
 <label for="why">What changes, and why?</label><input type="text" id="why" name="why" maxlength="500" value="{{ why }}" required>
-<p class="small soft">One line, for yourself in a year.</p>
-<div class="row"><button class="main">Check and make version {{ version }}</button></div></form>
+<p class="small soft">One line, for yourself in a year.{% if highest > version %} It gets the number {{ version }}.{% endif %}</p>
+{% if highest > version %}<details><summary>Another number</summary>
+<label for="number">Number of the version, {{ version }} to {{ highest }}</label><input type="number" id="number" name="number" min="{{ version }}" max="{{ highest }}" value="{{ version }}" required>
+<p class="small soft">Only after an older backup was brought back: then one more than the newest file ending in .signed.json on your computer. In all other cases leave it.</p></details>
+{% else %}<input type="hidden" name="number" value="{{ version }}"><p class="warn">Phones refuse a step of more than 1000. An app that still has the cards of version {{ built_in }} built in can't take this one. Give out a new app soon.</p>{% endif %}
+<div class="row"><button class="main">Check and make version</button></div></form>
 {% endif %}
 {% endblock %}

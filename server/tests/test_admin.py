@@ -8,10 +8,10 @@ import pytest
 from conftest import KEY, PASSWORD, SPARE, Browser, case, keys
 from starlette.testclient import TestClient
 
-from app import admin, main, security
+from app import admin, cards, main, security
 
-PAGES = ["/", "/cards", "/cards/new", "/cards/ask_light", "/version", "/versions", "/tests.json"]
-POSTS = ["/situations/x", "/cards/new", "/cards/ask_light", "/version", "/version/tests", "/versions/4/signed", "/versions/4/publish",
+PAGES = ["/", "/cards", "/cards/new", "/cards/ask_light", "/version", "/versions", "/tests", "/tests.json"]
+POSTS = ["/situations/x", "/cards/new", "/cards/ask_light", "/version", "/version/tests", "/tests", "/versions/4/signed", "/versions/4/publish",
          "/versions/4/stop", "/versions/2/back", "/sign-out"]
 
 
@@ -49,7 +49,7 @@ def test_signing_in(app, db):
     for word in ("__Host-session=", "HttpOnly", "Secure", "SameSite=strict", "Path=/", "Max-Age=43200"):
         assert word in cookie
     token = browser.client.cookies[security.COOKIE]
-    assert one(db, "SELECT token_hash FROM sessions") == hashlib.sha256(token.encode()).hexdigest()
+    assert one(db, "SELECT token_hash FROM sessions") == hashlib.sha256(f"{token} {app.state.settings.admin_hash}".encode()).hexdigest()
     page = browser.open("/")
     assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
     policy = page.headers["content-security-policy"]
@@ -144,6 +144,30 @@ def test_a_session_ends(app, db, owner):
     assert owner.client.get("/cards").status_code == 303
 
 
+def test_a_new_password_ends_all_sessions(settings, owner):
+    """setup.py --password, then a start of the server with the new line in .env and the same database."""
+    before, token = settings.admin_hash, owner.client.cookies[security.COOKIE]
+    for admin_hash, status in ((before, 200), (security.hash_password("another long password"), 303), (before, 200)):
+        settings.admin_hash = admin_hash
+        with TestClient(main.create(settings)) as client:
+            again = Browser(client.app)
+            again.client.cookies.set(security.COOKIE, token)
+            assert again.client.get("/cards").status_code == status
+
+
+def test_a_strangers_cookie_doesnt_reach_the_database(app, monkeypatch):
+    stranger, asked = TestClient(app, base_url="https://cards.example.org", follow_redirects=False), []
+    real = app.state.db.open
+    monkeypatch.setattr(app.state.db, "open", lambda: asked.append(1) or real())
+    for cookie in (None, "", "x", "a" * 42, "a" * 44, "a" * 42 + "!", "a" * 5000):
+        if cookie is not None:
+            stranger.cookies.set(security.COOKIE, cookie)
+        assert stranger.get("/cards").headers["location"] == "/sign-in" and asked == []
+        assert stranger.post("/cards/vpn", data={"what": "up"}, headers={"Origin": "https://cards.example.org"}).status_code in (303, 401) and asked == []
+    stranger.cookies.set(security.COOKIE, security.new_token())
+    assert stranger.get("/cards").status_code == 303 and asked == [1]
+
+
 def test_forms_from_elsewhere_are_refused(app, db, owner):
     owner.open("/cards")
     good = owner.form("/cards/ask_light")["fields"]
@@ -159,6 +183,10 @@ def test_forms_from_elsewhere_are_refused(app, db, owner):
 
 def test_errors_are_a_page_and_say_no_more_than_the_kind(app, owner, monkeypatch, capfd):
     assert owner.open("/situations/nothing").status_code == 404 and "Nothing was changed" in owner.text
+    for key in ("%00", "x" * 64, "A" * 64, "a" * 63, "a" * 65, "a" * 64, "a" * 63 + "%0A", "٠" * 64):
+        assert owner.open(f"/situations/{key}").status_code == 404, key
+        assert owner.client.get(f"/cards/new?situation={key}").status_code == 404, key
+        assert post(owner.open("/") and owner, f"/situations/{key}", what="later").status_code == 404, key
     assert owner.open("/versions/9999999999999").status_code == 404
     assert owner.open("/versions/abc").status_code == 400
     monkeypatch.setattr(admin, "draft", lambda c: (_ for _ in ()).throw(RuntimeError("a secret")))
@@ -209,7 +237,7 @@ def test_the_list_of_situations(app, owner):
     assert owner.answer.text.count('class="box group"') == 2
     count = lambda only: owner.open(f"/?only={only}").text.count('class="box group"')
     assert [count(x) for x in ("new", "unsolved", "unsure", "later", "all", "nonsense")] == [2, 1, 1, 0, 2, 2]
-    assert "helper" not in owner.text.lower()  # Only where it has run.
+    assert "suggested" not in owner.text.lower() and "app's rules" not in owner.text.lower() and "helper" not in owner.text.lower()  # Only where it has run.
 
 
 def test_a_single_case_is_never_shown(app, owner):
@@ -400,6 +428,16 @@ def test_a_button_pressed_twice(app, db, owner):
     owner.open("/cards/twice")
     gone = {**owner.form("/cards/twice", "remove")["fields"], "what": "remove"}
     assert [a.headers.get("location") for a in twice("/cards/twice", gone)] == ["/cards?said=removed"] * 2
+    owner.open("/cards")
+    owner.send("/cards/vpn", "up"), owner.send("/cards/vpn", "up"), owner.send("/cards/vpn", "down"), owner.open("/version")
+    while [f for f in owner.forms if f["action"] == "/version/tests"]:
+        owner.send("/version/tests", "one", why="moved")
+    number = app.state.repo_library["version"] + 1
+    fields = {**owner.form("/version")["fields"], "why": "Moved"}
+    assert [a.headers.get("location") for a in twice("/version", fields)] == [f"/versions/{number}?said=ready"] * 2
+    assert one(db, "SELECT count(*) FROM releases") == 1
+    with db.open() as c:
+        c.execute("DELETE FROM releases")
     ready(app, owner)
     path = f"/versions/{app.state.repo_library['version'] + 1}"
     owner.send(f"{path}/signed", file=("x.json", KEY.sign(owner.client.get(f"{path}/cards.json").content)))
@@ -507,6 +545,37 @@ def test_the_spare_key_works_too(app, db, owner):
     path = f"/versions/{app.state.repo_library['version'] + 1}"
     owner.send(f"{path}/signed", file=("x.json", SPARE.sign(owner.client.get(f"{path}/cards.json").content)))
     assert "The signature is right" in owner.text
+
+
+def change_words(owner, title):
+    """A small change, and a version from it."""
+    owner.open("/cards/company_light")
+    owner.send("/cards/company_light", "save", **{"title en": title})
+    owner.open("/version")
+    owner.send("/version", why=title)
+
+
+def test_after_the_spare_key_only_the_spare_key(app, db, owner, phone):
+    """Phones that have its cards take nothing any more that is signed with the first one. So the server doesn't either."""
+    ready(app, owner)
+    first = app.state.repo_library["version"] + 1
+    give = lambda version, key: owner.open(f"/versions/{version}") and owner.send(
+        f"/versions/{version}/signed", file=("x.json", key.sign(owner.client.get(f"/versions/{version}/cards.json").content)))
+    give(first, KEY)
+    assert one(db, "SELECT signed_by FROM releases") == KEY.public
+    give(first, SPARE)  # Changed his mind before publishing: that's still possible, both ways.
+    assert one(db, "SELECT signed_by FROM releases") == SPARE.public
+    give(first, KEY), give(first, SPARE), owner.send(f"/versions/{first}/publish")
+    change_words(owner, "Once more")
+    assert give(first + 1, KEY).status_code == 400 and "sign with the spare key" in owner.text
+    assert one(db, "SELECT signed FROM releases ORDER BY version DESC LIMIT 1") is None
+    assert "The signature is right" in give(first + 1, SPARE).text
+    owner.send(f"/versions/{first + 1}/publish")
+    assert "Published" in owner.text and phone.get(f"/v1/cards?have={first}").status_code == 200
+    # The next pair: the spare key is the first one now, and there's another spare one.
+    app.state.keys = cards.read_keys(f"{SPARE.public},{keys.Key().public}")
+    change_words(owner, "With the next pair")
+    assert "The signature is right" in give(first + 2, SPARE).text
 
 
 def test_no_version_without_a_clean_check_a_reason_and_a_change(app, db, owner):
@@ -633,6 +702,31 @@ def test_after_a_backup_was_brought_back(app, db, owner):
         assert f"Version {number}" in owner.text and "The check is clean" in owner.text
 
 
+def test_a_number_above_those_that_phones_have(app, db, owner):
+    """The short way after an old backup: the owner has the newest signed file and types one more than its number."""
+    subscription(app, owner)
+    built_in = app.state.repo_library["version"]
+    owner.open("/version")
+    while [f for f in owner.forms if f["action"] == "/version/tests"]:
+        owner.send("/version/tests", "one", why="better")
+    assert f'max="{built_in + 1000}"' in owner.answer.text and owner.form("/version")["fields"]["number"] == [str(built_in + 1)]
+    for number, status in ((built_in + 1001, 400), (99_999, 400), (built_in, 409), (0, 409)):
+        owner.open("/version")
+        assert owner.send("/version", why="x", number=str(number)).status_code == status, number
+        assert one(db, "SELECT count(*) FROM releases") == 0
+    owner.open("/version")
+    owner.send("/version", why="After the backup", number="58")
+    assert "Version 58" in owner.text and "The check is clean" in owner.text
+    owner.open("/version")
+    assert owner.form("/version")["fields"]["number"] == ["59"]
+    # Somebody chose the highest one: it goes on by one, and the page says who can't follow.
+    owner.send("/version", why="Too far", number=str(built_in + 1000))
+    owner.open("/version")
+    assert "Phones refuse a step of more than 1000" in owner.text and owner.form("/version")["fields"]["number"] == [str(built_in + 1001)]
+    owner.send("/version", why="One more")
+    assert one(db, "SELECT max(version) FROM releases") == built_in + 1001
+
+
 # ---- After an update of the server ----
 
 def test_a_start_with_the_database_of_before(app, db, tmp_path, monkeypatch):
@@ -692,3 +786,39 @@ def test_own_tests_can_be_taken_out(app, owner):
     owner.send(situation(app, owner), "right")
     taken = json.loads(owner.client.get("/tests.json").content)
     assert [t["card"] for t in taken["situations"]] == ["company_light"]
+
+
+def test_a_test_made_by_mistake_can_be_taken_back(app, db, owner):
+    path = situation(app, owner)
+    owner.send(path, "other", card="fibre_cut")
+    owner.open(path)
+    owner.send(path, "other", card="fibre_cut", router="TP-Link|tplink_gdpr")
+    owner.open("/version")
+    assert "This test is from you" in owner.text and "2 of" in owner.text
+    owner.open("/tests")
+    assert owner.text.count("Take it back") == 2 and "The fibre line has no signal fibre_cut" in owner.text
+    fields = owner.form("/tests")["fields"]
+    owner.send("/tests")
+    assert "Taken back" in owner.text and owner.text.count("Take it back") == 1
+    assert one(db, "SELECT state FROM situations") == "done", "the other test still speaks for it"
+    assert owner.client.post("/tests", data=fields, headers={"Origin": owner.address}).headers["location"] == "/tests?said=test_gone"  # Pressed twice.
+    assert one(db, "SELECT count(*) FROM tests WHERE source = 'owner'") == 1
+    owner.send("/tests")
+    assert "None yet" in owner.text and one(db, "SELECT state FROM situations") == "new"
+    owner.open("/version")
+    assert "Clean: all" in owner.text
+    owner.open("/versions")
+    assert "Took back the test" in owner.text
+
+    # One of the repository's that the owner has changed becomes what it was. Those that he hasn't touched can't be taken back.
+    ours = app.state.repo_tests[0]
+    number = one(db, "SELECT id FROM tests WHERE name = %s", ours["name"])
+    assert post(owner, "/tests", test=number).status_code == 303 and one(db, "SELECT count(*) FROM tests WHERE name = %s", ours["name"]) == 1
+    with db.open() as c:
+        c.execute("UPDATE tests SET card = 'vpn', source = 'owner', why = 'w' WHERE id = %s", [number])
+    owner.open("/tests")
+    assert "This test came with the app" in owner.text
+    owner.send("/tests")
+    with db.open() as c:
+        back = c.execute("SELECT * FROM tests WHERE id = %s", [number]).fetchone()
+    assert (back["card"], back["signs"], back["source"], back["why"]) == (ours["card"], sorted(ours["signs"]), "repo", "")

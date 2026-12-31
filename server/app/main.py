@@ -144,7 +144,7 @@ def create(settings: Settings | None = None) -> FastAPI:
     state.settings, state.db, state.keys = settings, db, keys
     state.rules = Rules(settings.a2_rules, settings.a7_sync)
     state.repo_library = json.loads(Path(settings.cards_file).read_bytes())
-    state.case_check, state.day = phone_api.CaseCheck(state.rules), phone_api.Day(db)
+    state.case_check, state.day, state.health = phone_api.CaseCheck(state.rules), phone_api.Day(db), phone_api.Health(db)
     state.limits, state.tries = Limits(), Tries()
     app.include_router(phone_api.router)
     app.include_router(admin.router)

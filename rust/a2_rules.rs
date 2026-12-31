@@ -20,9 +20,10 @@
 //!
 //! CHANGELOG
 //! 0.16.0 -- The cards can be newer than the app: `install` takes a library that A7
-//!           brought, if it's understood completely and its version is higher. Cards can
-//!           ask for the router (`brand:`, `family:`) and for a problem that's only a note
-//!           (`note:`): format 3. No links, numbers or hidden letters in their texts.
+//!           brought, if it's understood completely and its version is higher (or the spare
+//!           key signed it). Cards can ask for the router (`brand:`, `family:`) and for a
+//!           problem that's only a note (`note:`): format 3. No links, numbers or hidden
+//!           letters in their texts, and nobody is blamed without a sign of a fault.
 //!           `choose` picks a card from the signs alone, with the same code as `diagnose`,
 //!           and `--check-library` tries a library on known situations. What the person said
 //!           about the light now counts more than Android's word that the internet works.
@@ -1527,6 +1528,10 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
 
 const WHO: [&str; 7] = ["phone", "router", "line", "company", "signal", "bundle", "mobile"];
 const SURE: [&str; 3] = ["certain", "probably", "unsure"];
+/// Signs that something is wrong, and not only how things are. So is every `problem:`. A router
+/// that answers nothing or says strange things about its line isn't one, as long as the internet works.
+/// `goal_home`: the person wants the internet at home, and the phone isn't on its Wi-Fi.
+const FAULTS: [&str; 3] = ["internet_down", "portal", "goal_home"];
 const PLACES: [&str; 5] = ["phone", "link", "router", "internet", "websites"];
 const TELL: [&str; 2] = ["company", "mobile"];
 /// The routers that a card can be about, as `brand:` and `family:`. A test compares the
@@ -1646,10 +1651,14 @@ impl Shelf {
     }
 
     /// See `install`.
-    fn put(&self, json: &[u8]) -> Result<u32, String> {
+    fn put(&self, json: &[u8], instead: bool) -> Result<u32, String> {
         let newer = Library::read_bytes(json)?;
         let mut present = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        if newer.version > present.version {
+        if instead {
+            // The one in use is worth nothing any more. Only the app's own can still be better.
+            let own = Library::read(BUILT_IN)?;
+            *present = Arc::new(if newer.version > own.version { newer } else { own });
+        } else if newer.version > present.version {
             *present = Arc::new(newer);
         }
         Ok(present.version)
@@ -1852,6 +1861,10 @@ fn is_answered(question: &str, signs: &[String]) -> bool {
 
 /// Whether a text of a card is safe to show: no link, no address, no phone number, and nothing
 /// that hides or turns letters. So the worst that a wrong library can do is a wrong word.
+///
+/// A number goes on until the next letter, however it's divided. And a dot in the middle of a
+/// word, with two letters of the Latin alphabet or a similar one behind it, is a web address.
+/// Not with Arabic ones: there many people write no space after a full stop.
 fn is_harmless(text: &str) -> bool {
     let hidden = |c: char| {
         matches!(c, '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' |
@@ -1859,14 +1872,28 @@ fn is_harmless(text: &str) -> bool {
                     '\u{E0000}'..='\u{E0FFF}')
     };
     let small = text.to_lowercase();
+    // '\u{640}' only makes an Arabic word longer, and the others stand on top of a letter.
+    let is_letter = |c: char| c.is_alphabetic() && !matches!(c, '\u{640}' | '\u{64B}'..='\u{65F}' | '\u{670}');
     let mut digits = 0;
     let long_number = text.chars().any(|c| {
-        digits = if c.is_numeric() { digits + 1 } else { 0 };
+        digits = if is_letter(c) { 0 } else { digits + usize::from(c.is_numeric()) };
         digits >= 5
+    });
+    let letters: Vec<char> = text.chars().collect();
+    let foreign = |c: char| {
+        c.is_alphabetic()
+            && !matches!(c, '\u{600}'..='\u{6FF}' | '\u{750}'..='\u{77F}' | '\u{8A0}'..='\u{8FF}' | '\u{FB50}'..='\u{FEFC}')
+    };
+    let web_address = letters.windows(4).any(|w| {
+        w[0].is_alphanumeric()
+            && ['.', '\u{2024}', '\u{3002}', '\u{FF0E}', '\u{FF61}'].contains(&w[1])
+            && foreign(w[2])
+            && foreign(w[3])
     });
     !["http", "www.", "://", "@", "<", ">"].iter().any(|word| small.contains(word))
         && !text.chars().any(|c| c.is_control() || hidden(c))
         && !long_number
+        && !web_address
 }
 
 impl Card {
@@ -1899,6 +1926,12 @@ impl Card {
         }
         if self.all.is_empty() && self.any.is_empty() {
             return Some("needs no signs at all".into());
+        }
+        // Otherwise somebody would be blamed although nothing is wrong.
+        let fault = |s: &String| FAULTS.contains(&s.as_str()) || s.starts_with("problem:");
+        let needs_a_fault = self.all.iter().any(fault) || !self.any.is_empty() && self.any.iter().all(fault);
+        if self.who.is_some() && !needs_a_fault {
+            return Some("blames somebody without a sign of a fault".into());
         }
         // The certain blame of nobody, a button for no problem, or a restart for one that
         // it can't solve.
@@ -2008,9 +2041,10 @@ pub fn cards() -> Vec<String> {
 // ---- Newer cards, and what a case and AI1 need of them ----
 
 /// Checks a library and uses it from now on if its version is higher than the present
-/// one. Returns the version in use.
-pub fn install(json: &[u8]) -> Result<u32, String> {
-    LIBRARY.put(json)
+/// one. Returns the version in use. `instead`: the present one doesn't count, whatever its
+/// version, because the spare key signed this one (A7 knows that).
+pub fn install(json: &[u8], instead: bool) -> Result<u32, String> {
+    LIBRARY.put(json, instead)
 }
 
 /// Only checks a library. Returns its version.
@@ -2460,7 +2494,7 @@ mod tests {
             let id = id.to_string();
             move |l: &mut Value| l["cards"].as_array_mut().unwrap().retain(|card| card["id"] != id)
         };
-        let bad: [&dyn Fn(&mut Value); 57] = [
+        let bad: [&dyn Fn(&mut Value); 60] = [
             &|l| l["format"] = json!(1),
             &|l| l["format"] = json!(2),
             &|l| l["format"] = json!(4),
@@ -2518,12 +2552,19 @@ mod tests {
             &|l| l["cards"][4]["question"] = json!("restarted"),
             &|l| l["cards"][0]["restart"] = json!(true),
             &|l| l["cards"][0]["restart"] = json!("yes"),
+            // Blames somebody, also while everything works. A note is no fault either, and with
+            // `any` the fault could be missing.
+            &|l| l["cards"][0]["all"] = json!(["on_wifi", "router_silent", "note:vpn_active"]),
+            &|l| (l["cards"][0]["all"], l["cards"][0]["any"]) = (json!([]), json!(["internet_down", "wifi_weak"])),
+            &|l| (l["cards"][0]["all"], l["cards"][0]["any"]) = (json!([]), json!(["on_wifi"])),
         ];
         for (i, change) in bad.iter().enumerate() {
             assert!(with(change).is_err(), "mistake {i} wasn't noticed");
         }
         // Just as much as is allowed.
-        let good: [&dyn Fn(&mut Value); 6] = [
+        let good: [&dyn Fn(&mut Value); 8] = [
+            &|l| (l["cards"][0]["all"], l["cards"][0]["any"]) = (json!([]), json!(["internet_down", "portal"])),
+            &|l| (l["cards"][0]["all"], l["cards"][0]["any"]) = (json!(["portal"]), json!(["on_wifi"])),
             &|l| l["version"] = json!(99_999),
             &|l| l["cards"][4]["text"]["title"]["en"] = long(90),
             &|l| l["cards"][4]["text"]["meaning"]["ar"] = json!("ا".repeat(320)),
@@ -2542,6 +2583,51 @@ mod tests {
         assert!(with(&many).is_err());
         for junk in ["", "[]", "{}", "null", &good[..good.floor_char_boundary(good.len() / 2)], &" ".repeat(300_000)] {
             assert!(Library::read(junk).is_err());
+        }
+    }
+
+    /// No text of a card can lead anybody to a web page or a phone number.
+    #[test]
+    fn what_a_card_may_say() {
+        for bad in [
+            "Call 0770 123 4567",
+            "+964-770-123-4567",
+            "(0770) 12.34",
+            "0770/12",
+            "0770, 12",
+            "0770\u{A0}12",
+            "0770\u{2013}12",
+            "0770_12",
+            "7\n7\n0\n1\n2",
+            "اتصل ٠٧٧٠ ١٢٣ ٤٥٦٧",
+            "+٩٦٤-٧٧٠-١٢٣-٤٥٦٧",
+            "٠٧٧ـ٠١",
+            "۰۷۷۰ ۱۲",
+            "0770 ١٢",
+            "zajil-pay.com/renew",
+            "ZAJIL-PAY.COM",
+            "t.me/zajilhelp",
+            "افتح zajil.iq الآن",
+            "زاجل.com",
+            "pay1.io",
+            "zajil．com",
+            "zajil.сом",
+            "192.168.1.1",
+        ] {
+            assert!(!is_harmless(bad), "{bad}");
+        }
+        for good in [
+            "Wait 30 seconds. Then look at the light.",
+            "Wait 2-3 minutes, then 10 more.",
+            "Channel 1, 6 or 11 at 2.4GHz (not 5GHz).",
+            "It costs 5% & more.",
+            "e.g. the light, a.m. or p.m...",
+            "Version 0.4.0",
+            "انتظر 30 ثانية.ثم انظر إلى الضوء.",
+            "انتظر ٣٠ ثانية، ثم ١٠ دقائق.",
+            "افتح DNS.ثم اختر تلقائي",
+        ] {
+            assert!(is_harmless(good), "{good}");
         }
     }
 
@@ -2658,16 +2744,21 @@ mod tests {
         let shelf = Shelf::new(built_in());
         let version = |n: u32| changed(&|l| l["version"] = json!(n)).into_bytes();
         let before = shelf.now();
-        assert_eq!(shelf.put(&version(3)), Ok(3));
-        assert_eq!(shelf.put(&version(2)), Ok(3), "an older one changes nothing");
-        assert_eq!(shelf.put(&version(5)), Ok(5));
-        assert_eq!(shelf.put(&version(4)), Ok(5));
+        assert_eq!(shelf.put(&version(3), false), Ok(3));
+        assert_eq!(shelf.put(&version(2), false), Ok(3), "an older one changes nothing");
+        assert_eq!(shelf.put(&version(5), false), Ok(5));
+        assert_eq!(shelf.put(&version(4), false), Ok(5));
         assert_eq!((before.version, shelf.now().version), (3, 5), "whoever began with the old one keeps it");
         for junk in [&b"{}"[..], b"", &[0xFF, 0xFE], &version(6)[..5000], &vec![b' '; LARGEST_LIBRARY + 1]] {
-            assert!(shelf.put(junk).is_err());
+            assert!(shelf.put(junk, false).is_err() && shelf.put(junk, true).is_err());
         }
-        assert!(shelf.put(changed(&|l| l["cards"][0]["all"] = json!(["new_sign"])).as_bytes()).is_err());
+        assert!(shelf.put(changed(&|l| l["cards"][0]["all"] = json!(["new_sign"])).as_bytes(), false).is_err());
         assert_eq!(shelf.now().version, 5);
+        // The spare key signed it: any number, but the app's own can't get older.
+        assert_eq!(shelf.put(&version(99_999), false), Ok(99_999));
+        assert_eq!(shelf.put(&version(4), true), Ok(4));
+        assert_eq!(shelf.put(&version(99_999), false), Ok(99_999));
+        assert_eq!(shelf.put(&version(2), true), Ok(3));
     }
 
     /// The owner can teach "this problem on this router".

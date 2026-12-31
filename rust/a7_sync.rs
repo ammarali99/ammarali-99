@@ -11,8 +11,10 @@
 //!
 //! New cards are only words for the screen. They're used if they carry a signature of one
 //! of the two keys that the app was built with, if A2 understands them completely, and if
-//! their number is higher than that of the present ones. So whoever takes over the server
-//! still can't send any.
+//! their number is higher than that of the present ones, but not by more than 1000. So whoever
+//! takes over the server still can't send any. The second key is the spare one, for when the
+//! first is stolen or lost: cards signed with it count more than any signed with the first,
+//! whatever their number. From then on this phone takes nothing from the first key any more.
 //!
 //! It loads A6 for itself, as A5 does, and knows nothing about A2: the manager passes on
 //! how a library is checked.
@@ -54,6 +56,9 @@ const BETWEEN: TimeDelta = TimeDelta::hours(1);
 const LARGEST_SIGNED: usize = 400 * 1024;
 const LARGEST_LIBRARY: usize = 256 * 1024;
 const LARGEST_CASE: usize = 8 * 1024;
+/// So far can the number of a library be above the one in use. With a huge one nothing newer
+/// could ever follow.
+const LARGEST_STEP: u32 = 1000;
 /// The signature stands for this and the library behind it, so it's worth nothing for anything else.
 const SIGNED_TEXT: &[u8] = b"network-app cards 1\n";
 
@@ -123,7 +128,7 @@ impl Server {
     }
 
     /// The library in a signed file, if one of our keys signed exactly these bytes.
-    fn genuine(&self, signed: &[u8]) -> Result<Vec<u8>, Trouble> {
+    fn genuine(&self, signed: &[u8]) -> Result<Cards, Trouble> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Signed {
@@ -145,7 +150,8 @@ impl Server {
         }
         let message = [SIGNED_TEXT, &library].concat();
         let is_ours = |key: &[u8; 32]| UnparsedPublicKey::new(&ED25519, key).verify(&message, &signature).is_ok();
-        if self.keys.iter().any(is_ours) { Ok(library) } else { Err(Trouble::NotGenuine) }
+        let its_key = self.keys.iter().position(is_ours).ok_or(Trouble::NotGenuine)?;
+        Ok(Cards { library, by_spare: its_key > 0 })
     }
 
     /// A new one each time, so no connection stays open and nothing is remembered: no
@@ -169,6 +175,14 @@ impl Server {
     }
 }
 
+/// A library that one of our keys signed.
+#[derive(Debug, PartialEq)]
+pub struct Cards {
+    pub library: Vec<u8>,
+    /// Signed with the spare key: it takes the place of any that the first one signed.
+    pub by_spare: bool,
+}
+
 fn key_from_hex(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -187,7 +201,7 @@ pub enum Trouble {
     Offline,
     /// The server doesn't want to talk now.
     Refused,
-    /// Not signed by us, or older than what's here.
+    /// Not signed by us, not newer than what's here, or with a number that can't be right.
     NotGenuine,
     NotUnderstood,
     TooLarge,
@@ -200,7 +214,7 @@ pub enum Trouble {
 pub struct Synced {
     pub sent: u32,
     /// A new library that was checked. It's already saved in A6.
-    pub library: Option<Vec<u8>>,
+    pub library: Option<Cards>,
 }
 
 /// Whether enough time has passed since the last round. A last one in the future means that
@@ -225,9 +239,13 @@ pub fn sync(
     let note = |last_ok: Value| cache.keep("sync", &json!({"last_try": now.to_rfc3339(), "last_ok": last_ok}));
     note(last_ok).map_err(|_| Trouble::DiskFull)?;
     let sent = send_one(server, &cache)?;
-    let library = fetch(server, in_use, check)?;
-    if let Some((version, signed, _)) = &library {
-        cache.write_library(*version, signed).map_err(|_| Trouble::DiskFull)?;
+    let best = stored(server, &cache).map_err(|_| Trouble::DiskFull)?.into_iter().next();
+    let spare_in_use = best.as_ref().is_some_and(|(_, cards)| cards.by_spare);
+    let library = fetch(server, in_use, spare_in_use, check)?;
+    if let Some((version, signed, cards)) = &library {
+        // The one before stays as a second choice, but none from a key that doesn't count any more.
+        let second = best.filter(|(_, other)| other.by_spare == cards.by_spare).map(|(version, _)| version);
+        cache.write_library(*version, signed, second).map_err(|_| Trouble::DiskFull)?;
     }
     let _ = note(json!(now.to_rfc3339()));
     Ok(Synced { sent, library: library.map(|(_, _, library)| library) })
@@ -301,10 +319,16 @@ impl Read for Letter<'_> {
     }
 }
 
-/// Asks for a newer library, and checks it. Its version, the signed file and the library.
-type Fetched = Option<(u32, Vec<u8>, Vec<u8>)>;
+/// Its version, the signed file and the library.
+type Fetched = Option<(u32, Vec<u8>, Cards)>;
 
-fn fetch(server: &Server, in_use: u32, check: &dyn Fn(&[u8]) -> Result<u32, String>) -> Result<Fetched, Trouble> {
+/// Asks for a newer library, and checks it.
+fn fetch(
+    server: &Server,
+    in_use: u32,
+    spare_in_use: bool,
+    check: &dyn Fn(&[u8]) -> Result<u32, String>,
+) -> Result<Fetched, Trouble> {
     let address = format!("{}/v1/cards?have={in_use}", server.address);
     let mut answer = server.client().get(address).call().map_err(|_| Trouble::Offline)?;
     match answer.status().as_u16() {
@@ -315,20 +339,28 @@ fn fetch(server: &Server, in_use: u32, check: &dyn Fn(&[u8]) -> Result<u32, Stri
     let mut signed = Vec::new();
     let most = LARGEST_SIGNED as u64 + 1;
     answer.body_mut().as_reader().take(most).read_to_end(&mut signed).map_err(|_| Trouble::Offline)?;
-    let library = server.genuine(&signed)?;
-    let version = check(&library).map_err(|_| Trouble::NotUnderstood)?;
-    if version <= in_use {
+    let cards = server.genuine(&signed)?;
+    let version = check(&cards.library).map_err(|_| Trouble::NotUnderstood)?;
+    // With the stolen first key somebody can have sent any number.
+    let newer = if cards.by_spare == spare_in_use { version > in_use } else { cards.by_spare };
+    if !newer || version > in_use.saturating_add(LARGEST_STEP) {
         return Err(Trouble::NotGenuine);
     }
-    Ok(Some((version, signed, library)))
+    Ok(Some((version, signed, cards)))
 }
 
-/// The stored libraries, newest first, for the start of the app. Their signatures are checked
+/// The stored libraries, the best first, for the start of the app. Their signatures are checked
 /// again; one that isn't right is left out.
-pub fn stored_libraries(server: &Server, store: &Store) -> Result<Vec<Vec<u8>>, String> {
-    let mut stored = store.open()?.libraries()?;
-    stored.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
-    Ok(stored.into_iter().filter_map(|(_, signed)| server.genuine(&signed).ok()).collect())
+pub fn stored_libraries(server: &Server, store: &Store) -> Result<Vec<Cards>, String> {
+    Ok(stored(server, &store.open()?)?.into_iter().map(|(_, cards)| cards).collect())
+}
+
+/// Those with the spare key first, and of these the newest.
+fn stored(server: &Server, cache: &Cache) -> Result<Vec<(u32, Cards)>, String> {
+    let genuine = |(version, signed): (u32, Vec<u8>)| Some((version, server.genuine(&signed).ok()?));
+    let mut all: Vec<_> = cache.libraries()?.into_iter().filter_map(genuine).collect();
+    all.sort_by_key(|(version, cards)| std::cmp::Reverse((cards.by_spare, *version)));
+    Ok(all)
 }
 
 fn time_in(value: &Value) -> Option<DateTime<Utc>> {
@@ -379,6 +411,8 @@ pub mod cases {
         "visit_app",
     ];
     pub const ENDS: [&str; 6] = ["fixed", "already-gone", "not-yet", "no-help", "unconfirmed", "failed"];
+    /// Who can suggest a next step besides the model: AI1's own rule, `PICKER` there.
+    pub const RULE: &str = "rules-1";
     /// How sure the smart helper can be about a suggestion that is shown.
     pub const HELPER_SURE: [&str; 2] = ["high", "medium"];
     pub const RESULTS: [&str; 3] = ["solved", "unsolved", "unknown"];
@@ -502,16 +536,17 @@ pub mod cases {
     ];
     pub const WHO: [&str; 7] = ["phone", "router", "line", "company", "signal", "bundle", "mobile"];
     pub const SURE: [&str; 3] = ["certain", "probably", "unsure"];
-    /// How each maker writes its models, as in router.rs. Anything else isn't a model.
+    /// How each maker writes its models, as in router.rs. Anything else isn't a model. Only
+    /// groups of letters that exist, so that a serial number doesn't pass as one.
     pub const MODELS: [(&str, &str); 5] = [
-        ("Tenda", r"(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[A-Z]{1,3}| Pro)?(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?"),
+        ("Tenda", r"(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[DEGLMRSU]| Pro)?(?:\s?[vV]\d{1,2}(?:\.\d)?)?"),
         (
             "TP-Link",
-            r"(?:Archer [A-Z]{1,3}\d{1,4}[A-Z]{0,3}|TL-[A-Z]{1,4}\d{2,5}[A-Z]{0,3}|Deco [A-Z]{1,2}\d{1,3})(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?",
+            r"(?:Archer (?:A|AX|AXE|BE|C|D|GE|GX|MR|NX|VR)\d{1,4}(?:HP|[UX])?|TL-(?:ER|MR|R|W|WA|WDR|WPA|WR|XDR)\d{3,4}(?:AC|HP|N|ND|RE|VPN|X)?|Deco (?:BE|E|HX|M|P|PX|S|W|X|XE)\d{1,3})(?:\s?[vV]\d{1,2}(?:\.\d)?)?",
         ),
-        ("Mercusys", r"(?:MW|AC|MR)\d{2,4}[A-Z]{0,3}"),
-        ("Huawei", r"(?:HG|HS|EG|DG|WS|AX)\d{1,4}[A-Z]?\d{0,2}[A-Z]{0,2}"),
-        ("ZTE", r"(?:ZXHN )?[FH]\d{3,4}[A-Z]{0,2}\d?"),
+        ("Mercusys", r"(?:MW|AC|MR)\d{2,4}(?:BE|G|HP|R|RE|X)?"),
+        ("Huawei", r"(?:(?:HG|HS|EG|DG)\d{3,4}(?:[A-Z]\d?)?|WS\d{3,4}|AX\d)"),
+        ("ZTE", r"(?:ZXHN )?[FH]\d{3,4}(?:[A-Z]|V\d)?"),
     ];
 
     /// The questions that the smart helper can suggest, and its other fixed ids. Besides
@@ -830,7 +865,8 @@ pub mod cases {
                 || pick.strip_prefix("do:").is_some_and(|what| TRIED.contains(&what))
                 || pick.strip_prefix("card:").is_some_and(is_card)
         });
-        pick && ai["model"] == model::Model::built_in().id && is_one_of(&ai["sure"], &HELPER_SURE)
+        let known = ai["model"] == RULE || ai["model"] == model::Model::built_in().id;
+        pick && known && is_one_of(&ai["sure"], &HELPER_SURE)
     }
 
     /// Whether this is a model as this maker writes them, and nothing else.
@@ -922,7 +958,7 @@ pub mod cases {
             MODELS.iter().map(|(maker, models)| (maker.to_string(), json!(models))).collect();
         json!({
             "format": FORMAT, "brands": BRANDS, "tried": TRIED, "ends": ENDS, "helper_sure": HELPER_SURE,
-            "results": RESULTS, "solved_by": SOLVED_BY, "models": models, "ai_models": [model::Model::built_in().id],
+            "results": RESULTS, "solved_by": SOLVED_BY, "models": models, "ai_models": [RULE, &model::Model::built_in().id],
             "picks": PICKS,
         })
     }
@@ -1271,6 +1307,17 @@ pub(crate) mod tests {
             ("Tenda", "٣", false),
             ("Nokia", "HG8145V5", false),
             ("other", "AC10", false),
+            // Long enough for a serial number.
+            ("TP-Link", "TL-QXZK48213ABC v17.93", false),
+            ("TP-Link", "TL-WR48213ABC", false),
+            ("TP-Link", "Archer QXZ4821ABC", false),
+            ("TP-Link", "Deco QX482", false),
+            ("TP-Link", "TL-WR840N v17.93", false),
+            ("Tenda", "AC4821QXZ", false),
+            ("Tenda", "AC10U V17.93", false),
+            ("Mercusys", "MW4821QXZ", false),
+            ("Huawei", "HG4821Q93XZ", false),
+            ("ZTE", "ZXHN F4821QX9", false),
         ] {
             let mut case = example();
             case["router"] = json!({"brand": brand, "family": null, "model": model});
@@ -1284,6 +1331,7 @@ pub(crate) mod tests {
         for list in ["brands", "tried", "ends", "helper_sure", "results", "solved_by", "ai_models", "picks"] {
             assert!(words[list].as_array().is_some_and(|words| !words.is_empty()), "{list}");
         }
+        assert!(words["ai_models"].as_array().unwrap().contains(&json!("rules-1")), "a server refuses what isn't here");
         assert!(words["models"].as_object().unwrap().keys().all(|maker| cases::BRANDS.contains(&maker.as_str())));
         assert_eq!(cases::answers("is_it_back").len(), 11);
         assert_eq!(cases::answers("what_helped").len(), 10);
@@ -1857,9 +1905,12 @@ pub(crate) mod tests {
             let good = br#"{"version": 5}"#;
             let round = |answer: Vec<u8>, keys: &[&Ed25519KeyPair]| {
                 let web = Web::new(move |_| reply("200 OK", &answer));
-                sync(&web.server(keys), s, start(), 3, &check).map(|synced| synced.library.unwrap())
+                sync(&web.server(keys), s, start(), 3, &check).map(|synced| synced.library.unwrap().library)
             };
-            let stored = |keys: &[&Ed25519KeyPair]| stored_libraries(&Web::new(|_| None).server(keys), s).unwrap();
+            let stored = |keys: &[&Ed25519KeyPair]| -> Vec<Vec<u8>> {
+                let all = stored_libraries(&Web::new(|_| None).server(keys), s).unwrap();
+                all.into_iter().map(|cards| cards.library).collect()
+            };
             let (one, spare, other) = (key(1), key(2), key(3));
             let ours = [&one, &spare];
             let mut tampered = signed(&one, good);
@@ -1883,6 +1934,8 @@ pub(crate) mod tests {
                 ("a field more", twice(file.clone(), "more", json!(2)), Trouble::NotUnderstood),
                 ("older", signed(&one, br#"{"version": 2}"#), Trouble::NotGenuine),
                 ("the same number", signed(&one, br#"{"version": 3}"#), Trouble::NotGenuine),
+                ("far too high a number", signed(&one, br#"{"version": 1004}"#), Trouble::NotGenuine),
+                ("the same with the spare key", signed(&spare, br#"{"version": 1004}"#), Trouble::NotGenuine),
                 ("not understood by A2", signed(&one, br#"{"cards": 5}"#), Trouble::NotUnderstood),
                 ("257 KB", signed(&one, &vec![b' '; 257 * 1024]), Trouble::TooLarge),
                 ("much too large", vec![b' '; 900 * 1024], Trouble::TooLarge),
@@ -1895,14 +1948,52 @@ pub(crate) mod tests {
             // The app is closed right after it was saved: it's there at the next start.
             assert_eq!(round(signed(&one, good), &ours).unwrap(), good);
             assert_eq!(stored(&ours), [good.to_vec()]);
-            // The spare key, and the one before stays as a second choice.
-            assert_eq!(round(signed(&spare, br#"{"version": 6}"#), &ours).unwrap(), br#"{"version": 6}"#);
+            // The one before stays as a second choice.
+            assert_eq!(round(signed(&one, br#"{"version": 6}"#), &ours).unwrap(), br#"{"version": 6}"#);
             assert_eq!(stored(&ours), [br#"{"version": 6}"#.to_vec(), good.to_vec()]);
             // An app with other keys, or something else in A6: not used.
             assert!(stored(&[&other]).is_empty());
-            assert_eq!(stored(&[&one]), [good.to_vec()], "signed with the key that's gone");
-            s.open().unwrap().write_library(9, b"damaged").unwrap();
+            s.open().unwrap().write_library(9, b"damaged", Some(6)).unwrap();
             assert_eq!(stored(&ours), [br#"{"version": 6}"#.to_vec()]);
+            // What can't be used any more makes no difference, also with a higher number.
+            assert_eq!(round(signed(&one, br#"{"version": 7}"#), &ours).unwrap(), br#"{"version": 7}"#);
+            assert_eq!(stored(&ours), [br#"{"version": 7}"#.to_vec(), br#"{"version": 6}"#.to_vec()]);
+        });
+    }
+
+    /// Somebody has the first key and the server, and climbs as high as he can. Then the owner signs
+    /// with the spare key, and his server knows nothing of those numbers.
+    #[test]
+    fn the_spare_key_wins_over_the_first() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            let (one, spare) = (key(1), key(2));
+            let library = |version: u32| format!("{{\"version\": {version}}}").into_bytes();
+            let round = |by: &Ed25519KeyPair, version: u32, in_use: u32| {
+                let answer = signed(by, &library(version));
+                let web = Web::new(move |_| reply("200 OK", &answer));
+                sync(&web.server(&[&one, &spare]), s, start(), in_use, &check).map(|synced| synced.library.unwrap())
+            };
+            let stored = || stored_libraries(&Web::new(|_| None).server(&[&one, &spare]), s).unwrap();
+            let cards = |version: u32, by_spare: bool| Cards { library: library(version), by_spare };
+            assert_eq!(round(&one, 1003, 3), Ok(cards(1003, false)));
+            assert_eq!(round(&one, 2003, 1003), Ok(cards(2003, false)));
+            assert_eq!(stored(), [cards(2003, false), cards(1003, false)]);
+
+            assert_eq!(round(&spare, 5, 2003), Ok(cards(5, true)));
+            assert_eq!(stored(), [cards(5, true)], "nothing of the first key is left");
+            // It stays so, and among those of the spare key the number counts as always.
+            for (by, version) in [(&one, 6), (&one, 900), (&spare, 5), (&spare, 4), (&spare, 1006)] {
+                assert_eq!(round(by, version, 5), Err(Trouble::NotGenuine), "{version}");
+            }
+            assert_eq!(round(&spare, 6, 5), Ok(cards(6, true)));
+            assert_eq!(stored(), [cards(6, true), cards(5, true)]);
+            // The next app: the spare key is the first one now, and there's a new spare key.
+            let new = Web::new(|_| None).server(&[&spare, &key(3)]);
+            assert_eq!(stored_libraries(&new, s).unwrap(), [cards(6, false), cards(5, false)]);
+            // Whatever else is in A6, the spare key's comes first.
+            s.open().unwrap().write_library(7, &signed(&one, &library(7)), Some(6)).unwrap();
+            assert_eq!(stored(), [cards(6, true), cards(7, false)]);
         });
     }
 

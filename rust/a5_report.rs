@@ -13,7 +13,8 @@
 //! CHANGELOG
 //! 0.6.0 -- Words for a finished fault that a person can share (`describe_case`): each field
 //!          in a sentence, so that it can be read before anything is sent. And the question
-//!          what helped.
+//!          what helped. On a phone: the words for what AI1 suggests to try next, and for
+//!          the end, with whom to call (`describe_advice`).
 //! 0.5.1 -- The history says "Restarted the router" only if it was. Words for a VPN that is
 //!          on after a restart, and for 3 sign-ins that failed for whatever reason.
 //! 0.5.0 -- The words for restarting the router from a phone. After a restart that
@@ -1739,7 +1740,7 @@ fn case_rows(case: &Value) -> Vec<Row> {
             t("What was tried", "ما جُرّب"),
             lines_of(list(&case["tried"]).iter().map(tried).collect(), nothing()),
         ),
-        row(&["ai"], t("The helper's suggestion", "اقتراح المساعد"), advice),
+        row(&["ai"], t("What the app suggested", "ما اقترحه التطبيق"), advice),
         row(&["result", "solved_by"], t("How it ended", "كيف انتهى"), end),
         row(&["app"], t("App version", "إصدار التطبيق"), same(own(&case["app"]))),
         row(&["library"], t("Card version", "إصدار البطاقات"), same(own(&case["library"]))),
@@ -1783,13 +1784,88 @@ pub fn describe_case_question(kind: &str, answers: &[&str]) -> Value {
     json!({"text": text, "answers": answers.iter().map(answer).collect::<Vec<_>>()})
 }
 
-// ---- The smart helper (AI1) ----
-// Not built yet. Owner C, step34-plan.md 11.5.
+// ---- What to try next (AI1) ----
 
-/// An advice as A6 has it, with all its words for the page. `card` is `a2_rules::card_text`
-/// of the card that it picked, or null.
-pub fn describe_advice(_advice: &Value, _card: &Value) -> Value {
-    Value::Null
+/// What AI1 suggests, in all its words for the page: {"kind":"ask"|"do"|"card"|"check"|"end",
+/// "head":{},"title":{},"text":{}|null,"steps":[..],"question":{}|null,"button":{}|null,
+/// "message":{}|null}. Null if there's no such suggestion.
+///
+/// `advice` is as A6 has it, with `restarted` if that was just done, and `known` if what the
+/// card says was really seen. `card` is
+/// `a2_rules::card_text` of the card that it picked, or null. `verdict` is A2's, `rule` the
+/// problem that a repair is for, and `at` the time of the check. The words never say who is
+/// to blame: above a card stands "Perhaps".
+pub fn describe_advice(advice: &Value, card: &Value, verdict: &Value, rule: &str, at: &str) -> Value {
+    let next = t("What to try next", "الخطوة التالية");
+    let (kind, id) = field(advice, "pick").split_once(':').unwrap_or(("end", ""));
+    let tell = field(advice, "tell");
+    let mut said = match kind {
+        "ask" => {
+            let question = describe_question(id, &verdict["wifi"]);
+            json!({"head": next, "title": question["text"], "question": question})
+        }
+        "do" if id == "restart_router" => {
+            let restart = describe_restart();
+            json!({"head": next, "title": restart.button, "text": restart.about, "button": restart.button})
+        }
+        "do" => {
+            let visit = describe_visit(rule);
+            json!({"head": next, "title": visit.what, "button": visit.button})
+        }
+        "card" if card.is_object() => {
+            let mut steps = with_pictures(card["steps"].clone());
+            if let Some(steps) = steps.as_array_mut() {
+                // The button below says that, and what was just done isn't done again.
+                let restarted = advice["restarted"] == true;
+                steps.retain(|step| step["en"] != "Check again." && !(restarted && step["picture"] == "plug"));
+            }
+            let guess = t("This is only a guess, but it's quick to look at.", "هذا مجرد احتمال، لكن التأكد منه سريع.");
+            json!({"head": t("What to try next. Perhaps:", "الخطوة التالية. ربما:"), "title": card["title"],
+                   "text": if advice["known"] == true { card["meaning"].clone() } else { json!(guess) }, "steps": steps})
+        }
+        "check" => json!({
+            "head": next, "title": t("Check everything once more", "افحص كل شيء مرة أخرى"),
+            "text": t("The last check was only a short one. A whole one sees more.",
+                      "كان الفحص الأخير قصيراً. الفحص الكامل يرى أكثر."),
+        }),
+        "end" => {
+            let text = match tell {
+                "owner" if field(verdict, "card") == "hotspot" => t(
+                    "Ask whoever owns the other phone whether it still has data, or join another Wi-Fi.",
+                    "اسأل صاحب الهاتف الآخر إن بقي عنده رصيد إنترنت، أو اتصل بشبكة أخرى.",
+                ),
+                "company" => t(
+                    "Call your internet company now, or send them the ready message.",
+                    "اتصل الآن بشركة الإنترنت، أو أرسل إليها الرسالة الجاهزة.",
+                ),
+                "mobile" => t(
+                    "Call your mobile company now, or send them the ready message.",
+                    "اتصل الآن بشركة الاتصالات، أو أرسل إليها الرسالة الجاهزة.",
+                ),
+                // It may be the person's own Wi-Fi or a café's.
+                "owner" => t(
+                    "If this Wi-Fi is yours, call your internet company. If not, ask the people it belongs to.",
+                    "إذا كانت هذه الشبكة لك، فاتصل بشركة الإنترنت. وإلا فاسأل أصحابها.",
+                ),
+                _ => {
+                    t("Show the report to somebody who can look at it.", "أرِ التقرير لشخص يستطيع أن يفحص المشكلة عندك.")
+                }
+            };
+            json!({"head": null, "title": t("There's nothing left to try here", "لم يبقَ شيء نجربه هنا"), "text": text})
+        }
+        _ => return Value::Null,
+    };
+    let signs: Vec<Text> = list(&verdict["signs"]).iter().filter_map(|s| describe_sign(s.as_str()?)).collect();
+    let message = message_for(field(verdict, "tell"), &signs, at).or_else(|| message_for(tell, &signs, at));
+    (said["kind"], said["message"]) = (json!(kind), json!(message));
+    for (key, nothing) in
+        [("steps", json!([])), ("text", Value::Null), ("question", Value::Null), ("button", Value::Null)]
+    {
+        if said[key].is_null() {
+            said[key] = nothing;
+        }
+    }
+    said
 }
 
 // ---- The report ----
@@ -2760,6 +2836,70 @@ mod tests {
                     .for_each(|t| for_a_phone(t, id));
             }
             assert!(list(&card["show"]).iter().all(|s| describe_sign(s.as_str().unwrap()).is_some()), "{id}");
+        }
+    }
+
+    /// Every suggestion that AI1 can make, in words for a customer, and the ready message for
+    /// whoever has to be called.
+    #[test]
+    fn every_suggestion_has_words() {
+        let at = "2026-12-30T10:00:00+00:00";
+        let verdict = json!({"card": "router_frozen", "tell": null, "signs": ["router_silent"], "wifi": null});
+        let say = |advice: Value, card: &Value, rule: &str| describe_advice(&advice, card, &verdict, rule, at);
+        let check = |said: &Value, what: &str| {
+            for key in ["head", "title", "text", "button"] {
+                if !said[key].is_null() {
+                    for_a_phone(&said[key], what);
+                }
+            }
+            assert!(!said["title"].is_null() && said["steps"].is_array(), "{what}");
+            let all = said.to_string().to_lowercase();
+            let blames = ["certain:", "probably:", "المؤكد:", "على الأغلب:", "smart", "الذكي"];
+            assert!(!blames.iter().any(|word| all.contains(word)), "{what}: {all}");
+        };
+        for question in ["light", "at_home", "home_seen"] {
+            let said = say(json!({"pick": format!("ask:{question}")}), &Value::Null, "");
+            assert_eq!((&said["kind"], &said["question"]["id"]), (&json!("ask"), &json!(question)));
+            check(&said, question);
+        }
+        for (action, rule) in [("restart_router", "internet_unreachable"), ("visit_vpn", "vpn_active")] {
+            let said = say(json!({"pick": format!("do:{action}")}), &Value::Null, rule);
+            assert!(said["button"].is_object());
+            check(&said, action);
+        }
+        check(&say(json!({"pick": "check:full"}), &Value::Null, ""), "check");
+
+        let library: Value = serde_json::from_str(include_str!("data/cards.json")).unwrap();
+        for card in list(&library["cards"]).iter().filter(|card| card["text"].is_object()) {
+            let id = field(card, "id");
+            for (known, restarted) in [(true, false), (false, true)] {
+                let advice = json!({"pick": format!("card:{id}"), "known": known, "restarted": restarted});
+                let said = say(advice, &card["text"], "");
+                assert!(field(&said["head"], "en").contains("Perhaps") && field(&said["head"], "ar").contains("ربما"));
+                assert_eq!(said["text"] == card["text"]["meaning"], known, "{id}: only what was seen");
+                assert!(!list(&said["steps"]).iter().any(|step| step["en"] == "Check again."), "the button says that");
+                assert!(!restarted || !list(&said["steps"]).iter().any(|step| step["picture"] == "plug"), "{id}");
+                check(&said, id);
+            }
+        }
+
+        for (tell, message) in
+            [("company", Some("home internet")), ("mobile", Some("mobile data")), ("owner", None), ("", None)]
+        {
+            let said = say(json!({"pick": "none", "tell": tell}), &Value::Null, "");
+            assert_eq!((&said["kind"], &said["head"]), (&json!("end"), &Value::Null));
+            check(&said, tell);
+            match message {
+                Some(words) => assert!(field(&said["message"], "en").contains(words)),
+                None => assert!(said["message"].is_null(), "{tell}"),
+            }
+        }
+        let hotspot = json!({"card": "hotspot", "signs": []});
+        let said = describe_advice(&json!({"pick": "none", "tell": "owner"}), &Value::Null, &hotspot, "", at);
+        assert!(field(&said["text"], "en").contains("other phone"));
+        for odd in [Value::Null, json!({"pick": "card:gone"}), json!({"pick": "dance:now"})] {
+            let said = say(odd.clone(), &Value::Null, "");
+            assert!(said.is_null() || odd.is_null(), "{odd}");
         }
     }
 

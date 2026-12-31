@@ -23,6 +23,7 @@ from app import main, security  # noqa: E402
 RUST = HERE.parent.parent / "rust"
 A2_RULES = os.environ.get("A2_RULES", str(HERE / "stand_in/a2_rules"))
 A7_SYNC = os.environ.get("A7_SYNC", str(HERE / "stand_in/a7_sync"))
+AI1_ADVISOR = os.environ.get("AI1_ADVISOR", str(HERE / "stand_in/ai1_advisor"))
 PASSWORD, ADDRESS = "correct horse battery", "https://cards.example.org"
 KEY, SPARE = keys.Key(), keys.Key()
 
@@ -37,6 +38,8 @@ GOOD_CASE = {
 def pytest_terminal_summary(terminalreporter):
     real = "A2_RULES" in os.environ and "A7_SYNC" in os.environ
     terminalreporter.write_line(f"Checked with {'the real a2_rules and a7_sync' if real else 'STAND-INS for a2_rules and a7_sync, not the real ones'}")
+    if "AI1_ADVISOR" not in os.environ:
+        terminalreporter.write_line("The nightly sorting was tried with a STAND-IN for ai1_advisor")
 
 
 @pytest.fixture(scope="session")

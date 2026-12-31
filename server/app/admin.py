@@ -22,7 +22,7 @@ from starlette.exceptions import HTTPException
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from . import phone_api, plain, security
-from .cards import Broken, NotSigned, check_signed, differences, write
+from .cards import Broken, NotSigned, check_signed, differences, signer, write
 from .db import note, today
 
 ROLES = ("all", "any", "none")
@@ -38,7 +38,7 @@ templates.filters["sign_words"] = plain.sign
 SAID = {"saved": "Saved.", "moved": "Moved.", "removed": "Removed from the draft.", "back": "The old cards are in the draft now.",
         "signed": "The signature is right.", "published": "Published. Phones get it within an hour of use.",
         "stopped": "Stopped. Phones that haven't fetched it won't get it any more.", "test": "Saved as a test.",
-        "ready": "The check is clean. Now sign it."}
+        "ready": "The check is clean. Now sign it.", "test_gone": "Taken back. The next check goes without it."}
 
 
 # ---- Who may come in ----
@@ -59,10 +59,13 @@ KEPT_MOST = 128 * 1024
 
 
 def owner(request: Request) -> None:
-    token = request.cookies.get(security.COOKIE, "")
-    with request.app.state.db.open() as c:
-        found = c.execute("SELECT 1 FROM sessions WHERE token_hash = %s AND until > now()", [security.token_hash(token)]).fetchone()
-    if not token or not found:
+    token, app = request.cookies.get(security.COOKIE, ""), request.app.state
+    if not security.is_token(token):
+        raise SignIn  # Without asking the database, so that strangers can't keep it busy.
+    with app.db.open() as c:
+        found = c.execute("SELECT 1 FROM sessions WHERE token_hash = %s AND until > now()",
+                          [security.token_hash(token, app.settings.admin_hash)]).fetchone()
+    if not found:
         raise SignIn
     request.state.token = token
 
@@ -207,7 +210,7 @@ def _sign_in(request: Request, name: str, password: str, where: str | None, kept
     token = security.new_token()
     until = datetime.now(UTC) + timedelta(hours=security.HOURS_SIGNED_IN)
     with app.db.open() as c:
-        c.execute("INSERT INTO sessions VALUES (%s, %s)", [security.token_hash(token), until])
+        c.execute("INSERT INTO sessions VALUES (%s, %s)", [security.token_hash(token, app.settings.admin_hash), until])
         note(c, "Signed in")
     request.state.token = token
     answer = show(request, "again.html", where=where, fields=kept, came_back=True) if kept else go("/")
@@ -218,8 +221,9 @@ def _sign_in(request: Request, name: str, password: str, where: str | None, kept
 
 @change.post("/sign-out")
 def sign_out(request: Request):
-    with request.app.state.db.open() as c:
-        c.execute("DELETE FROM sessions WHERE token_hash = %s", [security.token_hash(request.state.token)])
+    app = request.app.state
+    with app.db.open() as c:
+        c.execute("DELETE FROM sessions WHERE token_hash = %s", [security.token_hash(request.state.token, app.settings.admin_hash)])
     answer = go("/sign-in")
     answer.delete_cookie(security.COOKIE, path="/", secure=True, httponly=True, samesite="strict")
     return answer
@@ -237,7 +241,7 @@ def changing(app):
 
 def take_over_from_repo(app):
     """At every start: the tests of the repository, and the first draft."""
-    tests = json.loads(Path(app.settings.tests_file).read_bytes())["situations"]
+    tests = app.repo_tests = json.loads(Path(app.settings.tests_file).read_bytes())["situations"]
     if len({test["name"] for test in tests}) != len(tests):
         raise ValueError(f"{app.settings.tests_file} has two tests with the same name")
     with changing(app) as c:
@@ -278,10 +282,18 @@ def save_draft(c, cards: list[dict], built_in: int | None = None):
     c.execute("UPDATE draft SET body = body || %s, changed_at = now()", [Jsonb(changes)])
 
 
+JUMP = 1000  # A phone refuses cards with a number that is more than this above its own.
+
+
 def next_version(app, c) -> int:
     """Never one that was used before, not even for a version that nobody published."""
     highest = c.execute("SELECT max(version) AS v FROM releases").fetchone()["v"] or 0
     return max(highest, app.repo_library["version"]) + 1
+
+
+def highest_version(app, c) -> int:
+    """Up to here the owner may choose a number. An app that was just installed starts from the cards built into it."""
+    return min(max(next_version(app, c), app.repo_library["version"] + JUMP), 99_999)
 
 
 def in_bytes(app, cards: list[dict], version: int) -> bytes:
@@ -318,8 +330,8 @@ SHOWN = {
 SORTED = {
     "many": ("Most cases", "n DESC"),
     "last": ("Latest", "last DESC"),
-    "fits": ("Helper: a card fits", "coalesce(s.presort->>'pick' LIKE 'card:%%', false) DESC, n DESC"),
-    "misfit": ("Helper: none fits", "(s.presort IS NOT NULL AND s.presort->>'pick' IS NULL) DESC, n DESC"),
+    "fits": ("App's rules: a card fits", "coalesce(s.presort->>'pick' LIKE 'card:%%', false) DESC, n DESC"),
+    "misfit": ("App's rules: none fits", "(s.presort IS NOT NULL AND s.presort->>'pick' IS NULL) DESC, n DESC"),
 }
 
 
@@ -365,7 +377,8 @@ def router_signs(app, brand: str | None, family: str | None) -> list[str]:
 
 
 def _situation(c, key: str) -> dict:
-    found = c.execute("SELECT * FROM situations WHERE key = %s", [key]).fetchone()
+    # Anything else can't be one, and might even be something that the database doesn't take.
+    found = c.execute("SELECT * FROM situations WHERE key = %s", [key]).fetchone() if re.fullmatch("[0-9a-f]{64}", key) else None
     if found is None:
         raise HTTPException(404, "This situation isn't there any more.")
     return found
@@ -442,8 +455,12 @@ def _chosen_router(app, c, key: str, router_key: str) -> dict | None:
     raise HTTPException(400, "This router isn't in the list any more. Go back and load the page again.")
 
 
+def _own_name(key: str) -> str:
+    return f"cases {key[:8]}"
+
+
 def _test_from(c, found: dict, chosen: dict | None, card: str | None):
-    name = f"cases {found['key'][:8]}" + (f", {chosen['name']}" if chosen else "")
+    name = _own_name(found["key"]) + (f", {chosen['name']}" if chosen else "")
     signs = sorted(found["signs"] + (chosen["signs"] if chosen else []))
     c.execute("INSERT INTO tests (name, signs, card, source, changed) VALUES (%s, %s, %s, 'owner', %s) "
               "ON CONFLICT (name) DO UPDATE SET signs = EXCLUDED.signs, card = EXCLUDED.card, changed = EXCLUDED.changed",
@@ -639,7 +656,7 @@ def version_page(request: Request, why: str = ""):
         return _version_page(request, c, why[:500])
 
 
-def _version_page(request: Request, c, why: str, status: int = 200, changed: bool = False) -> Response:
+def _version_page(request: Request, c, why: str, status: int = 200, problem: str | None = None) -> Response:
     app = request.app.state
     cards, used, version = draft(c), in_use(app, c, stopped=True), next_version(app, c)
     checked = check(app, c, in_bytes(app, cards, version))
@@ -649,8 +666,8 @@ def _version_page(request: Request, c, why: str, status: int = 200, changed: boo
         d["title"] = plain.title(after.get(d["id"]) or before.get(d["id"]))
     for test in checked["wrong"]:
         test["expected_title"], test["got_title"] = (plain.title(after.get(i) or before.get(i), i) for i in (test["card"], test["got"]))
-    return show(request, "version.html", status, changed=changed, changes=changes, checked=checked, version=version, used=used["version"], why=why,
-                seen=fingerprint(cards), titles={i: plain.title(card, i) for i, card in {**before, **after}.items()}, moved=_cases_that_change(app, c, used, cards, version), went_back=_was_checked_before(app, c, cards))
+    return show(request, "version.html", status, problem=problem, changes=changes, checked=checked, version=version, used=used["version"], why=why,
+                highest=highest_version(app, c), built_in=app.repo_library["version"], seen=fingerprint(cards), titles={i: plain.title(card, i) for i, card in {**before, **after}.items()}, moved=_cases_that_change(app, c, used, cards, version), went_back=_was_checked_before(app, c, cards))
 
 
 def _cases_that_change(app, c, used: dict, cards: list[dict], version: int) -> list[dict]:
@@ -670,13 +687,22 @@ def _was_checked_before(app, c, cards: list[dict]) -> bool:
 
 @change.post("/version")
 def make_version(request: Request):
-    app, why = request.app.state, request.state.form.text("why")[:500]
+    app, form = request.app.state, request.state.form
+    why = form.text("why")[:500]
     with changing(app) as c:
-        cards, version = draft(c), next_version(app, c)
+        cards, lowest = draft(c), next_version(app, c)
+        version = form.whole("number") if form.text("number") else lowest
         library = in_bytes(app, cards, version)
+        there = c.execute("SELECT library FROM releases WHERE version = %s AND state = 'ready'", [version]).fetchone()
+        if there and there["library"] == library:
+            return go(f"/versions/{version}?said=ready")  # The button was pressed twice.
+        if version < lowest:
+            return _version_page(request, c, why, 409, problem=f"Version {version} was made in the meantime, so the next number is {lowest}. Look at the changes again.")
+        if version > highest_version(app, c):
+            raise HTTPException(400, f"The number can be {highest_version(app, c)} at most. Phones refuse a step of more than {JUMP}.")
         checked = check(app, c, library)
-        if request.state.form.text("seen") not in ("", fingerprint(cards)):
-            return _version_page(request, c, why, 409, changed=True)
+        if form.text("seen") not in ("", fingerprint(cards)):
+            return _version_page(request, c, why, 409, problem="The draft was changed in another window after you opened this page. Look at the changes again.")
         if not why or not checked["ok"] or not differences(in_use(app, c, stopped=True)["cards"], cards):
             return _version_page(request, c, why, 400)
         c.execute("INSERT INTO releases (version, library, checked, state, why, made_at) VALUES (%s, %s, %s, 'ready', %s, now())",
@@ -707,6 +733,40 @@ def change_tests(request: Request):
                       [test["got"], today(), why, test["id"]])
             note(c, f"Test “{test['name']}” expects {test['got'] or 'no card'} now, not {test['card'] or 'no card'}: {why}")
     return go("/version?said=saved")
+
+
+@view.get("/tests")
+def own_tests(request: Request):
+    """Everything that the owner has judged, to look it through and to take it back."""
+    app = request.app.state
+    with app.db.open() as c:
+        tests = c.execute("SELECT * FROM tests WHERE source = 'owner' ORDER BY id DESC").fetchall()
+        cards = by_id([*in_use(app, c)["cards"], *draft(c)])
+    before = {t["name"]: t["card"] for t in app.repo_tests}
+    for test in tests:
+        test["title"] = plain.title(cards.get(test["card"]), test["card"])
+        test["before"] = before.get(test["name"], "")  # None means: no card.
+    return show(request, "tests.html", tests=tests)
+
+
+@change.post("/tests")
+def take_back_test(request: Request):
+    app = request.app.state
+    with changing(app) as c:
+        test = c.execute("SELECT * FROM tests WHERE id = %s AND source = 'owner'", [request.state.form.whole("test")]).fetchone()
+        if test is None:
+            return go("/tests?said=test_gone")  # The button was pressed twice.
+        ours = next((t for t in app.repo_tests if t["name"] == test["name"]), None)
+        if ours:
+            c.execute("UPDATE tests SET signs = %s, card = %s, source = 'repo', changed = %s, why = '' WHERE id = %s",
+                      [sorted(ours["signs"]), ours["card"], today(), test["id"]])
+        else:
+            c.execute("DELETE FROM tests WHERE id = %s", [test["id"]])
+        # The situation that it came from waits for another judgement, unless another test speaks for it.
+        c.execute("UPDATE situations SET state = 'new' WHERE state = 'done' AND split_part(%s, ',', 1) = 'cases ' || left(key, 8) "
+                  "AND NOT EXISTS (SELECT 1 FROM tests WHERE split_part(name, ',', 1) = 'cases ' || left(key, 8))", [test["name"]])
+        note(c, f"Took back the test “{test['name']}”, which expected {test['card'] or 'no card'}")
+    return go("/tests?said=test_gone")
 
 
 # ---- Versions ----
@@ -765,6 +825,16 @@ def tests_file(request: Request):
     return download(f'{{"situations": [\n{lines}\n]}}\n'.encode(), "own-tests.json")
 
 
+def _only_the_spare_key_now(app, c, key: str):
+    """Phones that have cards signed with the spare key take none any more that are signed with the first one."""
+    others = [k.public_bytes_raw().hex() for k in app.keys[1:]]
+    if key not in others:
+        since = c.execute("SELECT min(version) AS v FROM releases WHERE state <> 'ready' AND signed_by = ANY(%s)", [others]).fetchone()["v"]
+        if since:
+            raise HTTPException(400, f"Since version {since} you sign with the spare key. Phones that have it take nothing any more that is "
+                                "signed with the first key. Sign these cards with the spare one too.")
+
+
 @change.post("/versions/{version}/signed")
 def take_signed(request: Request, version: int):
     app = request.app.state
@@ -773,8 +843,10 @@ def take_signed(request: Request, version: int):
         if release["state"] != "ready":
             raise HTTPException(400, "This version isn't waiting for a signature.")
         signed = check_signed(request.state.form.file("file"), release["library"], app.keys)
-        c.execute("UPDATE releases SET signed = %s WHERE version = %s", [signed, version])
-        note(c, f"Version {version} was signed")
+        key = signer(signed, release["library"], app.keys)
+        _only_the_spare_key_now(app, c, key)
+        c.execute("UPDATE releases SET signed = %s, signed_by = %s WHERE version = %s", [signed, key, version])
+        note(c, f"Version {version} was signed" + (" with the spare key" if key != app.keys[0].public_bytes_raw().hex() else ""))
     return go(f"/versions/{version}?said=signed")
 
 
@@ -788,6 +860,7 @@ def publish(request: Request, version: int):
             return go(f"/versions/{version}?said=published")  # The button was pressed twice.
         if release["state"] != "ready" or not release["signed"]:
             raise HTTPException(400, "This version isn't checked and signed.")
+        _only_the_spare_key_now(app, c, release["signed_by"])
         if version <= newest:
             raise HTTPException(400, f"Version {newest} was already published. Phones only go up, so make a new version.")
         if not check(app, c, release["library"])["ok"]:  # Tests can have been added since it was made.

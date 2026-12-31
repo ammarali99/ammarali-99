@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <!-- Nothing may be loaded or sent: this page works with your key. Only the one script below runs, by its fingerprint.
      After a change of the script the test says what the new fingerprint is. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-8q54c3rg01Gk4dDbYxvRROVI5g0/wIeCl/HR+p6RIOE='; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-y6d2PpTq/vpH2ERF0OWT2qWxzJeiXxHalTJ/ZXE/XLM='; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign Zajil's cards</title>
 <style>
@@ -20,9 +20,11 @@ input { font: inherit; width: 100%; padding: .55rem .7rem; border: 1px solid var
 button { font: inherit; font-weight: 600; padding: .6rem 1rem; margin: 1rem 0 0; border-radius: 12px; border: 0; border-bottom: 3px solid #c98600; background: #ffbf29; color: #17264a; cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
 .soft { color: var(--soft); font-size: .9rem; } .key { font: .95rem ui-monospace, monospace; user-select: all; }
-[role=status]:not(:empty) { border-radius: 10px; padding: .7rem 1rem; margin: 1rem 0 0; background: var(--good-bg); color: var(--good); }
-[role=status].bad { background: var(--bad-bg); color: var(--bad); }
-li p { margin: .1rem 0 .5rem; } [lang=ar] { display: block; }
+[role=status]:not(:empty), [role=alert]:not(:empty) { border-radius: 10px; padding: .7rem 1rem; margin: 1rem 0 0; background: var(--good-bg); color: var(--good); }
+[role=status].bad, [role=alert].bad { background: var(--bad-bg); color: var(--bad); } [role=alert].bad { font-size: 1.15rem; font-weight: 700; border: 3px solid; }
+h3 { font-size: 1rem; margin: 1.25rem 0 .25rem; } #titles, #changes { padding-inline-start: 1.6rem; } #titles > li, #changes > li { border-top: 1px solid var(--line); padding: .6rem 0; }
+li p { margin: .1rem 0 .5rem; } [lang=ar] { display: block; } .is { margin: 0; font-size: .9rem; } .is b { color: var(--soft); font-weight: 600; }
+.old { text-decoration: line-through; background: var(--bad-bg); } .now { background: var(--good-bg); }
 </style>
 </head>
 <body>
@@ -35,9 +37,14 @@ li p { margin: .1rem 0 .5rem; } [lang=ar] { display: block; }
 <label for="key-file">1. Your key (cards-key.json, from the USB stick)</label><input type="file" id="key-file" accept=".json,application/json">
 <label for="password">2. Its password</label><input type="password" id="password" autocomplete="off">
 <label for="cards-file">3. The cards from the server (cards-5.json or similar)</label><input type="file" id="cards-file" accept=".json,application/json">
+<label for="last-file">4. What you signed last (cards-4.signed.json or similar), from this computer, not from the server</label><input type="file" id="last-file" accept=".json,application/json">
+<p class="soft">Then you see what is different. The first time, choose the file <code>rust/data/cards.json</code> of the app's project on GitHub.</p>
 <div id="cards" hidden>
 <p><b id="what"></b></p>
-<p class="soft">Look through them. Phones will show these words.</p>
+<div id="step" role="alert"></div>
+<h3 id="compared"></h3>
+<ul id="changes"></ul>
+<p class="soft">Phones will show these words and offer these buttons. If anything here is new to you, don't sign.</p>
 <details><summary>All cards</summary><ol id="titles"></ol></details>
 </div>
 <button id="sign" disabled>Sign</button>
@@ -119,32 +126,133 @@ async function openKey(file, password) {
 }
 
 /* ---- The cards ---- */
-let cards = null;   // { bytes, version } of the chosen file, exactly as it is
+let cards = null;   // { bytes, version, cards } of the chosen file, exactly as it is
 
-$("cards-file").addEventListener("change", async () => {
+for (const input of ["cards-file", "last-file"]) { $(input).addEventListener("change", look); }
+
+async function look() {
   cards = null;
   $("sign").disabled = $("cards").hidden = true;
   say("sign-says", "");
-  const file = $("cards-file").files[0];
+  const [file, before] = [$("cards-file").files[0], $("last-file").files[0]];
   if (!file) { return; }
-  try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const library = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    if (!Number.isInteger(library.version) || library.version < 1 || !Array.isArray(library.cards) || bytes.length > 256 * 1024) { throw new Error(); }
-    $("what").textContent = `Version ${library.version}, ${library.cards.length} cards`;
-    $("titles").replaceChildren(...library.cards.map(describe));
-    cards = { bytes, version: library.version };
-    $("sign").disabled = $("cards").hidden = false;
-  } catch { say("sign-says", "This isn't a file with cards. Choose the one that the server's page gave you, not one that is signed already.", true); }
-});
+  let fresh, old = null;
+  try { fresh = read(new Uint8Array(await file.arrayBuffer())); }
+  catch { return say("sign-says", "This isn't a file with cards. Choose the one that the server's page gave you, not one that is signed already.", true); }
+  try { if (before) { old = read(unwrap(new Uint8Array(await before.arrayBuffer()))); } }
+  catch { return say("sign-says", "The file under 4 isn't one with cards. Choose the newest one that ends in .signed.json, or leave it empty.", true); }
+  if (file !== $("cards-file").files[0] || before !== $("last-file").files[0]) { return; }  // Another one was chosen meanwhile.
+  $("what").textContent = `Version ${fresh.version}, ${fresh.cards.length} cards`;
+  $("titles").replaceChildren(...fresh.cards.map(describe));
+  const [fine, words] = step(old?.version, fresh.version);
+  say("step", words, !fine);
+  const changes = old ? differences(old.cards, fresh.cards) : [];
+  $("compared").textContent = !old ? "" : changes.length ? `What is different from version ${old.version}` : `The same cards as in version ${old.version}`;
+  $("changes").replaceChildren(...changes);
+  cards = fresh;
+  $("sign").disabled = $("cards").hidden = false;
+}
 
-/** One card, only ever as text: nothing in the file can become part of this page. */
+/** The cards inside a signed file. One that isn't signed is taken as it is. */
+function unwrap(bytes) {
+  const file = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  return typeof file.library === "string" ? from64(file.library) : bytes;
+}
+
+function read(bytes) {
+  const library = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)), all = library.cards;
+  const fine = Number.isInteger(library.version) && library.version >= 1 && Array.isArray(all) && bytes.length <= 256 * 1024
+    && Object.keys(library).every((key) => ["format", "version", "cards"].includes(key))
+    && all.every((card) => typeof card?.id === "string") && new Set(all.map((card) => card.id)).size === all.length;
+  if (!fine) { throw new Error(); }
+  all.forEach(describe);  // Fails here if something is missing in one of them.
+  return { bytes, version: library.version, cards: all };
+}
+
+/** Whether the number is the one that has to come now, and what to say about it. */
+function step(before, now) {
+  if (before === undefined) { return [false, `CAREFUL: nothing to compare with. Choose under 4 what you signed last. Otherwise you have to read all cards yourself, and nobody tells you whether ${now} is the right number.`]; }
+  if (now === before + 1) { return [true, `The number is right: ${now} comes after ${before}.`]; }
+  if (now <= before) { return [false, `CAREFUL: version ${now} isn't higher than ${before}, which you signed last. Phones won't take it. If you didn't choose the wrong file, don't sign.`]; }
+  const far = now > before + 1000 ? " Phones refuse a step of more than 1000." : "";
+  return [false, `CAREFUL: after ${before} comes ${before + 1}, but this is version ${now}.${far} Don't sign, unless you chose this number yourself, or didn't publish the versions between.`];
+}
+
+/* ---- Showing them, only ever as text: nothing in the file can become part of this page ---- */
+const NAMES = { all: "Must be there", any: "One of these", none: "Must not be there", who: "Who is to blame", sure: "How sure", place: "Where the wire is cut",
+  severity: "How serious", finding: "Problem", show: "Signs that the person sees", question: "Question", tell: "Ready message for", restart: "May restart the router", button: "Button to the settings", text: "Words" };
+
+/** Letters that can't be seen or that turn the direction would hide something. They're written out. */
+const seen = (value) => String(value).replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, (c) => `[U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}]`);
+const node = (tag, words, more = {}) => Object.assign(document.createElement(tag), { textContent: seen(words), ...more });
+const plain = (value) => value === true ? "yes" : value === false || value === undefined ? "no" : value === null ? "none" : Array.isArray(value) ? (value.length ? value.map(plain).join(", ") : "nothing")
+  : typeof value === "object" ? JSON.stringify(value) : String(value);
+const same = (a, b) => sorted(a) === sorted(b);
+const sorted = (value) => JSON.stringify(value, (_, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v);
+/** All words of a card, one after the other: [["Title", "en", "..."], ...] */
+const wordsOf = (text) => !text ? [["Words", "en", "the app's own words"]] : [["Title", text.title], ["Meaning", text.meaning], ...text.steps.map((s, i) => [`Step ${i + 1}`, s])]
+  .flatMap(([name, both]) => ["en", "ar"].map((lang) => [name, lang, String(both[lang])]));
+/** The fields besides id and words, also one that this page has never heard of. */
+const fieldsOf = (...cards) => [...new Set([...Object.keys(NAMES), ...cards.flatMap(Object.keys)])].filter((key) => key !== "id" && key !== "text");
+
+function line(name, ...values) {
+  const p = node("p", "", { className: "is" });
+  p.append(node("b", `${name}: `), ...values);
+  return p;
+}
+
+/** One card, with everything that phones take from it. */
 function describe(card) {
   const item = document.createElement("li"), words = card.text;
-  const line = (tag, both) => ["en", "ar"].map((lang) => Object.assign(document.createElement(tag), { lang, dir: lang === "ar" ? "rtl" : "ltr", textContent: String(both[lang]) }));
-  if (!words) { item.textContent = `${card.id}: the app's own words`; return item; }
-  item.append(...line("b", words.title), ...line("p", words.meaning), ...words.steps.flatMap((step, i) => line("p", { en: `${i + 1}. ${step.en}`, ar: `${i + 1}. ${step.ar}` })));
+  if (!words) { item.append(seen(`${card.id}: the app's own words`)); }
+  for (const [name, lang, text] of words ? wordsOf(words) : []) {
+    item.append(node(name === "Title" ? "b" : "p", name.startsWith("Step") ? `${name.slice(5)}. ${text}` : text, { lang, dir: lang === "ar" ? "rtl" : "ltr" }));
+  }
+  item.append(line("Short name", seen(card.id)), ...fieldsOf(card).map((key) => line(seen(NAMES[key] ?? key), seen(plain(card[key])))));
+  // More in its words than this page shows.
+  const more = !words ? [] : [...Object.keys(words).filter((key) => !["title", "meaning", "steps"].includes(key)),
+    ...[words.title, words.meaning, ...words.steps].flatMap((both) => Object.keys(both).filter((lang) => lang !== "en" && lang !== "ar"))];
+  if (more.length) { item.append(line("ALSO IN THE WORDS", seen(more.join(", ")))); }
   return item;
+}
+
+/** What is new, gone, changed or in another place, as the server's page says it too. */
+function differences(before, after) {
+  const old = new Map(before.map((card, i) => [card.id, { card, place: i + 1 }])), now = new Map(after.map((card, i) => [card.id, { card, place: i + 1 }]));
+  const found = [], add = (kind, card, ...more) => { const li = node("li", `${kind}: `); li.append(node("b", `${card.text?.title.en ?? card.id} (${card.id})`), ...more); found.push(li); };
+  for (const { card, place } of now.values()) {
+    if (!old.has(card.id)) { const all = describe(card); add("NEW", card, node("p", `At place ${place}`, { className: "is" }), ...all.childNodes); }
+  }
+  for (const { card } of old.values()) { if (!now.has(card.id)) { add("GONE", card); } }
+  for (const { card } of now.values()) {
+    const was = old.get(card.id)?.card;
+    if (was && !same(was, card)) { add("CHANGED", card, ...changed(was, card)); }
+  }
+  const stay = longest([...now.keys()].filter((id) => old.has(id)).map((id) => old.get(id).place));
+  for (const { card, place } of now.values()) {
+    const was = old.get(card.id);
+    if (was && !stay.has(was.place)) { add("MOVED", card, node("p", `From place ${was.place} to ${place}${place < after.length ? `, right above ${after[place].id}` : ", to the end"}. The first card that fits is shown.`, { className: "is" })); }
+  }
+  return found;
+}
+
+function changed(was, card) {
+  const both = (name, a, b, more) => line(name, node("span", a, { ...more, className: "old" }), " → ", node("span", b, { ...more, className: "now" }));
+  const lines = fieldsOf(was, card).filter((key) => !same(was[key] ?? null, card[key] ?? null) && plain(was[key]) !== plain(card[key])).map((key) => both(NAMES[key] ?? key, plain(was[key]), plain(card[key])));
+  const words = new Map(wordsOf(was.text).map(([name, lang, text]) => [`${name}, ${lang}`, [text]]));
+  for (const [name, lang, text] of wordsOf(card.text)) { const key = `${name}, ${lang}`; words.set(key, [words.get(key)?.[0] ?? "nothing", text]); }
+  for (const [name, [a, b = "nothing"]] of words) { if (a !== b) { lines.push(both(name, a, b, { dir: name.endsWith("ar") ? "rtl" : "ltr" })); } }
+  return lines.length ? lines : [line("Changed", seen(`${JSON.stringify(was)} → ${JSON.stringify(card)}`))];
+}
+
+/** The longest run of places that kept its order. All other cards were moved. */
+function longest(places) {
+  const runs = [];
+  for (const place of places) {
+    const best = runs.filter((run) => run.at(-1) < place).reduce((a, b) => (b.length > a.length ? b : a), []);
+    runs.push([...best, place]);
+  }
+  return new Set(runs.reduce((a, b) => (b.length > a.length ? b : a), []));
 }
 
 work("sign", "sign-says", async () => {
