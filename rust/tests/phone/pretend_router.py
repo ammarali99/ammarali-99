@@ -15,7 +15,8 @@ happened, one line each, and never holds a password or a cookie:
 
 Written from notes about these routers. The other families are played in Rust, in the tests
 of router.rs. The app calls a router certain only with a second sign: with UPnP (--upnp) it
-also says its maker and model over the network, from the address that the question came to.
+also says its maker, its model and which one it is over the network, from the address that
+the question came to. An emulator sees this computer at another address: that's for --says.
 """
 
 import argparse
@@ -141,9 +142,9 @@ def answer_upnp(router):
         if question.startswith(b"M-SEARCH") and not router.restarting.is_set():
             own = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             own.connect(sender)
-            where = f"http://{own.getsockname()[0]}:{router.args.port}/upnp.xml"
+            where = f"http://{router.args.says or own.getsockname()[0]}:{router.args.port}/upnp.xml"
+            own.send(f"HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nLOCATION: {where}\r\n\r\n".encode())
             own.close()
-            server.sendto(f"HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nLOCATION: {where}\r\n\r\n".encode(), sender)
 
 
 def main():
@@ -154,6 +155,7 @@ def main():
     parser.add_argument("--away", type=float, default=25, help="seconds without an answer after a restart")
     parser.add_argument("--model", default="AC10")
     parser.add_argument("--upnp", action="store_true")
+    parser.add_argument("--says", help="the address that it says it has, over UPnP")
     parser.add_argument("--log")
     router = Router(parser.parse_args())
     if router.args.upnp:

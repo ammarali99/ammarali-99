@@ -8,9 +8,11 @@
 //! rollbacks (A4) from A6, and saves the report there. It never talks to the
 //! other engines, and uses no internet: every text is a template in this file.
 //!
-//! VERSION: 0.5.0
+//! VERSION: 0.5.1
 //!
 //! CHANGELOG
+//! 0.5.1 -- The history says "Restarted the router" only if it was. Words for a VPN that is
+//!          on after a restart, and for 3 sign-ins that failed for whatever reason.
 //! 0.5.0 -- The words for restarting the router from a phone. After a restart that
 //!          didn't help, no step says to do that again.
 //! 0.4.0 -- On a phone: A2's verdict comes first and takes the place of the problems
@@ -42,7 +44,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.5.1";
 
 /// The same text in both languages.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -974,6 +976,10 @@ pub fn describe_restart_end(reason: &str) -> Text {
              again.",
             "يبدو أن الهاتف ليس على شبكتك، لذلك لا يعرف التطبيق إن أفاد ذلك. اتصل بها ثم افحص مرة أخرى.",
         ),
+        "vpn_on" => t(
+            "A VPN is on, so the app can't see whether it helped. Turn the VPN off and check again.",
+            "يوجد VPN يعمل، لذلك لا يعرف التطبيق إن أفاد ذلك. أطفئ الـ VPN ثم افحص مرة أخرى.",
+        ),
         "still_on" => t(
             "The router didn't restart. Unplug it for 30 seconds instead.",
             "لم يُعد الراوتر التشغيل. افصله عن الكهرباء 30 ثانية بدلاً من ذلك.",
@@ -1008,6 +1014,14 @@ pub fn describe_restart_end(reason: &str) -> Text {
     }
 }
 
+/// What was done, for the history. Only what is certain counts as a restart.
+fn describe_restart_done(reason: &str) -> Text {
+    match reason {
+        "solved" | "no_internet" | "not_back" => t("Restarted the router", "إعادة تشغيل الراوتر"),
+        _ => t("Tried to restart the router", "محاولة إعادة تشغيل الراوتر"),
+    }
+}
+
 /// What is going on during a restart. `step` is A3's name for it. `join`: the phone has
 /// been on another network for too long.
 pub fn describe_restart_step(step: &str, join: bool) -> Text {
@@ -1029,8 +1043,8 @@ pub fn describe_restart_step(step: &str, join: bool) -> Text {
 pub fn describe_blocked(why: &str) -> Text {
     match why {
         "tries" => t(
-            "The password was wrong 3 times. To be safe, the app waits until tomorrow.",
-            "كانت كلمة المرور خاطئة 3 مرات. للأمان ينتظر التطبيق حتى الغد.",
+            "The app couldn't sign in to the router 3 times. To be safe, it waits until tomorrow.",
+            "لم يتمكن التطبيق من الدخول إلى الراوتر 3 مرات. للأمان ينتظر حتى الغد.",
         ),
         "twice" => t(
             "The app has already told this router to restart twice today. More won't help.",
@@ -1767,11 +1781,15 @@ fn change(fix: &Fix) -> Value {
         ("restore", "fixed") => put_back(list(&fix.details["changes"]).len(), &fix.details["failed"]),
         _ => describe_end(fix),
     };
+    let what = match fix.action.as_str() {
+        "restart_router" => describe_restart_done(field(&fix.details, "reason")),
+        action => describe_action(action, field(&fix.details, "what"), &fix.details["changes"]),
+    };
     json!({
         "kind": "fix",
         "id": fix.id,
         "when": fix.started_at,
-        "what": describe_action(&fix.action, field(&fix.details, "what"), &fix.details["changes"]),
+        "what": what,
         "result": result,
         "status": fix.status,
         // As in A3: a repair that changed no setting leaves nothing to undo.
@@ -2206,10 +2224,10 @@ mod tests {
         };
         let mut ends = find(
             a3,
-            r#"(?m)^(?:pub )?const (?:SOLVED|WORKS|NO_INTERNET|NOT_BACK|OTHER_NETWORK|STILL_ON|CUT_OFF): &str = "([a-z_]+)";"#,
+            r#"(?m)^(?:pub )?const (?:SOLVED|WORKS|NO_INTERNET|NOT_BACK|OTHER_NETWORK|VPN_ON|STILL_ON|CUT_OFF): &str = "([a-z_]+)";"#,
         );
         let troubles = find(router, r#"Trouble::\w+ => "([a-z_]+)","#);
-        assert_eq!((ends.len(), troubles.len()), (7, 8));
+        assert_eq!((ends.len(), troubles.len()), (8, 8));
         ends.extend(troubles);
         let mut seen = std::collections::HashSet::new();
         for reason in &ends {
@@ -2257,6 +2275,27 @@ mod tests {
         assert_eq!((&solved["what"]["en"], &solved["can_undo"]), (&json!("Restarted the router"), &json!(false)));
         assert_eq!(solved["result"]["en"], "The router was restarted, and the internet works again.");
         assert_eq!(entry("failed", json!("busy"))["result"], json!(describe_restart_end("busy")));
+        // It says that it was restarted only if it was.
+        for (reason, done) in [
+            ("no_internet", true),
+            ("not_back", true),
+            ("wrong_password", false),
+            ("no_answer", false),
+            ("stopped", false),
+            ("refused", false),
+            ("still_on", false),
+            ("cut_off", false),
+            ("other_network", false),
+            ("vpn_on", false),
+            ("works", false),
+        ] {
+            let what = entry("failed", json!(reason))["what"].clone();
+            let (en, ar) = (what["en"].as_str().unwrap(), what["ar"].as_str().unwrap());
+            assert_eq!(
+                (en, ar.starts_with("محاولة")),
+                (if done { "Restarted the router" } else { "Tried to restart the router" }, !done)
+            );
+        }
         for odd in [json!(null), json!(5), json!("x")] {
             assert_eq!(entry("started", odd)["result"], json!(describe_restart_end("cut_off")));
         }

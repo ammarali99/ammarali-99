@@ -28,9 +28,11 @@
 //! How these routers are spoken to comes from notes, not from real routers. What's a
 //! guess is marked with "Guess".
 //!
-//! VERSION: 0.2.0
+//! VERSION: 0.2.1
 //!
 //! CHANGELOG
+//! 0.2.1 -- An old TP-Link that wants the password readably gets it only if its model
+//!          is known. `is_surely` tells which router a saved password belongs to.
 //! 0.2.0 -- Restarts the router: eleven families, seven of TP-Link and four of Tenda.
 //!          Its own small HTTP client, because old routers are particular about how
 //!          they're asked. Recognising tells the kinds of login apart (`kind`), and
@@ -48,7 +50,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.2.1";
 
 /// For recognising it. A frozen router must not hold up a check.
 const TIME: Duration = Duration::from_secs(10);
@@ -107,6 +109,11 @@ fn family_of(router: &Value) -> Option<&'static Family> {
     FAMILIES.iter().find(|family| router["family"] == family.name)
 }
 
+/// Whether that is a model as TP-Link writes them.
+fn is_known(model: &str) -> bool {
+    Brand::TpLink.model_in(model).as_deref() == Some(model)
+}
+
 /// What speaks for or against a model, once the router has answered as this family
 /// does. Some models look the same until a login fails, and those aren't tried.
 fn fits(family: &str, kind: Option<&str>, model: Option<&str>, firmware: Option<&str>) -> bool {
@@ -115,7 +122,7 @@ fn fits(family: &str, kind: Option<&str>, model: Option<&str>, firmware: Option<
     let is = |models: &regex::Regex| model.is_some_and(|m| models.is_match(m));
     // One that is written in another way than usual isn't an unknown one.
     let unknown = model.is_none();
-    let known = model.is_some_and(|m| Brand::TpLink.model_in(m).as_deref() == Some(m));
+    let known = model.is_some_and(is_known);
     // Not sold as routers here, or with a login of their own.
     if is(re!(r"^(?:TD-|TL-R\d)")) {
         return false;
@@ -135,6 +142,8 @@ fn fits(family: &str, kind: Option<&str>, model: Option<&str>, firmware: Option<
         "tplink_luci" => known && !odd && !is(re!(r"^Deco|^Archer (?:C1200|C5400X|AX72)\b")),
         "tplink_mr" => model.is_some_and(|m| kind.is_some() && kind == mobile_kind(m, false)),
         "tplink_deco" => is(re!(r"^Deco (?:M4|M5|M9|P7|X20|X50|X55|X60|X90|XE75)\b")),
+        // Most take an md5. One that wants it readably is refused at the login, unless its
+        // model is known.
         "tplink_rpm" => !odd,
         "tplink_c80" => true,
         _ => false,
@@ -1120,13 +1129,14 @@ const WRONG: Opened = Err(Trouble::WrongPassword);
 const ODD: Trouble = Trouble::NotUnderstood;
 
 /// The one login of a restart. Every family says for itself what proves that we're in.
-fn open(family: &str, kind: Option<&str>, talk: &mut Talk, user: &str, password: &str) -> Opened {
+/// `known` says that its model is known, see `is_known`.
+fn open(family: &str, kind: Option<&str>, known: bool, talk: &mut Talk, user: &str, password: &str) -> Opened {
     match (family, kind) {
         ("tenda_ac", None) => tenda_ac(talk, password),
         ("tenda_n", None) => tenda_n(talk, password),
         ("tenda_n_old", None) => tenda_n_old(talk, password),
         ("tenda_stok", None) => tenda_stok(talk, password),
-        ("tplink_rpm", None) => tplink_rpm(talk, user, password),
+        ("tplink_rpm", None) => tplink_rpm(talk, user, password, known),
         ("tplink_cgi", None) => tplink_cgi(talk, user, password),
         ("tplink_gdpr", Some("raw")) => tplink_gdpr(talk, user, password, Padding::Raw),
         ("tplink_gdpr", Some("pkcs1")) => tplink_gdpr(talk, user, password, Padding::Pkcs1),
@@ -1243,7 +1253,7 @@ fn tenda_stok(talk: &mut Talk, password: &str) -> Opened {
 
 // ---- TP-Link: the oldest ----
 
-fn tplink_rpm(talk: &mut Talk, user: &str, password: &str) -> Opened {
+fn tplink_rpm(talk: &mut Talk, user: &str, password: &str, known: bool) -> Opened {
     const LOGIN: &str = "/userRpm/LoginRpm.htm";
     let front = talk.ask(&get("/"))?.text;
     if !front.contains(LOGIN) {
@@ -1252,7 +1262,9 @@ fn tplink_rpm(talk: &mut Talk, user: &str, password: &str) -> Opened {
     let way = re!(r"\bhttpAutErrorArray\s*=\s*(?:new\s+Array\s*\(|\[)\s*-?\d+\s*,\s*(\d+)");
     let sent = match cap(way, &front).as_deref() {
         Some("1") => md5_hex(password),
-        Some(_) => password.into(),
+        // Readably, and that needs more than a page that anybody could have made.
+        Some(_) if known => password.into(),
+        Some(_) => return Err(ODD),
         None if !front.contains("httpAutErrorArray") => md5_hex(password),
         None => return Err(ODD),
     };
@@ -1630,11 +1642,13 @@ fn tplink_c80(talk: &mut Talk, password: &str) -> Opened {
 
 // ---- Restarting it ----
 
-/// What the person typed, or saved. Only for the router it belongs to.
+/// What the person typed, or saved.
 #[derive(Clone)]
 pub struct Login {
     pub username: String,
     pub password: String,
+    /// For a saved one the `key` of the router that took it. It goes to that one only.
+    pub saved_for: Option<String>,
 }
 
 /// So that neither ends up in a message by accident.
@@ -1725,7 +1739,8 @@ fn restart_at(
     }
     let client = Client::new(ip, port, Instant::now() + RESTART_TIME, RESTART_PATIENCE);
     let mut talk = Talk { client, cookie: String::new(), token: String::new() };
-    let session = open(family.name, kind, &mut talk, user, &login.password)?;
+    let known = router["model"].as_str().is_some_and(is_known);
+    let session = open(family.name, kind, known, &mut talk, user, &login.password)?;
     if !signed_in() {
         talk.leave(session.logout.as_ref());
         return Err(Trouble::Stopped);
@@ -1787,11 +1802,22 @@ pub fn key(gateway: &str, router: &Value) -> String {
     parts.map(part).join("|")
 }
 
-/// Whether two keys mean the same router. Its id may be missing in one of them: a
-/// short check doesn't ask for it.
+/// Whether two keys may mean the same router. Its id may be missing in one of them, as a
+/// router doesn't always tell it. Enough for the limits, but not for a password.
 pub fn is_same(a: &str, b: &str) -> bool {
     let (a, b): (Vec<&str>, Vec<&str>) = (a.split('|').collect(), b.split('|').collect());
     a.len() == 4 && b.len() == 4 && a[..3] == b[..3] && (a[3] == b[3] || a[3] == "-" || b[3] == "-")
+}
+
+/// Whether this key can tell the router from every other one of its model.
+pub fn has_id(key: &str) -> bool {
+    key.split('|').nth(3).is_some_and(|id| id != "-")
+}
+
+/// Whether both keys mean the same router for certain. A router that doesn't say which
+/// one it is could be any.
+pub fn is_surely(a: &str, b: &str) -> bool {
+    is_same(a, b) && has_id(a) && has_id(b)
 }
 
 /// Whether the person has to be asked for the user name too.
@@ -2327,7 +2353,7 @@ mod tests {
 
     #[test]
     fn nothing_shows_what_was_typed() {
-        let login = Login { username: "admin".into(), password: "geheim".into() };
+        let login = Login { username: "admin".into(), password: "geheim".into(), saved_for: None };
         assert!(!format!("{login:?}").contains("geheim") && !format!("{login:?}").contains("admin"));
         for trouble in Trouble::ALL {
             assert_eq!(Trouble::from_name(trouble.name()), Some(trouble));
@@ -2347,7 +2373,14 @@ mod tests {
             other[change] = value;
             key("192.168.1.1", &other)
         };
-        assert!(is_same(&known, &known) && is_same(&known, &with("id", Value::Null)));
+        let nameless = with("id", Value::Null);
+        assert!(is_same(&known, &known) && is_same(&known, &nameless));
+        // A password needs more: the router has to say which one it is, both times.
+        assert!(is_surely(&known, &known) && has_id(&known) && !has_id(&nameless) && !has_id(""));
+        for other in [&nameless, &with("id", json!("f")), &with("model", Value::Null)] {
+            assert!(!is_surely(&known, other) && !is_surely(other, &known), "{other}");
+        }
+        assert!(!is_surely(&nameless, &nameless), "two of the same model look like that");
         for other in
             [with("id", json!("f")), with("model", Value::Null), with("model", json!("a|b")), key("10.0.0.1", &router)]
         {
@@ -3137,7 +3170,7 @@ mod tests {
         }
 
         fn restart(&self, router: &Value, password: &str, signed_in: &dyn Fn() -> bool) -> Result<(), Trouble> {
-            let login = Login { username: USER.into(), password: password.into() };
+            let login = Login { username: USER.into(), password: password.into(), saved_for: None };
             restart_at(Ipv4Addr::LOCALHOST, self.port, router, &login, signed_in)
         }
     }
@@ -3206,7 +3239,7 @@ mod tests {
         for_each_family(|story| {
             let router = Running::start(Fake::new(story, Plan { readable: true, ..Default::default() }));
             let sign_in = |router: &Running, name: &str| {
-                let login = Login { username: name.into(), password: PASSWORD.into() };
+                let login = Login { username: name.into(), password: PASSWORD.into(), saved_for: None };
                 restart_at(Ipv4Addr::LOCALHOST, router.port, &router_value(story), &login, &|| true)
             };
             let named = asks_name(&router_value(story));
@@ -3219,6 +3252,25 @@ mod tests {
                 assert_eq!(router.fake.lock().unwrap().seen.logins, 1);
             }
         });
+    }
+
+    /// A page that wants the password readably is easily made. It gets it only if it's
+    /// a model that is known to do that.
+    #[test]
+    fn a_readable_password_needs_a_known_model() {
+        let story = ALL.into_iter().find(|story| story.0 == "tplink_rpm").unwrap();
+        for (model, readable, end) in [
+            (json!("TL-WR841N v11"), true, Ok(())),
+            (json!(null), true, Err(Trouble::NotUnderstood)),
+            (json!("Wireless Router 5"), true, Err(Trouble::NotUnderstood)),
+            (json!(null), false, Ok(())),
+        ] {
+            let router = Running::start(Fake::new(story, Plan { readable, ..Default::default() }));
+            let mut value = router_value(story);
+            value["model"] = model.clone();
+            assert_eq!(router.restart(&value, PASSWORD, &|| true), end, "{model} {readable}");
+            assert_eq!(router.fake.lock().unwrap().seen.logins, usize::from(end.is_ok()), "{model} {readable}");
+        }
     }
 
     /// Whether the family has a known way to sign out.
@@ -3411,7 +3463,7 @@ mod tests {
         }
         assert_eq!(router.restart(&json!({"family": "tplink_luci", "supported": true}), PASSWORD, &|| true), Err(ODD));
         assert_eq!(router.fake.lock().unwrap().seen.requests, 0);
-        let login = Login { username: USER.into(), password: PASSWORD.into() };
+        let login = Login { username: USER.into(), password: PASSWORD.into(), saved_for: None };
         for ip in ["8.8.8.8", "127.0.0.1", "169.254.1.1"] {
             assert_eq!(restart(ip.parse().unwrap(), &good, &login, &|| true), Err(ODD));
             assert!(!answers(ip.parse().unwrap(), &good));

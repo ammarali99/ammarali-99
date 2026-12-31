@@ -113,7 +113,7 @@ rule break. No other module gets this exception.
 **Credential Manager** lives locally inside the Core Engine (not the cloud) —
 device/router login credentials, encrypted at rest, never leave the device.
 Feeds A3 so fixes on managed devices still work during an outage. Built
-(`rust/credential_manager.rs`): it saves logins, but no fix uses them yet.
+(`rust/credential_manager.rs`). Only the phone uses one: to restart the router.
 
 **Safeguards that are non-negotiable:** idempotent fixes, circuit-breaker on
 fix attempts, auto-rollback if a fixed device goes unreachable, versioned
@@ -143,16 +143,16 @@ in `rust/`, one file per engine:
 | File | Version | What it is |
 |---|---|---|
 | `a1_discovery.rs` | 0.22.0 | A1 |
-| `router.rs` | 0.2.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Only tried with pretend routers. Restarting the router is being built here |
+| `router.rs` | 0.2.1 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Also restarts it, with its password, for A3 on a phone. Only tried with pretend routers |
 | `a2_rules.rs` | 0.15.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 39 cards in `data/cards.json` |
-| `a3_fix.rs` | 0.6.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again |
+| `a3_fix.rs` | 0.6.1 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and can restart the router |
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
-| `a5_report.rs` | 0.5.0 | A5, English and Arabic |
+| `a5_report.rs` | 0.5.1 | A5, English and Arabic |
 | `a6_cache.rs` | 0.9.0 | A6 |
-| `credential_manager.rs` | 0.2.1 | Encrypted router logins. Nothing uses them yet |
-| `manager.rs` | 0.5.0 | Starts each engine in order |
+| `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them to restart the router |
+| `manager.rs` | 0.5.1 | Starts each engine in order |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
-| `phone.rs` + `phone.html` | 0.3.0 | The Android app: the same engines as one library, and the page the customer sees |
+| `phone.rs` + `phone.html` | 0.3.1 | The Android app: the same engines as one library, and the page the customer sees |
 
 **Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
 app is a small Java shell in `android/` around `phone.rs`. Its look is new: a
@@ -160,7 +160,8 @@ pigeon flies along the wire from the phone to the router, the internet company
 and the websites, and the wire is cut where the problem is. Android lets no
 ordinary app change Wi-Fi, DNS, IP or proxy settings, so **a repair on a phone
 means: open the right settings screen, say what to press, check again on return
-and say honestly whether it's solved.** There is nothing to undo. MAC addresses,
+and say honestly whether it's solved.** There is nothing to undo. The one thing
+it does itself: restart the router (below). MAC addresses,
 the firewall and other DHCP servers can't be seen there. `android.yml` builds
 the APK and runs the whole app on emulators with real faults;
 `android-release.yml` makes the signed one, by hand, with a key only Ammar has.
@@ -173,8 +174,16 @@ line, the internet company, the signal, the bundle or the mobile company, with
 how sure that is, the signs, one question if it isn't clear (such as the colour
 of the LOS light), and a ready message for the company. It is plain rules in A2,
 no AI, and works offline. If two causes fit it blames nobody. Tried with pretend
-routers and emulators only. Later steps (router fixes, A7 and AI1) are not to be
-built before Ammar says so.
+routers and emulators only.
+
+**The phone can restart the router (step 2, 2026-12-31).** Many Tenda and TP-Link
+routers, after a yes and with the password of the router's settings page: one
+sign-in, one restart, then it waits and says honestly whether that helped. **Only
+tried with pretend routers.** The password is kept only on the phone, if the person
+wants that, and is reused only for a router that says which one it is. These routers
+use plain HTTP, so someone on the same Wi-Fi may be able to read it: the limits are
+in `rust/README.md`. No router setting is read or changed. Later steps (router
+settings, A7 and AI1) are not to be built before Ammar says so.
 
 `rust/README.md` says how to run, build and test them, which problem gets which
 fix, what differs from Python and why, and the known gaps. The Python files stay
@@ -1104,8 +1113,8 @@ A7 and AI1 are not started yet.
 - **Android is a target platform** (Ammar, 2026-12-30), see "Current state".
   iPhone hasn't been asked for. CDP and LLDP stay impossible on a phone. An iPhone version
   would be a project of its own: Apple allows even less than Android.
-- **Web-UI scraping for consumer routers (Tenda/TP-Link) — flagged, not
-  built.** UPnP IGD (built, see A1's current state above) covers WAN
+- **Web-UI scraping for consumer routers (Tenda/TP-Link) — flagged; only the
+  restart from a phone is built (`rust/router.rs`), nothing is read or set.** UPnP IGD (built, see A1's current state above) covers WAN
   IP/connection status/traffic with zero router credentials, but it
   doesn't expose the DHCP client list or the router's actual configured
   DHCP range — the exact gap `calculate_pool_usage()` already flags.
@@ -1119,7 +1128,8 @@ A7 and AI1 are not started yet.
   is a safe place for the router login this needs.
 - **Router/device-side fix and rollback (A3 and A4 both) needs to cover
   two genuinely different device classes, not just consumer routers —
-  flagged, not built.** Ammar's explicit ask: A4 should eventually be
+  flagged, not built, except that a phone can restart a Tenda or TP-Link
+  router (which changes no setting; only tried with pretend routers).** Ammar's explicit ask: A4 should eventually be
   able to snapshot/rollback issues caused by the router itself, not only
   this machine's own settings, and the same is true for A3's fixes. That
   splits into two different mechanisms, matching the existing
@@ -1232,7 +1242,7 @@ untested.
   architecture section calls for. Still open: a run on Ammar's own PC. Both A3
   and A4 are PC-side only by explicit choice — router/device-side fix and
   rollback is flagged above under "Router/device-side fix and rollback," and
-  needs the Credential Manager, which now exists but has no fix using it yet.
+  the only part of it that exists is the restart from a phone.
 - **Extend the firewall fix beyond Windows** — `fix_firewall_rule()` is
   Windows-only for now (matching A2's `check_firewall_blocking()` finding
   shape, which already fires on all three platforms). Linux

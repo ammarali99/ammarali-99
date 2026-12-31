@@ -19,9 +19,12 @@
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.5.0
+//! VERSION: 0.5.1
 //!
 //! CHANGELOG
+//! 0.5.1 -- A saved router password is used only for a router that says which one it is,
+//!          and only for such a one the app offers to keep it. Saved logins that can't be
+//!          opened for a moment aren't deleted any more by just looking at the page.
 //! 0.5.0 -- The page gets what the last check found out about the router, and the
 //!          text of the router check to send. On a phone a button restarts the
 //!          router, after a question that takes the router's password. It's kept only
@@ -76,7 +79,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.5.1";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -447,26 +450,31 @@ impl Manager {
         self.folder.join(credential_manager::DEFAULT_FILE)
     }
 
-    /// The saved logins on a phone, if there are any. It holds nothing that can't be
-    /// typed again, so one that Android can't open any more is removed.
+    /// The saved logins on a phone, if there are any. One that can't be opened stays as it
+    /// is: Android may only be busy, and looking must not delete anything.
     fn phone_vault(&self) -> Option<Vault> {
         check_folder(&self.folder).ok()?;
-        if !Vault::exists(&self.vault_file()) {
-            return None;
-        }
-        let vault = self.vault();
-        if vault.is_err() {
-            let _ = Vault::erase(&self.vault_file());
-        }
-        vault.ok()
+        Vault::exists(&self.vault_file()).then(|| self.vault().ok()).flatten()
     }
 
-    /// The saved login of this check's router, and of no other one at its address.
+    /// The saved login of this check's router. A router that doesn't say which one it is
+    /// gets none: another one can look just the same.
     fn router_login(&self, scan: &Value) -> Option<router::Login> {
         let key = router_key(scan)?;
         let vault = self.phone_vault()?;
-        let login = vault.of_router(|saved| router::is_same(saved, &key))?;
-        Some(router::Login { username: login.username.clone(), password: login.password.clone() })
+        let login = vault.of_router(|saved| router::is_surely(saved, &key))?;
+        Some(router::Login {
+            username: login.username.clone(),
+            password: login.password.clone(),
+            saved_for: Some(login.router.clone()),
+        })
+    }
+
+    /// Whether a login is saved that may be for this check's router, so that it can be
+    /// deleted also when the router doesn't say which one it is.
+    fn has_router_login(&self, scan: &Value) -> bool {
+        let Some(key) = router_key(scan) else { return false };
+        self.phone_vault().is_some_and(|vault| vault.of_router(|saved| router::is_same(saved, &key)).is_some())
     }
 
     /// Keeps the login of this check's router, or removes it. Without any the files go too.
@@ -478,11 +486,19 @@ impl Manager {
             password: login.password.clone(),
             router: key.clone(),
         });
-        // Looked at first: what can't be opened makes room for the new one.
-        let mut vault = match self.phone_vault() {
-            Some(vault) => vault,
-            None if login.is_none() => return Ok(()),
-            None => self.vault()?,
+        if login.is_none() && !Vault::exists(&self.vault_file()) {
+            return Ok(());
+        }
+        let mut vault = match self.vault() {
+            Ok(vault) => vault,
+            // It holds nothing that can't be typed again, so it makes room for the new one.
+            Err(_) => {
+                Vault::erase(&self.vault_file())?;
+                if login.is_none() {
+                    return Ok(());
+                }
+                self.vault()?
+            }
         };
         vault.set_router(|saved| router::is_same(saved, &key), login)?;
         if vault.list().next().is_none() {
@@ -810,11 +826,15 @@ impl Manager {
         let found = &scan.discovery;
         let saved = self.router_login(found);
         let words = a5_report::describe_restart();
+        // One that doesn't say which one it is couldn't be told from another one later.
+        let can_remember = router_key(found).is_some_and(|key| router::has_id(&key));
         let question = json!({
             "type": "question", "kind": "restart", "undo": false,
             "text": words.what, "about": words.about, "yes": words.button,
             "router": router::name(&found["router"]), "saved": saved.is_some(),
-            "asks_name": router::asks_name(&found["router"]), "name": "admin",
+            "asks_name": router::asks_name(&found["router"]), "name": "admin", "can_remember": can_remember,
+            // Android before version 12 doesn't tell, so the person has to know.
+            "wifi_unknown": a3_fix::wifi_has_password(&found["phone"]).is_none(),
         });
         let answer = self.ask_for(question, true, saved.is_none());
         if !answer.yes {
@@ -823,7 +843,7 @@ impl Manager {
         let (typed, remember) = match answer.typed {
             Some(Typed { name, password, remember }) => {
                 let username = if name.trim().is_empty() { "admin".into() } else { name };
-                (Some(router::Login { username, password }), remember)
+                (Some(router::Login { username, password, saved_for: None }), remember)
             }
             None => (None, false),
         };
@@ -833,7 +853,7 @@ impl Manager {
         let id = &finding["finding_id"];
         // Not kept before the router took it, and a phone that can't keep it asks again.
         let accepted = || {
-            if is_typed {
+            if is_typed && can_remember {
                 let _ = self.save_router_login(found, remember.then_some(&login));
             }
         };
@@ -1121,7 +1141,7 @@ impl Manager {
             map = network_map(&scan.discovery);
             router_check = router::for_page(&scan.discovery, &self.app_name(), last_trouble(&cache, &scan.discovery)?);
             if router_check.is_object() {
-                router_check["saved"] = json!(saved);
+                router_check["saved"] = json!(self.has_router_login(&scan.discovery));
             }
             if self.on_phone() {
                 // The person changed something in the settings after this check.
@@ -2030,6 +2050,8 @@ mod tests {
         restarted: Mutex<Option<Instant>>,
         restarts: std::sync::atomic::AtomicU32,
         model: Mutex<&'static str>,
+        id: Mutex<Option<&'static str>>,
+        api: i64,
         /// Android's key for the vault. Another number is another key.
         lock: Arc<std::sync::atomic::AtomicU32>,
     }
@@ -2045,6 +2067,8 @@ mod tests {
                 restarted: Default::default(),
                 restarts: Default::default(),
                 model: Mutex::new("TL-WR840N"),
+                id: Mutex::new(Some("0123456789abcdef")),
+                api: 36,
                 lock: Arc::new(7.into()),
             })
         }
@@ -2061,11 +2085,12 @@ mod tests {
             let model = (!skip.upnp).then_some(*self.0.model.lock().unwrap());
             let router = json!({"brand": "TP-Link", "model": model, "firmware": null,
                                 "family": "tplink_gdpr", "kind": "pkcs1", "certain": true, "evidence": [],
-                                "supported": model.is_some(), "id": null});
+                                "supported": model.is_some(), "id": *self.0.id.lock().unwrap()});
             json!({"gateway": "192.168.1.1", "gateway_latency": {"received": 4}, "router": router,
                    "dns_servers": ["192.168.1.1"],
                    "internet": {"reachable": self.0.internet.load(Ordering::SeqCst)},
-                   "phone": {"checked": "wifi", "wifi_on": true, "network": "7"}})
+                   "phone": {"api": self.0.api, "checked": "wifi", "wifi_on": true, "network": "7",
+                             "wifi": {"open": if self.0.api < 31 { Value::Null } else { json!(false) }}}})
         }
         fn computer(&self) -> Box<dyn Computer> {
             Box::new(HomePhone(self.0.clone()))
@@ -2120,8 +2145,10 @@ mod tests {
             &self,
             _: &a3_fix::Known,
             login: &router::Login,
+            signs_in: &dyn Fn() -> bool,
             signed_in: &dyn Fn() -> bool,
         ) -> Result<(), router::Trouble> {
+            assert!(signs_in());
             self.0.logins.lock().unwrap().push(format!("{}:{}", login.username, login.password));
             if login.password != self.0.password {
                 return Err(router::Trouble::WrongPassword);
@@ -2359,10 +2386,85 @@ mod tests {
         *home.model.lock().unwrap() = "TL-WR840N";
         m.check(true, false).ok().unwrap();
         assert_eq!(first(&m.state().unwrap())["restart"]["saved"], true);
-        // Android lost its key: the app asks again, and nothing else is broken.
+        // Android can't open it for a moment. Looking at the page deletes nothing.
         home.lock.store(8, Ordering::SeqCst);
-        assert_eq!(first(&m.state().unwrap())["restart"]["saved"], false);
+        let state = m.state().unwrap();
+        assert_eq!(
+            (&first(&state)["restart"]["saved"], &state["router_check"]["saved"]),
+            (&json!(false), &json!(false))
+        );
+        assert!(Vault::exists(&vault));
+        home.lock.store(7, Ordering::SeqCst);
+        assert_eq!(first(&m.state().unwrap())["restart"]["saved"], true);
+        drop(m);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A password that Android's key can't open any more is asked for again, and the new
+    /// one takes its place.
+    #[test]
+    fn a_saved_password_that_cannot_be_opened_makes_room() {
+        for remember in [true, false] {
+            let folder = folder(&format!("restart-lost-{remember}"));
+            let home = Home::new(true);
+            let (m, events) = open(&folder, HomePhone(home.clone()));
+            m.check(true, false).ok().unwrap();
+            let scan = m.cache().unwrap().scans(1).unwrap().remove(0).discovery;
+            let old = router::Login { username: "admin".into(), password: "an old one".into(), saved_for: None };
+            m.save_router_login(&scan, Some(&old)).unwrap();
+            home.lock.store(8, Ordering::SeqCst);
+            let (question, said) = press(&m, &events, json!({"password": SECRET, "remember": remember}));
+            assert_eq!((question["saved"].clone(), visited(&said).0), (json!(false), "fixed"));
+            assert_eq!(Vault::exists(&folder.join("credentials.vault")), remember);
+            assert_eq!(m.router_login(&scan).map(|login| login.password), remember.then(|| SECRET.to_string()));
+            drop(m);
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    /// Two routers of the same model at the same address, and one that says nothing.
+    #[test]
+    fn a_router_that_does_not_say_which_one_it_is_gets_no_saved_password() {
+        let folder = folder("restart-nameless");
+        let home = Home::new(true);
+        let (m, events) = open(&folder, HomePhone(home.clone()));
+        let vault = folder.join("credentials.vault");
+        let look = |id: Option<&'static str>| {
+            *home.id.lock().unwrap() = id;
+            home.internet.store(false, Ordering::SeqCst);
+            m.check(true, false).ok().unwrap();
+            let state = m.state().unwrap();
+            [&first(&state)["restart"], &state["router_check"]].map(|its| its["saved"] == true)
+        };
+        // Nothing is kept for it, also if the page says that it was asked to.
+        assert_eq!(look(None), [false, false]);
+        let (question, said) = press(&m, &events, json!({"password": SECRET, "name": "admin", "remember": true}));
+        assert_eq!((&question["can_remember"], visited(&said).0), (&json!(false), "fixed"));
         assert!(!Vault::exists(&vault));
+
+        assert_eq!(look(Some("aaaaaaaaaaaaaaaa")), [false, false]);
+        let (question, _) = press(&m, &events, json!({"password": SECRET, "name": "admin", "remember": true}));
+        assert_eq!((&question["can_remember"], &question["wifi_unknown"]), (&json!(true), &json!(false)));
+        assert_eq!(look(Some("aaaaaaaaaaaaaaaa")), [true, true]);
+        assert_eq!(look(Some("bbbbbbbbbbbbbbbb")), [false, false]);
+        // It's asked for again, but the saved one is still there, and can be deleted.
+        assert_eq!(look(None), [false, true]);
+        assert!(Vault::exists(&vault));
+        m.run(&json!({"do": "forget_router"})).ok().unwrap();
+        assert!(!Vault::exists(&vault));
+        drop(m);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Before version 12 Android tells nobody whether the Wi-Fi has a password.
+    #[test]
+    fn an_old_phone_says_to_look_at_the_wifi() {
+        let folder = folder("restart-old-phone");
+        let home = Arc::new(Home { api: 30, ..Arc::into_inner(Home::new(true)).unwrap() });
+        let (m, events) = open(&folder, HomePhone(home));
+        m.check(true, false).ok().unwrap();
+        let (question, _) = press(&m, &events, json!({"password": SECRET, "name": "admin", "remember": false}));
+        assert_eq!(question["wifi_unknown"], true);
         drop(m);
         std::fs::remove_dir_all(folder).unwrap();
     }
@@ -2375,7 +2477,7 @@ mod tests {
         let (m, events) = open(&folder, HomePhone(home.clone()));
         m.check(true, false).ok().unwrap();
         let scan = m.cache().unwrap().scans(1).unwrap().remove(0).discovery;
-        let old = router::Login { username: "admin".into(), password: "an old one".into() };
+        let old = router::Login { username: "admin".into(), password: "an old one".into(), saved_for: None };
         m.save_router_login(&scan, Some(&old)).unwrap();
         let (question, said) = press(&m, &events, json!({}));
         assert_eq!((question["saved"].clone(), visited(&said).0), (json!(true), "failed"));

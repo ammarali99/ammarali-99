@@ -1,7 +1,8 @@
 <!DOCTYPE html>
 <!-- The phone app's screen: one file, nothing loaded from anywhere. The shell gives it window.ipc.postMessage(text) and
      calls receive(event): see manager.rs and phone.rs. window.goBack() closes the top thing and returns whether there was
-     one. After drawing, the page calls window.ipc.drawn(colour at the top, colour at the bottom, can Back close something).
+     one. After drawing, the page calls window.ipc.drawn(colour at the top, colour at the bottom, can Back close something,
+     is there a field for a password that no picture of the screen may show).
      NONCE is replaced by the shell with a new random value each time, in the header too. -->
 <html lang="en" dir="ltr" data-look="light">
 <head>
@@ -515,7 +516,7 @@ const WORDS = {
     message: "Message for the company", message_text: "Read it first. It has no address and no password in it.",
     will_restart: "The app signs in to your router and restarts it once. It asks you first.",
     rs_what: "The app signs in to your router and restarts it once.", rs_password: "Password of the router's settings page", rs_help: "Look at the sticker under the router. It can be different from the Wi-Fi password.",
-    show: "Show", hide: "Hide", rs_name: "User name (usually admin)", rs_remember: "Remember it on this phone", rs_safe: "It stays on this phone and goes only to your router.", rs_unknown: "I don't know the password",
+    show: "Show", hide: "Hide", rs_name: "User name (usually admin)", rs_remember: "Remember it on this phone", rs_safe: "The app sends it only to your router. Like on the router's own page, someone else on this Wi-Fi might be able to read it.", rs_wifi: "Do this only on a Wi-Fi that has a password.", rs_unknown: "I don't know the password",
     rs_saved: "The router's password is saved on this phone.", rs_forget: "Forget the password", rs_forgotten: "The password was deleted.", rs_can: "The app can restart this router.", rs_retype: "Type it again", so_far: "so far", open_wifi: "Open Wi-Fi settings", rs_check: "Show the router check",
     trouble: "Something went wrong", menu: "Main menu",
   },
@@ -597,7 +598,7 @@ const WORDS = {
     message: "رسالة إلى الشركة", message_text: "اقرأها أولاً. لا يوجد فيها عنوان ولا كلمة مرور.",
     will_restart: "يدخل التطبيق إلى الراوتر ويعيد تشغيله مرة واحدة. ويسألك أولاً.",
     rs_what: "يدخل التطبيق إلى الراوتر ويعيد تشغيله مرة واحدة.", rs_password: "كلمة مرور صفحة إعدادات الراوتر", rs_help: "انظر إلى الملصق أسفل الراوتر. قد تختلف عن كلمة مرور الواي فاي.",
-    show: "إظهار", hide: "إخفاء", rs_name: "اسم المستخدم (غالباً admin)", rs_remember: "احفظها في هذا الهاتف", rs_safe: "تبقى في هذا الهاتف ولا تُرسل إلا إلى الراوتر.", rs_unknown: "لا أعرف كلمة المرور",
+    show: "إظهار", hide: "إخفاء", rs_name: "اسم المستخدم (غالباً admin)", rs_remember: "احفظها في هذا الهاتف", rs_safe: "لا يرسلها التطبيق إلا إلى الراوتر. وكما في صفحة الراوتر نفسها، قد يتمكن شخص آخر على هذه الشبكة من قراءتها.", rs_wifi: "افعل ذلك فقط على شبكة واي فاي لها كلمة مرور.", rs_unknown: "لا أعرف كلمة المرور",
     rs_saved: "كلمة مرور الراوتر محفوظة في هذا الهاتف.", rs_forget: "احذف كلمة المرور", rs_forgotten: "حُذفت كلمة المرور.", rs_can: "يستطيع التطبيق إعادة تشغيل هذا الراوتر.", rs_retype: "اكتبها مرة أخرى", so_far: "حتى الآن", open_wifi: "افتح إعدادات الواي فاي", rs_check: "أظهر فحص الراوتر",
     trouble: "حدث خطأ ما", menu: "القائمة الرئيسية",
   },
@@ -833,7 +834,7 @@ function tell(question, answer) {
 const fix = (p) => start({ do: "fix", finding_id: p.finding_id, again: Boolean(p.result && p.result.status === "stopped") });
 function answer(yes) {
   if (question) {
-    const typed = yes && login && !question.saved ? { password: login.password.value, name: login.name.value, remember: login.remember.checked } : {};
+    const typed = yes && login && !question.saved ? { password: login.password.value, name: login.name.value, remember: question.can_remember === true && login.remember.checked } : {};
     question = null;
     wipe();
     send({ do: "answer", yes, ...typed });
@@ -1022,7 +1023,7 @@ function tellShell(name) {
     top = top.map((v, i) => v * .35 + [10, 18, 48][i] * .65);
   }
   const hex = (c) => `#${c.slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}`;
-  window.ipc.drawn(hex(top), hex(paper), canClose());
+  window.ipc.drawn(hex(top), hex(paper), canClose(), Boolean(question && question.kind === "restart" && !question.saved));
 }
 
 /* ---- Drawing ---- */
@@ -1679,10 +1680,10 @@ function restartSheet(q) {
   login.name.setAttribute("aria-label", t("rs_name"));
   const unknown = () => { answer(false); if (p && p.steps.length) { go("guide", { id: p.finding_id, i: 0 }); } };
   return [el("p", { class: "count" }, t("ask")), heading(say(q.text)), para(say(q.about)), its && el("p", { class: "its" }, pic("d-router", "pic device"), el("bdi", {}, its)),
-    asks ? el("p", {}, t("rs_what")) : el("p", {}, `${t("rs_what")} ${t("rs_saved")}`),
+    q.wifi_unknown === true && para(t("rs_wifi")), asks ? el("p", {}, t("rs_what")) : el("p", {}, `${t("rs_what")} ${t("rs_saved")}`),
     asks && [el("label", { for: "router-password" }, t("rs_password")), el("div", { class: "typed" }, login.password, login.peek), el("p", { class: "soft", id: "router-help" }, t("rs_help")),
       q.asks_name === true && fold(t("rs_name"), "router-name", login.name),
-      el("label", { class: "check" }, login.remember, t("rs_remember")), el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("rs_safe")))],
+      q.can_remember === true && el("label", { class: "check" }, login.remember, t("rs_remember")), el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("rs_safe")))],
     big(say(q.yes) || t("yes"), () => answer(true), { disabled: asks && !login.password.value }), asks && second(t("rs_unknown"), unknown, { k: "unknown" }), (asks ? link : second)(t("later"), () => answer(false))].flat();
 }
 function questionSheet() {

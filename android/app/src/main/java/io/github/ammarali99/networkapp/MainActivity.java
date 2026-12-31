@@ -184,6 +184,7 @@ public final class MainActivity extends Activity {
             root.removeView(web);
             web.destroy();
             web = null;
+            hidePicture(false);
         }
     }
 
@@ -203,9 +204,13 @@ public final class MainActivity extends Activity {
             }
         }
 
-        /** After drawing: the colours at the page's top and bottom, and whether it has something that Back can close. */
+        /**
+         * After drawing: the colours at the page's top and bottom, whether it has something that Back can close, and whether a
+         * password can be typed there.
+         */
         @JavascriptInterface
-        public void drawn(String top, String bottom, boolean back) {
+        public void drawn(String top, String bottom, boolean back, boolean secret) {
+            runOnUiThread(() -> hidePicture(secret));
             int above;
             int below;
             try {
@@ -355,6 +360,15 @@ public final class MainActivity extends Activity {
                     & ~(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
             root.setSystemUiVisibility(flags | (darkAbove ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR)
                     | (darkBelow ? 0 : View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR));
+        }
+    }
+
+    /** While this is on, Android shows the app neither in the list of recent apps nor in screenshots and recordings. */
+    private void hidePicture(boolean on) {
+        if (on) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }
     }
 

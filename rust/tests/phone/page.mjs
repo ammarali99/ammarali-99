@@ -275,9 +275,12 @@ const TESTS = {
     await p.key("big-main");
     await p.says("Restart the router now?");
     assert.equal(await p.textContent("dialog .its bdi"), "TP-Link <b>Archer</b> C6");
-    for (const words of ["offline for about 3 minutes", "signs in to your router and restarts it once", "sticker under the router", "goes only to your router"]) {
+    for (const words of ["offline for about 3 minutes", "signs in to your router and restarts it once", "sticker under the router", "The app sends it only to your router", "someone else on this Wi-Fi might be able to read it", "Remember it on this phone"]) {
       assert.equal(await p.locator(`dialog >> text=${words}`).count(), 1, words);
     }
+    const secret = () => p.evaluate(() => window.demoShell.secret);
+    assert.equal(await p.locator("dialog >> text=only on a Wi-Fi that has a password").count(), 0, "the phone knows that it has one");
+    assert.equal(await secret(), true, "no picture of the app while the password can be read");
     const field = p.getByLabel("Password of the router's settings page"), go = p.locator("dialog .big");
     for (const [name, value] of Object.entries({ type: "password", autocomplete: "off", autocapitalize: "off", spellcheck: "false", dir: "ltr" })) {
       assert.equal(await field.getAttribute(name), value);
@@ -298,7 +301,7 @@ const TESTS = {
     const kept = await field.elementHandle();
     await field.press("Enter");
     await p.says("Zajil is on it");
-    assert.equal(await kept.evaluate((n) => n.value), "", "cleared as soon as it's sent");
+    assert.deepEqual([await kept.evaluate((n) => n.value), await secret()], ["", false], "cleared as soon as it's sent");
     assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true, password: "geheim", name: "admin", remember: true }]);
     const seen = () => p.evaluate(() => document.documentElement.outerHTML + [...document.querySelectorAll("input, textarea")].map((n) => n.value) + JSON.stringify([state, now, phone, news, outcome, errors, queue, sheet, pages]) + JSON.stringify({ ...localStorage }) + JSON.stringify(history.state) + location);
     assert(!(await seen()).includes("geheim"));
@@ -322,7 +325,7 @@ const TESTS = {
     assert.deepEqual(order.slice(0, 4), ["answer-light-red", "answer-light-fine", "answer-light-none", "second-restart"], "first the question");
     await p.key("second-restart");
     await p.says("Restart the router now?");
-    assert.equal(await p.locator("dialog input").count(), 0);
+    assert.deepEqual([await p.locator("dialog input").count(), await p.evaluate(() => window.demoShell.secret)], [0, false]);
     await p.click("dialog .big");
     await p.says("Zajil is on it");
     assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true }]);
@@ -361,7 +364,7 @@ const TESTS = {
   },
   async "restart the router: every other end"() {
     for (const [after, title, words, first, others] of [
-      ["not_back", "Your router works", "hasn't come back yet", null, []], ["other_network", "probably at your internet company", "isn't on your Wi-Fi", "big-wifi", ["second-check"]], ["cut_off", "probably at your internet company", "interrupted", "big-check", ["second-guide"]],
+      ["not_back", "Your router works", "hasn't come back yet", null, []], ["other_network", "probably at your internet company", "isn't on your Wi-Fi", "big-wifi", ["second-check"]], ["vpn_on", "probably at your internet company", "VPN is on", "big-check", ["second-guide"]], ["cut_off", "probably at your internet company", "interrupted", "big-check", ["second-guide"]],
       ["still_on", "That didn't solve it", "didn't restart", "big-guide", []], ["locked", "The app stopped here", "too many tries", "big-guide", ["second-retry"]], ["busy", "The app stopped here", "Somebody else", "big-guide", ["second-retry"]],
       ["no_answer", "The app stopped here", "didn't answer", "big-guide", ["second-retry"]], ["no_password", "The app stopped here", "no password", "big-guide", ["second-retry", "second-Open the router's page"]], ["not_understood", "The app stopped here", "well enough", "big-guide", ["second-router"]],
       ["refused", "The app stopped here", "well enough", "big-guide", ["second-router"]], ["stopped", "The app stopped here", "changed its network", "big-check", ["second-guide"]]]) {
@@ -397,15 +400,31 @@ const TESTS = {
       await p.fill('[data-k="router-password"]', "geheim");
       await close();
       await p.waitForFunction(() => !document.querySelector("dialog").open);
-      assert.equal(await field.evaluate((n) => n.value), "", "cleared when the sheet closes");
+      assert.deepEqual([await field.evaluate((n) => n.value), await p.evaluate(() => window.demoShell.secret)], ["", false], "cleared when the sheet closes");
       assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: false }]);
       await p.waitForTimeout(200);
     }
     await p.says("Unplug the router");
     return p;
   },
+  async "restart the router: one that can't be told from another, on an old phone"() {
+    for (const saved of [false, true]) {
+      const p = await open({ scenario: "restart", checked: true, answers: { light: "fine" }, router: { can_remember: false, wifi_unknown: true, saved } });
+      await p.key("big-main");
+      await p.waitForSelector("dialog >> text=Do this only on a Wi-Fi that has a password.");
+      assert.equal(await p.locator('[data-k="router-remember"]').count(), 0, "nothing to promise");
+      if (!saved) {
+        await p.fill('[data-k="router-password"]', "geheim");
+        await p.click("dialog .big");
+        await p.says("Zajil is on it");
+        assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true, password: "geheim", name: "admin", remember: false }]);
+      }
+      assert.deepEqual(p.wrong, []);
+      await p.context().close();
+    }
+  },
   async "restart the router: blocked says why, and the steps stay"() {
-    for (const [answers, words, blocked] of [[{}, "twice today", "twice"], [{ light: "fine" }, "wrong 3 times", "tries"]]) {
+    for (const [answers, words, blocked] of [[{}, "twice today", "twice"], [{ light: "fine" }, "couldn't sign in to the router 3 times", "tries"]]) {
       const p = await open({ scenario: "restart", checked: true, answers, blocked });
       await p.waitForSelector(`#panel .soft >> text=${words}`);
       assert.equal(await p.locator("text=Restart the router").count(), 0);
@@ -482,7 +501,7 @@ const TESTS = {
     const p = await open({ scenario: "provider", checked: true, calm: true });
     await p.key("big-main");
     await p.says("Look at the router");
-    assert.deepEqual(await p.evaluate(() => window.demoShell), { top: "#fffcf4", bottom: "#fffcf4", back: true });
+    assert.deepEqual(await p.evaluate(() => window.demoShell), { top: "#fffcf4", bottom: "#fffcf4", back: true, secret: false });
     return p;
   },
   async "on mobile data it asks first what should be fixed"() {
@@ -622,7 +641,7 @@ const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], 
   password: ["big-main"], saved: ["big-main"], restart: ["about"], "restart question": [], "restart blocked": [], "router can": ["nav-more", "router"], waiting: ["big-main", "answer"], join: ["big-main", "answer"], failed: ["big-main", "answer"], "wrong password": ["big-main", "answer"],
   goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [] };
 const CAN = { scenario: "restart", answers: { light: "fine" } };
-const PLAYED = { password: { ...CAN, router: { asks_name: true } }, saved: { ...CAN, router: { saved: true } }, restart: CAN, "restart question": { scenario: "restart" }, "restart blocked": { ...CAN, blocked: "tries" }, "router can": { router: { supported: true, saved: true } },
+const PLAYED = { password: { ...CAN, router: { asks_name: true, wifi_unknown: true } }, saved: { ...CAN, router: { saved: true } }, restart: CAN, "restart question": { scenario: "restart" }, "restart blocked": { ...CAN, blocked: "tries" }, "router can": { router: { supported: true, saved: true } },
   waiting: { ...CAN, router: { saved: true }, speed: 1 }, join: { ...CAN, router: { saved: true } }, failed: { ...CAN, router: { saved: true }, after: "not_understood", speed: 100 }, "wrong password": { ...CAN, after: "wrong_password", router: { saved: true }, speed: 100 },
   question: { scenario: "nowifi" }, devices: { scenario: "many" }, "no router": { router: null }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
   ...Object.fromEntries(["fibre", "message", "fault"].map((k) => [k, { scenario: "light", answers: { light: "red" } }])) };

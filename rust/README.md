@@ -9,16 +9,16 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.22.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.2.0, which [recognises the router](#recognising-the-router) |
+| A1 Discovery | `a1_discovery.rs` v0.22.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.2.1, which [recognises the router](#recognising-the-router) and can restart it |
 | A2 Rule Engine | `a2_rules.rs` v0.15.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
-| A3 Fix Engine | `a3_fix.rs` v0.6.0 | New, no Python version. See below |
+| A3 Fix Engine | `a3_fix.rs` v0.6.1 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A5 Report Generator | `a5_report.rs` v0.5.0 | New. Explains everything in plain English and Arabic |
+| A5 Report Generator | `a5_report.rs` v0.5.1 | New. Explains everything in plain English and Arabic |
 | A6 Encrypted Cache | `a6_cache.rs` v0.9.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers and verdicts |
-| Credential Manager | `credential_manager.rs` v0.2.1 | New. Keeps router logins. Nothing uses them yet |
-| Manager | `manager.rs` v0.5.0 | New. Starts each engine when it's its turn |
+| Credential Manager | `credential_manager.rs` v0.3.0 | New. Keeps router logins. Only the phone uses them, to [restart the router](#restarting-the-router) |
+| Manager | `manager.rs` v0.5.1 | New. Starts each engine when it's its turn |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
-| Phone app | `phone.rs` + `phone.html` v0.3.0 | New. The same on Android |
+| Phone app | `phone.rs` + `phone.html` v0.3.1 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `Cargo.toml`, which lists the libraries; and the tests. Engines that
@@ -132,11 +132,42 @@ app as `network-app-test`. By hand it needs the Android SDK and NDK 29:
 
 **What it can repair.** Android lets no app change network settings. So for 16 problems the app opens the right settings
 screen, says what to do there, and checks again when the person comes back. For the rest it shows the steps. It never
-changes anything itself, so there's no undo and no going back to an earlier check. It keeps no router logins either.
+changes a setting itself, so there's no undo and no going back to an earlier check. The one thing it does itself is
+[restarting the router](#restarting-the-router).
 Hardware addresses, the firewall and the DHCP search can't be seen on Android; the scan leaves them out.
 
-**Router check.** More > Router check shows which router it is, and can send that as a short text. The page says that the
-app can't repair the router by itself yet.
+**Router check.** More > Router check shows which router it is, whether the app can restart it, and the saved password's
+"Forget". It can send what the app found out as a short text.
+
+### Restarting the router
+
+If no internet arrives although the router answers, or website names don't work, the app can restart many Tenda and TP-Link
+routers. **It has only been tried with pretend routers, never with a real one.** All others get the steps.
+
+The person says yes on a sheet and types the password of the router's settings page. The app recognises the router again,
+signs in once, restarts it once, waits until it's back (4 minutes at most), looks whether the internet works, and says
+honestly how it ended. Nothing is ever sent twice. If Android ends the app meanwhile, the next start goes on waiting.
+
+- **The password** is kept only if the router took it and "Remember it" is on, in `credentials.vault`, whose key Android's
+  Keystore locks. It's used again without asking only if the router said over UPnP which one it is when the password was
+  saved, says the same in the check, and again right before the password is sent. For a router that doesn't say it (UPnP is
+  off) nothing is kept, and the app asks each time.
+- **No password is sent** over mobile data, a VPN, a hotspot, or a Wi-Fi that is open or of which Android doesn't say.
+  Before version 12 Android never says it, so there the sheet tells the person to do it only on a Wi-Fi with a password.
+- **At most** 2 restarts and 3 sign-ins that didn't get in, for each router in 24 hours. A sign-in is noted in A6 before it's
+  sent, so it also counts if nothing came back or the app was ended. A router that says it's locked is left alone for 2 hours.
+- While the password's sheet is open, Android shows the app neither in screenshots nor in the list of recent apps.
+
+**Limits of the restart**
+- These routers' own pages use plain HTTP, and so does the app. Somebody on the same Wi-Fi who listens can read the password
+  of the families `tplink_cgi`, `tenda_n_old` and some `tplink_rpm` (their page asks for it readably). `tenda_ac`, `tenda_stok`
+  and the other `tplink_rpm` get an md5 that opens the router just like the password. The rest encrypt it or mix it with a
+  number, partly with old, weak methods.
+- A pretend router on the same Wi-Fi, at the router's address, can get a password that is typed. The app can't tell it from a
+  real one that behaves the same. It's meant for homes, where whoever is on the Wi-Fi is trusted.
+- What a router says about itself over UPnP isn't secret. Somebody on the Wi-Fi can repeat it, and so also get a saved password.
+- While it's typed and used, the password is in the memory of the page, of Java and of Rust. Nobody can wipe it there reliably.
+- If the phone goes to another Wi-Fi or a VPN starts meanwhile, the app can't see whether the restart helped, and says so.
 
 ### Who is at fault
 
@@ -194,20 +225,19 @@ own crashes always count.
 ## Recognising the router
 
 `router.rs` finds out the brand, model and family of the router without a password. A1 saves it as `router` in the scan; on
-a phone only while it's on Wi-Fi or a cable, without a VPN. No rule and no repair uses it yet: restarting a router from the
-phone is being built, and until a family in `router.rs` is marked `ready`, `supported` is always false.
+a phone only while it's on Wi-Fi or a cable, without a VPN. `supported` says whether the app could [restart
+it](#restarting-the-router). Only the phone uses that, the app on a computer doesn't.
 
 It asks the gateway's private address on port 80 and nothing else: `/`, `/login.html`, `/index.html`, one ordinary page that
-the front page leads to on the same router, and the three questions with which a TP-Link shows its public key before a login.
-It never logs in. At most two questions run at a time, each reply is cut at 128 KB, and everything together takes 8 seconds
-at most.
+the front page leads to on the same router, how a Tenda's login works, and the questions with which a TP-Link shows its public
+key, its certificate and its model before a login. It never logs in. At most two questions run at a time, each reply is cut at
+256 KB, and everything together takes 10 seconds at most.
 
 In a short check on a phone it's asked too, but never if it's silent.
 
 - **certain** is about the brand: two signs from different places (UPnP, a name on its page, something only this brand's
   login does) and none against it. If two brands show up, no brand is given.
-- **family** is how the router would be spoken to later: `tenda_ac`, `tenda_n`, `tplink_gdpr`, `tplink_luci`, `tplink_c80`.
-  `FAMILIES` has more of them, which nothing recognises yet. `kind` is for the variants of a family, and still empty.
+- **family** is how the router is spoken to: one of the eleven in `FAMILIES`. `kind` is the variant within a family.
 - **id** tells two routers of one model apart. It's a part of the SHA-256 of the router's UPnP name, never the name itself.
 - **The router check** is the text a tester sends. It's made from `router` alone, so it has no Wi-Fi name, passwords,
   addresses or serial numbers. It's in English for everybody, because it's for us.
@@ -330,7 +360,7 @@ it on all three systems. It needs `cargo build --features self-test`, which is n
 - A3's automatic put-back after a lost connection is tested with a pretend computer only, not by really losing one.
 - If Administrator rights come from another person's account, the Windows proxy A3 sees is that person's.
 - A4 can switch firewall rules off on Windows only, and can turn a Mac's proxy off but not on.
-- A4 covers this computer only. Router settings need the Credential Manager first.
+- A4 covers this computer only. No router setting is read or changed; a phone can only restart the router.
 - The Wi-Fi radio switch hasn't been tried on a real Windows computer with Wi-Fi yet. Test it carefully.
 - The cache key sits in a file next to the database, also on Windows, so another program of the same user could read or
   change it. An installer could use a folder only administrators can write to.

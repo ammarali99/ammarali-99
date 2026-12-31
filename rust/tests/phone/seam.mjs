@@ -171,7 +171,7 @@ async function checked(facts, options = {}) {
 }
 
 /* ---- A router that the app restarts: bridge.rs plays it, and waits a second for each minute ---- */
-const SECRET = "Zq7!geheim", ROUTER = { router: { family: "tenda_ac", supported: true } }, OPEN = "الراوتر يعيد التشغيل", RESTART = "أعد تشغيل الراوتر";
+const SECRET = "Zq7!geheim", ROUTER = { router: { family: "tenda_ac", supported: true, id: "0123456789abcdef" } }, OPEN = "الراوتر يعيد التشغيل", RESTART = "أعد تشغيل الراوتر";
 /** Without internet until the router was restarted, or also after that. */
 const stuck = (plays, solves = true, router = ROUTER) => phone({ validated: false, router_plays: { password: SECRET, states: ["back", "silent", "silent", "back"], ...(solves ? { then: { validated: true, found: merge(GOOD.found, router) } } : {}), ...plays } }, DOWN, router);
 /** The light isn't red, so the restart is the big button. */
@@ -639,8 +639,21 @@ const TESTS = {
     assert(!existsSync(vault));
     return p;
   },
+  async "restart the router: one that doesn't say which one it is, on an old phone"() {
+    const nameless = { router: { ...ROUTER.router, id: null } }, facts = merge(stuck({}, true, nameless), { api: 30, wifi: { open: null } });
+    const p = await readyToRestart(facts), vault = `${p.engine.folder}/credentials.vault`;
+    await p.key("big-main");
+    await restart(p, SECRET, async () => {
+      assert.equal(await p.locator('[data-k="router-remember"]').count(), 0);
+      await p.waitForSelector("dialog >> text=افعل ذلك فقط على شبكة واي فاي لها كلمة مرور");
+    });
+    await p.says("تم حل المشكلة");
+    assert.deepEqual([p.engine.router, existsSync(vault)], [["login admin", "restart"], false]);
+    await unseen(p);
+    return p;
+  },
   async "restart the router: a wrong password, then the right one, not remembered"() {
-    const p = await readyToRestart(stuck({}, true, { router: { brand: "TP-Link", model: "TL-WR840N", family: "tplink_gdpr", kind: "pkcs1", supported: true } }));
+    const p = await readyToRestart(stuck({}, true, { router: { brand: "TP-Link", model: "TL-WR840N", family: "tplink_gdpr", kind: "pkcs1", supported: true, id: ROUTER.router.id } }));
     await p.key("big-main");
     await restart(p, "falsch");
     await p.waitForSelector("text=لم يقبل الراوتر كلمة المرور");

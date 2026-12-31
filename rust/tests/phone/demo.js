@@ -2,7 +2,7 @@
 /* A pretend engine for trying and testing the page. Never shipped.
    It must be loaded before the page's own script. window.DEMO chooses what it plays:
    { scenario, lang, welcomed, speed (1 = like real life, 20 = fast), checked (start with a finished check), after ("fixed", "not-yet", ...),
-     router: { supported, saved, asks_name, ... } (what the app knows about the router), blocked ("twice", "tries"), join (the phone leaves the Wi-Fi during a restart) }
+     router: { supported, saved, asks_name, can_remember, wifi_unknown, ... } (what the app knows about the router), blocked ("twice", "tries"), join (the phone leaves the Wi-Fi during a restart) }
    A restart of the router ends as `after` says, with one of the words in ENDS. The password that works is "geheim", any other is wrong. */
 (() => {
   const T = (en, ar) => ({ en, ar });
@@ -139,18 +139,19 @@
     solved: ["fixed", T("The router was restarted, and the internet works again.", "أُعيد تشغيل الراوتر وعاد الإنترنت."), true], no_internet: ["no-help", T("The router was restarted, but there's still no internet.", "أُعيد تشغيل الراوتر، لكن الإنترنت لم يعد."), true],
     not_back: ["unconfirmed", T("The router hasn't come back yet. Wait 2 minutes. If its lights stay off, unplug it for 30 seconds.", "لم يعد الراوتر للعمل بعد. انتظر دقيقتين. إذا بقيت أضواؤه مطفأة، افصله عن الكهرباء 30 ثانية."), true],
     other_network: ["unconfirmed", T("It looks like the phone isn't on your Wi-Fi, so the app can't see whether it helped. Join it and check again.", "يبدو أن الهاتف ليس على شبكتك، لذلك لا يعرف التطبيق إن أفاد ذلك. اتصل بها ثم افحص مرة أخرى.")],
+    vpn_on: ["unconfirmed", T("A VPN is on, so the app can't see whether it helped. Turn the VPN off and check again.", "يوجد VPN يعمل، لذلك لا يعرف التطبيق إن أفاد ذلك. أطفئ الـ VPN ثم افحص مرة أخرى.")],
     cut_off: ["unconfirmed", T("It was interrupted. Check again to see how things are.", "انقطعت العملية. افحص مرة أخرى لترى النتيجة.")], still_on: ["failed", T("The router didn't restart. Unplug it for 30 seconds instead.", "لم يُعد الراوتر التشغيل. افصله عن الكهرباء 30 ثانية بدلاً من ذلك.")],
     wrong_password: ["failed", T("The router didn't accept the password. Nothing was changed.", "لم يقبل الراوتر كلمة المرور. لم يتغير شيء.")], locked: ["failed", T("The router accepts no sign-in right now, after too many tries. Try again in 2 hours.", "لا يقبل الراوتر الدخول الآن بسبب كثرة المحاولات. حاول بعد ساعتين.")],
     busy: ["failed", T("Somebody else is signed in to the router. Close its page and try again.", "شخص آخر داخل صفحة الراوتر الآن. أغلق الصفحة وحاول مرة أخرى.")], no_answer: ["failed", T("The router didn't answer. Nothing was changed.", "لم يرد الراوتر. لم يتغير شيء.")],
     no_password: ["failed", T("This router has no password. Set one in its settings page first.", "لا توجد كلمة مرور لهذا الراوتر. ضع كلمة مرور في صفحة إعداداته أولاً.")], not_understood: ["failed", HAND], refused: ["failed", HAND],
     stopped: ["failed", T("The phone changed its network, or the problem changed, so the app stopped. The router wasn't restarted. Check again.", "غيّر الهاتف شبكته أو تغيّرت المشكلة، فتوقف التطبيق. لم تتم إعادة تشغيل الراوتر. افحص مرة أخرى.")],
   };
-  const BLOCKED = { twice: T("The app has already told this router to restart twice today. More won't help.", "طلب التطبيق من الراوتر إعادة التشغيل مرتين اليوم. المزيد لن يفيد."), tries: T("The password was wrong 3 times. To be safe, the app waits until tomorrow.", "كانت كلمة المرور خاطئة 3 مرات. للأمان ينتظر التطبيق حتى الغد.") };
+  const BLOCKED = { twice: T("The app has already told this router to restart twice today. More won't help.", "طلب التطبيق من الراوتر إعادة التشغيل مرتين اليوم. المزيد لن يفيد."), tries: T("The app couldn't sign in to the router 3 times. To be safe, it waits until tomorrow.", "لم يتمكن التطبيق من الدخول إلى الراوتر 3 مرات. للأمان ينتظر حتى الغد.") };
 
   const story = SCENARIOS[options.scenario] || SCENARIOS.good;
   let busy = false, now = null, report = null, solvedAll = false, reply = null, phone = { ...story.phone, permissions: { nearby: "not_needed", wifi_name: "ask", ...(options.permissions || {}) } };
   let answers = { ...options.answers }, restarted = false, ended = null;
-  const its = { brand: "Tenda", model: "AC10", certain: true, supported: false, saved: false, asks_name: false, ...story.router, ...options.router };
+  const its = { brand: "Tenda", model: "AC10", certain: true, supported: false, saved: false, asks_name: false, can_remember: true, wifi_unknown: false, ...story.router, ...options.router };
   const itsName = [its.brand, its.model].filter(Boolean).join(" ");
   const settings = { lang: options.lang, check_every_hours: 0, welcomed: options.welcomed }, sent = [], results = {};
   let changes = [{ kind: "fix", id: 1, when: "2026-12-28T17:20:00+00:00", what: T("Turn off Wi-Fi power saving", "إيقاف توفير طاقة الواي فاي"), result: STATUS.fixed, status: "fixed", can_undo: true, technical: "wifi_power_management: on -> off" }];
@@ -219,7 +220,7 @@
   /** Asks, "restarts" and looks whether it helped. */
   async function restartRouter(finding_id) {
     const given = await ask({ type: "question", kind: "restart", undo: false, text: T("Restart the router now?", "هل تريد إعادة تشغيل الراوتر الآن؟"),
-      about: T("Everyone on this Wi-Fi will be offline for about 3 minutes. No setting is changed.", "سينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. لن يتغير أي إعداد."), yes: RESTART, router: itsName, saved: its.saved, asks_name: its.asks_name, name: "admin" });
+      about: T("Everyone on this Wi-Fi will be offline for about 3 minutes. No setting is changed.", "سينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. لن يتغير أي إعداد."), yes: RESTART, router: itsName, saved: its.saved, asks_name: its.asks_name, name: "admin", can_remember: its.can_remember, wifi_unknown: its.wifi_unknown });
     emit({ type: "question", text: null });
     now = null;
     if (!given.yes) {
@@ -338,7 +339,7 @@
   }
   window.demoSent = sent;
   window.demoStory = Object.keys(SCENARIOS);
-  window.ipc = { drawn(top, bottom, back) { window.demoShell = { top, bottom, back }; }, postMessage(text) {
+  window.ipc = { drawn(top, bottom, back, secret) { window.demoShell = { top, bottom, back, secret }; }, postMessage(text) {
     const command = JSON.parse(text);
     sent.push(command);
     setTimeout(() => {

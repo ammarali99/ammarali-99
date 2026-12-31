@@ -14,12 +14,17 @@
 //!
 //! Nothing is ever changed by itself. The only password is that of the person's own
 //! router, for restarting it. It's kept only if they want that, in a file whose key
-//! Android locks with one that never leaves the phone, and it's sent only to that
-//! router, over the Wi-Fi that was checked.
+//! Android locks with one that never leaves the phone. It's sent only to that router,
+//! over the Wi-Fi that was checked, in the way of the router's own page. That isn't safe
+//! from somebody on the same Wi-Fi, see "Limits of the restart" in README.md.
 //!
-//! VERSION: 0.3.0
+//! VERSION: 0.3.1
 //!
 //! CHANGELOG
+//! 0.3.1 -- A saved password goes to a router only if that says which one it is, and it's
+//!          the one that took it. No password is sent over a Wi-Fi of which Android
+//!          doesn't say that it has one. While the router's password is on the screen,
+//!          Android takes no picture of the app.
 //! 0.3.0 -- A page that shows which router this is, and can send that to us. The app
 //!          can restart the router, watches it come back, and goes on with that if
 //!          Android ended the app meanwhile.
@@ -51,7 +56,7 @@ use manager::a3_fix::a4_rollback::a1_discovery::router::{self, Login, Trouble};
 use manager::a3_fix::a4_rollback::a1_discovery::util::Os;
 use manager::a3_fix::a4_rollback::a1_discovery::{self, Skip};
 use manager::a3_fix::a4_rollback::diff::Difference;
-use manager::a3_fix::{Check, Computer, Connection, Known, OneOff, RouterState, Screen, a2_rules};
+use manager::a3_fix::{Check, Computer, Connection, Known, OneOff, RouterState, Screen, a2_rules, wifi_has_password};
 use manager::credential_manager::KeyLock;
 use manager::{Emit, Lang, Machine, Manager, Problem, locked, text};
 use serde_json::{Value, json};
@@ -60,7 +65,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.3.1";
 
 const PAGE: &str = include_str!("phone.html");
 /// A longer command can't come from our page.
@@ -399,18 +404,25 @@ fn is_its_wifi(facts: &Value, known: &Known) -> bool {
         && facts["network"].is_string()
         && facts["network"] == known.network
         && facts["link"]["gateway"] == known.gateway.as_str()
-        && ![&facts["vpn"], &facts["metered"], &facts["wifi"]["open"]].iter().any(|v| **v == true)
+        && wifi_has_password(facts) != Some(false)
+        && ![&facts["vpn"], &facts["metered"]].iter().any(|v| **v == true)
 }
 
-/// Whether it's the router on the sheet that the person said yes to. It may be known
-/// better now, but nothing that was known may be different.
-fn is_the_one(found: &Value, known: &Known) -> bool {
-    let then = known.router["key"].as_str().unwrap_or_default();
+/// The `router::key` of what was found now. A model that only this look knows is left out.
+fn key_now(found: &Value, known: &Known) -> String {
     let mut found = found.clone();
     if known.router["model"].is_null() {
         found["model"] = Value::Null;
     }
-    found["supported"] == true && router::is_same(&router::key(&known.gateway, &found), then)
+    router::key(&known.gateway, &found)
+}
+
+/// Whether it's the router on the sheet that the person said yes to. It may be known
+/// better now, but nothing that was known may be different or missing: a router that
+/// keeps quiet about which one it is could be another one.
+fn is_the_one(found: &Value, known: &Known) -> bool {
+    let (now, then) = (key_now(found, known), known.router["key"].as_str().unwrap_or_default());
+    found["supported"] == true && router::is_same(&now, then) && (router::has_id(&now) || !router::has_id(then))
 }
 
 /// What A3 needs from the phone.
@@ -547,7 +559,13 @@ impl Computer for PhoneComputer {
         Ok("the person came back from the settings".into())
     }
 
-    fn restart_router(&self, known: &Known, login: &Login, signed_in: &dyn Fn() -> bool) -> Result<(), Trouble> {
+    fn restart_router(
+        &self,
+        known: &Known,
+        login: &Login,
+        signs_in: &dyn Fn() -> bool,
+        signed_in: &dyn Fn() -> bool,
+    ) -> Result<(), Trouble> {
         let phone = &*self.0;
         let there = || phone.facts(false).is_some_and(|facts| is_its_wifi(&facts, known));
         let (Some(network), Ok(gateway)) = (known.network.as_str(), known.gateway.parse::<Ipv4Addr>()) else {
@@ -563,9 +581,19 @@ impl Computer for PhoneComputer {
         if !is_the_one(&its, known) {
             its = driver::identify(phone, gateway);
         }
+        let (now, then) = (key_now(&its, known), known.router["key"].as_str().unwrap_or_default());
         if !is_the_one(&its, known) {
             let silent = its["brand"].is_null() && its["family"].is_null();
-            return Err(if silent { Trouble::NoAnswer } else { Trouble::NotUnderstood });
+            // It only didn't say which one it is. That can work the next time.
+            let quiet = router::is_same(&now, then) && !router::has_id(&now);
+            return Err(if silent || quiet { Trouble::NoAnswer } else { Trouble::NotUnderstood });
+        }
+        // Nobody typed this one now, so nobody but this comparison sees where it goes.
+        if login.saved_for.as_ref().is_some_and(|saved_for| !router::is_surely(saved_for, &now)) {
+            return Err(Trouble::NotUnderstood);
+        }
+        if !signs_in() {
+            return Err(Trouble::Stopped);
         }
         driver::restart(phone, gateway, &its, login, &|| there() && signed_in())
     }
@@ -574,7 +602,7 @@ impl Computer for PhoneComputer {
         let phone = &*self.0;
         let Some(facts) = phone.facts(false) else { return RouterState::Away };
         if facts["vpn"] == true {
-            return RouterState::Elsewhere;
+            return RouterState::Vpn;
         }
         let (Some(network), Some("wifi")) = (facts["network"].as_str(), facts["checked"].as_str()) else {
             return RouterState::Away;
@@ -2018,12 +2046,14 @@ mod tests {
     // ---- The restart of the router ----
 
     const SECRET: &str = "Zq7!geheim";
+    /// Which one of its model the router is, as `router.rs` tells it.
+    const THIS_ONE: &str = "0123456789abcdef";
 
     /// At home without internet, with a router that the app can restart.
     fn at_home_without_internet() -> Value {
         let found = with(all_good(), serde_json::from_str(NO_INTERNET).unwrap());
         let router = json!({"brand": "TP-Link", "model": "TL-WR840N", "firmware": null, "family": "tplink_gdpr",
-                            "kind": "pkcs1", "certain": true, "evidence": ["x"], "supported": true, "id": null});
+                            "kind": "pkcs1", "certain": true, "evidence": ["x"], "supported": true, "id": THIS_ONE});
         let mut facts = with(at_home(), json!({"validated": false, "retested": false}));
         facts["found"] = with(found, json!({"router": router}));
         facts["router_plays"] = json!({
@@ -2134,8 +2164,9 @@ mod tests {
 
     /// What A3 knows of the router in that check.
     fn known() -> Known {
-        let router = json!({"brand": "TP-Link", "model": "TL-WR840N", "family": "tplink_gdpr", "kind": "pkcs1",
-                            "certain": true, "supported": true, "key": "192.168.1.1|tplink_gdpr|TL-WR840N|-"});
+        let router = json!({"brand": "TP-Link", "model": "TL-WR840N", "family": "tplink_gdpr", "kind": "pkcs1", "id": THIS_ONE,
+                            "certain": true, "supported": true,
+                            "key": format!("192.168.1.1|tplink_gdpr|TL-WR840N|{THIS_ONE}")});
         Known { gateway: "192.168.1.1".into(), router, network: json!("432902426637") }
     }
 
@@ -2146,7 +2177,13 @@ mod tests {
         let network = |network: Value| Known { network, ..known() };
         let unknown_model = || {
             let mut known = known();
-            known.router = with(known.router, json!({"model": null, "key": "192.168.1.1|tplink_gdpr|-|-"}));
+            known.router =
+                with(known.router, json!({"model": null, "key": format!("192.168.1.1|tplink_gdpr|-|{THIS_ONE}")}));
+            known
+        };
+        let nameless = || {
+            let mut known = known();
+            known.router = with(known.router, json!({"id": null, "key": "192.168.1.1|tplink_gdpr|TL-WR840N|-"}));
             known
         };
         let router = |changes: Value| json!({"found": {"router": changes}});
@@ -2154,6 +2191,22 @@ mod tests {
         for (name, changes, known, end, log) in [
             ("as in the check", json!({}), same(), Ok(()), vec!["login admin", "restart"]),
             ("its model is known only now", json!({}), unknown_model(), Ok(()), vec!["login admin", "restart"]),
+            ("it says only now which one it is", json!({}), nameless(), Ok(()), vec!["login admin", "restart"]),
+            ("it never says", router(json!({"id": null})), nameless(), Ok(()), vec!["login admin", "restart"]),
+            (
+                "it doesn't say any more which one it is",
+                router(json!({"id": null})),
+                same(),
+                Err(Trouble::NoAnswer),
+                nothing.clone(),
+            ),
+            (
+                "another one of the same model",
+                router(json!({"id": "fedcba9876543210"})),
+                same(),
+                Err(Trouble::NotUnderstood),
+                nothing.clone(),
+            ),
             ("a VPN", json!({"vpn": true}), same(), Err(Trouble::Stopped), nothing.clone()),
             ("joined again", json!({"network": "8"}), same(), Err(Trouble::Stopped), nothing.clone()),
             ("nothing to compare", json!({}), network(Value::Null), Err(Trouble::Stopped), nothing.clone()),
@@ -2167,6 +2220,20 @@ mod tests {
                 nothing.clone(),
             ),
             ("an open Wi-Fi", json!({"wifi": {"open": true}}), same(), Err(Trouble::Stopped), nothing.clone()),
+            (
+                "Android doesn't say if it's open",
+                json!({"wifi": {"open": null}}),
+                same(),
+                Err(Trouble::Stopped),
+                nothing.clone(),
+            ),
+            (
+                "an old Android never says it",
+                json!({"api": 30, "wifi": {"open": null}}),
+                same(),
+                Ok(()),
+                vec!["login admin", "restart"],
+            ),
             ("a hotspot", json!({"metered": true}), same(), Err(Trouble::Stopped), nothing.clone()),
             ("Android doesn't bind", json!({"refuses": "begin"}), same(), Err(Trouble::Stopped), nothing.clone()),
             (
@@ -2208,11 +2275,15 @@ mod tests {
             let facts = with(at_home_without_internet(), changes);
             let shell = Arc::new(Pretend { facts: Mutex::new(facts), ..Default::default() });
             let computer = PhoneComputer(Arc::new(Phone::new(shell.clone())));
-            let login = Login { username: "admin".into(), password: SECRET.into() };
-            let signed_in = AtomicUsize::new(0);
+            let (signs_in, signed_in) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let noted = || {
+                assert!(locked(&shell.router.log).is_empty(), "{name}: noted before it's sent");
+                signs_in.fetch_add(1, Ordering::SeqCst) == 0
+            };
             let count = || signed_in.fetch_add(1, Ordering::SeqCst) == 0;
-            assert_eq!(computer.restart_router(&known, &login, &count), end, "{name}");
+            assert_eq!(computer.restart_router(&known, &typed(), &noted, &count), end, "{name}");
             assert_eq!(*locked(&shell.router.log), log, "{name}");
+            assert_eq!(signs_in.load(Ordering::SeqCst), usize::from(!log.is_empty()), "{name}");
             assert_eq!(signed_in.load(Ordering::SeqCst), usize::from(end.is_ok()), "{name}");
             assert_eq!(shell.bound.load(Ordering::SeqCst), 0, "{name}");
         }
@@ -2230,9 +2301,44 @@ mod tests {
             }
         }
         let computer = PhoneComputer(Arc::new(Phone::new(Arc::new(Moves(shell.clone())))));
-        let login = Login { username: "admin".into(), password: SECRET.into() };
-        let end = computer.restart_router(&known(), &login, &|| panic!("it isn't there any more"));
+        let end = computer.restart_router(&known(), &typed(), &|| true, &|| panic!("it isn't there any more"));
         assert_eq!((end, &*locked(&shell.router.log)), (Err(Trouble::Stopped), &vec!["login admin".to_string()]));
+
+        // What can't be noted first isn't sent.
+        let shell = Arc::new(Pretend { facts: Mutex::new(at_home_without_internet()), ..Default::default() });
+        let computer = PhoneComputer(Arc::new(Phone::new(shell.clone())));
+        let end = computer.restart_router(&known(), &typed(), &|| false, &|| panic!("nobody signed in"));
+        assert_eq!((end, locked(&shell.router.log).len()), (Err(Trouble::Stopped), 0));
+    }
+
+    fn typed() -> Login {
+        Login { username: "admin".into(), password: SECRET.into(), saved_for: None }
+    }
+
+    /// A saved password goes out without anybody looking, so the router has to say which one
+    /// it is: when the password was saved, in the check, and right before it's sent.
+    #[test]
+    fn a_saved_password_goes_only_to_the_router_that_took_it() {
+        let (other, key) = ("fedcba9876543210", |id: &str| format!("192.168.1.1|tplink_gdpr|TL-WR840N|{id}"));
+        let sent = Ok(());
+        for (name, saved_for, in_check, now, end) in [
+            ("the same", key(THIS_ONE), Some(THIS_ONE), Some(THIS_ONE), sent),
+            ("another one, seen in the check", key(THIS_ONE), Some(other), Some(other), Err(Trouble::NotUnderstood)),
+            ("another one, seen only now", key(THIS_ONE), None, Some(other), Err(Trouble::NotUnderstood)),
+            ("one that keeps quiet", key(THIS_ONE), None, None, Err(Trouble::NotUnderstood)),
+            ("one that keeps quiet now", key(THIS_ONE), Some(THIS_ONE), None, Err(Trouble::NoAnswer)),
+            ("saved for any of them", key("-"), Some(THIS_ONE), Some(THIS_ONE), Err(Trouble::NotUnderstood)),
+            ("two that keep quiet", key("-"), None, None, Err(Trouble::NotUnderstood)),
+        ] {
+            let facts = with(at_home_without_internet(), json!({"found": {"router": {"id": now}}}));
+            let shell = Arc::new(Pretend { facts: Mutex::new(facts), ..Default::default() });
+            let computer = PhoneComputer(Arc::new(Phone::new(shell.clone())));
+            let mut known = known();
+            known.router = with(known.router, json!({"id": in_check, "key": key(in_check.unwrap_or("-"))}));
+            let login = Login { saved_for: Some(saved_for), ..typed() };
+            assert_eq!(computer.restart_router(&known, &login, &|| true, &|| true), end, "{name}");
+            assert_eq!(locked(&shell.router.log).is_empty(), end.is_err(), "{name}: {:?}", locked(&shell.router.log));
+        }
     }
 
     #[test]
@@ -2249,7 +2355,7 @@ mod tests {
             ("another connection", json!({"network": "8"}), known(), RouterState::Elsewhere),
             ("the new connection after its restart", json!({"network": "8"}), anew(), RouterState::Back),
             ("another address", json!({"link": {"gateway": "10.0.0.1"}}), anew(), RouterState::Elsewhere),
-            ("a VPN", json!({"vpn": true}), known(), RouterState::Elsewhere),
+            ("a VPN", json!({"vpn": true}), known(), RouterState::Vpn),
         ] {
             let facts = with(with(at_home_without_internet(), back.clone()), changes);
             let shell = Arc::new(Pretend { facts: Mutex::new(facts), ..Default::default() });

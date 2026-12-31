@@ -31,17 +31,22 @@ cat > "$out/facts" <<'END'
 END
 # As "ip address add 10.99.0.1/24 dev lo" and so on would do, which not every computer has.
 cat > "$out/network.py" <<'END'
-import fcntl, socket, struct
+import ctypes, fcntl, socket, struct
 ask = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 for name, address in ((b"lo:1", "10.99.0.1"), (b"lo:2", "10.99.0.2")):
     for what, value in ((0x8916, address), (0x891C, "255.255.255.0")):  # SIOCSIFADDR, SIOCSIFNETMASK
         fcntl.ioctl(ask, what, struct.pack("16sH2x4s8x", name, socket.AF_INET, socket.inet_aton(value)))
-fcntl.ioctl(ask, 0x8914, struct.pack("16sH14x", b"lo", 0x41))  # SIOCSIFFLAGS: up and running
+fcntl.ioctl(ask, 0x8914, struct.pack("16sH14x", b"lo", 0x1041))  # SIOCSIFFLAGS: up, running, multicast
+# Over UPnP the router says which one it is. Without that the app doesn't keep its password. SIOCADDRT: 239.0.0.0/8 goes to lo.
+to = lambda address: struct.pack("H2x4s8x", socket.AF_INET, socket.inet_aton(address))
+name = ctypes.create_string_buffer(b"lo")
+fcntl.ioctl(ask, 0x890B, struct.pack("@L16s16s16sHhLPhPLLH", 0, to("239.0.0.0"), to("0.0.0.0"), to("255.0.0.0"), 1, 0, 0, 0, 0,
+                                     ctypes.addressof(name), 0, 0, 0))
 END
 export out library rust
 unshare -rn bash -euo pipefail -c '
   python3 "$out/network.py"
-  python3 "$rust/tests/phone/pretend_router.py" --port 80 --password "Zq7!geheim" --away 6 --log "$out/router" > /dev/null &
+  python3 "$rust/tests/phone/pretend_router.py" --port 80 --password "Zq7!geheim" --away 6 --upnp --log "$out/router" > /dev/null &
   router=$!
   trap "kill $router" EXIT
   until [ -s "$out/router" ]; do sleep 0.1; done

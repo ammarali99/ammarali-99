@@ -134,6 +134,14 @@ def why():
         lost = [line for line in adb("logcat", "-d", "-b", "crash,system").splitlines() if re.search(r"FATAL|Fatal signal|died|Watchdog", line)]
         print(f"      Android itself: up {sh('cut -d. -f1 /proc/uptime')} s, system {sh('pidof system_server') or 'gone'}")
         print("".join(f"      {line[:200]}\n" for line in lost[-6:]), end="")
+    try:
+        # Without the reports: only what kind of events came, and the errors among them in full.
+        print(f"      the page heard: {page.ask('JSON.stringify([state && state.settings, state && state.busy, ...heard.slice(-12).map((e) => e.type === `error` ? e : e.type)])')[:700]}")
+    except Exception as e:
+        print(f"      the page doesn't answer: {type(e).__name__}")
+    crash = sh(f"run-as {APP} find . -name crash.log -exec tail -c 400 {{}} +")
+    if crash and "not debuggable" not in crash:
+        print(f"      crash.log: {crash}")
     if not page.socket:
         print(f"      on the screen: {screen_text()[:300] or 'no text'}")
     lines = []
@@ -372,8 +380,11 @@ def first_start():
     say(bool(took) and int(took[1]) < 15000, "starts", f"{took and took[1]} ms on a cold emulator")
     title = page.wait("a title", 20, "document.querySelector('main:not([hidden]) h1')?.textContent.replaceAll('\\u2060', '')")
     say(bool(title), "shows the welcome", title)
+    began = time.time()
     page.send(do="settings", lang="en", welcomed=True)
-    page.wait("the setting", 10, "state.settings.welcomed === true && state.settings.lang === 'en'")
+    page.wait("the setting", 60, "state.settings.welcomed === true && state.settings.lang === 'en'")
+    took = time.time() - began
+    say(took < 10, "a setting is taken quickly", f"{took:.1f} s")
     state = page.js("state")
     say(state["platform"] == "android" and state["features"]["logins"] is False, "says it's a phone", state["features"])
     healthy_again()
@@ -677,7 +688,8 @@ class Router:
         self.log = Path(tempfile.mkdtemp()) / "router.txt"
         self.log.touch()
         self.program = subprocess.Popen([sys.executable, str(Path(__file__).with_name("pretend_router.py")), "--port", "80",
-                                         "--password", SECRET, "--away", str(away), "--log", str(self.log)],
+                                         "--password", SECRET, "--away", str(away), "--upnp", "--says", "10.0.2.2",
+                                         "--log", str(self.log)],
                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8")
 
     def __enter__(self):
@@ -722,6 +734,19 @@ def leave_closed_wifi():
         sh(f"cmd wifi forget-network {found[1]}; cmd wifi connect-network AndroidWifi open")
 
 
+def ask_the_router(on):
+    """The app keeps a password only for a router that says which one it is, over UPnP. That question goes to everybody
+    on the network, and the emulator passes such ones on to nobody. So it's sent straight to the router."""
+    sh(f"su 0 iptables -w -t nat -{'I' if on else 'D'} OUTPUT -p udp -d 239.255.255.250 --dport 1900 -j DNAT --to-destination 10.0.2.2:1900")
+
+
+def is_hidden():
+    """Whether Android leaves the app out of screenshots and the list of recent apps. None if it can't be told here."""
+    windows = [w for w in sh("dumpsys window windows").split("Window #") if f"{APP}/" in w.split("\n")[0]]
+    flags = [found[1] for w in windows if (found := re.search(r"\bfl=([A-Z_ ]+)", w))]
+    return any("SECURE" in f.split() for f in flags) if flags else None
+
+
 def cut_off_at_home():
     """The line is dead, and a check says so. Returns the first problem."""
     cut()
@@ -738,6 +763,8 @@ def ask_to_restart(problem, password=None, remember=True):
     page.js("heard.length = 0")
     page.send(do="fix", finding_id=problem["finding_id"])
     question = page.wait("the question about the restart", 90, "heard.find((e) => e.type === 'question' && e.kind === 'restart')")
+    if password and is_hidden() is not None:
+        until("no picture of the password's sheet", 15, is_hidden)
     typed = {"password": password, "name": "admin", "remember": remember} if password else {}
     page.send(do="answer", yes=True, **typed)
     return question
@@ -762,6 +789,7 @@ def restart_router():
     try:
         closed = join_closed_wifi()
         sh("svc data disable")
+        ask_the_router(True)
         with Router(away=20) as router:
             problem = cut_off_at_home()
             if not closed:
@@ -771,8 +799,12 @@ def restart_router():
                 return
             say((problem["button"] or {}).get("kind") == "restart", "the app offers to restart the router", problem.get("restart"))
 
-            ask_to_restart(problem, "not the password")
+            say(is_hidden() is not True, "the app can be seen in the list of recent apps")
+            known = ask_to_restart(problem, "not the password")["can_remember"]
+            if not known:
+                print("      note: the router can't say here which one it is, so its password isn't kept, and the Keystore isn't tried")
             ends("a wrong password", "failed")
+            say(is_hidden() is not True, "and again after the password was sent")
             say(router.asked() == (1, 0, 0) and not page.js("state.router_check.saved"), "it was tried once, and isn't kept", router.asked())
             ask_to_restart(page.js("state.report.problems[0]"), SECRET)
             restarted("with the password", router, 0)
@@ -780,13 +812,13 @@ def restart_router():
             healthy("the internet after the restart", page.js("state.report"))
 
             problem = cut_off_at_home()
-            say(problem["restart"]["saved"] is True, "the password is kept", problem["restart"])
-            question = ask_to_restart(problem)
+            say(problem["restart"]["saved"] is known, f"the password is kept: {known}", problem["restart"])
+            question = ask_to_restart(problem, None if known else SECRET)
             restarted("closed in the middle", router, 1)
             sh(f"am force-stop {APP}")
             time.sleep(5)
             start()
-            say(question["saved"] is True and page.js("Boolean(isBusy() || now) || state.history[0].status === 'fixed'"), "opened again, it goes on")
+            say(question["saved"] is known and page.js("Boolean(isBusy() || now) || state.history[0].status === 'fixed'"), "opened again, it goes on")
             page.wait("the end of the restart", 420, f"{FREE} && state.history[0].status !== 'started'")
             say(page.js("state.history[0].status") == "fixed", "closed in the middle: fixed", page.js("state.history[0]"))
             say(router.asked() == (1, 2, 2), "two logins and two restarts, never one more", router.asked())
@@ -816,6 +848,7 @@ def restart_router():
             nowhere()
     finally:
         sh("cmd connectivity airplane-mode disable")
+        ask_the_router(False)
         leave_closed_wifi()
         after_a_cut()
 
