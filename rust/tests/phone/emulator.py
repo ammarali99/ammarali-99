@@ -442,8 +442,26 @@ def focus():
 def healthy_again():
     """Android needs a moment to join the Wi-Fi and to test it."""
     network("wifi", 90)
-    page.wait("Android finds the internet", 90, "phone.internet === true")
+    try:
+        page.wait("Android finds the internet", 90, "phone.internet === true")
+    except TimeoutError as late:
+        # If Android's own test failed at first, it waits longer and longer before the next one. Joining the Wi-Fi again
+        # makes it test at once. Only if Android itself knows of no internet: if it does and our app doesn't, that's our fault.
+        if trusted_by_android():
+            raise TimeoutError(f"{late}, although Android itself has found it") from None
+        print("      note: Android itself hasn't found the internet, and joins the Wi-Fi once more")
+        sh("svc wifi disable")
+        time.sleep(3)
+        sh("svc wifi enable")
+        network("wifi", 90)
+        page.wait("Android finds the internet", 90, "phone.internet === true")
     time.sleep(2)
+
+
+def trusted_by_android():
+    """Whether Android says of its Wi-Fi that the internet can be reached there."""
+    agents = sh("dumpsys connectivity").split("NetworkAgentInfo{")[1:]
+    return any("Transports: WIFI" in agent[:4000] and "&VALIDATED" in agent[:4000] for agent in agents)
 
 
 # ---- The tests ----
@@ -859,8 +877,19 @@ def ask_to_restart(name, password=None, remember=True):
             until("no picture of the password's sheet", 15, is_hidden)
             time.sleep(1)
         # Not kept if anything can be seen in it.
-        shown = colours(*screen())
-        say(shown < 3, f"{name}: a picture of the password's sheet shows nothing", f"{shown} colours")
+        # Some Androids give a black picture, others (14) none at all. That's a no only if it's the same twice while the
+        # window is marked as secret. That pictures work otherwise is seen before and after the sheet.
+        try:
+            shown = colours(*screen())
+            say(shown < 3, f"{name}: a picture of the password's sheet shows nothing", f"{shown} colours")
+        except NoPicture as first:
+            time.sleep(2)
+            try:
+                shown = f"{colours(*screen())} colours the second time"
+            except NoPicture:
+                shown = None
+            say(first.refused and shown is None and is_hidden() is True,
+                f"{name}: Android gives no picture of the password's sheet", shown or str(first))
     else:
         picture(f"{name}, the question")
     press("yes", "big-main")
@@ -868,12 +897,22 @@ def ask_to_restart(name, password=None, remember=True):
     return question
 
 
+class NoPicture(RuntimeError):
+    """`refused`: Android's own command came back without a single byte."""
+
+    def __init__(self, why, refused):
+        super().__init__(why)
+        self.refused = refused
+
+
 def screen():
     """What a screenshot shows: width, height, and four bytes for each dot."""
-    data = subprocess.run(["adb", "exec-out", "screencap"], capture_output=True, timeout=60).stdout
+    done = subprocess.run(["adb", "exec-out", "screencap 2>/dev/null"], capture_output=True, timeout=60)
+    data = done.stdout
     width, height = struct.unpack_from("<2I", data) if len(data) > 16 else (0, 0)
     if not width or len(data) - width * height * 4 not in (12, 16):
-        raise RuntimeError(f"no picture of the screen: {data[:80]!r}")
+        why = sh("screencap 2>&1 >/dev/null; echo ends with $?").strip()[-200:]
+        raise NoPicture(f"no picture of the screen: {len(data)} bytes, {data[:80]!r}; {why}", done.returncode == 0 and not data)
     return width, height, data[-width * height * 4:]
 
 
