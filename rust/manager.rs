@@ -2661,6 +2661,9 @@ mod tests {
         internet: AtomicBool,
         logins: Mutex<Vec<String>>,
         restarted: Mutex<Option<Instant>>,
+        /// This home's own time only passes while A3 waits. So a slow computer that runs the tests can't
+        /// miss that the router was away.
+        time: Mutex<Instant>,
         restarts: std::sync::atomic::AtomicU32,
         model: Mutex<&'static str>,
         id: Mutex<Option<&'static str>>,
@@ -2679,6 +2682,7 @@ mod tests {
                 internet: AtomicBool::new(false),
                 logins: Default::default(),
                 restarted: Default::default(),
+                time: Mutex::new(Instant::now()),
                 restarts: Default::default(),
                 model: Mutex::new("TL-WR840N"),
                 id: Mutex::new(Some("0123456789abcdef")),
@@ -2687,8 +2691,11 @@ mod tests {
                 lock: Arc::new(7.into()),
             })
         }
+        fn time(&self) -> Instant {
+            *self.time.lock().unwrap()
+        }
         fn passed(&self) -> Duration {
-            self.restarted.lock().unwrap().map_or(Duration::MAX, |at| at.elapsed())
+            self.restarted.lock().unwrap().map_or(Duration::MAX, |at| self.time() - at)
         }
     }
 
@@ -2756,6 +2763,13 @@ mod tests {
             true
         }
         fn wait(&self, _: u64) {}
+        fn now(&self) -> (Instant, SystemTime) {
+            (self.0.time(), SystemTime::now())
+        }
+        fn nap(&self, time: Duration) {
+            std::thread::sleep(time);
+            *self.0.time.lock().unwrap() += time;
+        }
         fn restart_router(
             &self,
             _: &a3_fix::Known,
@@ -2769,7 +2783,7 @@ mod tests {
                 return Err(router::Trouble::WrongPassword);
             }
             assert!(signed_in());
-            *self.0.restarted.lock().unwrap() = Some(Instant::now());
+            *self.0.restarted.lock().unwrap() = Some(self.0.time());
             self.0.restarts.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -3127,7 +3141,7 @@ mod tests {
             m.cache().unwrap().start_fix(id, "internet_unreachable", "restart_router", "started", &details).unwrap();
             drop(m);
 
-            *home.restarted.lock().unwrap() = Some(Instant::now());
+            *home.restarted.lock().unwrap() = Some(home.time());
             let (m, events) = open(&folder, HomePhone(home.clone()));
             m.resume();
             let state = m.state().unwrap();
