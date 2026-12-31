@@ -139,7 +139,7 @@ Hardware addresses, the firewall and the DHCP search can't be seen on Android; t
 After a check on a phone, the first thing people read is whose fault it is: the phone, the router, the line to the
 house, the internet company, the signal, the data bundle or the mobile company, and what to do about it. No AI is
 involved. A2 turns the scan and the person's answers into signs ("the router answers", "nothing behind it does", "the
-LOS light is red"), goes down the 38 cards in `data/cards.json`, and takes the first whose signs are all there.
+LOS light is red"), goes down the 39 cards in `data/cards.json`, and takes the first whose signs are all there.
 
 - **Certain, probably, or not clear.** Only a direct sign makes it certain, such as a red LOS light or airplane mode. If
   two causes fit, the app blames nobody and asks one question. The picture then shows a cut wire, and the company as
@@ -149,13 +149,14 @@ LOS light is red"), goes down the 38 cards in `data/cards.json`, and takes the f
 - **A ready message** for the internet company or the mobile company, with what was tested. The person sends it, the app
   doesn't. It holds no addresses or Wi-Fi names.
 - **A silent router gets up to 90 seconds** in a whole check, because most need 1 to 2 minutes to start after the power
-  comes back. Only then it may be called frozen.
+  comes back. Only then it may be called frozen. It waits once per check, also if the person leaves the app meanwhile
+  to look at the router.
 - To add a verdict: a card with its signs and its words in both languages, and a situation for it in
   `tests/phone/cases.json`. Order matters. A test refuses unknown signs, missing words, and blaming nobody for certain.
 
 **Tests**, none of which need Android except the last:
 
-    cargo test --lib --no-default-features    # 88 situations and their verdicts, and a pretend Android
+    cargo test --lib --no-default-features    # 94 situations and their verdicts, and a pretend Android
     node tests/phone/page.mjs                 # the page with a pretend engine (needs Playwright)
     node tests/phone/seam.mjs                 # the page with the real engine, on a pretend phone
     tests/phone/engine.sh                     # the library as Java loads it (needs a JDK)

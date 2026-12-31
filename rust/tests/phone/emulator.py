@@ -225,9 +225,19 @@ page = Page()
 def start(connect=True):
     text = sh(f"am start -W -n {WINDOW}")
 
+    nudged = time.time()
+
     def in_front():
-        if on_top() == APP and APP in focus():
-            return True
+        nonlocal nudged
+        if on_top() == APP:
+            if APP in focus():
+                return True
+            # Android has started it but still gives the keys to the home screen. Starting it again and again would only
+            # keep it from settling, so that is done seldom.
+            if time.time() - nudged < 15:
+                return False
+            sh("input keyevent KEYCODE_HOME")
+        nudged = time.time()
         # Something of a phone that has just been started lies over it: the lock, the first set-up, a late home screen.
         sh("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
         sh(f"am start -W -n {WINDOW}")

@@ -36,12 +36,23 @@
    "show": ["wifi_off"], "button": true, "question": null, "tell": null,
    "text": null},
   {"id": "home_in_sight",
-   "all": ["goal_home"], "any": ["home_visible", "told_home_seen"], "none": [],
-   "finding": ["phone_on_mobile_data", "phone_not_connected"], "who": "phone", "sure": "probably", "place": "link", "severity": "warning",
-   "show": ["home_visible", "told_home_seen"], "button": true, "question": null, "tell": null,
+   "all": ["goal_home", "told_home_seen"], "any": [], "none": [],
+   "finding": ["phone_on_mobile_data", "phone_not_connected"], "who": "phone", "sure": "certain", "place": "link", "severity": "warning",
+   "show": ["told_home_seen", "off_wifi"], "button": true, "question": null, "tell": null,
    "text": {
      "title": {"en": "Your Wi-Fi is there, but the phone isn't on it", "ar": "شبكتك موجودة، لكن الهاتف غير متصل بها"},
      "meaning": {"en": "Connect to it first. Then Zajil checks your home internet by himself.", "ar": "اتصل بها أولاً، ثم يفحص زاجل إنترنت البيت وحده."},
+     "steps": [
+       {"en": "Tap the name of your network, and type its password if the phone asks.", "ar": "اضغط على اسم شبكتك، واكتب كلمة المرور إذا طلبها الهاتف."},
+       {"en": "Come back to this app.", "ar": "عُد إلى هذا التطبيق."}
+     ]}},
+  {"id": "used_before_in_sight",
+   "all": ["goal_home", "home_visible"], "any": [], "none": [],
+   "finding": ["phone_on_mobile_data", "phone_not_connected"], "who": "phone", "sure": "probably", "place": "link", "severity": "warning",
+   "show": ["off_wifi"], "button": true, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "A Wi-Fi you used before is in sight", "ar": "توجد هنا شبكة استخدمتها من قبل"},
+     "meaning": {"en": "If it's your home Wi-Fi, connect to it. Then Zajil checks your home internet by himself.", "ar": "إذا كانت شبكة بيتك فاتصل بها، ثم يفحص زاجل إنترنت البيت وحده."},
      "steps": [
        {"en": "Tap the name of your network, and type its password if the phone asks.", "ar": "اضغط على اسم شبكتك، واكتب كلمة المرور إذا طلبها الهاتف."},
        {"en": "Come back to this app.", "ar": "عُد إلى هذا التطبيق."}
@@ -272,7 +283,7 @@
    "show": ["told_red", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
    "text": {
      "title": {"en": "The fibre line has no signal", "ar": "خط الفايبر بلا إشارة"},
-     "meaning": {"en": "A red LOS light means that no light arrives through the fibre. Your router isn't the cause.", "ar": "ضوء LOS الأحمر يعني أن إشارة الفايبر لا تصل. الراوتر ليس السبب."},
+     "meaning": {"en": "A red LOS light means that no light arrives through the fibre. Your Wi-Fi isn't the cause.", "ar": "ضوء LOS الأحمر يعني أن إشارة الفايبر لا تصل. الواي فاي ليس السبب."},
      "steps": [
        {"en": "See that the thin fibre wire is plugged in and not bent. Don't look into its end.", "ar": "تأكد أن سلك الفايبر الرفيع موصول وغير مثني. لا تنظر إلى طرفه."},
        {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها."}

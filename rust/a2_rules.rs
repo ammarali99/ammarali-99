@@ -1434,8 +1434,8 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
     // means the wire to that. Some companies give out private addresses too, but then
     // one look at the light tells more than a wrong guess.
     let outside = address.and_then(|ip| ip.parse::<IpAddr>().ok()).is_some_and(|ip| match ip {
-        IpAddr::V4(ip) => !ip.is_private() && !ip.is_link_local(),
-        IpAddr::V6(_) => true,
+        IpAddr::V4(ip) => !ip.is_private() && !ip.is_link_local() && !ip.is_loopback(),
+        IpAddr::V6(ip) => !ip.is_unique_local() && !ip.is_unicast_link_local() && !ip.is_loopback(),
     });
     mark(connected && real && outside, "wan_up");
     mark(!link_down && (status.is_some() && !connected || address.is_some() && !real), "wan_down");
@@ -1846,7 +1846,7 @@ mod tests {
     #[test]
     fn a_library_with_a_mistake_is_refused() {
         let good = include_str!("data/cards.json");
-        assert_eq!(Library::read(good).unwrap().cards.len(), 38);
+        assert_eq!(Library::read(good).unwrap().cards.len(), 39);
         let with = |change: &dyn Fn(&mut Value)| {
             let mut library: Value = serde_json::from_str(good).unwrap();
             change(&mut library);
@@ -1906,7 +1906,8 @@ mod tests {
                 // These titles only say what was seen.
                 assert!(
                     hedged
-                        || ["no_sim", "mobile_no_signal", "mobile_weak", "home_in_sight"].contains(&card.id.as_str()),
+                        || ["no_sim", "mobile_no_signal", "mobile_weak", "used_before_in_sight"]
+                            .contains(&card.id.as_str()),
                     "{}",
                     card.id
                 );

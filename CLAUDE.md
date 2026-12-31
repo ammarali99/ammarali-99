@@ -143,7 +143,7 @@ in `rust/`, one file per engine:
 | File | Version | What it is |
 |---|---|---|
 | `a1_discovery.rs` | 0.21.0 | A1 |
-| `a2_rules.rs` | 0.14.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 38 cards in `data/cards.json` |
+| `a2_rules.rs` | 0.14.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 39 cards in `data/cards.json` |
 | `a3_fix.rs` | 0.5.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again |
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
 | `a5_report.rs` | 0.4.0 | A5, English and Arabic |

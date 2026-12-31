@@ -2778,12 +2778,13 @@ pub mod lan {
     /// The router's internet side: its wire, the kind of line, and the traffic.
     fn read_internet_side(service: &(String, String), until: Instant, info: &mut Map<String, Value>) {
         for (action, fields) in [
+            ("GetTotalBytesSent", &[("NewTotalBytesSent", "total_bytes_sent")][..]),
+            ("GetTotalBytesReceived", &[("NewTotalBytesReceived", "total_bytes_received")]),
+            // Last, so that a slow router doesn't lose its traffic numbers over it.
             (
                 "GetCommonLinkProperties",
-                &[("NewPhysicalLinkStatus", "link_status"), ("NewWANAccessType", "access_type")][..],
+                &[("NewPhysicalLinkStatus", "link_status"), ("NewWANAccessType", "access_type")],
             ),
-            ("GetTotalBytesSent", &[("NewTotalBytesSent", "total_bytes_sent")]),
-            ("GetTotalBytesReceived", &[("NewTotalBytesReceived", "total_bytes_received")]),
         ] {
             let reply = soap_call(service, action, until).unwrap_or_default();
             for (field, key) in fields {
@@ -3329,6 +3330,8 @@ pub mod lan {
             use std::io::{Read, Write};
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let base = format!("http://{}", server.local_addr().unwrap());
+            let questions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let heard = questions.clone();
             std::thread::spawn(move || {
                 for stream in server.incoming() {
                     let mut stream = stream.unwrap();
@@ -3347,6 +3350,7 @@ pub mod lan {
                         )
                     };
                     let about_the_link = asked.contains("GetCommonLinkProperties");
+                    heard.lock().unwrap().push(about_the_link);
                     let (code, body) = match asked.split(' ').nth(1).unwrap_or("") {
                         _ if !about_the_link => ("200 OK", "<R><NewTotalBytesSent>7</NewTotalBytesSent></R>".into()),
                         "/up" => ("200 OK", link(" Up\n")),
@@ -3374,6 +3378,8 @@ pub mod lan {
                 assert_eq!(info["total_bytes_sent"], "7", "{page}: the rest is still asked");
                 assert!(link != json!(null) || info.get("link_status").is_none(), "missing, not null");
             }
+            // A slow router runs out of time at the end, and that must not be the traffic.
+            assert_eq!(questions.lock().unwrap()[..3], [false, false, true]);
         }
 
         #[test]
@@ -5881,7 +5887,8 @@ pub mod phone {
             assert_eq!(wait_for(third, Duration::from_secs(9), none, &stage), (true, 1));
             assert_eq!((tries.get(), stages.get()), (3, 3));
             assert_eq!(wait_for(|| false, short, short / 3, &stage), (false, 1));
-            assert!((5..=7).contains(&stages.get()), "{}", stages.get());
+            // At least one more try, and no more than fit in. A busy computer sleeps longer than it's told to.
+            assert!((4..=7).contains(&stages.get()), "{}", stages.get());
         }
 
         #[test]

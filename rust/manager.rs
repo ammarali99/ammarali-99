@@ -239,6 +239,13 @@ pub struct Problem {
     pub technical: String,
 }
 
+fn newer_check(scan_id: impl std::fmt::Display) -> Problem {
+    Problem {
+        plain: text("There is a newer check. Look at its result first.", "يوجد فحص أحدث. انظر إلى نتيجته أولاً."),
+        technical: format!("check {scan_id} isn't the latest"),
+    }
+}
+
 impl From<String> for Problem {
     fn from(technical: String) -> Problem {
         // In the words of SQLite, which are always English, or the system's numbers.
@@ -707,10 +714,7 @@ impl Manager {
         }
         let cache = self.cache()?;
         if cache.scan_times(1)?.pop().is_none_or(|(latest, _)| latest != scan_id) {
-            return Err(Problem {
-                plain: text("There is a newer check. Look at its result first.", "يوجد فحص أحدث. انظر إلى نتيجته أولاً."),
-                technical: format!("check {scan_id} isn't the latest"),
-            });
+            return Err(newer_check(scan_id));
         }
         cache.write_answer(scan_id, question, answer)?;
         self.report(scan_id)?;
@@ -905,11 +909,15 @@ impl Manager {
     }
 
     /// The ready message for the internet or mobile company, from the latest report.
-    pub fn message(&self, lang: Lang) -> Result<String, String> {
+    /// `scan_id` is the check on the screen: what's sent is what the person has read.
+    pub fn message(&self, lang: Lang, scan_id: &Value) -> Result<String, Problem> {
         let report = self.newest_report()?;
+        if !scan_id.is_i64() || report["scan_id"] != *scan_id {
+            return Err(newer_check(scan_id));
+        }
         let message = &report["problems"][0]["verdict"]["message"];
         let message = message[if lang == Lang::Ar { "ar" } else { "en" }].as_str();
-        Ok(message.ok_or("the latest report has no message")?.into())
+        Ok(message.ok_or_else(|| "the latest report has no message".to_string())?.into())
     }
 
     fn newest_report(&self) -> Result<Value, String> {
@@ -1749,7 +1757,8 @@ mod tests {
         assert_eq!((&question["id"], question["answers"].as_array().unwrap().len()), (&json!("at_home"), 3));
         assert!(question["about"]["ar"].as_str().unwrap().contains("MyHome"));
         assert!(!m.export(Lang::En, false).unwrap().contains("MyHome"));
-        assert!(m.message(Lang::En).is_err());
+        let id = m.state().unwrap()["report"]["scan_id"].clone();
+        assert!(m.message(Lang::En, &id).err().unwrap().technical.contains("no message"));
         drop(m);
         let raw = std::fs::read(folder.join("network_cache.db")).unwrap();
         assert!(!raw.windows(6).any(|w| w == b"MyHome"), "the name is never readable in the file");

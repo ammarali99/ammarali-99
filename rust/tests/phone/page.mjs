@@ -326,7 +326,7 @@ const TESTS = {
     await p.says("Message for the company");
     assert((await p.textContent(".letter")).includes("The LOS light is red."));
     await p.key("big-main");
-    assert.deepEqual((await p.sent()).slice(-1), [{ do: "share_message" }]);
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "share_message", scan_id: 1 }]);
     await p.back();
     await p.says("The fibre line has no signal");
     await p.click("#panel .text >> text=What does this mean?");

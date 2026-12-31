@@ -494,7 +494,8 @@ const TESTS = {
     await p.says("هاتفك يقول إن الإنترنت يعمل");
     await p.click('[data-k$="-check"]');
     await p.key("goal-home");
-    await p.says("شبكتك موجودة، لكن الهاتف غير متصل بها");
+    await p.says("توجد هنا شبكة استخدمتها من قبل");
+    assert.equal(await p.textContent(".blame"), "على الأغلب: هذا الهاتف");
     await p.key("big-main");
     await p.click("dialog .big");
     await p.engine.until((e) => e.waiting);

@@ -237,15 +237,26 @@ impl Phone {
     /// Everything A1 can find out. Fails rather than call the phone "not
     /// connected" only because Android didn't say anything.
     fn scan(&self, skip: Skip, stage: &dyn Fn(&'static str)) -> Result<Value, String> {
+        // The network whose silent router was already waited for, and how long. People
+        // leave the app to look at the router, and that must not start the wait again.
+        let mut waited: Option<(Value, Value)> = None;
         for _ in 0..ATTEMPTS {
             self.wait_until(Instant::now() + VISIT_LIMIT, |life| life.visible);
             let breaks = locked(&self.life).breaks;
             let around = !skip.wifi;
             let facts = self.settled_facts(around).ok_or("Android didn't say what the network looks like")?;
+            let before = waited.as_ref().filter(|(network, _)| *network == facts["network"]);
             let mut scan = {
                 let _bound = self.bind()?;
-                look_around(&facts, skip, stage)
+                look_around(&facts, Skip { wait: skip.wait || before.is_some(), ..skip }, stage)
             };
+            if let Some(latency) = scan["gateway_latency"].as_object_mut() {
+                if let Some(seconds) = latency.get("waited_s") {
+                    waited = Some((facts["network"].clone(), seconds.clone()));
+                } else if let Some((_, seconds)) = before {
+                    latency.insert("waited_s".into(), seconds.clone());
+                }
+            }
             let mut after = self.facts(false).unwrap_or_default();
             if same_network(&after, &facts) {
                 after = self.second_opinion(after, &scan);
@@ -558,7 +569,7 @@ impl App {
         let done = match (word("do"), word("what")) {
             ("ask_permission", "wifi_name") => self.phone.call("ask_permission", "wifi_name"),
             ("share_report", _) => self.phone.call("share", &self.manager.export(lang, false)?),
-            ("share_message", _) => self.phone.call("share", &self.manager.message(lang)?),
+            ("share_message", _) => self.phone.call("share", &self.manager.message(lang, &command["scan_id"])?),
             ("save_report", _) => self.phone.call("save", &self.manager.export(lang, true)?),
             ("open", "app_settings") => self.phone.call("open", "app"),
             // Never an address from the page: only the router of the last check.
@@ -1755,9 +1766,9 @@ mod tests {
             (id, wait_for(&events, "state")["report"]["problems"][0]["verdict"].clone())
         };
         // Nothing to tell anybody before it's known what's meant.
-        let (_, first) = check(&on_mobile_data());
+        let (id, first) = check(&on_mobile_data());
         assert_eq!((&first["card"], &first["message"]), (&json!("choose_goal"), &Value::Null));
-        app.handle(r#"{"do":"share_message"}"#);
+        app.handle(&json!({"do": "share_message", "scan_id": id}).to_string());
         assert!(wait_for(&events, "error")["technical"].as_str().unwrap().contains("no message"));
 
         // The company can be told before the question is answered, without a word about the light.
@@ -1773,12 +1784,22 @@ mod tests {
         );
         assert_eq!(first["verdict"]["blame"]["ar"], "المؤكد: الخط أو جهاز الفايبر");
         for lang in [Lang::En, Lang::Ar] {
-            let message = app.manager.message(lang).unwrap();
+            let message = app.manager.message(lang, &json!(id)).ok().unwrap();
             assert!(message.contains("LOS"), "{message}");
             assert!(!["MyHome", "192.168", "Next door"].iter().any(|private| message.contains(private)), "{message}");
         }
-        app.with_android(&json!({"do": "share_message"})).ok().unwrap();
+        app.with_android(&json!({"do": "share_message", "scan_id": id})).ok().unwrap();
         assert!(locked(&shell.calls)[0].starts_with("share مرحباً، الإنترنت في بيتي"), "in the page's language");
+
+        // Only what's on the screen: not another check's message, and none after a newer check.
+        let refused = |scan: Value| {
+            let problem = app.with_android(&json!({"do": "share_message", "scan_id": scan})).err().unwrap();
+            assert!(problem.technical.contains("isn't the latest"), "{}", problem.technical);
+        };
+        [json!(null), json!(id - 1), json!(id + 1), json!(id.to_string())].into_iter().for_each(refused);
+        check(&with(at_home(), json!({"validated": false})));
+        refused(json!(id));
+        assert_eq!(locked(&shell.calls).len(), 1);
     }
 
     #[test]
@@ -1847,6 +1868,39 @@ mod tests {
         assert!(wait_for(&events, "state")["report"].is_object());
         assert_eq!(shell.most_bound.load(Ordering::SeqCst), 1);
         assert_eq!(shell.bound.load(Ordering::SeqCst), 0);
+    }
+
+    /// The person goes to look at the router while the app waits for it.
+    #[test]
+    fn a_silent_router_is_waited_for_once() {
+        let mut facts = with(at_home(), json!({"validated": false}));
+        facts["found"] = json!({
+            "internet": {"reachable": false},
+            "gateway_latency": {"sent": 4, "received": 0, "loss_percent": 100.0, "answers_tcp": false, "waited_s": 90},
+        });
+        for moves in [false, true] {
+            let shell = Arc::new(Pretend { facts: Mutex::new(facts.clone()), ..Default::default() });
+            let phone = Phone::new(shell.clone());
+            let (starting, tries) = (Mutex::new(0), Mutex::new(0));
+            let scan = phone.scan(Skip::default(), &|stage| match stage {
+                "starting" => *locked(&starting) += 1,
+                "devices" => {
+                    let mut n = locked(&tries);
+                    *n += 1;
+                    if *n < 3 {
+                        locked(&phone.life).breaks += 1;
+                        if moves {
+                            locked(&shell.facts)["network"] = json!(format!("another {n}"));
+                        }
+                    }
+                }
+                _ => {}
+            });
+            let latency = scan.unwrap()["gateway_latency"].clone();
+            assert_eq!((&latency["waited_s"], *locked(&tries)), (&json!(90), 3));
+            // The pretend wait has 3 parts. Another network has another router.
+            assert_eq!(*locked(&starting), if moves { 9 } else { 3 });
+        }
     }
 
     #[test]

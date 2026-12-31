@@ -1369,7 +1369,7 @@ const PAGES = {
   /* The ready message for the internet or mobile company. */
   message({ id }) {
     const p = problem(id), text = p && p.verdict && p.verdict.message, copy = () => copyText(say(text)), share = can("share", false);
-    return text ? [topbar(), inner(heading(t("message")), para(t("message_text")), share ? big(t("share_button"), () => send({ do: "share_message" })) : big(t("copy"), copy), share && second(t("copy"), copy), letter(text))] : gone();
+    return text ? [topbar(), inner(heading(t("message")), para(t("message_text")), share ? big(t("share_button"), () => send({ do: "share_message", scan_id: state.report.scan_id })) : big(t("copy"), copy), share && second(t("copy"), copy), letter(text))] : gone();
   },
   history() {
     const all = (state && state.history) || [];

@@ -343,8 +343,18 @@ final class Phone implements Engine.Shell {
         return facts;
     }
 
-    /** The SIM card and the signal of mobile data, or null on a device without them. Needs no permission. */
+    /** An odd phone may lose what it says about mobile data over an exception, but never the other facts. */
     private JSONObject mobile() throws JSONException {
+        try {
+            return simAndSignal();
+        } catch (RuntimeException e) {
+            Log.i(TAG, "mobile: " + e.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    /** The SIM card and the signal of mobile data, or null on a device without them. Needs no permission. */
+    private JSONObject simAndSignal() throws JSONException {
         if (!context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) {
             return null;
         }
