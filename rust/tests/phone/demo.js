@@ -63,7 +63,7 @@
   };
   const CARDS = {
     ask_light: { title: T("No internet reaches your router", "الإنترنت لا يصل إلى الراوتر"), meaning: T("Your Wi-Fi works and the router answers. One look at the fibre box tells more.", "الواي فاي يعمل والراوتر يستجيب. نظرة واحدة إلى جهاز الفايبر توضح أكثر."),
-      steps: [restart, call], signs: ["on_wifi", "router_answers", "internet_down"], question: "light", place: "internet" },
+      steps: [restart, call], signs: ["on_wifi", "router_answers", "internet_down"], question: "light", place: "internet", message: true },
     fibre_cut: { title: T("The fibre line has no signal", "خط الفايبر بلا إشارة"), meaning: T("A red LOS light means that no light arrives through the fibre. Your router isn't the cause.", "ضوء LOS الأحمر يعني أن إشارة الفايبر لا تصل. الراوتر ليس السبب."), who: "line", sure: "certain",
       steps: [T("See that the thin fibre wire is plugged in and not bent. Don't look into its end.", "تأكد أن سلك الفايبر الرفيع موصول وغير مثني. لا تنظر إلى طرفه."), call], signs: ["told_red", "on_wifi", "router_answers", "internet_down"], place: "internet", message: true },
     company_light: { title: T("The problem is probably at your internet company", "المشكلة على الأغلب عند شركة الإنترنت"), who: "company", sure: "probably", steps: [restart, call], signs: ["told_no_red", "on_wifi", "router_answers", "internet_down"], place: "internet", message: true,

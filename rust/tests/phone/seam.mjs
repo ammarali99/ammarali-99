@@ -35,9 +35,11 @@ const SILENT = { gateway_latency: { received: 0, loss_percent: 100, avg_ms: null
 const no_names = (raw_working) => ({ dns_resolution: { any_working: false, raw_working }, captive_portal: { status_code: null, error: "x" } });
 const ALONE = { checked: "none", default: "none", network: null, link: null, wifi: null, validated: false };
 const MOBILE = { checked: "mobile", default: "mobile", metered: true, wifi: null, link: { interface: "rmnet0", address: "10.23.4.5", prefix: 30, gateway: "10.23.4.6", dns: ["10.0.0.1"], dhcp_server: null, fixed_address: null } };
+const WAITED = { gateway_latency: { waited_s: 90, present: true } }, UPNP = (link_status, connection_status, external_ip) => ({ upnp_gateway: { control_url: "http://192.168.1.1:5000/ctl", link_status, connection_status, external_ip } });
+const SIM = { mobile: { sim: "ready", data_on: true, level: 3 } }, NEAR = ["Next door", "Shop"].map((ssid) => ({ ssid, frequency: 2437, rssi: -70, capabilities: "[WPA2]" })), SEEN = { location: "granted", look: "fresh" };
 const LONG = "شبكة عائلة أبو مصطفى الكرادة الطابق الثاني 5G", around = ["A", "B", "MyHome", "C"].map((ssid, i) => ({ ssid, frequency: 2437, rssi: -50 - i, capabilities: "[WPA2][WPS]" }));
 
-const COMPANY = "المشكلة على الأغلب عند شركة الإنترنت", FINE = "كل شيء يعمل", LOOK = "وهناك شيء يحتاج إلى انتباهك", NAMES = "لكن المواقع لا تفتح", NO_ROUTER = "الراوتر لا يستجيب", NO_INTERNET = "لا يوجد إنترنت";
+const LINE = "الإنترنت لا يصل إلى الراوتر", COMPANY = "المشكلة على الأغلب عند شركة الإنترنت", FINE = "كل شيء يعمل", LOOK = "وهناك شيء يحتاج إلى انتباهك", NAMES = "لا يمكن العثور على المواقع بأسمائها", SETTING = "أحد إعدادات هذا الهاتف يمنع فتح المواقع";
 /** The situation, the words it has to show, and the place that the picture marks ("" = none). `what`: the problem named under "something needs a look". */
 const STORIES = {
   healthy: [phone({}), FINE, ""],
@@ -56,20 +58,25 @@ const STORIES = {
   "Wi-Fi off": [phone({ ...ALONE, wifi_on: false }), "الواي فاي مطفأ", "link"],
   "joined nothing": [phone(ALONE), "الهاتف غير متصل بأي شبكة", "link"],
   "sign-in page": [phone({ validated: false, captive: true }, DOWN, { captive_portal: { portal_detected: true, status_code: 302, error: null } }), "تسجيل الدخول", "internet"],
-  "the line is down": [phone({ validated: false }, DOWN), COMPANY, "internet"],
-  "the line is down, with a proxy": [phone({ validated: false, link: { proxy: "10.0.0.9:8080" } }, DOWN), COMPANY, "internet"],
+  "the line is down": [phone({ validated: false }, DOWN), LINE, "internet"],
+  "the line is down, with a proxy": [phone({ validated: false, link: { proxy: "10.0.0.9:8080" } }, DOWN), LINE, "internet"],
+  "the router says that nothing is connected": [phone({ validated: false }, DOWN, UPNP("Down", "Disconnected", "0.0.0.0")), "الخط الواصل إلى الراوتر مقطوع على الأغلب", "internet"],
+  "the router is connected to the company": [phone({ validated: false }, DOWN, UPNP("Up", "Connected", "100.64.3.2")), COMPANY, "internet"],
+  "the hotspot of another phone": [phone({ validated: false, metered: true }, DOWN), "يبدو أن هذه الشبكة تأتي من هاتف آخر", "internet"],
   "VPN without internet": [phone({ vpn: true, validated: false }, DOWN), "يوجد VPN يعمل ولا يمر شيء", "internet"],
   "an always-on VPN that isn't running": [phone({ default: "none", validated: false }, DOWN, SILENT), "يمنع هذا التطبيق من الاتصال", "phone"],
   "the phone keeps the app offline": [phone({ network: "1" }, DOWN, SILENT), "شيء ما في هذا الهاتف يمنع هذا التطبيق", "phone"],
-  "mobile data without internet": [phone({ ...MOBILE, validated: false }, DOWN), NO_INTERNET, "internet"],
-  "frozen router": [phone({ validated: false }, DOWN, SILENT), NO_ROUTER, "router"],
+  "mobile data without internet": [phone({ ...MOBILE, ...SIM, validated: false }, DOWN), "بيانات الموبايل لا تمرر شيئاً", "internet"],
+  "mobile data is off": [phone({ ...ALONE, mobile: { sim: "ready", data_on: false, level: 3 } }), "بيانات الموبايل مطفأة", "link"],
+  "frozen router": [phone({ validated: false }, DOWN, SILENT, WAITED), "الراوتر متوقف عن الاستجابة على الأغلب", "router"],
+  "too far from a silent router": [phone({ validated: false, wifi: { rssi: -84 } }, DOWN, SILENT, WAITED), "الواي فاي هنا أضعف من أن نحكم", "link"],
   "address from another network": [phone({ validated: false, link: { fixed_address: true, dhcp_server: null } }, DOWN, SILENT), "عنوان هذا الهاتف مضبوط يدوياً", "router"],
-  "no address": [phone({ validated: false, link: { address: null, gateway: null, dns: [] } }, DOWN), NO_ROUTER, "router"],
-  "no DNS": [phone({ link: { dns: [] } }, no_names(null)), NAMES, "websites"],
+  "no address": [phone({ validated: false, link: { address: null, gateway: null, dns: [] } }, DOWN), "لم يحصل الهاتف على عنوان من الراوتر", "router"],
+  "no DNS": [phone({ link: { dns: [] } }, no_names(null)), "خدمة أسماء المواقع (DNS) غير مضبوطة", "websites"],
   "DNS is down": [phone({ validated: false }, no_names(false)), NAMES, "websites"],
   "DNS is down, and Telnet is open": [phone({ validated: false }, no_names(false), { devices: [device(1, null, [23, 80])] }), NAMES, "websites"],
-  "Private DNS is broken": [phone({ validated: false, link: { private_dns_name: "dns.example.net" } }, no_names(true)), NAMES, "websites"],
-  "Private DNS with a name that doesn't exist": [phone({ link: { private_dns_name: "nobody.invalid" } }, no_names(false)), NAMES, "websites"],
+  "Private DNS is broken": [phone({ validated: false, link: { private_dns_name: "dns.example.net" } }, no_names(true)), SETTING, "websites"],
+  "Private DNS with a name that doesn't exist": [phone({ link: { private_dns_name: "nobody.invalid" } }, no_names(false)), SETTING, "websites"],
   slow: [phone({}, { throughput: { mbps: 0.4 } }), "لكنه بطيء", "internet"],
   "everything is slow": [phone({ wifi: { rssi: -84 } }, { gateway_latency: { received: 6, loss_percent: 40, avg_ms: 300, jitter_ms: 120 }, throughput: { mbps: 0.3 } }), "يصلك ضعيفاً", "link"],
   "messages get lost": [phone({ wifi: { rssi: -78 } }, { gateway_latency: { received: 7, loss_percent: 30 } }), LOOK, "router", "غير مستقر"],
@@ -144,16 +151,22 @@ async function open(facts, { folder, welcomed = true, lang, size = [360, 760], f
   await p.waitForFunction(() => !document.querySelector("#panel h1").textContent.includes("…"));
   return p;
 }
-async function checked(facts, options) {
+/** Without a Wi-Fi, and with a SIM card, the page first asks what should be fixed. */
+const asksFirst = (f) => !f.vpn && !f.airplane && (f.checked === "mobile" || f.checked === "none" && f.mobile?.sim === "ready");
+async function checked(facts, options = {}) {
   const p = await open(facts, options), from = p.engine.events.length;
   await p.key("big-check");
+  if (asksFirst(facts)) {
+    await p.says("ماذا تريد أن تصلح؟");
+    await p.key(`goal-${options.goal || "mobile"}`);
+  }
   p.state = await p.engine.done(from);
   await sleep(100);
   return p;
 }
 
 /* ---- Every word on every screen of a situation ---- */
-const LATIN = /\b(VPN|DNS|DHCP|WPS|WPA2|WPA3|MTU|WAN|PON|Internet|IP|Telnet|SSH|HTTPS|Lease Time|GHz|Mbps|English)\b/g; // As they stand on the devices.
+const LATIN = /\b(LOS|VPN|DNS|DHCP|WPS|WPA2|WPA3|MTU|WAN|PON|Internet|IP|Telnet|SSH|HTTPS|Lease Time|GHz|Mbps|English)\b/g; // As they stand on the devices.
 const OTHER = { ar: /كمبيوتر|حاسوب|كيبل|ويندوز|لوحة المفاتيح|البرنامج|undefined|null|NaN/, en: /computer|cable|windows|keyboard|\bFn\b|administrator|\bundo\b|undefined|null|NaN/i };
 async function everyWord(p, lang) {
   const wrong = [];
@@ -191,6 +204,14 @@ async function everyWord(p, lang) {
       assert.equal(drawn, steps[i].picture ?? (button?.kind === "visit" ? "settings" : "wait"));
     }
   }
+  await p.evaluate(() => { goHome(); draw(); });
+  if (await p.evaluate(() => { const v = problems()[0]?.verdict; return Boolean(v && v.message); })) {
+    await p.evaluate(() => go("message", { id: problems()[0].finding_id }));
+    await look("message");
+    await p.evaluate(() => { goHome(); draw(); });
+  }
+  await p.evaluate(() => showSheet({ name: "goal" }));
+  await look("goal");
   await p.evaluate(() => { goHome(); draw(); });
   await p.key("share");
   await look("share");
@@ -341,10 +362,10 @@ const TESTS = {
       if (!report) {
         await p.key("big-check");
         await p.engine.done(from);
-        await p.says(COMPANY);
+        await p.says(LINE);
       }
     }
-    await p.says(COMPANY);
+    await p.says(LINE);
     return p;
   },
   async "the app is killed in the settings"() {
@@ -375,13 +396,13 @@ const TESTS = {
     const p = await open(STORIES["the line is down"][0], { folder: old.engine.folder });
     assert.deepEqual([await p.getAttribute("html", "data-look"), await p.getAttribute("html", "dir")], ["dark", "ltr"]);
     await p.key("big-check");
-    await p.says("Your Wi-Fi is fine");
+    await p.says("No internet reaches your router");
     await p.key("share");
     await p.key("big-main");
     await p.key("text-Save as a file");
     await sleep(300);
     const [share, save] = p.engine.calls;
-    assert(share[0] === "share" && share[1].includes("There is no internet") && save[0] === "save" && save[1].includes("<html lang=\"en\""));
+    assert(share[0] === "share" && share[1].includes("No internet reaches your router") && share[1].includes("- The router answers.") && save[0] === "save" && save[1].includes("<html lang=\"en\""));
     return p;
   },
   async "damaged results, then a new start"() {
@@ -392,7 +413,7 @@ const TESTS = {
     await p.waitForSelector("text=كانت النتائج المحفوظة تالفة");
     assert(!(await p.panel()).includes("/"), "no folder that nobody can open");
     await p.key("big-check");
-    await p.says(COMPANY);
+    await p.says(LINE);
     assert.equal(await p.locator("#panel .note").count(), 0);
     return p;
   },
@@ -423,10 +444,113 @@ const TESTS = {
     assert(await p.locator("#break.off").count());
     assert.notEqual(await p.getAttribute("#at-company", "data-value"), "bad");
     p.engine.away(p.engine.facts);
+    await p.says(LINE);
+    return p;
+  },
+  async "at home, and the router is off: both questions, and the name of the Wi-Fi"() {
+    const p = await checked(phone({ ...SEEN, wifi: { ssid: "MyHome" }, networks: around }));
+    p.engine.away(phone({ ...MOBILE, ...SIM, ...SEEN, networks: NEAR }));
+    await p.says("هاتفك يقول إن الإنترنت يعمل");
+    await p.click('[data-k$="-check"]');
+    await p.key("goal-home");
+    await p.says("شبكة الواي فاي عندك غير ظاهرة");
+    assert((await p.panel()).includes("MyHome"));
+    await p.key("answer-at_home-yes");
+    await p.says("الراوتر أو الواي فاي فيه مطفأ على الأغلب");
+    assert.deepEqual(await marks(p), ["good", "bad", "unknown", "unknown"]);
+    await p.key("text-تغيير إجابتي");
+    await p.says("شبكة الواي فاي عندك غير ظاهرة");
+    await p.key("answer-at_home-other");
+    await p.waitForSelector("text=هل شبكة بيتك موجودة في قائمة الهاتف؟");
+    await p.key("answer-home_seen-no");
+    await p.says("شبكة الواي فاي عندك غير ظاهرة"); // "Other" didn't say whether the person is at home.
+    assert(!(await p.panel()).includes("MyHome"));
+    await p.key("answer-at_home-yes");
+    await p.says("الراوتر أو الواي فاي فيه مطفأ على الأغلب");
+    return p;
+  },
+  async "the app may not look around: two questions, and only a guess"() {
+    const p = await checked(phone({ ...MOBILE, ...SIM, look: "no_permission" }), { goal: "home" });
+    await p.waitForSelector("text=هل شبكة بيتك موجودة في قائمة الهاتف؟");
+    await p.key("answer-home_seen-no");
+    await p.waitForSelector("text=هل أنت في البيت الآن؟");
+    await p.key("answer-at_home-yes");
+    await p.says("ربما الراوتر مطفأ");
+    assert.equal(await p.textContent(".blame"), "ليس مؤكداً بعد");
+    assert.equal(await p.locator("#stops [data-value=bad], .stop[data-value=bad]").count(), 0);
+    return p;
+  },
+  async "not at home: nothing is blamed"() {
+    const p = await checked(phone({ ...MOBILE, ...SIM, look: "no_permission" }), { goal: "home" });
+    await p.key("answer-home_seen-no");
+    await p.key("answer-at_home-no");
+    await p.says("لا يمكن فحص إنترنت البيت إلا من البيت");
+    assert.equal(await p.locator(".stop[data-value=bad]").count(), 0);
+    return p;
+  },
+  async "the home Wi-Fi is in sight: joined, and then the whole check of it"() {
+    const p = await checked(phone({ ...SEEN, wifi: { ssid: "MyHome" }, networks: around }));
+    p.engine.away(phone({ ...MOBILE, ...SIM, ...SEEN, networks: around }));
+    await p.says("هاتفك يقول إن الإنترنت يعمل");
+    await p.click('[data-k$="-check"]');
+    await p.key("goal-home");
+    await p.says("شبكتك موجودة، لكن الهاتف غير متصل بها");
+    await p.key("big-main");
+    await p.click("dialog .big");
+    await p.engine.until((e) => e.waiting);
+    await sleep(100);
+    const from = p.engine.events.length;
+    p.engine.away(phone({ validated: false }, DOWN, SILENT, WAITED));
+    const state = await p.engine.done(from);
+    assert.equal(state.report.problems[0].verdict.card, "router_frozen", "a short look doesn't wait for the router, so it was a whole check");
+    assert(p.engine.events.slice(from).some((e) => e.type === "check" && e.stage === "starting"));
+    await p.waitForSelector("text=المشكلة التالية");
+    await p.key("big-main");
+    await p.says("الراوتر متوقف عن الاستجابة على الأغلب");
+    return p;
+  },
+  async "the light on the fibre box: every answer, the picture, and the message"() {
+    const p = await checked(STORIES["the line is down"][0]);
+    assert.deepEqual(await marks(p), ["good", "good", "unclear", "unknown"], "nobody is blamed yet");
+    await p.key("answer-light-red");
+    await p.says("خط الفايبر بلا إشارة");
+    assert.deepEqual(await marks(p), ["good", "good", "unclear", "unknown"], "the line, not the company");
+    await p.key("second-message");
+    await p.says("رسالة إلى الشركة");
+    await p.key("big-main");
+    await sleep(200);
+    const [what, text] = p.engine.calls.at(-1);
+    assert(what === "share" && text.includes("ضوء LOS أحمر") && !text.includes("192.168"), text);
+    await p.evaluate(() => { goHome(); draw(); });
+    await p.key("text-تغيير إجابتي");
+    await p.says(LINE);
+    await p.key("answer-light-fine");
     await p.says(COMPANY);
+    assert.deepEqual(await marks(p), ["good", "good", "bad", "unknown"]);
+    await p.key("text-تغيير إجابتي");
+    await p.says(LINE);
+    await p.key("answer-light-none");
+    await p.says("الخط أو شركة الإنترنت");
+    assert.equal(await p.textContent(".blame"), "ليس مؤكداً بعد");
+    return p;
+  },
+  async "nothing is connected to the router, and the light isn't red"() {
+    const p = await checked(STORIES["the router says that nothing is connected"][0]);
+    await p.key("answer-light-fine");
+    await p.says("السلك بين الراوتر وجهاز الفايبر غير موصول جيداً على الأغلب");
+    assert.deepEqual(await marks(p), ["good", "good", "unclear", "unknown"]);
+    return p;
+  },
+  async "a router that isn't answering yet isn't marked as broken"() {
+    const p = await checked(phone({ validated: false }, DOWN, SILENT));
+    await p.says("الراوتر لا يستجيب بعد");
+    assert.deepEqual(await marks(p), ["good", "unclear", "unknown", "unknown"]);
+    assert(await p.locator("#router .lights.off").count() === 0);
     return p;
   },
 };
+/** What the four signs in the picture say. */
+async function marks(p) { return p.evaluate(() => ["phone", "router", "company", "internet"].map((id) => document.getElementById(`at-${id}`).dataset.value)); }
 for (const [name, [facts, title, place, what]] of Object.entries(STORIES)) {
   TESTS[`${name}: one message, the right picture, every word`] = async () => {
     const p = await checked(facts), seen = await p.innerText("#panel h1"), sub = await p.locator("#panel h1 + h2").allInnerTexts();
@@ -434,7 +558,8 @@ for (const [name, [facts, title, place, what]] of Object.entries(STORIES)) {
     assert.deepEqual([sub.length, sub.every((s) => s.includes(what))], [what ? 1 : 0, true], sub.join());
     const mark = await p.evaluate(() => (document.querySelector("#break").classList.contains("off") ? "" : faultOf(way())));
     assert.equal(mark, place);
-    assert.equal(await p.locator("#panel .big").count(), 1, "one thing to do");
+    const bigs = await p.locator("#panel .big").count(), answers = await p.locator("#panel .answers button").count();
+    assert(answers ? answers > 1 && bigs <= 1 : bigs === 1, "one thing to do, or one question");
     if (title === FINE) {
       assert.equal(await p.locator("#panel .note, #stops .bad").count(), 0, "calm");
     }

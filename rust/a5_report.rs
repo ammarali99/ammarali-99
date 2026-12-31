@@ -1271,6 +1271,10 @@ pub fn describe_sign(sign: &str) -> Option<Text> {
     let (en, ar) = match sign {
         "on_wifi" => ("The phone is connected to the Wi-Fi.", "الهاتف متصل بالواي فاي."),
         "off_wifi" => ("The phone isn't on a Wi-Fi now.", "الهاتف ليس على شبكة واي فاي الآن."),
+        "hotspot" => (
+            "The phone treats this Wi-Fi like the hotspot of another phone.",
+            "يتعامل الهاتف مع هذه الشبكة كأنها نقطة اتصال من هاتف آخر.",
+        ),
         "wifi_off" => ("Wi-Fi is switched off on this phone.", "الواي فاي مطفأ في هذا الهاتف."),
         "home_visible" => ("A Wi-Fi you used before is in sight.", "توجد هنا شبكة استخدمتها من قبل."),
         "told_home_seen" => ("Your Wi-Fi is in the phone's list.", "شبكتك موجودة في قائمة الهاتف."),

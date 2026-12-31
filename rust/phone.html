@@ -427,7 +427,7 @@ const WORDS = {
   en: {
     home: "Home", devices: "Devices", more: "More", back: "Back", close: "Close",
     phone: "Your phone", router: "Router", company: "Internet company", mobile_company: "Mobile company", internet: "Websites",
-    good: "fine", weak: "weak", bad: "broken", unknown: "not known yet", left_out: "not looked at",
+    good: "fine", weak: "weak", bad: "broken", unknown: "not known yet", left_out: "not looked at", unclear: "the way stops here",
     moment: "One moment…", check: "Check my internet", again: "Check again", later: "Not now", go_on: "Continue",
     hello: "Is your internet acting up?", hello_text: "Zajil flies the whole way, from your phone to the internet, and shows you where it stops.",
     ready_fine: "Your phone says the internet works", ready_fine_text: "Is something still slow or not opening? Zajil can look at the whole way.",
@@ -485,8 +485,8 @@ const WORDS = {
     bars: (n) => `signal ${n} of 4`,
     at: {
       phone: { good: "Your phone is connected and works.", weak: "Something on your phone holds the internet back.", bad: "The way stops here, at your phone.", unknown: "After a check you see here how your phone is doing." },
-      router: { good: "Your router answers, and your Wi-Fi reaches you well.", weak: "Your router answers, but the Wi-Fi reaches you weakly. Sit closer to it and see if it gets better.", bad: "Your phone gets no answer from the router. Does it have power?", unknown: "After a check you see here how your router is doing.", left_out: "On mobile data or with a VPN, the router can't be seen from here. That's not a fault." },
-      company: { good: "The line from your place to the internet works.", weak: "The line works, but slowly.", bad: "No internet comes in here. If restarting the router doesn't help, call your internet company.", unknown: "This is the line from your place to the internet company. It's checked once your router answers." },
+      router: { good: "Your router answers, and your Wi-Fi reaches you well.", weak: "Your router answers, but the Wi-Fi reaches you weakly. Sit closer to it and see if it gets better.", bad: "Your phone gets no answer from the router. Does it have power?", unclear: "Your phone gets no answer from the router. Why isn't clear yet.", unknown: "After a check you see here how your router is doing.", left_out: "On mobile data or with a VPN, the router can't be seen from here. That's not a fault." },
+      company: { good: "The line from your place to the internet works.", weak: "The line works, but slowly.", bad: "No internet comes in here. If restarting the router doesn't help, call your internet company.", unclear: "The internet stops here. That isn't always the company's fault.", unknown: "This is the line from your place to the internet company. It's checked once your router answers." },
       internet: { good: "Websites open and answer.", weak: "Websites answer slowly.", bad: "The line works, but websites can't be found.", unknown: "This is everything outside: WhatsApp, YouTube, your bank. It can be checked once the line works." },
     },
     w_meet: "This is Zajil", w_meet_text: "A homing pigeon always finds the way. When your internet stops, he finds out where, and what you can do.",
@@ -500,7 +500,7 @@ const WORDS = {
   ar: {
     home: "الرئيسية", devices: "الأجهزة", more: "المزيد", back: "رجوع", close: "إغلاق",
     phone: "هاتفك", router: "الراوتر", company: "شركة الإنترنت", mobile_company: "شركة الاتصالات", internet: "المواقع",
-    good: "سليم", weak: "ضعيف", bad: "مقطوع", unknown: "غير معروف بعد", left_out: "لم يُفحص",
+    good: "سليم", weak: "ضعيف", bad: "مقطوع", unknown: "غير معروف بعد", left_out: "لم يُفحص", unclear: "يتوقف الطريق هنا",
     moment: "لحظة من فضلك…", check: "افحص الإنترنت عندي", again: "افحص مرة أخرى", later: "ليس الآن", go_on: "متابعة",
     hello: "هل عندك مشكلة في الإنترنت؟", hello_text: "يطير زاجل على طول الطريق من هاتفك إلى الإنترنت، ويريك أين يتوقف.",
     ready_fine: "هاتفك يقول إن الإنترنت يعمل", ready_fine_text: "هل هناك شيء بطيء أو لا يفتح؟ يستطيع زاجل أن يفحص الطريق كله.",
@@ -558,8 +558,8 @@ const WORDS = {
     bars: (n) => `الإشارة ${n} من 4`,
     at: {
       phone: { good: "هاتفك متصل ويعمل.", weak: "هناك شيء في هاتفك يعيق الإنترنت.", bad: "يتوقف الطريق هنا، عند هاتفك.", unknown: "بعد الفحص ترى هنا حال هاتفك." },
-      router: { good: "الراوتر يستجيب، والواي فاي يصلك جيداً.", weak: "الراوتر يستجيب، لكن الواي فاي يصلك ضعيفاً. اقترب منه وانظر هل يتحسن.", bad: "لا يحصل هاتفك على جواب من الراوتر. هل هو موصول بالكهرباء؟", unknown: "بعد الفحص ترى هنا حال الراوتر.", left_out: "على بيانات الموبايل أو مع VPN لا يمكن رؤية الراوتر من هنا، وهذا ليس عطلاً." },
-      company: { good: "الخط من مكانك إلى الإنترنت يعمل.", weak: "الخط يعمل، لكنه بطيء.", bad: "لا يصل الإنترنت من هنا. إذا لم تنفع إعادة تشغيل الراوتر، فاتصل بشركة الإنترنت.", unknown: "هذا هو الخط من مكانك إلى شركة الإنترنت. يُفحص عندما يستجيب الراوتر." },
+      router: { good: "الراوتر يستجيب، والواي فاي يصلك جيداً.", weak: "الراوتر يستجيب، لكن الواي فاي يصلك ضعيفاً. اقترب منه وانظر هل يتحسن.", bad: "لا يحصل هاتفك على جواب من الراوتر. هل هو موصول بالكهرباء؟", unclear: "لا يحصل هاتفك على جواب من الراوتر، والسبب ليس واضحاً بعد.", unknown: "بعد الفحص ترى هنا حال الراوتر.", left_out: "على بيانات الموبايل أو مع VPN لا يمكن رؤية الراوتر من هنا، وهذا ليس عطلاً." },
+      company: { good: "الخط من مكانك إلى الإنترنت يعمل.", weak: "الخط يعمل، لكنه بطيء.", bad: "لا يصل الإنترنت من هنا. إذا لم تنفع إعادة تشغيل الراوتر، فاتصل بشركة الإنترنت.", unclear: "يتوقف الإنترنت هنا، لكن الشركة ليست السبب دائماً.", unknown: "هذا هو الخط من مكانك إلى شركة الإنترنت. يُفحص عندما يستجيب الراوتر." },
       internet: { good: "المواقع تفتح وتستجيب.", weak: "المواقع تستجيب ببطء.", bad: "الخط يعمل، لكن لا يمكن العثور على المواقع.", unknown: "هذا كل ما في الخارج: واتساب ويوتيوب والبنك. يُفحص عندما يعمل الخط." },
     },
     w_meet: "هذا زاجل", w_meet_text: "الحمام الزاجل يعرف طريقه دائماً. عندما يتوقف الإنترنت عندك، يعرف أين توقف وماذا يمكنك أن تفعل.",
@@ -803,7 +803,7 @@ function el(tag, attributes = {}, ...children) {
 }
 const t = (key) => WORDS[lang][key];
 const pic = (id, cls = "") => el("svg", { class: cls, "aria-hidden": "true", focusable: "false" }, el("use", { href: `#${id}` }));
-const sign = (value) => pic(`s-${value}`, `sign ${value}`);
+const sign = (value) => { const v = ["left_out", "unclear"].includes(value) ? "unknown" : value; return pic(`s-${v}`, `sign ${v}`); };
 /** Text from outside without marks that could turn the line around, and not endless. */
 const tidy = (text, length = 48) => {
   // eslint-disable-next-line no-control-regex
@@ -910,7 +910,12 @@ function way() {
 const faultOf = (path) => PLACES.find((p) => path[p] === "bad") || PLACES.find((p) => path[p] === "weak") || null;
 /** The router's sign also speaks for the Wi-Fi between it and the phone. */
 const routerValue = (path) => (path.router === "bad" ? "bad" : path.link === "bad" ? "unknown" : path.link === "weak" ? "weak" : path.router);
-const stops = (path) => ({ phone: path.phone, router: path.router === "unknown" && path.internet !== "unknown" && path.link !== "bad" ? "left_out" : routerValue(path), company: path.internet, internet: path.websites });
+/** A cross says that somebody is at fault. Where the way stops isn't always whose fault it is: then the wire is cut, and the name next to it has a dashed ring. */
+function stops(path) {
+  const top = unsolved()[0], v = top && top.verdict, not = (...who) => Boolean(v) && (v.sure === "unsure" || !who.includes(v.who));
+  const router = path.router === "unknown" && path.internet !== "unknown" && path.link !== "bad" ? "left_out" : routerValue(path);
+  return { phone: path.phone, router: router === "bad" && not("router") ? "unclear" : router, company: path.internet === "bad" && not("company", "mobile") ? "unclear" : path.internet, internet: path.websites };
+}
 
 function verdict() {
   const report = state.report, path = report.facts.path || way(), top = unsolved()[0], fault = faultOf(path);
@@ -1033,7 +1038,7 @@ function drawPicture() {
   const path = way(), checking = Boolean(now && now.type === "check"), fault = faultOf(path), mobile = onMobile(), known = stops(path);
   for (const [id, value] of Object.entries(known)) {
     const node = $(`at-${id}`), hidden = welcoming();
-    node.replaceChildren(el("span", {}, sign(value === "left_out" ? "unknown" : value), stopName(id)));
+    node.replaceChildren(el("span", {}, sign(value), stopName(id)));
     node.setAttribute("aria-label", `${stopName(id)}: ${t(value)}`);
     node.dataset.value = value;
     node.hidden = hidden;
@@ -1053,15 +1058,16 @@ function drawPicture() {
   toggle($("lamp").querySelector(".glow"), "off", Boolean(dark));
   toggle($("cloud"), "off", !dark);
   toggle($("rays"), "off", Boolean(dark));
-  toggle($("router").querySelector(".lights"), "off", path.router === "bad");
+  toggle($("router").querySelector(".lights"), "off", known.router === "bad");
   toggle($("router").querySelector(".alarm"), "off", !cut.wire1);
   const mark = $("break");
   toggle(mark, "off", !fault || checking || (path[fault] === "weak" && Boolean(state && state.report) && state.report.status === "good"));
   if (fault) {
     const [x, y] = BREAKS[fault];
     mark.setAttribute("transform", `translate(${x} ${y})`);
-    mark.querySelectorAll(".b-bad").forEach((n) => toggle(n, "off", path[fault] !== "bad"));
-    mark.querySelectorAll(".b-weak").forEach((n) => toggle(n, "off", path[fault] === "bad"));
+    const cross = path[fault] === "bad" && !(fault === "router" && known.router === "unclear"); // It lies over the router, not beside it.
+    mark.querySelectorAll(".b-bad").forEach((n) => toggle(n, "off", !cross));
+    mark.querySelectorAll(".b-weak").forEach((n) => toggle(n, "off", cross));
   }
   toggle($("scene"), "near", welcoming() && welcome === 1);
   drawLive();
@@ -1270,7 +1276,7 @@ function verdictPanel(p, text) {
   const allow = q.id === "home_seen" && phone && (phone.permissions || {}).wifi_name === "ask" && link(t("look_itself"), () => send({ do: "ask_permission", what: "wifi_name" }));
   return [blame(p), para(text), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), button,
     el("div", { class: "choice answers", role: "group", "aria-label": say(q.text) }, q.answers.map((o) => el("button", { "data-k": `answer-${q.id}-${o.id}`, click: () => tell(q.id, o.id) }, say(o.text)))),
-    allow, back, a && !button && second(a.label, a.click, { k: "guide" }), messageButton(p), any && fold(t("why_so"), "why", signs(p))];
+    allow, back, a && !button && second(a.label, a.click, { k: "guide" }), any && fold(t("why_so"), "why", signs(p))];
 }
 
 function outcomePanel() {
@@ -1425,7 +1431,7 @@ function gone() {
   return null;
 }
 const route = (values) => el("div", { class: "route", role: "img", "aria-label": Object.entries(values).map(([k, v]) => `${t(k)}: ${t(v)}`).join(lang === "ar" ? "، " : ", ") },
-  Object.entries(values).filter(([, v]) => v !== "left_out").flatMap(([k, v], i, all) => [i > 0 && el("i", { class: v === "bad" ? "gap" : v === "good" && all[i - 1][1] === "good" ? "good" : "" }),
+  Object.entries(values).filter(([, v]) => v !== "left_out").flatMap(([k, v], i, all) => [i > 0 && el("i", { class: ["bad", "unclear"].includes(v) ? "gap" : v === "good" && all[i - 1][1] === "good" ? "good" : "" }),
     el("span", {}, pic({ phone: "d-phone", router: "d-router", company: "p-company", internet: "p-internet" }[k], "pic"), sign(v))]));
 
 const order = (d) => (d.router ? 0 : d.this ? 1 : d.name || d.kind ? 2 : 3);
@@ -1538,7 +1544,7 @@ const SHEETS = {
     const path = way(), value = stops(path)[id], f = (state && state.report && state.report.facts) || {}, top = unsolved()[0], fault = faultOf(path);
     const mine = top && !isBusy() && !isOld() && isAbout(top, fault) && ({ phone: ["phone"], router: ["link", "router"], company: ["internet"], internet: ["websites"] }[id]).includes(fault);
     const facts = { phone: [["address", f.local_ip]], router: [["wifi", f.wifi], ["band", f.wifi_band], ["address", f.router]], company: [["speed", f.download_mbps && `${f.download_mbps} Mbps`]], internet: [] }[id].filter(([, v]) => v);
-    return [el("div", { class: "row" }, value === "left_out" ? sign("unknown") : sign(value), el("div", {}, heading(stopName(id)))), para(t("at")[id][value] || t("at")[id].unknown), mine && actionButton(top),
+    return [el("div", { class: "row" }, sign(value), el("div", {}, heading(stopName(id)))), para(t("at")[id][value] || t("at")[id].unknown), mine && actionButton(top),
       id === "router" && phone && phone.connection === "wifi" && ["ask", "blocked"].includes((phone.permissions || {}).wifi_name) && [el("h2", { class: "group" }, t("p_wifi")), para(t("p_wifi_text")),
         second(t((phone.permissions || {}).wifi_name === "blocked" ? "app_settings" : "allow"), () => send({ do: "ask_permission", what: "wifi_name" }), { k: "allow-name" })],
       id === "router" && state && state.map && state.map.router && value !== "left_out" && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),

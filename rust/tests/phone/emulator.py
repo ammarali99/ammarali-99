@@ -8,6 +8,10 @@ With "release" it tries only what customers get, on an emulator with an Android 
 
 It talks to the app's page through the WebView's own test door, which only the debug build opens, and to Android through
 adb. One line per thing that was tried. Needs nothing but Python and adb.
+
+Google's own services on the emulator die now and then, and Android then ends the apps that use a part of them, such as
+the letters that a WebView asks for. If Android's log names exactly that as the reason, the test it happened in runs once
+more, with a note. A crash of our own always counts.
 """
 import base64
 import json
@@ -27,6 +31,8 @@ OLDEST_WEBVIEW = 113
 PORT = 9322
 # When the page and the engines have nothing to do. A state alone doesn't tell: it can be from before the last tap.
 FREE = "!isBusy() && !now"
+# Our own rules in the emulator's firewall, all in one place, so that they can be taken out together.
+CUT = "zajil_test"
 failed = []
 pids = set()
 
@@ -70,6 +76,20 @@ def pid():
     found = sh(f"pidof {APP}").split()
     pids.update(found)
     return found[0] if found else ""
+
+
+def crashes_of_ours():
+    """What Android's log says about the app's own crashes and hangs."""
+    text = adb("logcat", "-d", "-b", "main,system,crash", "-v", "threadtime")
+    return [line for line in text.splitlines() if APP in line and re.search(r"Process: |ANR in |>>> ", line)]
+
+
+def ends_from_outside():
+    """Each time that Android ended our app only because Google's services died: in its log, with this reason and no other."""
+    reason = re.compile(rf"am_kill\s*: \[\d+,(\d+),{re.escape(APP)},-?\d+,"
+                        r"depends on provider com\.google\.android\.gms/\S+ in dying proc com\.google\.")
+    text = adb("logcat", "-d", "-b", "events", "-v", "threadtime")
+    return {line for line in text.splitlines() if (found := reason.search(line)) and found[1] in pids}
 
 
 def why():
@@ -235,15 +255,15 @@ def come_back():
     start(connect=False)
 
 
-def check(quick=True, during=None):
-    """Runs a check and returns the report. `during` is done in the middle of it."""
+def check(quick=True, during=None, goal=None, seconds=240):
+    """Runs a check and returns the report. `during` is done in the middle of it. `goal` is what the person wants to work."""
     page.js("heard.length = 0")
     before = page.js("state.report && state.report.scan_id") or 0
-    page.send(**({"do": "check", "quick": True} if quick else {"do": "check"}))
+    page.send(do="check", quick=quick, **({"goal": goal} if goal else {}))
     page.wait("the check starts", 15, "heard.some((e) => e.type === 'check')")
     if during:
         during()
-    page.wait("the check ends", 240, f"{FREE} && state.report && state.report.scan_id > {before}")
+    page.wait("the check ends", seconds, f"{FREE} && state.report && state.report.scan_id > {before}")
     return page.js("state.report")
 
 
@@ -251,8 +271,30 @@ def rules(report, *severities):
     return sorted(p["rule_id"] for p in report["problems"] if p["severity"] in severities and not p["solved"])
 
 
+def verdict(report):
+    """Who is at fault, if the report says so. It always comes first."""
+    return next((p["verdict"] for p in report["problems"][:1] if p.get("verdict")), {})
+
+
+def judged(name, report, *cards, who=None):
+    """Whether it comes to one of these verdicts. `who` is who gets the blame for it."""
+    found = verdict(report)
+    good = found.get("card") in cards and (found.get("who"), found.get("sure")) == (who or (None, "unsure"))
+    say(good, name, f"{found['card']}, {found['who'] or 'nobody'}, {found['sure']}" if good else describe(report))
+    return found
+
+
+def answer(question, reply, card):
+    """Answers the app's question, or takes the answer back. Returns the report once it says this (None: no verdict)."""
+    page.send(do="tell", scan_id=page.js("state.report.scan_id"), question=question, answer=reply)
+    page.wait(f"the verdict {card}", 20, f"{FREE} && (state.report.problems[0]?.verdict?.card ?? null) === {json.dumps(card)}")
+    return page.js("state.report")
+
+
 def describe(report):
     found = [f"{p['rule_id']} ({p['severity']}: {p['technical']})" for p in report["problems"]]
+    if judge := verdict(report):
+        found.insert(0, f"verdict {judge['card']} ({judge['who']}, {judge['sure']})")
     return f"{report['status']}; {report['facts']}; {'; '.join(found) or 'no findings'}"[:900]
 
 
@@ -396,17 +438,20 @@ def closed_door():
     say(page.js("location.href") == "https://appassets.androidplatform.net/", "the page can't be replaced")
 
 
-def visit(name, rule, damage, repair, severities=("critical", "warning"), kind=None):
-    """Breaks something, looks for exactly this problem, takes the app's way to the settings, repairs it, comes back."""
+def visit(name, rule, damage, repair, severities=("critical", "warning"), kind=None, goal=None, card=None, after=lambda: None):
+    """Breaks something, looks for exactly this problem, takes the app's way to the settings, repairs it, comes back.
+    `after` puts back what the repair doesn't."""
     try:
         damage()
         if kind:
             network(kind)
         time.sleep(3)
-        report = check()
+        report = check(goal=goal)
         found = rules(report, *severities)
         if not say(found == [rule], f"{name}: only {rule}", found if found == [rule] else describe(report)):
             return
+        if card:
+            judged(f"{name}: the phone itself", report, card, who=("phone", "certain"))
         problem = next(p for p in report["problems"] if p["rule_id"] == rule)
         page.js("heard.length = 0")
         page.send(do="fix", finding_id=problem["finding_id"])
@@ -426,7 +471,10 @@ def visit(name, rule, damage, repair, severities=("critical", "warning"), kind=N
         page.wait("the check afterwards", 240, f"{FREE} && state.report.scan_id > {report['scan_id']}")
         healthy(f"{name}: afterwards", page.js("state.report"))
     finally:
-        repair()
+        try:
+            repair()
+        finally:
+            after()
         come_back()
         page.wait("the app is free", 120, FREE)
         healthy_again()
@@ -440,33 +488,153 @@ def clock(shift):
         raise RuntimeError(f"the clock can't be set here: {text}")
 
 
-def repairs():
+def airplane_mode():
     airplane = "cmd connectivity airplane-mode {}"
-    visit("airplane mode", "phone_airplane_mode", lambda: sh(airplane.format("enable")), lambda: sh(airplane.format("disable")), kind="none")
-    sh("svc data disable")
-    try:
-        visit("Wi-Fi off", "wifi_radio_software_off", lambda: sh("svc wifi disable"), lambda: sh("svc wifi enable"), kind="none")
-    finally:
-        sh("svc data enable")
+    visit("airplane mode", "phone_airplane_mode", lambda: sh(airplane.format("enable")), lambda: sh(airplane.format("disable")),
+          kind="none", card="airplane")
+
+
+def wifi_off():
+    # Without a goal the app would first ask what should work, because there's a SIM card.
+    visit("Wi-Fi off", "wifi_radio_software_off", lambda: sh("svc data disable; svc wifi disable"), lambda: sh("svc wifi enable"),
+          kind="none", goal="home", card="home_wifi_off", after=lambda: sh("svc data enable"))
+
+
+def mobile_data_off():
+    visit("mobile data off", "phone_mobile_data_off", lambda: sh("svc wifi disable; svc data disable"), lambda: sh("svc data enable"),
+          kind="none", goal="mobile", card="mobile_data_off", after=lambda: sh("svc wifi enable"))
+
+
+def private_dns():
     visit("private DNS", "phone_private_dns_broken",
           lambda: sh("settings put global private_dns_specifier nobody.invalid; settings put global private_dns_mode hostname"),
           lambda: sh("settings put global private_dns_mode opportunistic; settings delete global private_dns_specifier"))
+
+
+def wrong_clock():
     visit("the clock", "clock_not_synced", lambda: (sh("settings put global auto_time 0"), clock(7200)),
           lambda: (clock(0), sh("settings put global auto_time 1")))
 
 
 def mobile_data():
-    """Not a fault: the app says it, and doesn't frighten."""
+    """Not a fault: the app asks what should work, and doesn't frighten."""
     sh("svc wifi disable")
     try:
         network("mobile")
         time.sleep(3)
-        report = check()
-        say(rules(report, "critical", "warning") == [], "mobile data is no alarm", rules(report, "critical", "warning", "info"))
+        report = check(goal="mobile")
+        good = rules(report, "critical", "warning") == [] and not verdict(report)
+        say(good, "mobile data is no alarm", rules(report, "critical", "warning", "info") if good else describe(report))
         say(report["facts"]["path"]["router"] == "unknown", "and has no router", report["facts"]["path"])
+        found = judged("without a goal it asks for one", check(), "choose_goal")
+        say((found.get("question") or {}).get("id") == "goal", "with two answers", found.get("question"))
+        answer("goal", "mobile", None)
+        answer("goal", None, "choose_goal")
+        say(True, "takes the answer, and takes it back")
     finally:
         sh("svc wifi enable")
         healthy_again()
+
+
+# ---- Who is at fault, on a network that is really cut ----
+def mend():
+    """Takes all our rules out of the emulator's firewall."""
+    for tool in ("iptables", "ip6tables"):
+        sh(f"for i in 1 2 3; do su 0 {tool} -w -D INPUT -j {CUT}; done 2>/dev/null; "
+           f"su 0 {tool} -w -F {CUT} 2>/dev/null; su 0 {tool} -w -X {CUT} 2>/dev/null")
+    if CUT in sh("su 0 iptables -w -S; su 0 ip6tables -w -S"):
+        raise RuntimeError("the emulator's network couldn't be mended")
+
+
+def cut(router=False):
+    """Nothing comes in any more from outside the home, like a dead line. With `router` nothing at all, like a frozen router.
+    Only what comes in is dropped: our own packets leave as always, and Android stays in the Wi-Fi."""
+    mend()
+    # The app's talk with itself, adb, and the lease of the address go on.
+    stay = ["-i lo", "-p tcp --dport 5555"]
+    old = [*stay, "-p udp --dport 68", *([] if router else ["-s 10.0.2.0/24"])]
+    new = [*stay, "-p icmpv6", "-p udp --dport 546", *([] if router else ["-s fe80::/10", "-s fec0::/10"])]
+    for tool, kept in (("iptables", old), ("ip6tables", new)):
+        steps = [f"-N {CUT}", *(f"-A {CUT} {rule} -j RETURN" for rule in kept), f"-A {CUT} -j DROP", f"-I INPUT -j {CUT}"]
+        text = sh(" && ".join(f"su 0 {tool} -w {step}" for step in steps) + " && echo done")
+        if "done" not in text.split():
+            raise RuntimeError(f"the network can't be cut here ({tool}): {text[-200:]}")
+
+
+def android_notices():
+    """Android's own opinion can be from before the cut. The app asks it to look again."""
+    page.wait("Android notices", 120, "phone.internet === false")
+
+
+def after_a_cut():
+    try:
+        mend()
+    finally:
+        sh("svc data enable; svc wifi enable")
+    healthy_again()
+
+
+def line_down():
+    """The router answers, and nothing behind it does. Only the light on the fibre box tells whose fault that is."""
+    sh("svc data disable")
+    try:
+        cut()
+        judged("the line is down: nobody is blamed yet", check(), "ask_light", "disagree")
+        android_notices()
+        report = check()
+        found = judged("the line is down: asks for the light", report, "ask_light")
+        say((found.get("question") or {}).get("id") == "light", "with a question", found.get("question"))
+        path = report["facts"]["path"]
+        say(path["router"] == "good" and path["internet"] == "bad", "the way stops behind the router", path)
+        found = judged("a red light: the line", answer("light", "red", "fibre_cut"), "fibre_cut", who=("line", "certain"))
+        say("LOS" in ((found.get("message") or {}).get("en") or ""), "with a message for the company", found.get("message"))
+        judged("no red light: the company", answer("light", "fine", "company_light"), "company_light", who=("company", "probably"))
+        judged("the answer taken back", answer("light", None, "ask_light"), "ask_light")
+        mend()
+        healthy("the line is back", check())
+    finally:
+        after_a_cut()
+
+
+def router_silent():
+    """The Wi-Fi is there, but the router says nothing: it's starting, or it's frozen."""
+    sh("svc data disable")
+    try:
+        cut(router=True)
+        # Not the phone's fault, although Android was content a moment ago.
+        judged("a silent router: could be starting", check(), "router_starting", who=("router", "unsure"))
+        android_notices()
+        report = check(quick=False, seconds=420)
+        judged("still silent after a wait: frozen", report, "router_frozen", who=("router", "probably"))
+        say(page.js("heard.some((e) => e.stage === 'starting')"), "it said that it waits")
+
+        def starts():
+            page.wait("the wait for the router", 60, "heard.some((e) => e.stage === 'starting')")
+            time.sleep(8)
+            mend()
+
+        healthy("the router comes back during the wait", check(quick=False, during=starts, seconds=420))
+    finally:
+        after_a_cut()
+
+
+def mobile_down():
+    """Mobile data is on, and nothing gets through. That can be the signal, the bundle or the company."""
+    sh("svc wifi disable")
+    try:
+        network("mobile")
+        cut()
+        judged("mobile data is dead: nobody is blamed for sure", check(goal="mobile"), "mobile_down", who=("mobile", "unsure"))
+        adb("emu", "gsm", "signal-profile", "0")
+        time.sleep(10)
+        report = check(goal="mobile")
+        if verdict(report).get("card") == "mobile_down":
+            print("      note: this emulator didn't pass on the weak signal")
+        else:
+            judged("a weak signal", report, "mobile_no_signal", "mobile_weak", who=("signal", "probably"))
+    finally:
+        adb("emu", "gsm", "signal-profile", "4")
+        after_a_cut()
 
 
 def wifi_name():
@@ -521,7 +689,7 @@ def page_crash():
 def log(name):
     text = adb("logcat", "-d", "-v", "threadtime")
     crashes = [line for line in text.splitlines() if re.search(r"FATAL EXCEPTION|Fatal signal|ANR in", line)]
-    ours = [line for line in text.splitlines() if APP in line and re.search(r"Process: |ANR in |>>> ", line)]
+    ours = crashes_of_ours()
     say(not ours, f"{name}: no crash", "" if not ours else crashes[:4] + ours[:4])
     spoken = [line for line in text.splitlines() if re.search(r"\bNetworkApp\b", line)]
     telling = [line for line in spoken if re.search(r"\d+\.\d+\.\d+\.\d+|AndroidWifi", line)]
@@ -593,6 +761,38 @@ def install(apk):
     adb("logcat", "-b", "all", "-c")
 
 
+def put_back():
+    """So that the next test starts from a good place."""
+    try:
+        mend()
+    except RuntimeError as e:
+        print(f"      note: {e}")
+    adb("emu", "gsm", "signal-profile", "4")
+    sh("cmd connectivity airplane-mode disable; svc wifi enable; svc data enable")
+    sh("settings put global private_dns_mode opportunistic; settings delete global private_dns_specifier; settings put global auto_time 1")
+    sh(f"am force-stop {APP}")
+    start()
+
+
+def run(test, again=True):
+    """One test. It runs a second time only if Android ended the app because of Google's services, and not after a crash."""
+    ends, crashes = ends_from_outside(), len(crashes_of_ours())
+    try:
+        test()
+    except Exception as e:
+        time.sleep(2)  # The log comes a little later.
+        outside = ends_from_outside() - ends
+        if again and outside and len(crashes_of_ours()) == crashes:
+            print(f"      note: Google's services died, and Android ended our app with them. {test.__name__} runs once more")
+            print(f"      {min(outside)[:220]}")
+            put_back()
+            run(test, again=False)
+            return
+        say(False, test.__name__, f"{type(e).__name__}: {e}")
+        why()
+        put_back()
+
+
 def main():
     folder = Path(sys.argv[1])
     booted()
@@ -609,17 +809,9 @@ def main():
         old_webview()
         return
     first_start()
-    for test in (checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, repairs, wifi_name, other_screens, page_crash):
-        try:
-            test()
-        except Exception as e:
-            say(False, test.__name__, f"{type(e).__name__}: {e}")
-            why()
-            # So that the next test starts from a good place.
-            sh("cmd connectivity airplane-mode disable; svc wifi enable; svc data enable")
-            sh("settings put global private_dns_mode opportunistic; settings put global auto_time 1")
-            sh(f"am force-stop {APP}")
-            start()
+    for test in (checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, mobile_data_off, airplane_mode, wifi_off,
+                 private_dns, wrong_clock, line_down, router_silent, mobile_down, wifi_name, other_screens, page_crash):
+        run(test)
     log("the whole run")
     release(folder / "emulator-release.apk")
 

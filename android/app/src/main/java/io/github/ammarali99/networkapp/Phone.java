@@ -369,9 +369,8 @@ final class Phone implements Engine.Shell {
         return switch (state) {
             case TelephonyManager.SIM_STATE_READY -> "ready";
             case TelephonyManager.SIM_STATE_ABSENT -> "absent";
-            case TelephonyManager.SIM_STATE_PIN_REQUIRED, TelephonyManager.SIM_STATE_PUK_REQUIRED,
-                    TelephonyManager.SIM_STATE_NETWORK_LOCKED -> "locked";
-            default -> null;
+            case TelephonyManager.SIM_STATE_PIN_REQUIRED, TelephonyManager.SIM_STATE_PUK_REQUIRED -> "locked";
+            default -> null; // Also a phone that takes only one company's cards: no PIN helps there.
         };
     }
 
@@ -609,8 +608,9 @@ final class Phone implements Engine.Shell {
             case "airplane" -> new String[] {Settings.ACTION_AIRPLANE_MODE_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS};
             case "network" -> new String[] {Settings.ACTION_WIRELESS_SETTINGS};
             case "vpn" -> new String[] {Settings.ACTION_VPN_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS};
-            case "mobile" -> new String[] {Settings.Panel.ACTION_INTERNET_CONNECTIVITY, Settings.ACTION_DATA_ROAMING_SETTINGS,
-                    Settings.ACTION_WIRELESS_SETTINGS};
+            // Since Android 12 that panel is a system window over our own. The app would think the person is back already.
+            case "mobile" -> new String[] {Build.VERSION.SDK_INT < 31 ? Settings.Panel.ACTION_INTERNET_CONNECTIVITY
+                    : Settings.ACTION_DATA_ROAMING_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS};
             case "date" -> new String[] {Settings.ACTION_DATE_SETTINGS};
             case "data_usage" -> new String[] {Settings.ACTION_DATA_USAGE_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS};
             case "app" -> new String[] {Settings.ACTION_APPLICATION_DETAILS_SETTINGS};

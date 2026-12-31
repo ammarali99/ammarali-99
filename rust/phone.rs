@@ -65,10 +65,14 @@ const JOINING: Duration = Duration::from_secs(8);
 const AFTER_VISIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
 /// How long Android's own test of a network that it doesn't trust is waited for...
 const TESTING: Duration = Duration::from_secs(4);
-/// ...and of one that it trusts although nothing gets through. It tries for longer.
-const TESTING_AGAIN: Duration = Duration::from_secs(12);
+/// ...and of one that it trusts although nothing gets through. There Android itself
+/// waits 12.5 seconds for a name before it gives up.
+const TESTING_AGAIN: Duration = Duration::from_secs(16);
 /// Android isn't asked about the same network more often than this.
 const ASK_AGAIN: Duration = Duration::from_secs(30 * 60);
+/// But sooner if it trusts a network that let nothing through. Its trust can be from
+/// before the router froze, and then the phone itself would look guilty.
+const DOUBT_AGAIN: Duration = Duration::from_secs(2 * 60);
 /// A check that is disturbed this often is given up.
 const ATTEMPTS: u32 = 4;
 
@@ -99,8 +103,8 @@ pub struct Phone {
     happened: Condvar,
     /// One check at a time has our sockets on the network it checks.
     bound: Mutex<()>,
-    /// The network that Android was last asked to test again.
-    asked: Mutex<Option<(Value, Instant)>>,
+    /// The network that Android was last asked to test again, and what it thought of it.
+    asked: Mutex<Option<([Value; 2], Instant)>>,
 }
 
 /// Puts everything back that "begin" changed, also when a check crashes.
@@ -213,17 +217,19 @@ impl Phone {
     fn second_opinion(&self, facts: Value, scan: &Value) -> Value {
         let found = |key: &str, field: &str, value: bool| scan[key][field] == value;
         let works = found("internet", "reachable", true) && found("dns_resolution", "any_working", true);
-        let limit = match facts["validated"].as_bool() {
-            Some(false) if works && facts["captive"] != true => TESTING,
-            Some(true) if found("internet", "reachable", false) && facts["vpn"] != true => TESTING_AGAIN,
+        let (limit, seldom) = match facts["validated"].as_bool() {
+            Some(false) if works && facts["captive"] != true => (TESTING, ASK_AGAIN),
+            Some(true) if found("internet", "reachable", false) && facts["vpn"] != true => (TESTING_AGAIN, DOUBT_AGAIN),
             _ => return facts,
         };
+        // Once the line is back, Android's doubt is a new question.
+        let about = [facts["network"].clone(), facts["validated"].clone()];
         {
             let mut asked = locked(&self.asked);
-            if asked.as_ref().is_some_and(|(network, at)| *network == facts["network"] && at.elapsed() < ASK_AGAIN) {
+            if asked.as_ref().is_some_and(|(last, at)| *last == about && at.elapsed() < seldom) {
                 return facts;
             }
-            *asked = Some((facts["network"].clone(), Instant::now()));
+            *asked = Some((about, Instant::now()));
         }
         self.ask_android(&facts, limit).unwrap_or(facts)
     }
@@ -1557,6 +1563,11 @@ mod tests {
         let sure = |network: &str| with(at_home(), json!({"retested": false, "network": network}));
         assert_eq!(ask(sure("4"), &working), (json!(true), 0));
         assert_eq!(ask(sure("4"), &dead), (json!(false), 1), "the line broke since it looked");
+        assert_eq!(ask(sure("4"), &dead), (json!(true), 0), "not twice in two minutes");
+        locked(&phone.asked).as_mut().unwrap().1 -= DOUBT_AGAIN;
+        assert_eq!(ask(sure("4"), &dead), (json!(false), 1), "the router may have frozen after that");
+        assert_eq!(ask(unsure("4"), &working), (json!(true), 1), "the line is back, and Android should know");
+        assert_eq!(ask(unsure("4"), &working), (json!(false), 0), "works anyway, so that can wait");
         assert_eq!(ask(with(sure("5"), json!({"vpn": true})), &dead), (json!(true), 0));
         // Android that doesn't answer costs a few seconds, once.
         let begin = Instant::now();
@@ -1737,13 +1748,22 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("phone-{}-message", std::process::id()));
         let mut cache = Cache::open(&folder.join("network_cache.db"), &folder.join("network_cache.key")).unwrap();
         let found = with(all_good(), serde_json::from_str(NO_INTERNET).unwrap());
-        let scan = scan(&with(at_home(), json!({"validated": false})), found);
-        let id = cache.write_check(&scan, None, &a2_rules::evaluate(&scan).0).unwrap();
-        app.handle(r#"{"do":"show"}"#);
-        let first = wait_for(&events, "state")["report"]["problems"][0]["verdict"].clone();
-        assert_eq!((&first["card"], &first["message"]), (&json!("ask_light"), &Value::Null));
+        let mut check = |facts: &Value| {
+            let scan = scan(facts, found.clone());
+            let id = cache.write_check(&scan, None, &a2_rules::evaluate(&scan).0).unwrap();
+            app.handle(r#"{"do":"show"}"#);
+            (id, wait_for(&events, "state")["report"]["problems"][0]["verdict"].clone())
+        };
+        // Nothing to tell anybody before it's known what's meant.
+        let (_, first) = check(&on_mobile_data());
+        assert_eq!((&first["card"], &first["message"]), (&json!("choose_goal"), &Value::Null));
         app.handle(r#"{"do":"share_message"}"#);
         assert!(wait_for(&events, "error")["technical"].as_str().unwrap().contains("no message"));
+
+        // The company can be told before the question is answered, without a word about the light.
+        let (id, first) = check(&with(at_home(), json!({"validated": false})));
+        assert_eq!(first["card"], "ask_light");
+        assert!(first["message"]["en"].as_str().is_some_and(|m| !m.contains("LOS")));
 
         app.handle(&json!({"do": "tell", "scan_id": id, "question": "light", "answer": "red"}).to_string());
         let first = wait_for(&events, "state")["report"]["problems"][0].clone();

@@ -1253,9 +1253,10 @@ const WEAK_WIFI: f64 = -75.0;
 
 /// Every sign that a card can ask for, besides `problem:` and a rule: that problem
 /// was found and is more than a note.
-pub const SIGNS: [&str; 37] = [
+pub const SIGNS: [&str; 38] = [
     "on_wifi",
     "off_wifi",
+    "hotspot",
     "goal_home",
     "goal_mobile",
     "goal_open",
@@ -1307,13 +1308,16 @@ pub fn allowed_answers(question: &str) -> &'static [&'static str] {
 
 /// The Wi-Fi networks this phone used before, the likeliest home first: the most
 /// frequent, and of those the latest. `scans` are earlier ones, newest first. A
-/// network with a sign-in page or without a password is probably not at home.
+/// network with a sign-in page, without a password or from another phone is probably not
+/// the one at home.
 pub fn usual_wifi(scans: &[Value]) -> Vec<String> {
     let mut names: Vec<(String, usize)> = Vec::new();
     for scan in scans {
         let Some(phone) = phone(scan) else { continue };
         let at_home = checked(phone) == "wifi" && phone["vpn"] != true && text(&scan["gateway"]).is_some();
-        let public = scan["captive_portal"]["portal_detected"] == true || phone["wifi"]["open"] == true;
+        let public = scan["captive_portal"]["portal_detected"] == true
+            || phone["wifi"]["open"] == true
+            || phone["metered"] == true;
         if let (true, false, Some(name)) = (at_home, public, text(&scan["wifi_connection"]["ssid"])) {
             match names.iter_mut().find(|(n, _)| n == name) {
                 Some((_, times)) => *times += 1,
@@ -1357,6 +1361,10 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
     let off_wifi = phone["vpn"] != true && ["mobile", "none"].contains(&checked(phone));
     mark(on_wifi, "on_wifi");
     mark(off_wifi, "off_wifi");
+    // Both kinds of phone say that their hotspot costs data, and an iPhone always has
+    // the same addresses.
+    let iphone = text(&scan["gateway"]) == Some("172.20.10.1");
+    mark(checked(phone) == "wifi" && on_wifi && (phone["metered"] == true || iphone), "hotspot");
     let answered = told("goal=home") || told("goal=mobile");
     // Without a SIM card nobody means mobile data.
     let only_home = checked(phone) == "none" && phone["mobile"]["sim"] != "ready";
@@ -1368,11 +1376,14 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
     // An old list proves nothing: the router may have been on then.
     let fresh = phone["look"] == "fresh";
     let around: Vec<&str> = list(&scan["wifi_networks"]).iter().filter_map(|n| text(&n["ssid"])).collect();
-    let home_visible = fresh && usual.iter().any(|home| around.iter().any(|n| family(n) == family(home)));
+    // Only the likeliest home counts: a neighbour's or an office's network that was used
+    // too doesn't show that the router at home is on.
+    let home = usual.first().filter(|_| !told("at_home=other"));
+    let home_visible = fresh && home.is_some_and(|home| around.iter().any(|n| family(n) == family(home)));
     let others_visible = fresh && !around.is_empty() && !around.contains(&"(hidden)");
     mark(home_visible, "home_visible");
     mark(others_visible, "others_visible");
-    let missing = others_visible && !home_visible && !usual.is_empty() && !told("at_home=other");
+    let missing = others_visible && !home_visible && home.is_some();
     mark(missing, "home_missing");
     mark(fresh && list(&scan["wifi_networks"]).is_empty(), "sky_empty");
 
@@ -1398,13 +1409,14 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
 
     let latency = &scan["gateway_latency"];
     let router = on_wifi && text(&scan["gateway"]).is_some();
-    let silent = router && !router_answers(scan);
+    // One that says something over UPnP is awake, also if it ignores everything else.
+    let silent = router && !router_answers(scan) && text(&scan["upnp_gateway"]["control_url"]).is_none();
     let waited = latency["waited_s"].as_f64().is_some_and(|s| s > 0.0);
     mark(router && !silent, "router_answers");
     mark(silent, "router_silent");
     mark(silent && latency["present"] == false, "router_absent");
     mark(silent && waited, "waited");
-    mark(router && !silent && waited, "just_started");
+    mark(router && router_answers(scan) && waited, "just_started");
     let signal = scan["wifi_connection"]["signal_dbm"].as_f64().filter(|_| checked(phone) == "wifi");
     mark(signal.is_some_and(|dbm| dbm <= WEAK_WIFI), "wifi_weak");
     mark(signal.is_some_and(|dbm| dbm > WEAK_WIFI), "wifi_strong");
@@ -1418,7 +1430,14 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
     let link_down = upnp["link_status"] == "Down" && !connected && !real;
     mark(link_down, "link_down");
     mark(upnp["link_status"] == "Up", "link_up");
-    mark(connected && real, "wan_up");
+    // Behind another router or a fibre box with an address of its own, "Connected" only
+    // means the wire to that. Some companies give out private addresses too, but then
+    // one look at the light tells more than a wrong guess.
+    let outside = address.and_then(|ip| ip.parse::<IpAddr>().ok()).is_some_and(|ip| match ip {
+        IpAddr::V4(ip) => !ip.is_private() && !ip.is_link_local(),
+        IpAddr::V6(_) => true,
+    });
+    mark(connected && real && outside, "wan_up");
     mark(!link_down && (status.is_some() && !connected || address.is_some() && !real), "wan_down");
     mark(phone["validated"] == true && down, "android_happy");
     signs
@@ -1827,7 +1846,7 @@ mod tests {
     #[test]
     fn a_library_with_a_mistake_is_refused() {
         let good = include_str!("data/cards.json");
-        assert_eq!(Library::read(good).unwrap().cards.len(), 37);
+        assert_eq!(Library::read(good).unwrap().cards.len(), 38);
         let with = |change: &dyn Fn(&mut Value)| {
             let mut library: Value = serde_json::from_str(good).unwrap();
             change(&mut library);
@@ -1886,7 +1905,8 @@ mod tests {
                 let hedged = text.title.en.contains("probably") && text.title.ar.contains("الأغلب");
                 // These titles only say what was seen.
                 assert!(
-                    hedged || ["no_sim", "mobile_no_signal", "mobile_weak"].contains(&card.id.as_str()),
+                    hedged
+                        || ["no_sim", "mobile_no_signal", "mobile_weak", "home_in_sight"].contains(&card.id.as_str()),
                     "{}",
                     card.id
                 );
@@ -1949,7 +1969,7 @@ mod tests {
     fn the_wifi_of_every_day() {
         let scan = |name: &str| {
             json!({"gateway": "192.168.1.1", "wifi_connection": {"ssid": name}, "captive_portal": {"portal_detected": false},
-                   "phone": {"checked": "wifi", "vpn": false, "wifi": {"open": false}}})
+                   "phone": {"checked": "wifi", "vpn": false, "metered": false, "wifi": {"open": false}}})
         };
         let with = |name: &str, path: &str, value: Value| {
             let mut scan = scan(name);
@@ -1960,6 +1980,7 @@ mod tests {
             with("Hotel", "/captive_portal/portal_detected", json!(true)),
             with("Park", "/phone/wifi/open", json!(true)),
             with("Tunnel", "/phone/vpn", json!(true)),
+            with("Hotspot", "/phone/metered", json!(true)),
             with("Stuck", "/gateway", json!(null)),
             with("Nameless", "/wifi_connection/ssid", json!(null)),
             with("Mobile", "/phone/checked", json!("mobile")),

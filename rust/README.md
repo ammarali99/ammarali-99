@@ -9,19 +9,19 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.20.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
-| A2 Rule Engine | `a2_rules.rs` v0.13.1 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 10 problems that only a phone has |
-| A3 Fix Engine | `a3_fix.rs` v0.4.1 | New, no Python version. See below |
+| A1 Discovery | `a1_discovery.rs` v0.21.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list |
+| A2 Rule Engine | `a2_rules.rs` v0.14.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
+| A3 Fix Engine | `a3_fix.rs` v0.5.0 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A5 Report Generator | `a5_report.rs` v0.3.1 | New. Explains everything in plain English and Arabic |
-| A6 Encrypted Cache | `a6_cache.rs` v0.7.1 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes and reports |
+| A5 Report Generator | `a5_report.rs` v0.4.0 | New. Explains everything in plain English and Arabic |
+| A6 Encrypted Cache | `a6_cache.rs` v0.8.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers and verdicts |
 | Credential Manager | `credential_manager.rs` v0.2.1 | New. Keeps router logins. Nothing uses them yet |
-| Manager | `manager.rs` v0.3.1 | New. Starts each engine when it's its turn |
+| Manager | `manager.rs` v0.4.0 | New. Starts each engine when it's its turn |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
-| Phone app | `phone.rs` + `phone.html` v0.1.1 | New. The same on Android |
+| Phone app | `phone.rs` + `phone.html` v0.2.0 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
-`data/app.ico` and `build.rs`, the program's icon; `Cargo.toml`, which lists the libraries; and the tests. Engines that
+`data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `Cargo.toml`, which lists the libraries; and the tests. Engines that
 need another one load its file instead of copying it, so keep all the files together.
 
 A7, the cloud backend and AI1 aren't started.
@@ -129,20 +129,53 @@ app as `network-app-test`. By hand it needs the Android SDK and NDK 29:
 
 `android-release.yml` makes the signed app for customers. The beginning of that file says how.
 
-**What it can repair.** Android lets no app change network settings. So for 15 problems the app opens the right settings
+**What it can repair.** Android lets no app change network settings. So for 16 problems the app opens the right settings
 screen, says what to do there, and checks again when the person comes back. For the rest it shows the steps. It never
 changes anything itself, so there's no undo and no going back to an earlier check. It keeps no router logins either.
 Hardware addresses, the firewall and the DHCP search can't be seen on Android; the scan leaves them out.
 
+### Who is at fault
+
+After a check on a phone, the first thing people read is whose fault it is: the phone, the router, the line to the
+house, the internet company, the signal, the data bundle or the mobile company, and what to do about it. No AI is
+involved. A2 turns the scan and the person's answers into signs ("the router answers", "nothing behind it does", "the
+LOS light is red"), goes down the 38 cards in `data/cards.json`, and takes the first whose signs are all there.
+
+- **Certain, probably, or not clear.** Only a direct sign makes it certain, such as a red LOS light or airplane mode. If
+  two causes fit, the app blames nobody and asks one question. The picture then shows a cut wire, and the company as
+  unknown.
+- **Four questions**, one at a time: what should work (the Wi-Fi at home or mobile data), are you at home, do you see
+  your Wi-Fi's name in the phone's list, and what the LOS light does. Answers can be taken back.
+- **A ready message** for the internet company or the mobile company, with what was tested. The person sends it, the app
+  doesn't. It holds no addresses or Wi-Fi names.
+- **A silent router gets up to 90 seconds** in a whole check, because most need 1 to 2 minutes to start after the power
+  comes back. Only then it may be called frozen.
+- To add a verdict: a card with its signs and its words in both languages, and a situation for it in
+  `tests/phone/cases.json`. Order matters. A test refuses unknown signs, missing words, and blaming nobody for certain.
+
 **Tests**, none of which need Android except the last:
 
-    cargo test --lib --no-default-features    # every situation of a phone, and a pretend Android
+    cargo test --lib --no-default-features    # 88 situations and their verdicts, and a pretend Android
     node tests/phone/page.mjs                 # the page with a pretend engine (needs Playwright)
     node tests/phone/seam.mjs                 # the page with the real engine, on a pretend phone
     tests/phone/engine.sh                     # the library as Java loads it (needs a JDK)
     tests/phone/emulator.py                   # the whole app on an emulator, with real faults. GitHub runs it
 
+The emulator test really cuts the network (airplane mode, a dead line, a silent router, dead mobile data) and mends it.
+When Google's own services die there and Android ends our app with them, it repeats that one test once and says so. Our
+own crashes always count.
+
 **Known gaps on Android**
+- The verdicts were only tried with pretend routers and on emulators. What real Tenda, TP-Link and Huawei boxes say
+  isn't known yet.
+- What a router says about its line comes over UPnP, which is often off, and sometimes wrong. Then the light decides.
+- A router that never answers pings or connections looks frozen when the line is dead.
+- A home Wi-Fi with a hidden name, or used without the location permission, can't be missed by itself, so the app asks.
+- When the state or the company switches the internet off for a whole area, it looks like a fault of the company.
+- Homes with a wireless link or a 4G router have no LOS light. "I can't find it" is the right answer there, and then the
+  app doesn't choose between the line and the company.
+- On a phone with two SIM cards only the one chosen for mobile data is looked at.
+- The Arabic texts need a check by a native reader.
 - It hasn't been tried on a real phone yet, only on emulators. Phone makers name and place some settings differently.
 - When this app gets no answer from anything while Android is content, it can't tell an always-on VPN from a maker's own
   switch for each app. It says what's likeliest and names the other.
