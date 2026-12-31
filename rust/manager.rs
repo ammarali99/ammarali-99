@@ -2222,6 +2222,16 @@ mod tests {
         (Arc::new(Manager::new(&folder(name), Arc::new(machine), emit).ok().unwrap()), receive)
     }
 
+    /// Windows removes nothing that is still open, and the thread of a job still draws the page after the
+    /// app is free again.
+    fn remove(folder: &Path) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while let Err(e) = std::fs::remove_dir_all(folder) {
+            assert!(Instant::now() < end, "{}: {e}", folder.display());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn wait_for(events: &Receiver<Value>, kind: &str) -> Value {
         loop {
             let event = events.recv_timeout(Duration::from_secs(20)).expect(kind);
@@ -2952,7 +2962,7 @@ mod tests {
         assert_eq!(m.state().unwrap()["router_check"]["saved"], false);
         m.run(&json!({"do": "forget_router"})).ok().unwrap();
         drop((m, cache));
-        std::fs::remove_dir_all(folder).unwrap();
+        remove(&folder);
     }
 
     #[test]
@@ -3026,7 +3036,7 @@ mod tests {
         home.lock.store(7, Ordering::SeqCst);
         assert_eq!(first(&m.state().unwrap())["restart"]["saved"], true);
         drop(m);
-        std::fs::remove_dir_all(folder).unwrap();
+        remove(&folder);
     }
 
     /// A password that Android's key can't open any more is asked for again, and the new
@@ -3047,7 +3057,7 @@ mod tests {
             assert_eq!(Vault::exists(&folder.join("credentials.vault")), remember);
             assert_eq!(m.router_login(&scan).map(|login| login.password), remember.then(|| SECRET.to_string()));
             drop(m);
-            std::fs::remove_dir_all(folder).unwrap();
+            remove(&folder);
         }
     }
 
@@ -3082,7 +3092,7 @@ mod tests {
         m.run(&json!({"do": "forget_router"})).ok().unwrap();
         assert!(!Vault::exists(&vault));
         drop(m);
-        std::fs::remove_dir_all(folder).unwrap();
+        remove(&folder);
     }
 
     /// Before version 12 Android tells nobody whether the Wi-Fi has a password.
@@ -3095,7 +3105,7 @@ mod tests {
         let (question, _) = press(&m, &events, json!({"password": SECRET, "name": "admin", "remember": false}));
         assert_eq!(question["wifi_unknown"], true);
         drop(m);
-        std::fs::remove_dir_all(folder).unwrap();
+        remove(&folder);
     }
 
     /// The router's password was changed after it was saved.
@@ -3114,7 +3124,7 @@ mod tests {
         assert!(!Vault::exists(&folder.join("credentials.vault")));
         assert_eq!(*home.logins.lock().unwrap(), ["admin:an old one"]);
         drop(m);
-        std::fs::remove_dir_all(folder).unwrap();
+        remove(&folder);
     }
 
     /// Android ended the app while the router restarted, or before.
@@ -3164,7 +3174,7 @@ mod tests {
             m.resume();
             assert!(home.logins.lock().unwrap().is_empty() && home.restarts.load(Ordering::SeqCst) == 0, "{phase}");
             drop(m);
-            std::fs::remove_dir_all(folder).unwrap();
+            remove(&folder);
         }
     }
 
@@ -3188,7 +3198,7 @@ mod tests {
         let fixes = m.cache().unwrap().fixes(None, 9).unwrap();
         assert_eq!((fixes.len(), fixes[0].status.as_str()), (1, "fixed"));
         drop(m);
-        std::fs::remove_dir_all(folder).unwrap();
+        remove(&folder);
     }
 
     /// The phone's storage gets full while the router restarts. The person still hears how it
@@ -3234,7 +3244,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
             drop((m, full));
-            std::fs::remove_dir_all(folder).unwrap();
+            remove(&folder);
         }
     }
 
@@ -3270,7 +3280,7 @@ mod tests {
                 assert_eq!(unplug, !look, "{name}");
             }
             drop((m, cache));
-            std::fs::remove_dir_all(folder).unwrap();
+            remove(&folder);
         }
     }
 
@@ -3286,7 +3296,7 @@ mod tests {
         };
         assert_eq!([later("signing_in"), later("restarting"), later("back")], [5, 45, 45]);
         drop(m);
-        std::fs::remove_dir_all(folder).unwrap();
+        remove(&folder);
     }
 
     #[test]
@@ -3306,7 +3316,7 @@ mod tests {
             work(&m);
             let report = m.state().unwrap()["report"].clone();
             drop(m);
-            std::fs::remove_dir_all(folder).unwrap();
+            remove(&folder);
             let skips: Vec<(bool, bool, bool)> =
                 skips.lock().unwrap().iter().map(|s| (s.internet, s.wait, s.traceroute)).collect();
             let card = report["problems"][0]["verdict"]["card"].as_str().map(str::to_string);
@@ -3366,7 +3376,7 @@ mod tests {
         drop(m);
         let raw = std::fs::read(folder.join("network_cache.db")).unwrap();
         assert!(!raw.windows(6).any(|w| w == b"MyHome"), "the name is never readable in the file");
-        std::fs::remove_dir_all(folder).unwrap();
+        remove(&folder);
     }
 
     #[test]
@@ -4601,7 +4611,7 @@ mod tests {
         if std::os::unix::fs::chown(&settings, Some(12345), None).is_ok() {
             assert!(quiet(&app).err().unwrap().contains("another user"));
         }
-        std::fs::remove_dir_all(base).unwrap();
+        remove(&base);
     }
 
     /// Without the saved data there's nothing to show, but the buttons come back.
