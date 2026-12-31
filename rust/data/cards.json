@@ -1,6 +1,6 @@
 {
-"format": 2,
-"version": 2,
+"format": 3,
+"version": 3,
 "cards": [
   {"id": "airplane",
    "all": ["problem:phone_airplane_mode"], "any": [], "none": [],
@@ -206,7 +206,8 @@
      "steps": [
        {"en": "On the other phone, see that mobile data is on and that there's still data in the bundle.", "ar": "تأكد في الهاتف الآخر أن بيانات الموبايل مفعّلة وأن الباقة لم تنتهِ."},
        {"en": "If you want to check your home internet, join your home Wi-Fi first.", "ar": "إذا أردت فحص إنترنت البيت، فاتصل بشبكة بيتك أولاً."},
-       {"en": "Check again.", "ar": "افحص مرة أخرى."}]}},
+       {"en": "Check again.", "ar": "افحص مرة أخرى."}
+     ]}},
   {"id": "no_address",
    "all": ["problem:gateway_not_found"], "any": [], "none": [],
    "finding": ["gateway_not_found"], "who": "router", "sure": "probably", "place": null, "severity": "critical",
@@ -267,7 +268,7 @@
        {"en": "Wait 2 minutes, then check again.", "ar": "انتظر دقيقتين ثم افحص مرة أخرى."}
      ]}},
   {"id": "disagree",
-   "all": ["router_answers", "internet_down", "android_happy"], "any": [], "none": [],
+   "all": ["router_answers", "internet_down", "android_happy"], "any": [], "none": ["told_red", "told_no_red", "told_no_light"],
    "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": null, "severity": "critical",
    "show": ["android_happy", "router_answers", "internet_down"], "button": false, "question": null, "tell": null,
    "text": {

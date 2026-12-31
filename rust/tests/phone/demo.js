@@ -2,7 +2,8 @@
 /* A pretend engine for trying and testing the page. Never shipped.
    It must be loaded before the page's own script. window.DEMO chooses what it plays:
    { scenario, lang, welcomed, speed (1 = like real life, 20 = fast), checked (start with a finished check), after ("fixed", "not-yet", ...),
-     router: { supported, saved, asks_name, can_remember, wifi_unknown, ... } (what the app knows about the router), blocked ("twice", "tries"), join (the phone leaves the Wi-Fi during a restart) }
+     router: { supported, saved, asks_name, can_remember, wifi_unknown, ... } (what the app knows about the router), blocked ("twice", "tries"), join (the phone leaves the Wi-Fi during a restart),
+     help: { share: true | false | null, question: "is_it_back" | "what_helped" | null, newest: true, waiting: 1, sent: 2, library: 5, is_new: true, under: true } (helping others; without it the app has no server) }
    A restart of the router ends as `after` says, with one of the words in ENDS. The password that works is "geheim", any other is wrong. */
 (() => {
   const T = (en, ar) => ({ en, ar });
@@ -148,6 +149,26 @@
   };
   const BLOCKED = { twice: T("The app has already told this router to restart twice today. More won't help.", "طلب التطبيق من الراوتر إعادة التشغيل مرتين اليوم. المزيد لن يفيد."), tries: T("The app couldn't sign in to the router 3 times. To be safe, it waits until tomorrow.", "لم يتمكن التطبيق من الدخول إلى الراوتر 3 مرات. للأمان ينتظر حتى الغد.") };
 
+  /** Helping others, in the words of A5. */
+  const HELPED = { restart: T("I restarted the router", "أعدت تشغيل الراوتر"), phone_restart: T("I restarted the phone", "أعدت تشغيل الهاتف"), cable: T("A wire was loose", "كان أحد الأسلاك مرتخياً"), power: T("The electricity came back", "عادت الكهرباء"),
+    company: T("The company fixed it", "أصلحته الشركة"), paid: T("I paid or renewed", "دفعت أو جددت الاشتراك"), settings: T("I changed a setting", "غيّرت أحد الإعدادات"), router_changed: T("A new router or a new setting in it", "راوتر جديد أو تغيير في إعداداته"),
+    itself: T("It came back by itself", "عاد وحده"), other: T("Something else, or I don't know", "شيء آخر أو لا أعرف"), not_yet: T("Still not working", "ما زال لا يعمل") };
+  const ASKED = { is_it_back: T("Yesterday something was wrong with your internet. Is it back? What helped?", "كان في الإنترنت عندك مشكلة. هل عاد؟ وما الذي أفاد؟"), what_helped: T("It works again. What helped?", "عاد الإنترنت. ما الذي أفاد؟") };
+  const help = options.help ? { share: null, question: null, newest: false, waiting: 0, sent: 0, library: 3, is_new: false, ...options.help } : null;
+  const aCase = (word) => ({ format: 1, id: "5f0c6a1e9b7d4c02a3e8f1d6b94c7720", app: "0.4.0", day: "2027-01-10", library: 3, router: { brand: "TP-Link", family: "tplink_gdpr", model: "TL-WR840N" }, signs: ["internet_down", "on_wifi", "problem:internet_unreachable", "router_answers", "told_no_red"],
+    card: "company_light", who: "company", sure: "probably", tried: [{ what: "restart_router", end: "no-help" }], ai: null, result: word === "not_yet" ? "unsolved" : word ? "solved" : "unknown", solved_by: word === "not_yet" ? null : word });
+  const caseRows = (c) => {
+    const both = (text) => T(iso(text), iso(text)), r = (label, value, note = null) => ({ label, value, note }), how = HELPED[c.solved_by];
+    return [r(T("Day", "اليوم"), both(c.day)), r(T("Router", "الراوتر"), both("TP-Link TL-WR840N (tplink_gdpr)")), r(T("What the app saw", "ما رآه التطبيق"), T([SIGNS.internet_down.en, SIGNS.on_wifi.en, "Problem: There is no internet", SIGNS.router_answers.en, SIGNS.told_no_red.en].join("\n"),
+      [SIGNS.internet_down.ar, SIGNS.on_wifi.ar, "مشكلة: لا يوجد إنترنت", SIGNS.router_answers.ar, SIGNS.told_no_red.ar].join("\n"))), r(T("Its verdict", "حكمه"), T(`Probably: the internet company (card ${iso(c.card)})`, `على الأغلب: شركة الإنترنت (البطاقة ${iso(c.card)})`)),
+    r(T("What was tried", "ما جُرّب"), T("Restarted the router: it didn't help", "أُعيد تشغيل الراوتر: لم يفد ذلك")), r(T("The helper's suggestion", "اقتراح المساعد"), T("Nothing", "لا شيء")), r(T("How it ended", "كيف انتهى"), how ? T(`Solved. ${how.en}`, `انتهت المشكلة. ${how.ar}`) : T("Not solved", "لم تُحل المشكلة")),
+    r(T("App version", "إصدار التطبيق"), both(c.app)), r(T("Card version", "إصدار البطاقات"), both(String(c.library))), r(T("Random number", "رقم عشوائي"), both(`${c.id} (1)`), T("Only so that nothing is counted twice. It's new for each case.", "فقط كي لا يُحسب شيء مرتين. وهو جديد لكل حالة."))];
+  };
+  let finished = help && help.newest ? aCase("paid") : null, waitingCases = help ? Array.from({ length: help.waiting }, (_, i) => ({ id: 11 + i, case: aCase(["paid", "company"][i % 2]) })) : [];
+  const helpState = () => help && { share: help.share, ask: help.share === null && Boolean(finished), question: help.question && { case: 7, kind: help.question, under: help.under === true, text: ASKED[help.question], answers: Object.entries(HELPED).filter(([id]) => id !== "not_yet" || help.question === "is_it_back").map(([id, text]) => ({ id, text })) },
+    newest: finished && caseRows(finished), newest_raw: finished && JSON.stringify(finished), waiting: waitingCases.map((c) => ({ id: c.id, rows: caseRows(c.case), raw: JSON.stringify(c.case) })), sent: Array.from({ length: help.sent }, () => caseRows(aCase("company"))), sent_count: help.sent,
+    library: { version: help.library, new: help.is_new } };
+
   const story = SCENARIOS[options.scenario] || SCENARIOS.good;
   let busy = false, now = null, report = null, solvedAll = false, reply = null, phone = { ...story.phone, permissions: { nearby: "not_needed", wifi_name: "ask", ...(options.permissions || {}) } };
   let answers = { ...options.answers }, restarted = false, ended = null;
@@ -197,7 +218,7 @@
     type: "state", busy, admin: true, windows: false, notice: options.notice || null, platform: "android", version: "0.1.0", features: { restore: false, logins: false, auto_check: false, save: true, share: true }, settings: { ...settings }, now,
     report, report_text: report ? Object.fromEntries(["en", "ar"].map((l) => [l, `${report.headline[l]}\n${report.summary[l]}\n\n${report.problems.map((p) => `${p.title[l]}\n${p.meaning[l]}\n${p.steps.map((s, i) => `${i + 1}. ${s[l]}`).join("\n")}`).join("\n\n")}\n\n${iso("192.168.1.1")}`])) : { en: "", ar: "" },
     map: report && { local_ip: "192.168.1.5", router: report.facts.router, internet: report.facts.internet, wifi: phone.wifi, second_router: false, devices: (story.devices || few).map((d) => ({ mac: null, router: false, this: false, ...d })) },
-    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [], help: null, ai: null,
+    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [], help: helpState(), ai: null,
   });
   const show = (event) => { now = event; emit(event); };
   const end = () => { busy = false; now = null; emit(state()); };
@@ -327,6 +348,19 @@
       return end();
     },
     answer(given) { if (reply && (!given.yes || !now || now.kind !== "restart" || now.saved || given.password)) { reply(given); reply = null; } },
+    ...help && {
+      share({ yes }) { help.share = yes; waitingCases = yes && finished ? [{ id: 7, case: finished }] : []; finished = yes ? finished : null; emit(state()); },
+      case_answer({ case: id, answer: given }) {
+        if (!help.question || id !== 7 || (given !== null && !HELPED[given])) {
+          return emit({ type: "error", text: T("Unknown command", "أمر غير معروف"), technical: "case_answer" });
+        }
+        help.question = null;
+        finished = aCase(given);
+        waitingCases = help.share ? [{ id: 7, case: finished }, ...waitingCases] : waitingCases;
+        return emit(state());
+      },
+      case_drop({ case: id }) { waitingCases = waitingCases.filter((c) => c.id !== id); emit(state()); },
+    },
     forget_router() { its.saved = false; emit(state()); },
     settings(c) { for (const k of ["lang", "check_every_hours", "welcomed", "look"]) { if (k in c) { settings[k] = c[k]; } } emit(state()); },
     close_notice() { options.notice = null; emit(state()); },

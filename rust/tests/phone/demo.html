@@ -20,6 +20,7 @@ iframe { border: 10px solid #0a1230; border-radius: 30px; width: 380px; height: 
   <label>The router's password<select name="saved"><option value="">isn't saved</option><option value="saved">is saved</option><option value="name">isn't saved, and it asks for a name</option></select></label>
   <label>During a restart<select name="during"><option value="">the phone stays</option><option value="join">the phone leaves the Wi-Fi</option></select></label>
   <label>Another restart<select name="blocked"><option value="">is allowed</option><option value="twice">was tried twice today</option><option value="tries">had 3 wrong passwords</option></select></label>
+  <label>Helping others<select name="help"><option value="">an app without a server</option><option value="back">it asks: is it back?</option><option value="helped">it asks: what helped?</option><option value="offer">it offers to share</option><option value="on">it shares</option></select></label>
   <label>Speed<select name="speed"><option>1</option><option selected>2</option><option>10</option></select></label>
 </form>
 <iframe title="The app"></iframe>
@@ -33,6 +34,8 @@ async function play() {
   const demo = { scenario: form.scenario.value, lang: form.lang.value, speed: Number(form.speed.value), welcomed: begin !== "welcome", checked: begin === "checked", after: form.after.value || null, permissions: { nearby: "not_needed", wifi_name: "ask" } };
   const router = { saved: form.saved.value === "saved", asks_name: form.saved.value === "name" };
   Object.assign(demo, { router, join: Boolean(form.during.value), blocked: form.blocked.value || null });
+  const help = { back: { question: "is_it_back" }, helped: { question: "what_helped" }, offer: { newest: true }, on: { share: true, waiting: 1, sent: 2, library: 5, is_new: true } }[form.help.value];
+  Object.assign(demo, help ? { help } : {});
   const extra = `<script nonce="NONCE">window.DEMO = ${JSON.stringify(demo)};<\/script><script nonce="NONCE" src="demo.js"><\/script>`;
   document.querySelector("iframe").srcdoc = page.replace("</head>", () => `${extra}</head>`);
 }

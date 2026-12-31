@@ -14,15 +14,21 @@
 //! The window (`app.rs`) sends commands and shows events; the manager has no
 //! screen of its own, so it can also run without the window.
 //!
-//! AI1 and A7 aren't built, but their places are here: two blocks at the end, that the
-//! rest calls when a report is ready, a repair is over, and the app starts or is left.
+//! A7 (helping others, newer cards) and AI1 (the smart helper, not built yet) have a block
+//! each at the end. The rest calls them when a report is ready, a repair is over, and the
+//! app starts or is left. They only exist on a phone, and nothing depends on them.
 //!
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.5.1
+//! VERSION: 0.6.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- On a phone, and only if the app was built with the address of our server: a fault
+//!          is followed from its first check to its end, the page can ask what helped, and
+//!          the person can agree to share it. A thread of its own talks with the server, at
+//!          most once an hour and never during a check or a repair, and newer cards are used
+//!          from the next check on. Whatever goes wrong there never touches a check.
 //! 0.5.1 -- A saved router password is used only for a router that says which one it is,
 //!          and only for such a one the app offers to keep it. Saved logins that can't be
 //!          opened for a moment aren't deleted any more by just looking at the page.
@@ -86,7 +92,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.5.1";
+pub const VERSION: &str = "0.6.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -1058,11 +1064,7 @@ impl Manager {
     fn diagnose(&self, scan_id: i64) -> Result<(), String> {
         let cache = self.cache()?;
         let Some(scan) = cache.scan(scan_id)? else { return Ok(()) };
-        let mut usual = vec![];
-        if off_wifi(&scan.discovery) {
-            let earlier = cache.scans(USUAL_SCANS)?.into_iter().filter(|s| s.id < scan_id);
-            usual = a2_rules::usual_wifi(&earlier.map(|s| s.discovery).collect::<Vec<_>>());
-        }
+        let usual = usual_wifi(&cache, &scan)?;
         let verdict = a2_rules::diagnose(&scan.discovery, &cache.answers(scan_id)?, &usual);
         cache.write_verdict(scan_id, &format!("a2_rules v{} (Rust)", a2_rules::VERSION), &json!(verdict))
     }
@@ -1490,37 +1492,230 @@ impl Manager {
 }
 
 // ---- Helping others (A7) ----
-// Not built yet. Owner A, step34-plan.md 4 to 8.
+// What a fault was and what helped goes to our server if the person said yes, and newer cards
+// for A2 come from there. A7 does both; this block says when, and tells it what happened.
 
 /// What A7's part has to remember while the app runs.
-#[derive(Default)]
-struct Helping {}
+struct Helping {
+    /// None: the app was built without one. Then nobody sees anything of this, and nothing
+    /// is noted or sent.
+    server: Option<a7_sync::Server>,
+    /// Wakes the thread that talks with the server.
+    bell: Mutex<Option<Sender<()>>>,
+}
+
+impl Default for Helping {
+    fn default() -> Helping {
+        Helping { server: a7_sync::Server::built_in(), bell: Mutex::new(None) }
+    }
+}
+
+/// How long after the start of the app the first round with the server is.
+const FIRST_ROUND: Duration = Duration::from_secs(10);
 
 impl Manager {
+    /// Takes the newest cards that this phone has, and starts the thread that talks with the
+    /// server: soon after the start, after a check that found internet, and after a yes.
     fn start_helping(self: &Arc<Self>) -> Result<(), String> {
+        let Some(server) = &self.helping.server else { return Ok(()) };
+        // The first that A2 takes stays. The built-in one wins if it's newer.
+        let stored = self.with_store(|store| a7_sync::stored_libraries(server, store));
+        let _ = stored.map(|all| all.iter().any(|library| a2_rules::install(library).is_ok()));
+
+        let (bell, rings) = channel();
+        *locked(&self.helping.bell) = Some(bell);
+        // It holds the manager only while it works, so it ends together with it.
+        let manager = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            let mut rang = rings.recv_timeout(FIRST_ROUND);
+            while rang != Err(RecvTimeoutError::Disconnected) {
+                let Some(manager) = manager.upgrade() else { return };
+                manager.aside(|| {
+                    manager.wait_until_free();
+                    rings.try_iter().for_each(drop); // One round is enough for all of them.
+                    manager.sync()
+                });
+                drop(manager);
+                rang = rings.recv().map_err(|_| RecvTimeoutError::Disconnected);
+            }
+        });
         Ok(())
     }
 
+    /// Nothing to do: everything is in A6 already, and a round that is cut off comes again.
     fn stop_helping(&self) -> Result<(), String> {
         Ok(())
     }
 
-    fn help_after_report(&self, _scan_id: i64) -> Result<(), String> {
-        Ok(())
+    /// It's time for a round with the server.
+    fn ring(&self) {
+        if let Some(bell) = &*locked(&self.helping.bell) {
+            let _ = bell.send(());
+        }
     }
 
-    fn help_after_repair(&self, _scan_id: i64, _action: &str, _status: Status) -> Result<(), String> {
-        Ok(())
+    /// Checks and repairs come first.
+    fn wait_until_free(&self) {
+        while self.busy.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
-    /// The commands "share", "case_answer" and "case_drop".
+    fn with_store<T>(&self, work: impl FnOnce(&a7_sync::Store) -> Result<T, String>) -> Result<T, String> {
+        check_folder(&self.folder)?;
+        work(&a7_sync::Store { db: &self.db(), key: &self.key() })
+    }
+
+    /// One round with the server, if it's time for one and the last check found internet. New
+    /// cards count from the next check on.
+    fn sync(&self) -> Result<(), String> {
+        let Some(server) = self.helping.server.clone() else { return Ok(()) };
+        let scan = self.cache()?.scans(1)?.pop().map(|scan| scan.discovery);
+        if scan.as_ref().is_some_and(|scan| scan["internet"]["reachable"] != true) {
+            return Ok(());
+        }
+        let now = self.machine.now();
+        if !self.with_store(|store| a7_sync::is_due(store, now))? {
+            return Ok(());
+        }
+        let proxy = scan.and_then(|scan| a1_discovery::probes::proxy_for("https", &scan["system_proxy_config"]));
+        let round = self.with_store(|store| {
+            let server = server.through(proxy);
+            Ok(a7_sync::sync(&server, store, now, a2_rules::library_version(), &a2_rules::check))
+        })?;
+        match round {
+            Ok(a7_sync::Synced { library: Some(library), .. }) => a2_rules::install(&library).map(drop),
+            // Silent: the next round tries again.
+            Ok(_) | Err(a7_sync::Trouble::Offline | a7_sync::Trouble::Refused) => Ok(()),
+            Err(trouble) => {
+                eprintln!("A7: {trouble:?}");
+                Ok(())
+            }
+        }
+    }
+
+    fn help_after_report(&self, scan_id: i64) -> Result<(), String> {
+        if self.helping.server.is_none() {
+            return Ok(());
+        }
+        let cache = self.cache()?;
+        let Some(scan) = cache.scan(scan_id)? else { return Ok(()) };
+        let works = scan.discovery["internet"]["reachable"] == true;
+        if works {
+            self.ring();
+        }
+        let verdict = cache.verdict(scan_id)?.unwrap_or_default();
+        // Without a verdict it's only over if the internet is really there.
+        if verdict.is_null() && !works {
+            return Ok(());
+        }
+        let (answers, usual) = (cache.answers(scan_id)?, usual_wifi(&cache, &scan)?);
+        let Some(place) = a2_rules::place(&scan.discovery, &answers, &usual) else { return Ok(()) };
+        let library = verdict["library"].as_u64().and_then(|n| u32::try_from(n).ok());
+        let seen = a7_sync::cases::Seen {
+            place: &place,
+            app: self.machine.version(),
+            library: library.unwrap_or_else(a2_rules::library_version),
+            router: router::for_case(&scan.discovery["router"]),
+            signs: a2_rules::signs_of(&scan.discovery, &answers, &usual),
+            verdict: &verdict,
+        };
+        self.with_store(|store| a7_sync::cases::note_check(store, &seen, self.machine.now()))
+    }
+
+    fn help_after_repair(&self, scan_id: i64, action: &str, status: Status) -> Result<(), String> {
+        if self.helping.server.is_none() {
+            return Ok(());
+        }
+        let cache = self.cache()?;
+        let Some(scan) = cache.scan(scan_id)? else { return Ok(()) };
+        let usual = usual_wifi(&cache, &scan)?;
+        let Some(place) = a2_rules::place(&scan.discovery, &cache.answers(scan_id)?, &usual) else { return Ok(()) };
+        self.with_store(|store| a7_sync::cases::note_repair(store, &place, action, status.name()))
+    }
+
+    /// The commands "share", "case_answer" and "case_drop". Anything that isn't exactly one of
+    /// them does nothing.
     fn help_command(&self, command: &Value) -> Done {
-        Err(Problem::from(format!("unknown command {}", command["do"])))
+        use a7_sync::cases;
+        if self.helping.server.is_none() {
+            return Err(Problem::from(format!("unknown command {}", command["do"])));
+        }
+        let now = self.machine.now();
+        let case = || command["case"].as_i64().ok_or("the case is missing".to_string());
+        match command["do"].as_str().unwrap_or_default() {
+            "share" => {
+                let yes = command["yes"].as_bool().ok_or("neither yes nor no".to_string())?;
+                self.with_store(|store| cases::agree(store, yes, now))?;
+                if yes {
+                    self.ring();
+                }
+            }
+            "case_answer" => {
+                let (case, word) = (case()?, command.get("answer").ok_or("the answer is missing".to_string())?);
+                if !word.is_null() && !word.is_string() {
+                    return Err(Problem::from("the answer isn't a word".to_string()));
+                }
+                self.with_store(|store| cases::answer(store, case, word.as_str(), now))?;
+            }
+            "case_drop" => {
+                let case = case()?;
+                self.with_store(|store| cases::drop_waiting(store, case))?;
+            }
+            _ => return Err(Problem::from(format!("unknown command {}", command["do"]))),
+        }
+        Ok(())
     }
 
-    /// `help` in the state. Null: the app was built without a server.
-    fn help_for_page(&self, _cache: &Cache) -> Result<Value, String> {
-        Ok(Value::Null)
+    /// Whether the report on the screen is about another fault than this question. Then the
+    /// question has to stand behind.
+    fn found_another_fault(&self, cache: &Cache, question: &Value) -> Result<bool, String> {
+        let Some(scan) = cache.scans(1)?.pop() else { return Ok(false) };
+        let Some(verdict) = cache.verdict(scan.id)? else { return Ok(false) };
+        let usual = usual_wifi(cache, &scan)?;
+        let place = a2_rules::place(&scan.discovery, &cache.answers(scan.id)?, &usual);
+        let same = question["kind"] == "is_it_back" && place.is_some_and(|place| question["place"] == *place);
+        Ok(!same || a7_sync::cases::NO_CASE.iter().any(|card| verdict["card"] == *card))
+    }
+
+    /// `help` in the state. Null: the app was built without a server. Every case comes as A5's
+    /// rows, and as `raw`: letter for letter what is sent.
+    fn help_for_page(&self, cache: &Cache) -> Result<Value, String> {
+        use a7_sync::cases;
+        if self.helping.server.is_none() {
+            return Ok(Value::Null);
+        }
+        let now = self.machine.now();
+        // It may finish a case that nobody answered for, so it comes first.
+        let question = self.with_store(|store| cases::question(store, now))?;
+        let question = match question {
+            None => Value::Null,
+            Some(question) => {
+                let kind = question["kind"].as_str().unwrap_or_default();
+                let words = a5_report::describe_case_question(kind, &cases::answers(kind));
+                json!({"case": question["case"], "kind": kind, "text": words["text"], "answers": words["answers"],
+                       "under": self.found_another_fault(cache, &question)?})
+            }
+        };
+        let all = self.with_store(cases::overview)?;
+        let rows = |case: &Value| json!(a5_report::describe_case(case));
+        let list = |key: &str| all[key].as_array().cloned().unwrap_or_default();
+        let waiting =
+            |one: &Value| json!({"id": one["id"], "rows": rows(&one["case"]), "raw": one["case"].to_string()});
+        let newest = Some(&all["newest"]).filter(|case| case.is_object());
+        let version = a2_rules::library_version();
+        Ok(json!({
+            "share": all["share"],
+            "ask": all["share"].is_null() && newest.is_some(),
+            "question": question,
+            "newest": newest.map(rows),
+            "newest_raw": newest.map(Value::to_string),
+            "waiting": list("waiting").iter().map(waiting).collect::<Vec<_>>(),
+            "sent": list("sent").iter().map(rows).collect::<Vec<_>>(),
+            "sent_count": all["sent_count"],
+            // New: it came from the server, and this app was built with an older one.
+            "library": {"version": version, "new": a2_rules::check(a2_rules::BUILT_IN.as_bytes()).is_ok_and(|its| version > its)},
+        }))
     }
 }
 
@@ -1574,6 +1769,15 @@ impl Manager {
 fn off_wifi(scan: &Value) -> bool {
     let phone = &scan["phone"];
     phone["vpn"] != true && ["mobile", "none"].iter().any(|c| phone["checked"] == **c)
+}
+
+/// The Wi-Fi that this phone was on before this check. Only needed when it isn't on one.
+fn usual_wifi(cache: &Cache, scan: &Scan) -> Result<Vec<String>, String> {
+    if !off_wifi(&scan.discovery) {
+        return Ok(vec![]);
+    }
+    let earlier = cache.scans(USUAL_SCANS)?.into_iter().filter(|s| s.id < scan.id);
+    Ok(a2_rules::usual_wifi(&earlier.map(|s| s.discovery).collect::<Vec<_>>()))
 }
 
 fn step_text(step: &Step) -> Text {
@@ -2228,6 +2432,7 @@ mod tests {
         model: Mutex<&'static str>,
         id: Mutex<Option<&'static str>>,
         api: i64,
+        wifi: Mutex<String>,
         /// Android's key for the vault. Another number is another key.
         lock: Arc<std::sync::atomic::AtomicU32>,
     }
@@ -2245,6 +2450,7 @@ mod tests {
                 model: Mutex::new("TL-WR840N"),
                 id: Mutex::new(Some("0123456789abcdef")),
                 api: 36,
+                wifi: Mutex::new("MarkerWifi_5G".into()),
                 lock: Arc::new(7.into()),
             })
         }
@@ -2940,10 +3146,10 @@ mod tests {
         assert_eq!(router::FAMILIES.map(|family| family.name), a2_rules::FAMILIES);
     }
 
-    /// Helping others and the smart helper aren't built: nobody sees them, and what a page
-    /// could ask of them does nothing.
+    /// Without a server, and as long as the smart helper isn't built, nobody sees them, and
+    /// what a page could ask of them does nothing.
     #[test]
-    fn what_is_not_built_yet_does_nothing() {
+    fn what_is_not_there_does_nothing() {
         let folder = folder("aside");
         let home = Home::new(true);
         let (m, events) = open(&folder, HomePhone(home.clone()));
@@ -2985,6 +3191,492 @@ mod tests {
         let folder = computer.folder.clone();
         drop(computer);
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    // ---- Helping others (A7) ----
+
+    /// The words of a case are written down in A7 once more, because it doesn't load the others.
+    #[test]
+    fn the_words_of_a_case_are_those_of_the_others() {
+        use a7_sync::cases;
+        assert_eq!((cases::SIGNS, cases::PROBLEMS), (a2_rules::SIGNS, a2_rules::PROBLEMS));
+        assert_eq!(cases::FAMILIES, a2_rules::FAMILIES);
+        let words = a2_rules::words();
+        assert_eq!((&words["who"], &words["sure"]), (&json!(cases::WHO), &json!(cases::SURE)));
+        assert_eq!(cases::MODELS, router::MODELS);
+        for maker in router::makers().into_iter().chain(a2_rules::BRANDS) {
+            assert!(cases::BRANDS.iter().any(|brand| brand.eq_ignore_ascii_case(maker)), "{maker}");
+        }
+        // Every end of a repair is a word of a case, or one that says that nothing was tried.
+        let not_tried = [Status::NeedsYes, Status::NeedsAdmin, Status::NotFixable, Status::Manual, Status::Stopped];
+        let ends = [Status::Fixed, Status::AlreadyGone, Status::NotYet, Status::NoHelp, Status::Unconfirmed];
+        assert!(ends.iter().all(|end| cases::ENDS.contains(&end.name())));
+        assert!(not_tried.iter().all(|end| !cases::ENDS.contains(&end.name())));
+
+        let mut described = a5_report::described_fields();
+        let mut fields = cases::FIELDS.to_vec();
+        described.sort();
+        fields.sort();
+        assert_eq!(described, fields, "every field that is sent is shown");
+        // And with words of its own, not as a code.
+        let problems = cases::PROBLEMS.iter().flat_map(|p| [format!("problem:{p}"), format!("note:{p}")]);
+        for sign in cases::SIGNS.map(String::from).into_iter().chain(problems) {
+            let text = |sign: &str| a5_report::describe_case(&json!({"signs": [sign]}))[2]["value"].clone();
+            let no_word = sign.split_once(':').map_or("no_word".into(), |(kind, _)| format!("{kind}:no_word"));
+            for lang in ["en", "ar"] {
+                let its = text(&sign)[lang].clone();
+                assert!(its != sign && its != text(&no_word)[lang] && its != text("")[lang], "{sign}: {its}");
+            }
+        }
+        for kind in ["what_helped", "is_it_back"] {
+            let asked = a5_report::describe_case_question(kind, &cases::answers(kind));
+            for answer in asked["answers"].as_array().unwrap() {
+                assert_ne!(answer["text"]["en"], answer["id"], "{kind}");
+            }
+        }
+    }
+
+    /// Only A1 (its tests of the connection), the part that talks to the router, and A7 may use
+    /// the network. The words are cut in two so that this file doesn't hold them.
+    #[test]
+    fn no_other_file_uses_the_network() {
+        let words = [concat!("ur", "eq"), concat!("Tcp", "Stream"), concat!("Udp", "Socket"), concat!("sock", "et2")];
+        let mut with = vec![];
+        for file in std::fs::read_dir(env!("CARGO_MANIFEST_DIR")).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|end| end == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                if words.iter().any(|word| source.contains(word)) {
+                    with.push(path.file_name().unwrap().to_str().unwrap().to_string());
+                }
+            }
+        }
+        with.sort();
+        assert_eq!(with, ["a1_discovery.rs", "a7_sync.rs", "router.rs"]);
+    }
+
+    /// The home of the tests above, with a clock, and with everything in its scan that must
+    /// never leave the phone.
+    struct Helped {
+        home: Arc<Home>,
+        clock: Arc<Mutex<DateTime<Utc>>>,
+    }
+
+    const PRIVATE: [&str; 9] = [
+        "MarkerWifi",
+        "MarkerDevice",
+        "MarkerSerial",
+        "MarkerCarrier",
+        "aa:bb:cc:dd:ee:ff",
+        "aabbccddeeff",
+        "192.168.1.",
+        "0123456789abcdef",
+        SECRET,
+    ];
+
+    impl Machine for Helped {
+        fn scan(&self, skip: Skip, stage: &dyn Fn(&'static str)) -> Value {
+            let mut scan = HomePhone(self.home.clone()).scan(skip, stage);
+            scan["wifi_connection"] =
+                json!({"ssid": self.home.wifi.lock().unwrap().clone(), "bssid": "aa:bb:cc:dd:ee:ff"});
+            scan["devices"] = json!([{"ip": "192.168.1.7", "mac": "aa:bb:cc:dd:ee:ff", "hostname": "MarkerDevice"}]);
+            scan["router"]["firmware"] = json!("MarkerSerial");
+            scan["phone"]["mobile"] = json!({"sim": "ready", "carrier": "MarkerCarrier"});
+            scan
+        }
+        fn computer(&self) -> Box<dyn Computer> {
+            Box::new(HomePhone(self.home.clone()))
+        }
+        fn os(&self) -> Os {
+            Os::Android
+        }
+        fn key_lock(&self) -> Box<dyn KeyLock> {
+            HomePhone(self.home.clone()).key_lock()
+        }
+        fn now(&self) -> DateTime<Utc> {
+            *self.clock.lock().unwrap()
+        }
+    }
+
+    use a7_sync::tests::{Web, key, reply, signed};
+
+    /// A phone in that home, whose app was built for this server.
+    struct Helper {
+        folder: PathBuf,
+        home: Arc<Home>,
+        clock: Arc<Mutex<DateTime<Utc>>>,
+        m: Arc<Manager>,
+        events: Receiver<Value>,
+    }
+
+    impl Helper {
+        fn new(name: &str, server: Option<a7_sync::Server>) -> Helper {
+            let start = DateTime::parse_from_rfc3339("2027-01-10T10:00:00Z").unwrap().to_utc();
+            let (folder, home) = (folder(name), Home::new(false));
+            let clock = Arc::new(Mutex::new(start));
+            let (m, events) = Helper::open(&folder, &home, &clock, server);
+            Helper { folder, home, clock, m, events }
+        }
+
+        fn open(
+            folder: &Path,
+            home: &Arc<Home>,
+            clock: &Arc<Mutex<DateTime<Utc>>>,
+            server: Option<a7_sync::Server>,
+        ) -> (Arc<Manager>, Receiver<Value>) {
+            let (m, events) = open(folder, Helped { home: home.clone(), clock: clock.clone() });
+            let mut m = Arc::into_inner(m).unwrap();
+            m.helping.server = server;
+            (Arc::new(m), events)
+        }
+
+        /// The app is closed and opened again.
+        fn again(self, server: Option<a7_sync::Server>) -> Helper {
+            let Helper { folder, home, clock, m, .. } = self;
+            drop(m);
+            let (m, events) = Helper::open(&folder, &home, &clock, server);
+            Helper { folder, home, clock, m, events }
+        }
+
+        fn later(&self, hours: i64) {
+            *self.clock.lock().unwrap() += chrono::TimeDelta::hours(hours);
+        }
+
+        fn check(&self, internet: bool) -> Value {
+            self.home.internet.store(internet, Ordering::SeqCst);
+            self.m.check(true, false).ok().unwrap();
+            self.m.state().unwrap()
+        }
+
+        fn help(&self) -> Value {
+            self.m.state().unwrap()["help"].clone()
+        }
+
+        fn says(&self, command: Value) -> Vec<Value> {
+            drain(&self.events);
+            self.m.handle(command);
+            until_over(&self.events)
+        }
+
+        fn end(self) {
+            let folder = self.folder.clone();
+            drop(self);
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+
+    /// Held by the tests that need A2's cards to stay, or change them.
+    static CARDS: Mutex<()> = Mutex::new(());
+
+    /// The app's own cards with another number, and `change` made in them.
+    fn cards(version: u32, change: impl Fn(&mut Value)) -> Vec<u8> {
+        let mut cards: Value = serde_json::from_str(a2_rules::BUILT_IN).unwrap();
+        cards["version"] = json!(version);
+        change(&mut cards);
+        cards.to_string().into()
+    }
+
+    /// The fault, the restart that doesn't help, the yes, the answer on the next day, and what
+    /// our server gets.
+    #[test]
+    fn a_fault_from_the_first_check_to_our_server() {
+        let web = Web::new(|first| if first.starts_with("POST") { reply("202 A", b"") } else { reply("204 N", b"") });
+        let h = Helper::new("help", Some(web.server(&[&key(1)])));
+        assert_eq!(h.help()["newest"], Value::Null);
+        let state = h.check(false);
+        let id = state["report"]["scan_id"].clone();
+        assert!(h.m.tell(id.as_i64().unwrap(), "light", Some("fine")).is_ok());
+        let (_, said) = press(&h.m, &h.events, json!({"password": SECRET}));
+        assert_eq!(visited(&said).0, "no-help");
+        let help = h.help();
+        assert_eq!((&help["ask"], &help["question"], &help["share"]), (&json!(false), &Value::Null, &Value::Null));
+        h.later(21);
+        let question = h.help()["question"].clone();
+        assert_eq!((&question["kind"], question["answers"].as_array().unwrap().len()), (&json!("is_it_back"), 11));
+
+        // Answered. Nothing goes anywhere before the yes, and the page shows what would go.
+        h.says(json!({"do": "case_answer", "case": question["case"], "answer": "paid"}));
+        h.later(2);
+        h.check(true);
+        h.m.sync().unwrap();
+        let got = web.got();
+        assert!(got.len() == 1 && got[0].starts_with("GET /v1/cards?have="), "{got:?}");
+        let help = h.help();
+        assert_eq!((&help["ask"], &help["question"]), (&json!(true), &Value::Null));
+        assert!(
+            help["newest"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["value"]["en"] == "\u{2068}TP-Link TL-WR840N (tplink_gdpr)\u{2069}")
+        );
+        let raw = help["newest_raw"].as_str().unwrap().to_string();
+
+        h.says(json!({"do": "share", "yes": true}));
+        let help = h.help();
+        assert_eq!(
+            (&help["share"], &help["ask"], &help["waiting"][0]["raw"]),
+            (&json!(true), &json!(false), &json!(raw))
+        );
+        h.m.sync().unwrap();
+        assert!(web.got().is_empty(), "less than an hour ago");
+        h.later(2);
+        h.m.sync().unwrap();
+        let got = web.got();
+        assert!(got[0].starts_with("POST /v1/cases") && got.len() == 2);
+        assert_eq!(got[0].split_once("\r\n\r\n").unwrap().1, raw, "what was shown is what is sent");
+        for word in
+            ["company_light", "told_no_red", r#"[{"what":"restart_router","end":"no-help"}]"#, r#""solved_by":"paid""#]
+        {
+            assert!(raw.contains(word), "{word}: {raw}");
+        }
+        for word in PRIVATE {
+            assert!(!got.concat().to_lowercase().contains(&word.to_lowercase()), "{word}");
+        }
+        let help = h.help();
+        assert_eq!((&help["sent_count"], help["waiting"].as_array().unwrap().len()), (&json!(1), 0));
+        assert_eq!(help["sent"].as_array().unwrap().len(), 1);
+
+        // Solved by the app itself, and the case is taken out again before it's sent.
+        let state = h.check(false);
+        h.m.tell(state["report"]["scan_id"].as_i64().unwrap(), "light", Some("fine")).ok().unwrap();
+        h.home.internet.store(true, Ordering::SeqCst);
+        let state = h.check(true);
+        let question = &state["help"]["question"];
+        assert_eq!(question["kind"], "what_helped");
+        h.says(json!({"do": "case_answer", "case": question["case"], "answer": null}));
+        let waiting = h.help()["waiting"].clone();
+        assert_eq!(waiting.as_array().unwrap().len(), 1);
+        h.says(json!({"do": "case_drop", "case": waiting[0]["id"]}));
+        assert_eq!(h.help()["waiting"], json!([]));
+        h.end();
+    }
+
+    /// The question about yesterday stands behind a fault of just now in another place.
+    #[test]
+    fn a_new_fault_is_more_important_than_the_question() {
+        let h = Helper::new("help-under", Some(Web::new(|_| None).server(&[&key(1)])));
+        let question = |state: &Value| {
+            let its = &state["help"]["question"];
+            (its["kind"].as_str().unwrap_or_default().to_string(), its["under"].clone())
+        };
+        h.check(false);
+        h.later(21);
+        assert_eq!(question(&h.m.state().unwrap()), ("is_it_back".into(), json!(false)), "it's about this fault");
+        *h.home.wifi.lock().unwrap() = "Office".into();
+        assert_eq!(question(&h.check(true)), ("is_it_back".into(), json!(false)), "no fault here");
+        assert_eq!(question(&h.check(false)), ("is_it_back".into(), json!(true)));
+        *h.home.wifi.lock().unwrap() = "MarkerWifi".into();
+        h.check(true);
+        *h.home.wifi.lock().unwrap() = "Office".into();
+        assert_eq!(question(&h.check(false)), ("what_helped".into(), json!(true)));
+        assert!(!h.m.state().unwrap()["help"].to_string().contains("MarkerWifi"), "the place stays in the engine");
+        h.end();
+    }
+
+    /// What a page could say wrongly changes nothing, and is an error.
+    #[test]
+    fn odd_commands_about_helping() {
+        let _alone = locked(&CARDS);
+        let web = Web::new(|_| None);
+        let h = Helper::new("help-odd", Some(web.server(&[&key(1)])));
+        h.check(false);
+        h.later(21);
+        let before = h.help();
+        let case = before["question"]["case"].clone();
+        for command in [
+            json!({"do": "share"}),
+            json!({"do": "share", "yes": "true"}),
+            json!({"do": "share", "yes": 1}),
+            json!({"do": "case_answer", "case": case}),
+            json!({"do": "case_answer", "answer": "paid"}),
+            json!({"do": "case_answer", "case": "1", "answer": "paid"}),
+            json!({"do": "case_answer", "case": 99, "answer": "paid"}),
+            json!({"do": "case_answer", "case": case, "answer": "app"}),
+            json!({"do": "case_answer", "case": case, "answer": "My name is Ali"}),
+            json!({"do": "case_answer", "case": case, "answer": ["paid"]}),
+            json!({"do": "case_answer", "case": case, "answer": false}),
+            json!({"do": "case_drop"}),
+            json!({"do": "case_drop", "case": case}),
+            json!({"do": "case_drop", "case": -1}),
+        ] {
+            let said = h.says(command.clone());
+            assert!(said.iter().any(|e| e["type"] == "error"), "{command}");
+            assert_eq!(h.help(), before, "{command}");
+        }
+        assert!(web.got().is_empty());
+        h.end();
+    }
+
+    /// Whatever our server does, or if there's none: the same report.
+    #[test]
+    fn a_server_in_trouble_changes_no_report() {
+        let _alone = locked(&CARDS);
+        let story = |name: &str, server: Option<a7_sync::Server>| {
+            let h = Helper::new(&format!("help-{name}"), server);
+            let mut said = vec![];
+            for internet in [true, false] {
+                let state = h.check(internet);
+                h.m.sync().unwrap();
+                h.later(2);
+                if !internet {
+                    let id = state["report"]["scan_id"].as_i64().unwrap();
+                    h.m.tell(id, "light", Some("fine")).ok().unwrap();
+                }
+                let mut state = h.m.state().unwrap();
+                assert_eq!(state["help"].is_null(), name == "none", "{name}");
+                for key in ["help", "checks", "history"] {
+                    state.as_object_mut().unwrap().shift_remove(key); // Times.
+                }
+                let report = state["report"].as_object_mut().unwrap();
+                for key in ["scanned_at", "created_at"] {
+                    report.shift_remove(key);
+                }
+                state["report_text"] = Value::Null; // With the time of the check.
+                if !internet {
+                    state["report"]["problems"][0]["verdict"]["message"] = Value::Null; // So has this.
+                }
+                said.push(state.to_string());
+            }
+            h.end();
+            said
+        };
+        let normal = story("none", None);
+        assert!(normal[1].contains("company_light"));
+        let junk = signed(&key(1), b"{\"version\": 900}");
+        let strange = signed(&key(9), &cards(900, |_| ()));
+        let answers: [(&str, Box<a7_sync::tests::Answer>); 6] = [
+            ("silent", Box::new(|_| None)),
+            ("error", Box::new(|_| reply("500 X", b"<html>"))),
+            ("busy", Box::new(|_| reply("429 X", b""))),
+            ("junk", Box::new(|_| reply("200 OK", b"\0\0junk"))),
+            ("not cards", Box::new(move |_| reply("200 OK", &junk))),
+            ("not ours", Box::new(move |_| reply("200 OK", &strange))),
+        ];
+        for (name, answer) in answers {
+            let web = Web::new(answer);
+            assert_eq!(story(name, Some(web.server(&[&key(1)]))), normal, "{name}");
+            assert!(!web.got().is_empty(), "{name}");
+        }
+        let mut dead = Web::new(|_| None);
+        dead.port = 9;
+        assert_eq!(story("dead", Some(dead.server(&[&key(1)]))), normal);
+    }
+
+    /// A2 looks through every library before it's saved. What comes after a good signature can
+    /// still be a mistake of ours.
+    #[test]
+    fn only_cards_that_a2_understands() {
+        type Change = fn(&mut Value);
+        let bad: [(&str, Change); 6] = [
+            ("format 4", |c| c["format"] = json!(4)),
+            ("an unknown sign", |c| c["cards"][0]["all"] = json!(["on_the_moon"])),
+            ("an unknown field", |c| c["cards"][0]["run"] = json!("rm")),
+            ("a link", |c| c["cards"][0]["text"]["title"]["en"] = json!("See www.example.org")),
+            ("nearly empty", |c| c["cards"].as_array_mut().unwrap().truncate(1)),
+            ("257 KB", |c| c["cards"][0]["text"]["meaning"]["en"] = json!("a ".repeat(257 * 512))),
+        ];
+        let _alone = locked(&CARDS);
+        let version = a2_rules::library_version();
+        let all = bad.map(|(name, change)| (name, cards(90_000, change)));
+        let old = ("not newer", cards(1, |_| ()));
+        for (name, library) in all.into_iter().chain([old]) {
+            let file = signed(&key(1), &library);
+            let web = Web::new(move |_| reply("200 OK", &file));
+            let h = Helper::new("help-bad", Some(web.server(&[&key(1)])));
+            h.check(true);
+            h.m.sync().unwrap();
+            assert_eq!(web.got().len(), 1, "{name}");
+            assert!(h.m.cache().unwrap().libraries().unwrap().is_empty(), "{name}");
+            h.end();
+        }
+        assert_eq!(a2_rules::library_version(), version);
+    }
+
+    /// New cards are saved first and used then. If the app is closed in between, they're used
+    /// at its next start. A stored one that isn't right any more, or is older than the app's
+    /// own, isn't. All tests of this program share A2's cards, so only the number is new here; that a
+    /// new card is really used is tried in A2, and with everything around it in server/tests/circle.py.
+    #[test]
+    fn newer_cards_come_and_stay() {
+        let _alone = locked(&CARDS);
+        let with_new = |version: u32| cards(version, |_| ());
+        let file = signed(&key(2), &with_new(200));
+        let web = Web::new(move |first| {
+            let have: u32 = first.split_once("have=").unwrap().1.split(' ').next().unwrap().parse().unwrap();
+            if have < 200 { reply("200 OK", &file) } else { reply("204 N", b"") }
+        });
+        let server = Some(web.server(&[&key(1), &key(2)]));
+        let h = Helper::new("help-cards", server.clone());
+        assert_eq!(h.help()["library"]["new"], false);
+        h.check(false);
+        h.m.sync().unwrap();
+        assert!(web.got().is_empty(), "the last check found no internet");
+        let before = h.check(true)["report"].clone();
+        h.m.sync().unwrap();
+        assert_eq!(h.help()["library"], json!({"version": 200, "new": true}));
+        assert_eq!(h.m.state().unwrap()["report"], before, "the report on the screen stays");
+        let state = h.check(false);
+        assert!(first(&state)["technical"].as_str().unwrap().contains("card ask_light, library 200"));
+        h.check(true);
+        h.later(2);
+        h.m.sync().unwrap();
+        assert!(web.got().last().unwrap().starts_with("GET /v1/cards?have=200 "));
+
+        // Closed between saving and using: only A6 knows of number 201. Number 202 is damaged.
+        let cache = h.m.cache().unwrap();
+        cache.write_library(201, &signed(&key(1), &with_new(201))).unwrap();
+        let mut damaged = signed(&key(1), &with_new(202));
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 1;
+        cache.write_library(202, &damaged).unwrap();
+        drop(cache);
+        let h = h.again(server);
+        h.m.start_helpers();
+        assert_eq!(a2_rules::library_version(), 201);
+
+        // One that isn't from us, and one that is older than the app's own.
+        let cache = h.m.cache().unwrap();
+        for file in [signed(&key(3), &with_new(203)), signed(&key(1), &cards(2, |_| ()))] {
+            cache.write_library(203, &file).unwrap();
+            h.m.start_helping().unwrap();
+            assert_eq!(a2_rules::library_version(), 201);
+        }
+        drop(cache);
+        h.end();
+    }
+
+    /// The thread waits for the end of a check, and ends together with the app.
+    #[test]
+    fn the_server_is_asked_after_a_check() {
+        let web = Web::new(|_| reply("204 N", b""));
+        let h = Helper::new("help-thread", Some(web.server(&[&key(1)])));
+        h.m.start_helpers();
+        let wait = |n: usize| {
+            let end = Instant::now() + Duration::from_secs(8); // Sooner than the first round by itself.
+            let mut got = vec![];
+            while got.len() < n && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+                got.extend(web.got());
+            }
+            got
+        };
+        h.check(true);
+        assert_eq!(wait(1).len(), 1);
+        // Not again within the hour, and not while something else is going on.
+        h.check(true);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(web.got().is_empty());
+        h.later(2);
+        let busy = h.m.start().ok().unwrap();
+        h.m.ring();
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(web.got().is_empty());
+        drop(busy);
+        assert_eq!(wait(1).len(), 1);
+        let gone = Arc::downgrade(&h.m);
+        h.end();
+        assert!(gone.upgrade().is_none());
     }
 
     fn adapter_off() -> Value {

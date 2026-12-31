@@ -8,9 +8,12 @@
 //! rollbacks (A4) from A6, and saves the report there. It never talks to the
 //! other engines, and uses no internet: every text is a template in this file.
 //!
-//! VERSION: 0.5.1
+//! VERSION: 0.6.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- Words for a finished fault that a person can share (`describe_case`): each field
+//!          in a sentence, so that it can be read before anything is sent. And the question
+//!          what helped.
 //! 0.5.1 -- The history says "Restarted the router" only if it was. Words for a VPN that is
 //!          on after a restart, and for 3 sign-ins that failed for whatever reason.
 //! 0.5.0 -- The words for restarting the router from a phone. After a restart that
@@ -44,7 +47,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.5.1";
+pub const VERSION: &str = "0.6.0";
 
 /// The same text in both languages.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -1598,17 +1601,186 @@ fn apply_verdict(report: &mut Value, verdict: &Value) {
 }
 
 // ---- Helping others (A7) ----
-// Not built yet. Owner A, step34-plan.md 8.4 and 12.
 
-/// A case as rows for a person, one for each of its fields: [{"label":{},"value":{}}].
-pub fn describe_case(_case: &Value) -> Vec<Value> {
-    vec![]
+/// One field of a case or more, as a person reads it.
+struct Row {
+    /// The fields that it stands for. A test compares them with those of a case.
+    fields: &'static [&'static str],
+    label: Text,
+    value: Text,
+    note: Option<Text>,
+}
+
+/// Lines below each other, or `none` if there aren't any.
+fn lines_of(lines: Vec<Text>, none: Text) -> Text {
+    if lines.is_empty() {
+        return none;
+    }
+    let all = |pick: fn(&Text) -> &str| lines.iter().map(pick).collect::<Vec<_>>().join("\n");
+    t(all(|line| &line.en), all(|line| &line.ar))
+}
+
+/// A sign of a case. A word that has no text is shown as it is: nothing is sent unseen.
+fn describe_case_sign(sign: &str) -> Text {
+    let as_it_is = || t(own(&json!(sign)), own(&json!(sign)));
+    let title = |rule: &str| explain(&json!({"rule_id": rule, "evidence": {"device": "phone"}})).title;
+    match sign.split_once(':') {
+        Some(("problem", rule)) => {
+            let title = title(rule);
+            t(format!("Problem: {}", title.en), format!("مشكلة: {}", title.ar))
+        }
+        Some(("note", rule)) => {
+            let title = title(rule);
+            t(format!("Note: {}", title.en), format!("ملاحظة: {}", title.ar))
+        }
+        Some(_) => as_it_is(),
+        None => match sign {
+            "goal_home" => t("You wanted to fix the home internet.", "أردت إصلاح إنترنت البيت."),
+            "goal_mobile" => t("You wanted to fix mobile data.", "أردت إصلاح بيانات الموبايل."),
+            "goal_open" => t("Nobody said what should be fixed.", "لم يقل أحد ما الذي يجب إصلاحه."),
+            _ => describe_sign(sign).unwrap_or_else(as_it_is),
+        },
+    }
+}
+
+fn describe_solution(word: &str) -> Text {
+    match word {
+        "app" => t("A repair in the app", "إصلاح من التطبيق"),
+        "restart" => t("I restarted the router", "أعدت تشغيل الراوتر"),
+        "phone_restart" => t("I restarted the phone", "أعدت تشغيل الهاتف"),
+        "cable" => t("A wire was loose", "كان أحد الأسلاك مرتخياً"),
+        "power" => t("The electricity came back", "عادت الكهرباء"),
+        "company" => t("The company fixed it", "أصلحته الشركة"),
+        "paid" => t("I paid or renewed", "دفعت أو جددت الاشتراك"),
+        "settings" => t("I changed a setting", "غيّرت أحد الإعدادات"),
+        "router_changed" => t("A new router or a new setting in it", "راوتر جديد أو تغيير في إعداداته"),
+        "itself" => t("It came back by itself", "عاد وحده"),
+        "other" => t("Something else, or I don't know", "شيء آخر أو لا أعرف"),
+        "not_yet" => t("Still not working", "ما زال لا يعمل"),
+        other => t(own(&json!(other)), own(&json!(other))),
+    }
+}
+
+fn case_rows(case: &Value) -> Vec<Row> {
+    let same = |text: String| t(text.clone(), text);
+    let row = |fields, label, value| Row { fields, label, value, note: None };
+    let nothing = || t("Nothing", "لا شيء");
+
+    let router = &case["router"];
+    let name = ["brand", "model"].iter().filter_map(|key| router[*key].as_str()).collect::<Vec<_>>().join(" ");
+    let router = match (name.is_empty(), router["family"].as_str()) {
+        (true, None) => t("Not known", "غير معروف"),
+        (_, None) => same(own(&json!(name))),
+        (_, Some(family)) => same(own(&json!(format!("{name} ({family})").trim()))),
+    };
+    let signs = list(&case["signs"]).iter().map(|sign| describe_case_sign(sign.as_str().unwrap_or("?"))).collect();
+
+    let (who, sure) = (field(case, "who"), field(case, "sure"));
+    let blame = match describe_blame(who, "probably") {
+        // The report gives no name if it isn't sure. Here it has to say what is sent.
+        named if sure == "unsure" && !who.is_empty() => {
+            let name = |text: &str| text.split_once(": ").map_or(text, |(_, name)| name).to_string();
+            t(format!("Perhaps: {}", name(&named.en)), format!("ربما: {}", name(&named.ar)))
+        }
+        _ => describe_blame(who, sure),
+    };
+    let card = own(&case["card"]);
+    let verdict = t(format!("{} (card {card})", blame.en), format!("{} (البطاقة {card})", blame.ar));
+
+    let tried = |step: &Value| {
+        let what = describe_action(field(step, "what"), "", &Value::Null);
+        let end = match field(step, "end") {
+            "fixed" => t("solved", "حُلّت المشكلة"),
+            "already-gone" => t("the problem was gone already", "كانت المشكلة قد انتهت"),
+            "not-yet" => t("not solved yet", "لم تُحل بعد"),
+            "no-help" => t("it didn't help", "لم يفد ذلك"),
+            "unconfirmed" => t("not known whether it helped", "لا نعرف إن أفاد ذلك"),
+            "failed" => t("it didn't work", "لم ينجح ذلك"),
+            other => same(own(&json!(other))),
+        };
+        t(format!("{}: {}", what.en, end.en), format!("{}: {}", what.ar, end.ar))
+    };
+    let ai = &case["ai"];
+    let advice = if ai.is_null() {
+        nothing()
+    } else {
+        let what = match field(ai, "pick").split_once(':') {
+            Some(("ask", question)) => {
+                let text = &describe_question(question, &Value::Null)["text"];
+                t(field(text, "en"), field(text, "ar"))
+            }
+            Some(("do", action)) => describe_action(action, "", &Value::Null),
+            Some(("card", card)) => {
+                let card = own(&json!(card));
+                t(format!("The card {card}"), format!("البطاقة {card}"))
+            }
+            Some(("check", _)) => t("Check again", "افحص مرة أخرى"),
+            _ => nothing(),
+        };
+        let more = own(&json!(format!("{}, {}", field(ai, "model"), field(ai, "sure"))));
+        t(format!("{} ({more})", what.en), format!("{} ({more})", what.ar))
+    };
+    let end = match (field(case, "result"), case["solved_by"].as_str()) {
+        ("solved", Some(word)) => {
+            let how = describe_solution(word);
+            t(format!("Solved. {}", how.en), format!("انتهت المشكلة. {}", how.ar))
+        }
+        ("solved", None) => t("Solved. Nobody said how", "انتهت المشكلة. لم يقل أحد كيف"),
+        ("unsolved", _) => t("Not solved", "لم تُحل المشكلة"),
+        _ => t("Nobody said", "لم يقل أحد"),
+    };
+    vec![
+        row(&["day"], t("Day", "اليوم"), same(own(&case["day"]))),
+        row(&["router"], t("Router", "الراوتر"), router),
+        row(&["signs"], t("What the app saw", "ما رآه التطبيق"), lines_of(signs, nothing())),
+        row(&["card", "who", "sure"], t("Its verdict", "حكمه"), verdict),
+        row(
+            &["tried"],
+            t("What was tried", "ما جُرّب"),
+            lines_of(list(&case["tried"]).iter().map(tried).collect(), nothing()),
+        ),
+        row(&["ai"], t("The helper's suggestion", "اقتراح المساعد"), advice),
+        row(&["result", "solved_by"], t("How it ended", "كيف انتهى"), end),
+        row(&["app"], t("App version", "إصدار التطبيق"), same(own(&case["app"]))),
+        row(&["library"], t("Card version", "إصدار البطاقات"), same(own(&case["library"]))),
+        Row {
+            fields: &["id", "format"],
+            label: t("Random number", "رقم عشوائي"),
+            value: same(own(&json!(format!("{} ({})", field(case, "id"), case["format"])))),
+            note: Some(t(
+                "Only so that nothing is counted twice. It's new for each case.",
+                "فقط كي لا يُحسب شيء مرتين. وهو جديد لكل حالة.",
+            )),
+        },
+    ]
+}
+
+/// A case as rows for a person, field by field: [{"label":{},"value":{},"note":{}|null}]. A
+/// value can have several lines.
+pub fn describe_case(case: &Value) -> Vec<Value> {
+    let row = |row: &Row| json!({"label": row.label, "value": row.value, "note": row.note});
+    case_rows(case).iter().map(row).collect()
+}
+
+/// The fields of a case that `describe_case` puts into words, for the test that none is
+/// missing.
+pub fn described_fields() -> Vec<&'static str> {
+    case_rows(&Value::Null).iter().flat_map(|row| row.fields).copied().collect()
 }
 
 /// What the app asks about a case, "what_helped" or "is_it_back":
-/// {"text":{},"answers":[{"id":"company","text":{}}]}.
-pub fn describe_case_question(_kind: &str) -> Value {
-    Value::Null
+/// {"text":{},"answers":[{"id":"company","text":{}}]}. `answers` are A7's words for it.
+pub fn describe_case_question(kind: &str, answers: &[&str]) -> Value {
+    let text = match kind {
+        "is_it_back" => t(
+            "Yesterday something was wrong with your internet. Is it back? What helped?",
+            "كان في الإنترنت عندك مشكلة. هل عاد؟ وما الذي أفاد؟",
+        ),
+        "what_helped" => t("It works again. What helped?", "عاد الإنترنت. ما الذي أفاد؟"),
+        _ => return Value::Null,
+    };
+    let answer = |id: &&str| json!({"id": id, "text": describe_solution(id)});
+    json!({"text": text, "answers": answers.iter().map(answer).collect::<Vec<_>>()})
 }
 
 // ---- The smart helper (AI1) ----
@@ -2736,5 +2908,62 @@ mod tests {
         assert_eq!(make(&db, &key, None, &[]).unwrap().1["facts"]["goal"], "mobile");
         drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Nothing is sent that the person can't read before.
+    #[test]
+    fn a_case_in_words() {
+        let case = json!({
+            "format": 1, "id": "5f0c6a1e9b7d4c02a3e8f1d6b94c7720", "app": "0.4.0", "day": "2027-01-10", "library": 4,
+            "router": {"brand": "TP-Link", "family": "tplink_gdpr", "model": "TL-WR840N"},
+            "signs": ["goal_home", "internet_down", "note:wps_enabled", "problem:internet_unreachable", "told_no_red"],
+            "card": "company_light", "who": "company", "sure": "probably",
+            "tried": [{"what": "restart_router", "end": "no-help"}, {"what": "visit_wifi", "end": "not-yet"}],
+            "ai": {"model": "gemma-4-e2b-1", "pick": "card:company_up", "sure": "medium"},
+            "result": "solved", "solved_by": "paid"
+        });
+        let bare = |text: &Value| text.as_str().unwrap().replace(['\u{2068}', '\u{2069}'], "");
+        let rows = describe_case(&case);
+        let values: Vec<String> = rows.iter().map(|row| bare(&row["value"]["en"])).collect();
+        assert_eq!(values[0], "2027-01-10");
+        assert_eq!(values[1], "TP-Link TL-WR840N (tplink_gdpr)");
+        assert_eq!(values[2].lines().count(), 5);
+        assert!(
+            values[2].starts_with("You wanted to fix the home internet.\nNothing from the internet arrives.\nNote: ")
+        );
+        assert_eq!(values[3], "Probably: the internet company (card company_light)");
+        assert_eq!(values[4], "Restarted the router: it didn't help\nOpened the Wi-Fi settings: not solved yet");
+        assert_eq!(values[5], "The card company_up (gemma-4-e2b-1, medium)");
+        assert_eq!(values[6..9], ["Solved. I paid or renewed", "0.4.0", "4"]);
+        assert_eq!(values[9], "5f0c6a1e9b7d4c02a3e8f1d6b94c7720 (1)");
+        let arabic = |text: &str| text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+        assert!(rows.iter().all(|row| arabic(row["label"]["ar"].as_str().unwrap())));
+
+        // Whatever is in it stands on the screen: the least, and words that nobody knows.
+        let little = json!({
+            "format": 1, "id": "0", "app": "0.4.0", "day": "2027-01-10", "library": 4,
+            "router": {"brand": null, "family": null, "model": null}, "signs": [], "card": "ask_light",
+            "who": "router", "sure": "unsure", "tried": [], "ai": null, "result": "unknown", "solved_by": null
+        });
+        let words = serde_json::to_string(&describe_case(&little)).unwrap();
+        for word in ["Not known", "Perhaps: the router", "ربما: الراوتر", "Nobody said", "Nothing"] {
+            assert!(words.contains(word), "{word}: {words}");
+        }
+        let odd = json!({"signs": ["brand:x_y"], "tried": [{"what": "new_step", "end": "odd_end"}], "solved_by": "magic", "result": "solved"});
+        let words = serde_json::to_string(&describe_case(&odd)).unwrap();
+        for word in ["brand:x_y", "odd_end", "magic"] {
+            assert!(words.contains(word), "{word}: {words}");
+        }
+    }
+
+    #[test]
+    fn questions_about_a_case() {
+        let question = describe_case_question("is_it_back", &["not_yet", "cable"]);
+        assert_eq!(
+            question["answers"][1],
+            json!({"id": "cable", "text": {"en": "A wire was loose", "ar": "كان أحد الأسلاك مرتخياً"}})
+        );
+        assert_ne!(question["text"], describe_case_question("what_helped", &[])["text"]);
+        assert_eq!(describe_case_question("age", &["paid"]), Value::Null);
     }
 }

@@ -229,6 +229,19 @@ dt { color: var(--soft); } dd { margin: 0; overflow-wrap: anywhere; font-weight:
 #front .inner { padding-top: 1.25rem; }
 #front .text { color: #fff; }
 
+/* What helped, and what would be sent. "Still not working" comes first: whoever sees that needs nothing else here. */
+.asks { display: flex; flex-direction: column; gap: .75rem; padding-bottom: 1rem; margin-bottom: .25rem; border-bottom: 2px solid var(--line); }
+.asks > .row { min-height: 0; padding: 0; }
+.asks .pic { width: 3.5rem; height: 3rem; }
+.helped { display: flex; flex-wrap: wrap; gap: .5rem; }
+.helped button { flex: 1 1 9rem; min-height: 52px; padding: .375rem .625rem; border: 2px solid var(--ink); border-radius: 12px; font-weight: 700; line-height: 1.3; text-align: center; }
+.helped [data-k=helped-not_yet] { flex-basis: 100%; }
+.helped button:active { background: var(--paper-2); }
+.case { display: block; }
+.case dt { font-size: .9375rem; }
+.case dd { white-space: pre-line; }
+.case dd + dt { margin-top: .625rem; padding-top: .625rem; border-top: 2px solid var(--line); }
+
 /* More */
 .choice { display: flex; flex-wrap: wrap; gap: .625rem; }
 .choice button { flex: 1 1 5.5rem; min-height: 56px; border: 2px solid var(--line); border-radius: 12px; display: flex; flex-direction: column; align-items: center;
@@ -274,7 +287,7 @@ dialog[open] { animation: rise .26s cubic-bezier(.2, .8, .3, 1); }
 .band { display: block; width: 100%; height: 1rem; }
 .sheet-steps li { display: flex; gap: .75rem; padding: .375rem 0; align-items: baseline; }
 .sheet-steps li > b { flex: none; width: 1.875rem; height: 1.875rem; line-height: 1.875rem; text-align: center; background: var(--ink); color: var(--paper); border-radius: 50%; }
-#toast { position: fixed; inset-inline: 1rem; bottom: 5.5rem; margin: auto; width: fit-content; max-width: calc(100% - 2rem); background: var(--ink); color: var(--paper);
+#toast { position: fixed; pointer-events: none; inset-inline: 1rem; bottom: 5.5rem; margin: auto; width: fit-content; max-width: calc(100% - 2rem); background: var(--ink); color: var(--paper);
   padding: .75rem 1.125rem; border-radius: 12px; font-weight: 600; z-index: 5; }
 
 @media (min-aspect-ratio: 1/1) and (min-width: 560px) {
@@ -1517,10 +1530,10 @@ const PAGES = {
       el("ul", { class: "rows", style: "margin-top:.5rem" }, el("li", {}, row(pic("p-diary", "pic"), t("history"), t("history_text"), () => go("history"), "history")),
         state.report && el("li", {}, row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share")),
         el("li", {}, row(pic("d-router", "pic device"), t("rc"), t("rc_why"), () => go("router"), "router")),
-        state.help && el("li", {}, row(pic("zajil", "pic"), t("help"), null, () => go("help"), "help")), state.ai && el("li", {}, row(pic("d-other", "pic device"), t("ai"), null, () => go("ai"), "ai"))),
+        state.help && el("li", {}, row(pic("zajil", "pic"), t("help"), t("help_why"), () => { go("help"); send({ do: "show" }); }, "help")), state.ai && el("li", {}, row(pic("d-other", "pic device"), t("ai"), null, () => go("ai"), "ai"))),
       (permission("nearby", "", "") || permission("wifi_name", "", "")) && el("h2", {}, t("permissions")),
       el("ul", { class: "rows" }, permission("nearby", t("p_nearby"), t("may_look_text")), permission("wifi_name", t("p_wifi"), t("p_wifi_text"))),
-      el("h2", {}, t("privacy")), el("div", { class: "row" }, pic("p-lock", "pic"), el("div", {}, t("privacy_text"))),
+      el("h2", {}, t("privacy")), el("div", { class: "row" }, pic("p-lock", "pic"), el("div", {}, t("privacy_text"), state.help && el("p", { style: "margin-top:.5rem" }, t("help_privacy")))),
       state.version && el("p", { class: "soft" }, `${t("version")} `, el("bdi", {}, state.version)))];
   },
 };
@@ -1722,13 +1735,88 @@ const SHEETS = {
   },
 };
 
-/* ---- Helping others (A7). Not built yet: owner A, step34-plan.md 12. The words of it belong here too. ---- */
-Object.assign(WORDS.en, { help: "Help Zajil learn" });
-Object.assign(WORDS.ar, { help: "ساعد زاجل على التعلم" });
+/* ---- Helping others (A7): what helped, and whether it may be sent. The rows of a case come from the engine, so nothing is sent that isn't here. ---- */
+Object.assign(WORDS.en, { help: "Help Zajil learn", help_why: "What you share with us, if you want to",
+  help_title: "Help Zajil learn?", help_text: "When a fault is over, the app sends us what it saw and what helped, so that others get help sooner. No names, no Wi-Fi name, no passwords, no addresses, and nothing that says who you are.",
+  help_honest: "What was sent can't be taken back, because we can't tell whose it is. You can stop at any time in \"More\".", help_exactly: "Exactly this would be sent:", help_raw: "Letter for letter", help_yes: "Yes, help", help_no: "No",
+  help_on: "You're helping. Thank you!", help_off: "You aren't helping now. Nothing is sent.", help_first: "When a fault is over, you see here exactly what would be sent. Only then does Zajil ask you.", help_look: "See what would be sent", help_stop: "Stop helping",
+  help_waiting: "Waiting to be sent", help_sent: "Sent", help_count: (n) => `Sent so far: ${n}`, help_delete: "Delete", help_cards: (n) => `Zajil's cards: version ${n}`, help_new: (n) => `Zajil has learned something new (version ${n}).`,
+  help_thanks: "Thank you!", help_drop: "Don't ask about this", help_privacy: "If you agree, finished cases are sent to us without anything that says who you are. The app also asks our server for newer advice; it only sends the number of the version it has." });
+Object.assign(WORDS.ar, { help: "ساعد زاجل على التعلم", help_why: "ما تشاركه معنا إذا أردت",
+  help_title: "هل تساعد زاجل على التعلم؟", help_text: "بعد انتهاء العطل يرسل التطبيق إلينا ما رآه وما الذي أفاد، ليحصل غيرك على المساعدة أسرع. بلا أسماء، ولا اسم الشبكة، ولا كلمات مرور، ولا عناوين، ولا أي شيء يدل عليك.",
+  help_honest: "لا يمكن استرجاع ما أُرسل، لأننا لا نعرف لمن هو. يمكنك التوقف في أي وقت من «المزيد».", help_exactly: "هذا بالضبط ما سيُرسل:", help_raw: "حرفاً بحرف", help_yes: "نعم، أساعد", help_no: "لا",
+  help_on: "أنت تساعد. شكراً لك!", help_off: "أنت لا تساعد الآن. لا يُرسل أي شيء.", help_first: "بعد انتهاء أي عطل ترى هنا بالضبط ما سيُرسل، وعندها فقط يسألك زاجل.", help_look: "انظر ما الذي سيُرسل", help_stop: "أوقف المساعدة",
+  help_waiting: "بانتظار الإرسال", help_sent: "أُرسلت", help_count: (n) => `عدد ما أُرسل حتى الآن: ${n}`, help_delete: "احذف", help_cards: (n) => `بطاقات زاجل: الإصدار ${n}`, help_new: (n) => `تعلّم زاجل شيئاً جديداً (الإصدار ${n}).`,
+  help_thanks: "شكراً لك!", help_drop: "لا تسألني عن هذا", help_privacy: "إذا وافقت، تُرسل إلينا الحالات المنتهية بدون أي شيء يدل عليك. ويسأل التطبيق خادمنا عن نصائح أحدث، ولا يرسل إلا رقم الإصدار الذي عنده." });
+
+/** The question about this case waits until the app is opened again. */
+let notNow = null;
+const helping = () => (state && state.help) || null;
+const asksNow = () => { const q = helping() && state.help.question; return q && q.case !== notNow ? q : null; };
+function tellHelped(q, answer) {
+  if (!isBusy() && performance.now() - told > 1500) {
+    told = performance.now();
+    sheet = null;
+    notNow = q.case;
+    send({ do: "case_answer", case: q.case, answer });
+    if (answer) {
+      toast(t("help_thanks"));
+    }
+    draw();
+  }
+}
+const helpedAnswers = (q) => el("div", { class: "helped", role: "group", "aria-label": say(q.text) }, [...q.answers].sort((a, b) => (b.id === "not_yet") - (a.id === "not_yet")).map((a) => el("button", { "data-k": `helped-${a.id}`, click: () => tellHelped(q, a.id) }, say(a.text))));
+const notNowLinks = (q) => el("div", { class: "pair" }, link(t("later"), () => { notNow = q.case; sheet = null; draw(); }), link(t("help_drop"), () => tellHelped(q, null)));
 /** What the panel shows of it: the question after a fault, "first" if there's no new fault and "under" the report if there is, and the offer to share, always "under" it. */
-const followUp = (place) => [];
-PAGES.help = () => gone();
-SHEETS.share = () => null;
+const followUp = (place) => {
+  const q = asksNow(), fault = q && q.under === true && !isOld(); // The result on the screen is about another fault.
+  if (place === "first") {
+    return q && !fault ? [el("div", { class: "asks" }, el("div", { class: "row" }, pic("zajil", "pic"), el("div", {}, el("h2", {}, say(q.text)))), helpedAnswers(q), notNowLinks(q))] : [];
+  }
+  return [q && fault && row(pic("zajil", "pic"), say(q.text), null, () => showSheet({ name: "helped" }), "helped"),
+    helping() && state.help.ask && row(pic("zajil", "pic"), t("help"), t("help_look"), () => showSheet({ name: "share" }), "share-case")];
+};
+const caseRows = (rows) => el("dl", { class: "case" }, rows.flatMap((r) => [el("dt", {}, say(r.label)), el("dd", {}, say(r.value), r.note && el("small", {}, say(r.note)))]));
+const rawCase = (raw, k) => raw && fold(t("help_raw"), k, el("p", { class: "technical", dir: "ltr" }, String(raw)));
+SHEETS.helped = () => {
+  const q = asksNow();
+  if (!q) {
+    sheet = null;
+    return null;
+  }
+  return [heading(say(q.text)), helpedAnswers(q), notNowLinks(q)];
+};
+/** Nobody can say yes here before seeing a whole case. */
+SHEETS.share = () => {
+  const help = helping(), choose = (yes) => () => {
+    sheet = null;
+    send({ do: "share", yes });
+    if (yes) {
+      toast(t("help_thanks"));
+    }
+    draw();
+  };
+  if (!help || !help.newest || help.share === true) {
+    sheet = null;
+    return null;
+  }
+  return [heading(t("help_title")), para(t("help_text")), el("h2", {}, t("help_exactly")), caseRows(help.newest), rawCase(help.newest_raw, "raw-newest"), para(t("help_honest")),
+    el("div", { class: "pair" }, second(t("help_yes"), choose(true), { k: "help-yes" }), second(t("help_no"), choose(false), { k: "help-no" }))];
+};
+PAGES.help = () => {
+  const help = helping();
+  if (!help) {
+    return gone();
+  }
+  const on = help.share === true, version = help.library.version;
+  return [topbar(), inner(heading(t("help")), ...notes(), help.library.new && el("div", { class: "note", style: "border-color:var(--good);background:var(--good-bg)" }, pic("zajil", "pic"), el("div", {}, el("p", {}, t("help_new")(version)))),
+    el("p", { class: "blame" }, sign(on ? "good" : "unknown"), el("span", {}, t(on ? "help_on" : "help_off"))), para(t("help_text")), !on && !help.newest && para(t("help_first")), para(t("help_honest"), "soft"),
+    on ? second(t("help_stop"), () => send({ do: "share", yes: false }), { k: "help-stop" }) : help.newest && big(t("help_look"), () => showSheet({ name: "share" }), { k: "help-look" }),
+    help.waiting.length > 0 && el("h2", { class: "group" }, t("help_waiting")), help.waiting.map((c) => el("div", { "data-case": c.id }, caseRows(c.rows), rawCase(c.raw, `raw-${c.id}`),
+      second(t("help_delete"), () => send({ do: "case_drop", case: c.id }), { k: `drop-${c.id}` }))),
+    help.sent_count > 0 && para(t("help_count")(help.sent_count)), help.sent.length > 0 && fold(t("help_sent"), "sent", ...help.sent.map((rows) => el("div", { style: "padding-bottom:1.5rem" }, caseRows(rows)))),
+    para(t("help_cards")(version), "soft"))];
+};
 
 /* ---- The smart helper (AI1). Not built yet: owner C, step34-plan.md 11.5 and 12. The words of it belong here too. ---- */
 Object.assign(WORDS.en, { ai: "Smart helper" });

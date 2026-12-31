@@ -18,9 +18,15 @@
 //! over the Wi-Fi that was checked, in the way of the router's own page. That isn't safe
 //! from somebody on the same Wi-Fi, see "Limits of the restart" in README.md.
 //!
-//! VERSION: 0.3.1
+//! If the app was built with the address of our server, a person can agree to share finished
+//! faults, and newer advice comes from there (`a7_sync.rs`). Nothing else ever leaves the phone.
+//!
+//! VERSION: 0.4.0
 //!
 //! CHANGELOG
+//! 0.4.0 -- Helping others: the page asks what helped, shows exactly what would be sent, and
+//!          sends it only after a yes. None of it is there if the app was built without the
+//!          address of our server. Tests can set the clock.
 //! 0.3.1 -- A saved password goes to a router only if that says which one it is, and it's
 //!          the one that took it. No password is sent over a Wi-Fi of which Android
 //!          doesn't say that it has one. While the router's password is on the screen,
@@ -67,7 +73,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.3.1";
+pub const VERSION: &str = "0.4.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// A longer command can't come from our page.
@@ -972,11 +978,14 @@ mod java {
 }
 
 // ---- Helping others (A7) ----
-// Not built yet. Owner A, step34-plan.md 4 to 8.
 
 impl Phone {
-    /// The time. A test can set the clock.
+    /// The time. In an app for tests `facts.clock` sets it.
     fn now(&self) -> DateTime<Utc> {
+        #[cfg(any(test, feature = "test-server"))]
+        if let Some(clock) = self.facts(false).as_ref().and_then(|facts| facts["clock"].as_str()) {
+            return DateTime::parse_from_rfc3339(clock).expect("a test says the time").to_utc();
+        }
         Utc::now()
     }
 }
@@ -1553,7 +1562,7 @@ mod tests {
     #[test]
     fn every_card_is_a_case() {
         let file: Value = serde_json::from_str(include_str!("tests/phone/cases.json")).unwrap();
-        let mut left: Vec<&str> = a2_rules::cards().collect();
+        let mut left = a2_rules::cards();
         for case in file["cases"].as_array().unwrap() {
             let name = &case["name"];
             let (scan, verdict) = judged(case, &file["parts"]);
@@ -1604,6 +1613,34 @@ mod tests {
             }
         }
         assert!(left.is_empty(), "no situation has these cards: {left:?}");
+    }
+
+    /// The situations again, as signs alone, for `a2_rules --check-library` and the server.
+    /// UPDATE_CASES=1 writes the file anew.
+    #[test]
+    fn the_situations_as_signs_are_up_to_date() {
+        let file: Value = serde_json::from_str(include_str!("tests/phone/cases.json")).unwrap();
+        let mut lines = Vec::new();
+        for case in file["cases"].as_array().unwrap() {
+            let (scan, verdict) = judged(case, &file["parts"]);
+            let usual: Vec<String> = serde_json::from_value(case["usual"].clone()).unwrap();
+            let signs = a2_rules::signs_of(&scan, &case["answers"], &usual);
+            let card = verdict.map_or(Value::Null, |verdict| verdict["card"].clone());
+            // What a case holds is enough to find its card again.
+            assert_eq!(json!(a2_rules::choose(&signs)), card, "{}", case["name"]);
+            let signs = signs.iter().map(|sign| format!("{sign:?}")).collect::<Vec<_>>().join(", ");
+            lines.push(format!("  {{\"name\": {}, \"signs\": [{signs}], \"card\": {card}}}", case["name"]));
+        }
+        let about = "What a scan says, as signs alone, and the card that has to come out. Used by a2_rules \
+                     --check-library, on the server too. Made from cases.json by a test in phone.rs: UPDATE_CASES=1.";
+        let new = format!("{{\n\"about\": \"{about}\",\n\"situations\": [\n{}\n]}}\n", lines.join(",\n"));
+        if std::env::var_os("UPDATE_CASES").is_some() {
+            std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/phone/cases_signs.json"), &new).unwrap();
+            return;
+        }
+        // Windows may have the file with other line ends.
+        let old = include_str!("tests/phone/cases_signs.json").replace("\r\n", "\n");
+        assert!(old == new, "tests/phone/cases_signs.json isn't up to date. Run this test with UPDATE_CASES=1");
     }
 
     /// Java should never send such facts, but a crash would be a poor answer.

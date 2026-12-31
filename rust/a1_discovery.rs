@@ -3857,7 +3857,7 @@ filters ICMP outright -- both look identical from ping's output alone.";
     /// from the settings `system::proxy_config` read. The two are looked up
     /// separately: sending the plain-HTTP portal test to an HTTPS-only proxy
     /// gets an error back, which looks just like a captive portal.
-    fn proxy_for(scheme: &str, config: &Value) -> Option<String> {
+    pub fn proxy_for(scheme: &str, config: &Value) -> Option<String> {
         let text = |key: &str| config[key].as_str().map(str::trim).filter(|v| !v.is_empty());
         if let Some(url) = text(&format!("{scheme}_proxy")) {
             return Some(url.to_string()); // Linux

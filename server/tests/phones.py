@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -42,7 +43,7 @@ GOOD = {
         "captive_portal": {"portal_detected": False, "status_code": 204, "error": None}, "clock_drift": {"synchronized": True, "offset_seconds": 1}, "throughput": {"mbps": 21.5},
         "pool_usage": {"subnet": "192.168.77.0/24", "percent_used": 2.4, "used": 6, "total_usable": 254},
         "devices": [{"ip": f"192.168.77.{n}", "mac": MARKERS["bssid"], "vendor": None, "hostname": MARKERS["device"], "open_ports": []} for n in (1, 23, 40)], "router": ROUTER}}
-DOWN = merge(GOOD, {"validated": False, "router_plays": {"password": MARKERS["password"], "states": ["back", "silent", "back"]}, "found": {
+DOWN = merge(GOOD, {"validated": False, "router_plays": {"password": MARKERS["password"], "states": ["back", "silent", "silent", "back"]}, "found": {
     "internet": {"reachable": False}, "dns_resolution": {"any_working": False, "raw_working": False}, "captive_portal": {"status_code": None, "error": "x"},
     "clock_drift": {"synchronized": None, "offset_seconds": None}, "throughput": {"mbps": None}}})
 
@@ -175,6 +176,8 @@ class Real:
         def clean(x):
             if isinstance(x, dict):
                 return {k: clean(v) for k, v in x.items() if k not in ("scan_id", "finding_id", "created_at", "scanned_at", "checked_at", "at", "covers")}
+            if isinstance(x, str):  # The message to the company says when it was.
+                return re.sub(r"\d\d\d\d-\d\d-\d\d|\d\d:\d\d", "TIME", x)
             return [clean(v) for v in x] if isinstance(x, list) else x
         return json.dumps(clean(self.state["report"]), sort_keys=True)
 

@@ -6,6 +6,8 @@
 //! `found.gateway_latency.waited_s` the check waits for the router first, for 3 such parts.
 //! `facts.router_plays` is the router that is restarted, see `Plays`. What it's asked comes out as
 //! {"router": "login admin"}, {"router": "restart"}: never the password.
+//! `facts.clock` is the time, such as "2027-01-10T10:00:00Z". Built with the feature `test-server`, A7 talks to the server
+//! that A7_SERVER and A7_KEYS name when this starts. Without them there is none, as in an app without a server.
 
 use super::*;
 use std::io::{BufRead, Write};
@@ -160,7 +162,7 @@ pub fn look_around(facts: &Value, skip: Skip, stage: &dyn Fn(&'static str)) -> V
     let Some(found) = facts["found"].as_object() else { return a1_discovery::phone::run(facts, skip, stage) };
     let mut facts = facts.clone();
     let pause = Duration::from_millis(facts["stage_ms"].as_u64().unwrap_or(0));
-    for key in ["found", "stage_ms", "refuses", "router_plays"] {
+    for key in ["found", "stage_ms", "refuses", "router_plays", "clock"] {
         facts.as_object_mut().unwrap().shift_remove(key);
     }
     let mut scan = a1_discovery::phone::from_facts(&facts);

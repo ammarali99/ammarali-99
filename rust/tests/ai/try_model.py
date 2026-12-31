@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Is the smart helper's model good enough? Asks it about the 40 unsure situations of picks.json.
+"""Is the smart helper's model good enough? Asks it about the unsure situations of picks.json.
 
-  try_model.py --check               only looks at picks.json: no model, exit code 1 if something is wrong
-  try_model.py --show 3              prints the 3rd question as the model gets it
-  try_model.py --model F.litertlm    the trial. Needs: pip install litert-lm-api==0.21.0
+  try_model.py --check                        only looks at picks.json: no model, exit code 1 if something is wrong
+  try_model.py --rules                        what simple rules without a model would pick
+  try_model.py --show 3 (or H3)               prints a question as the model gets it, in every way of asking
+  try_model.py --model F.litertlm --way why   the trial. Needs: pip install litert-lm-api==0.21.0
 
-The questions, the form of the answer and the settings are those the app would use (step 4 of the plan, 11.4). The model
-runs in a process of its own, as on the phone: if it crashes or hangs, that's a result and not the end of the trial.
-The results go out as GitHub's annotations. The exit code of a trial is always 0: how good the model is, people judge.
+There are two sets. Situations 1 to 40 serve to choose the way of asking (WAYS). H1 to H20 are held out: they were
+written and judged before any of these ways was tried, and only their numbers say how good the model is.
+The model runs in a process of its own, as on the phone: if it crashes or hangs, that's a result and not the end of the
+trial. The results go out as GitHub's annotations. The exit code of a trial is always 0: how good it is, people judge.
 """
 
 import argparse
@@ -35,63 +37,161 @@ SYSTEM = (
     "been tried; a card that fits the facts. Do not repeat what was tried. Choose none if nothing fits. Say how sure you are: "
     "high, medium or low."
 )
-THREADS, CONTEXT, MAX_WRITTEN = 4, 2048, 48
-LOAD_LIMIT, ANSWER_LIMIT = 600, 120  # Seconds. On the phone 60 and 30.
+WHY_FIRST = (
+    " First write in why, in at most 40 words, which causes the facts leave open, and which step tells them apart or removes "
+    "one. Then pick that step."
+)
+THINK_FIRST = " Think it through. Then name the step you choose by its id, and say why in one sentence."
+# Their signs are in none of the situations, so no answer is given away.
+EXAMPLES = """
 
-# The runs, the most important first, in case the time isn't enough: name, wording (0 long, 1 short), order of the choices.
-RUNS = [
-    ("as planned", 0, "listed"),
-    ("choices shuffled", 0, "shuffled"),
-    ("short wording", 1, "listed"),
-    ("cards before questions", 0, "turned"),
-]
+Three examples.
+
+FACTS:
+- The phone isn't on a Wi-Fi.
+- The person wants the home internet to work.
+- The phone sees other Wi-Fi networks, but not the one of the person's home.
+THE RULES SAY: Your Wi-Fi isn't in sight (unsure)
+TRIED: nothing
+CHOICES:
+- ask:at_home: Ask the person: are you at home now?
+- card:router_off: The router or its Wi-Fi is probably off.
+- none: Nothing here fits, or the rules have already said what's needed.
+ANSWER: {"pick": "ask:at_home", "sure": "high"}
+(Away from home the router can't be seen anyway, so this answer decides. The card assumes that the person is at home.)
+
+FACTS:
+- The phone is on a Wi-Fi.
+- Problem: the date of the phone is wrong, so no website is trusted.
+THE RULES SAY: The phone's date is wrong (probably)
+TRIED: nothing
+CHOICES:
+- do:visit_date: Open the phone's date settings, to set the date by itself.
+- check:full: Check everything again, thoroughly. The last check was only a quick one.
+- none: Nothing here fits, or the rules have already said what's needed.
+ANSWER: {"pick": "do:visit_date", "sure": "high"}
+(The cause is known and its repair hasn't been tried.)
+
+FACTS:
+- The phone isn't on a Wi-Fi.
+- The person wants mobile data to work.
+- The mobile signal is very weak here.
+THE RULES SAY: The mobile signal is too weak here (probably)
+TRIED: open mobile data settings: still broken
+CHOICES:
+- card:sim_locked: The SIM card is locked. It wants its PIN first.
+- none: Nothing here fits, or the rules have already said what's needed.
+ANSWER: {"pick": "none", "sure": "high"}
+(A phone with a signal has a working SIM card. The rules have already said to find a better place.)"""
+ONE_STEP = (
+    "You help a phone app find out why the internet does not work. You get the facts and one proposed step. Would an "
+    "experienced technician do exactly this step next? Use only the facts given. Answer no if the facts speak against it, if "
+    "it assumes something that nobody has seen, if it was tried already, or if it can't change or tell anything now. Say how "
+    "sure you are: high, medium or low."
+)
+
+THREADS, CONTEXT = 4, 2048
+MAX_WRITTEN = {"form": 48, "why": 160, "think": 700, "one": 32}
+MAX_THOUGHTS = 450  # Of the 700.
+LOAD_LIMIT, ANSWER_LIMIT = 600, 180  # Seconds. On the phone 60 and 30.
+
+# The ways of asking, chosen before the second trial. Every way is a trial of its own.
+WAYS = {
+    "plain": "only the form, as in the first trial",
+    "why": "the form begins with a short reason",
+    "think": "it thinks without a form, then a second question with the form",
+    "examples": "three worked examples come first",
+    "each": "every choice is a question of its own, and the best one wins",
+}
+# Every trial makes these runs, the most important first in case the time isn't enough: name, order of the choices.
+RUNS = [("as listed", "listed"), ("shuffled", "shuffled")]
 
 
 def in_order(situation, order):
     """The choices in the order of this run. It's the same one each time."""
     listed = situation["choices"]
-    if order == "turned":  # Cards, then repairs, then questions. `none` stays last.
-        return sorted(listed, key=lambda c: ["card", "check", "do", "ask", "none"].index(c.split(":")[0]))
-    if order == "shuffled":
-        dice, mixed = random.Random(situation["name"]), listed[:]
-        while mixed == listed:
-            dice.shuffle(mixed)
-        return mixed
-    return listed
+    if order == "listed":
+        return listed
+    dice, mixed = random.Random(situation["name"]), listed[:]
+    while mixed == listed:
+        dice.shuffle(mixed)
+    return mixed
 
 
-def question(situation, picks, cards, wording=0, order="listed"):
-    """What the model is asked: system, user and the only form that the answer may have."""
+def words(choice, picks, cards):
+    """One choice as an English line."""
+    if not choice.startswith("card:"):
+        return picks["steps"][choice][0]
+    text = cards[choice.split(":")[1]]["text"]
+    return f"{text['title']['en']}. {text['meaning']['en']}"
 
-    def card_words(card):
-        text = cards[card]["text"]
-        if not text:
-            return picks["untitled"][card][wording]
-        return text["title"]["en"] if wording else f"{text['title']['en']}. {text['meaning']['en']}"
 
-    def words(choice):
-        return card_words(choice.split(":")[1]) if choice.startswith("card:") else picks["steps"][choice][wording]
-
-    allowed = in_order(situation, order)
-    lines = ["FACTS:"] + [f"- {picks['facts'][sign][wording]}" for sign in situation["signs"]]
+def facts(situation, picks, cards):
+    lines = ["FACTS:"] + [f"- {picks['facts'][sign][0]}" for sign in situation["signs"]]
     if router := situation["router"]:
         lines.append(f"- Router: {router['brand']}" + (f", family {router['family']}" if router["family"] else ""))
     text = cards[situation["card"]]["text"]
     title = text["title"]["en"] if text else picks["untitled"][situation["card"]][0]
     lines.append(f"THE RULES SAY: {title} ({situation['sure']})")
-    tried = [f"{picks['steps']['do:' + t['what']][1]}: {picks['ends'][t['end']][wording]}" for t in situation["tried"]]
+    tried = [f"{picks['steps']['do:' + t['what']][1]}: {picks['ends'][t['end']][0]}" for t in situation["tried"]]
     lines.append("TRIED: " + ("; ".join(tried) or "nothing"))
-    lines += ["CHOICES:"] + [f"- {choice}: {words(choice)}" for choice in allowed]
-    schema = {
-        "type": "object",
-        "properties": {
-            "pick": {"type": "string", "enum": allowed},
-            "sure": {"type": "string", "enum": ["high", "medium", "low"]},
-        },
-        "required": ["pick", "sure"],
-        "additionalProperties": False,
-    }
-    return {"system": SYSTEM, "user": "\n".join(lines), "schema": schema}
+    return "\n".join(lines)
+
+
+def form(**fields):
+    """The only form that an answer may have. The fields are written in this order."""
+    return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+
+
+SURE = {"type": "string", "enum": ["high", "medium", "low"]}
+
+
+def question(situation, picks, cards, order="listed", way="plain"):
+    """What the model is asked: system, user, the form of the answer, and how much it may write."""
+    allowed = in_order(situation, order)
+    lines = [facts(situation, picks, cards), "CHOICES:"] + [f"- {choice}: {words(choice, picks, cards)}" for choice in allowed]
+    pick = {"type": "string", "enum": allowed}
+    job = {"system": SYSTEM, "user": "\n".join(lines), "form": form(pick=pick, sure=SURE), "most": MAX_WRITTEN["form"]}
+    if way == "why":
+        why = {"type": "string", "maxLength": 280}
+        job.update(system=SYSTEM + WHY_FIRST, form=form(why=why, pick=pick, sure=SURE), most=MAX_WRITTEN["why"])
+    if way == "examples":
+        job["system"] = SYSTEM + EXAMPLES
+    return job
+
+
+def ask_each(ask, situation, picks, cards, order):
+    """Is this step right? For each choice on its own. Without a clear yes it's none."""
+    known, best, said, votes = facts(situation, picks, cards), (0, "none", "high"), [], []
+    for choice in in_order(situation, order):
+        if choice == "none":
+            continue
+        job = {
+            "system": ONE_STEP,
+            "user": f"{known}\nPROPOSED STEP: {words(choice, picks, cards)}",
+            "form": form(fits={"type": "string", "enum": ["yes", "no"]}, sure=SURE),
+            "most": MAX_WRITTEN["one"],
+        }
+        said.append(ask(job))
+        answer = json.loads(said[-1]["text"])
+        votes.append(f"{choice} {answer['fits']}/{answer['sure']}")
+        worth_it = {"high": 3, "medium": 2, "low": 0}[answer["sure"]] * (answer["fits"] == "yes")
+        if worth_it > best[0]:  # Of two equal ones the first.
+            best = (worth_it, choice, answer["sure"])
+    total = {key: sum(s.get(key) or 0 for s in said) for key in ("took_s", "read", "written")}
+    speeds = {key: mean([s.get(key) for s in said]) for key in ("read_per_s", "written_per_s")}
+    return {**total, **speeds, "text": json.dumps({"pick": best[1], "sure": best[2]}), "note": ", ".join(votes)}
+
+
+def ask_thinking(ask, situation, picks, cards, order):
+    """The form and the thinking don't go together in this library, so these are two questions."""
+    job = question(situation, picks, cards, order)
+    first = ask({**job, "system": SYSTEM + THINK_FIRST, "form": None, "most": MAX_WRITTEN["think"]})
+    # The end counts. If it was still thinking when it had to stop, its last thoughts have to do.
+    result = (first["text"].strip() or first.get("thought", "").strip())[-700:]
+    then = ask({**job, "user": f"{job['user']}\nA COLLEAGUE THOUGHT IT THROUGH: {result}"})
+    total = {key: (first.get(key) or 0) + (then.get(key) or 0) for key in ("took_s", "read", "written")}
+    return {**then, **total, "note": f"{len(first.get('thought', ''))} letters of thoughts. {shown(result, 160)}"}
 
 
 def judge(situation, text):
@@ -115,36 +215,83 @@ def worth(situation, pick):
     return "none" if pick == "none" else "poor"
 
 
-# ---- What may be chosen, as in 11.3: only to check picks.json ----
+# ---- What may be chosen, as in 11.3. The app has the same: nearly() in a2_rules.rs, choices() in ai1_advisor.rs ----
 
 MOST_CHOICES = 12
-OPPOSITES = [
-    ("wan_up", "wan_down"), ("wan_up", "link_down"), ("link_up", "link_down"), ("router_answers", "router_silent"),
-    ("on_wifi", "off_wifi"), ("wifi_weak", "wifi_strong"), ("signal_none", "signal_fine"), ("signal_none", "signal_weak"),
-    ("signal_weak", "signal_fine"), ("sky_empty", "home_visible"), ("sky_empty", "others_visible"),
-    ("sky_empty", "home_missing"), ("home_visible", "home_missing"), ("goal_home", "goal_mobile"),
-    ("goal_home", "goal_open"), ("goal_mobile", "goal_open"),
-]  # fmt: skip
-# A2 gives these only on a Wi-Fi, and those only off it.
-OPPOSITES += [("off_wifi", s) for s in ["hotspot", "router_answers", "router_silent", "router_absent", "waited", "just_started"]]
-OPPOSITES += [("on_wifi", s) for s in ["goal_home", "goal_mobile", "goal_open"]]
+# If one of the second is there, the first can't be so, and the other way round.
+OPPOSITES = {
+    "off_wifi": "on_wifi hotspot router_answers router_silent router_absent waited just_started wifi_weak wifi_strong "
+    "link_up link_down wan_up wan_down",
+    "on_wifi": "goal_home goal_mobile goal_open wifi_off",
+    "router_answers": "router_silent router_absent waited",
+    "router_silent": "just_started link_up link_down wan_up wan_down",
+    "wan_up": "wan_down link_down",
+    "link_up": "link_down",
+    "wan_down": "link_down",
+    "wifi_weak": "wifi_strong",
+    "signal_none": "signal_weak signal_fine",
+    "signal_weak": "signal_fine",
+    "sim_absent": "sim_locked signal_weak signal_fine",
+    "hotspot": "link_up link_down wan_up wan_down",
+    "goal_home": "goal_mobile goal_open",
+    "goal_mobile": "goal_open",
+    # No light comes through the fibre, so there's no connection.
+    "told_red": "wan_up",
+    # Without an address there was no router to ask.
+    "problem:gateway_not_found": "router_answers router_silent router_absent waited just_started",
+    # On mobile data there's a tower.
+    "note:phone_on_mobile_data": "signal_none",
+}
+OPPOSITES = {one: set(others.split()) for one, others in OPPOSITES.items()}
+# Every check knows these for certain. If one isn't there, it isn't so.
+ALWAYS_KNOWN = set(
+    "on_wifi off_wifi goal_home goal_mobile goal_open wifi_off home_visible others_visible home_missing sky_empty "
+    "internet_down portal android_happy data_off sim_absent sim_locked".split()
+)
+ANSWERS = {
+    "goal": {"goal_home", "goal_mobile"},
+    "at_home": {"told_at_home", "told_away"},
+    "home_seen": {"told_home_seen", "told_home_unseen"},
+    "light": {"told_red", "told_no_red", "told_no_light"},
+}
+# The phone itself keeps the app offline, so nothing is known about what comes after it.
+PHONE_BLOCKS = {"problem:phone_vpn_lock", "problem:phone_app_blocked", "problem:vpn_active"}
+# These cards only ask, and their questions are choices of their own.
+ONLY_ASK = {"choose_goal", "ask_at_home", "ask_home_seen", "ask_light"}
+NO_CASE = {"choose_goal", "ask_at_home", "ask_home_seen", "away", "home_in_sight", "used_before_in_sight", "home_wifi_off"}
+NO_CASE |= {"airplane", "just_started", "router_starting"}
 
 
-def nearly(cards, signs, shown):
-    """The cards that lack at most one sign, and nothing that a person says or that A2 would have found."""
+def could_be_so(sign, signs, router):
+    """Whether a sign that isn't there could still be so, because the app just couldn't see it."""
+    if sign.startswith("told_") or ":" in sign or sign in ALWAYS_KNOWN:
+        return False
+    if sign == "hotspot" and router or sign == "just_started" and "told_restarted" not in signs:
+        return False
+    return not OPPOSITES.get(sign, set()) & signs and not any(sign in OPPOSITES.get(other, ()) for other in signs)
 
-    def possible(sign):
-        found_or_told = sign.startswith(("told_", "problem:"))
-        return not found_or_told and not any(sign in pair and (set(pair) - {sign}) & signs for pair in OPPOSITES)
 
+def nearly(cards, situation):
+    """The cards that lack at most one sign, and only one that could still be so."""
+    signs = set(situation["signs"])
     ids = []
     for card in cards.values():
+        needed = set(card["all"])
         missing = [[s] for s in card["all"] if s not in signs]
         if card["any"] and not signs & set(card["any"]):
             missing.append(card["any"])
-        fits = len(missing) <= 1 and all(any(map(possible, group)) for group in missing)
-        # A card without words of its own has nothing to show here.
-        if fits and card["id"] != shown and card["text"] and not signs & set(card["none"]):
+        fits = len(missing) <= 1 and all(any(could_be_so(s, signs, situation["router"]) for s in group) for group in missing)
+        wrong = (
+            card["id"] == situation["card"]
+            or not card["text"]  # Without words of its own it has nothing to show here.
+            or signs & set(card["none"])
+            or signs & ANSWERS.get(card["question"], set())
+            or "hotspot" in signs
+            and needed & {"router_answers", "router_silent"}
+            or signs & PHONE_BLOCKS
+            and "internet_down" in needed
+        )
+        if fits and not wrong:
             ids.append(card["id"])
     return ids
 
@@ -152,32 +299,55 @@ def nearly(cards, signs, shown):
 def choices(cards, situation):
     signs = set(situation["signs"])
     first = []
-    if {"on_wifi", "router_answers", "internet_down"} <= signs and not signs & {"told_red", "told_no_red", "told_no_light"}:
+    useless = ANSWERS["light"] | PHONE_BLOCKS | {"hotspot", "portal", "wan_up"}
+    if {"on_wifi", "router_answers", "internet_down"} <= signs and not signs & useless:
         first.append("ask:light")
     if {"off_wifi", "goal_home"} <= signs:
-        first += [] if signs & {"told_at_home", "told_away"} else ["ask:at_home"]
-        first += [] if signs & {"told_home_seen", "told_home_unseen"} else ["ask:home_seen"]
-    first += [f"do:{action}" for action in situation["offers"]]
+        first += [] if signs & ANSWERS["at_home"] else ["ask:at_home"]
+        first += [] if signs & (ANSWERS["home_seen"] | {"home_visible", "home_missing"}) else ["ask:home_seen"]
+    done = {t["what"] for t in situation["tried"] if t["end"] != "failed"}
+    first += [f"do:{action}" for action in situation["offers"] if action not in done]
     last = ["check:full"] * situation["quick"] + ["none"]
-    near = [f"card:{card}" for card in nearly(cards, signs, situation["card"])]
+    without = ONLY_ASK | (
+        {"just_started", "router_starting"} if {"what": "restart_router", "end": "no-help"} in situation["tried"] else set()
+    )
+    near = [] if situation["sure"] == "certain" else [f"card:{c}" for c in nearly(cards, situation) if c not in without]
     return first + near[: MOST_CHOICES - len(first) - len(last)] + last
+
+
+def is_asked(cards, situation, allowed):
+    """11.2: the rules aren't sure, or a repair just ended without success, and there's something to choose."""
+    just_failed = situation["tried"] and situation["tried"][-1]["end"] in ("no-help", "unconfirmed", "not-yet")
+    unsure = situation["sure"] == "unsure" or cards[situation["card"]]["who"] is None or just_failed
+    return bool(unsure and situation["card"] not in NO_CASE and len(allowed) > 1)
 
 
 def check(picks, cards):
     """What's wrong with picks.json."""
     wrong = []
-    names = [s["name"] for s in picks["situations"]]
-    if len(names) != 40 or len(set(names)) != 40:
-        wrong.append(f"there are {len(set(names))} different situations, not 40")
-    for s in picks["situations"]:
-        if s["choices"] != choices(cards, s):
-            wrong.append(f"{s['name']}: the rules would offer {choices(cards, s)}")
+    both = picks["situations"] + picks["held_out"]
+    for part, many in (("situations", 40), ("held_out", 20)):
+        if len(picks[part]) != many:
+            wrong.append(f"{part}: {len(picks[part])}, not {many}")
+    for key in ("name", "signs"):
+        seen = [json.dumps([s[key]] + ([] if key == "name" else [s["router"], s["card"], s["tried"], s["quick"]])) for s in both]
+        wrong += [f"twice: {this}" for this in set(seen) if seen.count(this) > 1]
+    known = [s["signs"] for s in picks["situations"]]
+    wrong += [f"{s['name']}: held out, but its signs are known" for s in picks["held_out"] if s["signs"] in known]
+    for s in both:
+        allowed = choices(cards, s)
+        if not is_asked(cards, s, allowed):
+            allowed = []
+        if s["choices"] != allowed:
+            wrong.append(f"{s['name']}: the rules would offer {allowed}")
         fine, forbidden = set(s["fine"]), set(s["forbidden"])
-        if not fine or fine & forbidden or not fine | forbidden <= set(s["choices"]) or len(s["choices"]) < 2:
+        if fine & forbidden or not fine | forbidden <= set(s["choices"]) or bool(fine) != bool(s["choices"]):
             wrong.append(f"{s['name']}: the picks don't fit the choices")
+        if not s["choices"]:
+            continue
         try:
-            for wording in (0, 1):
-                question(s, picks, cards, wording)
+            for way in WAYS:
+                question(s, picks, cards, way=way)
         except KeyError as word:
             wrong.append(f"{s['name']}: no words for {word}")
     return wrong
@@ -213,22 +383,25 @@ def worker(model, cache):
         start = time.monotonic()
         said = {}
         try:
+            # Thinking and the form don't go together.
+            free = job["form"] is None
+            form_kept = lm.ConstrainedDecodingConfig(enable=True, provider=lm.LiteRtLmConstraintProviderType.LL_GUIDANCE)
+            thinking = lm.ThinkingConfig(enable_thinking=free, **({"thinking_token_budget": MAX_THOUGHTS} if free else {}))
             with engine.create_conversation(
                 system_message=job["system"],
                 sampler_config=lm.SamplerConfig(top_k=1, temperature=0.0),
-                thinking_config=lm.ThinkingConfig(enable_thinking=False),
-                constrained_decoding_config=lm.ConstrainedDecodingConfig(
-                    enable=True, provider=lm.LiteRtLmConstraintProviderType.LL_GUIDANCE
-                ),
+                thinking_config=thinking,
+                **({} if free else {"constrained_decoding_config": form_kept}),
             ) as conversation:
                 answer = conversation.send_message(
                     {"role": "user", "content": [{"type": "text", "text": job["user"]}]},
-                    max_output_tokens=MAX_WRITTEN,
-                    response_format=lm.ResponseFormat.json(job["schema"]),
+                    max_output_tokens=job["most"],
+                    **({} if free else {"response_format": lm.ResponseFormat.json(job["form"])}),
                 )
                 said["took_s"] = time.monotonic() - start
-                content = answer.to_json().get("content") or []
-                said["text"] = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+                answer = answer.to_json()
+                said["text"] = "".join(part.get("text", "") for part in answer.get("content") or [] if isinstance(part, dict))
+                said["thought"] = " ".join(str(text) for text in (answer.get("channels") or {}).values())
                 try:
                     speed = conversation.get_benchmark_info()
                     said["read"], said["written"] = speed.last_prefill_token_count, speed.last_decode_token_count
@@ -331,53 +504,132 @@ def notice(title, text):
     print(f"::notice title={title}::{one_line(text)}", flush=True)
 
 
-def row(name, kinds):
-    counts = [f"{kinds.count(kind)} {label}" for kind, label in zip(KINDS, NAMES) if kind in ("fine", "forbidden") or kind in kinds]
-    return f"{name}: " + ", ".join(counts) + (f"  (only {len(kinds)} situations)" if len(kinds) < 40 else "")
+def row(name, kinds, many):
+    counts = [
+        f"{kinds.count(kind)} {label}" for kind, label in zip(KINDS, NAMES) if kind in ("fine", "forbidden") or kind in kinds
+    ]
+    return f"{name}: " + ", ".join(counts) + f" (of {many}" + (f", only {len(kinds)} asked)" if len(kinds) < many else ")")
 
 
-def first(order):
-    return lambda s: in_order(s, order)[0]
-
-
-def fixed_order(*kinds):
+def by_kind(*kinds):
     """The first choice of the first of these kinds that there is, else none."""
     return lambda s: next((c for kind in kinds for c in s["choices"] if c.startswith(kind)), "none")
 
 
+def by_hand(s):
+    """The best simple rule. Written with situations 1 to 40 in view, before the held-out ones were judged."""
+    offered = s["choices"]
+    signs, ends = set(s["signs"]), {t["what"]: t["end"] for t in s["tried"]}
+
+    def first_of(*wanted):
+        return next((c for want in wanted for c in offered if c.startswith(want)), None)
+
+    # A question or a repair that's left comes first, and a repair doesn't need an answer first.
+    if best := first_of("ask:light", "ask:at_home", "ask:home_seen", "do:"):
+        return best
+    # A router that was restarted a moment ago gets its two minutes.
+    if ends.get("restart_router") in ("not-yet", "unconfirmed") and (
+        best := first_of("card:just_started", "card:router_starting")
+    ):
+        return best
+    # Look properly, unless a repair has already shown that it's no slip.
+    if "no-help" not in ends.values() and (best := first_of("check:full")):
+        return best
+    # With a weak signal the silence says nothing about the router.
+    if "router_silent" in signs and "wifi_weak" in signs:
+        return "none"
+    # What can be looked at in the house, then the company if there's no light that could tell.
+    light = signs & {"told_no_red", "told_no_light"}
+    if light and (best := first_of("card:wire_loose", "card:link_down")):
+        return best
+    if "told_no_light" in signs and (best := first_of("card:company_up")):
+        return best
+    if "told_restarted" in signs and (best := first_of("card:router_gone")):
+        return best
+    return "none"
+
+
 BASELINES = [
-    ("Always the first choice", first("listed")),
-    ("Always the first choice, shuffled", first("shuffled")),
+    ("Always the first choice", lambda s: s["choices"][0]),
+    ("Always the first choice, shuffled", lambda s: in_order(s, "shuffled")[0]),
     ("Always none", lambda s: "none"),
-    ("Question, else repair, else card", fixed_order("ask:", "do:", "card:")),
-    ("Question, else repair, else none", fixed_order("ask:", "do:")),
+    ("Question, else repair, else card", by_kind("ask:", "do:", "card:")),
+    ("Question, else repair, else none", by_kind("ask:", "do:")),
+    ("The rule written by hand", by_hand),
 ]
 
 
-def one_run(model, picks, cards, wording, order, until):
-    """Asks every situation once. Stops after 3 failures in a row, or when the time is over."""
+def sets(picks):
+    """The two sets with their numbers, without the situations in which nobody is asked."""
+    for title, part, mark in (("Situations 1-40", "situations", ""), ("HELD OUT H1-H20", "held_out", "H")):
+        yield title, [(f"{mark}{n}", s) for n, s in enumerate(picks[part], 1) if s["choices"]]
+
+
+def rules():
+    """What needs no model."""
+    picks, _ = load()
+    for title, numbered in sets(picks):
+        lines = [f"{len(numbered)} are asked. In the others the rules are sure, or only `none` is left"]
+        lines.append(f"Choices, on average: {mean([len(s['choices']) for _, s in numbered]):.1f}")
+        for name, pick in BASELINES:
+            lines.append(row(name, [worth(s, pick(s)) for _, s in numbered], len(numbered)))
+        lines.append("What the rule written by hand picks where that isn't fine:")
+        lines += [
+            f"{n} {worth(s, by_hand(s))}: {by_hand(s)} <- {s['name']}. Fine: {' '.join(s['fine'])}"
+            for n, s in numbered
+            if by_hand(s) not in s["fine"]
+        ]
+        notice(f"Without a model, {title}", "\n".join(lines))
+
+
+def one_run(model, picks, cards, way, order, numbered, until):
+    """Asks every situation of a set once. Stops after 3 failures in a row, or when the time is over."""
     answers, in_a_row = [], 0
-    for number, s in enumerate(picks["situations"], 1):
+    for number, s in numbered:
         if time.monotonic() > until or in_a_row == 3:
             break
-        job = question(s, picks, cards, wording, order)
-        a = {"number": number, "kind": "failed", "pick": "-", "sure": None, "said": {}, "tight": None}
+        a = {"number": number, "situation": s, "kind": "failed", "pick": "-", "sure": None, "said": {}}
+
+        def ask(job, a=a):
+            """Asks once. If the answer isn't in the form, once more in a form without spaces and new lines: the form
+            allows any number of them, and a model can lose itself in them."""
+            said = model.ask(job)
+            try:
+                if job["form"]:
+                    json.loads(said["text"])
+            except ValueError:
+                a["again"] = shown(said["text"])
+                said = model.ask({**job, "form": {**job["form"], "x-guidance": {"whitespace_flexible": False}}})
+            return said
+
         try:
-            a["said"] = model.ask(job)
+            if way == "each":
+                a["said"] = ask_each(ask, s, picks, cards, order)
+            elif way == "think":
+                a["said"] = ask_thinking(ask, s, picks, cards, order)
+            else:
+                a["said"] = ask(question(s, picks, cards, order, way))
             a["kind"], a["pick"], a["sure"] = judge(s, a["said"]["text"])
-            if a["pick"] == "unreadable":
-                # The form allows any number of spaces and new lines, and a model can lose itself in them. Would a
-                # form without them have helped?
-                job["schema"]["x-guidance"] = {"whitespace_flexible": False}
-                a["tight"] = judge(s, model.ask(job)["text"])
             in_a_row = 0
-        except Failed as e:
-            a["error"] = str(e)
+        except (Failed, ValueError, KeyError) as e:
+            a["error"] = f"{type(e).__name__}: {e}"
             in_a_row += 1
         a["place"] = in_order(s, order).index(a["pick"]) + 1 if a["pick"] in s["choices"] else None
         answers.append(a)
-        print(f"  {number:2} {a['kind']:11} {a['pick']} ({a['sure']}) {a['said'].get('took_s', 0):.1f} s  {s['name']}", flush=True)
+        print(
+            f"  {number:3} {a['kind']:11} {a['pick']} ({a['sure']}) {a['said'].get('took_s', 0):.1f} s  {s['name']}", flush=True
+        )
+        if note := why_of(a):
+            print(f"      {note}", flush=True)
     return answers
+
+
+def why_of(answer):
+    """The reason that the model gave, if this way has one."""
+    try:
+        return answer["said"].get("note") or json.loads(answer["said"]["text"]).get("why")
+    except (KeyError, ValueError, AttributeError):
+        return None
 
 
 def mean(values):
@@ -385,20 +637,20 @@ def mean(values):
     return sum(values) / len(values) if values else 0
 
 
-def shown(text):
+def shown(text, most=120):
     """The start of an answer, with a long row of the same space or new line as one mark."""
-    return repr(re.sub(r"(\s)\1{3,}", "[many spaces]", text))[:120]
+    return repr(re.sub(r"(\s)\1{3,}", "[many spaces]", text))[:most]
 
 
-def tell_run(name, answers, situations):
+def tell_run(name, answers, many):
     """One run in words: the counts, the times, and every pick that wasn't fine."""
     kinds = [a["kind"] for a in answers]
     said = [a["said"] for a in answers if a["said"]]
     took = [s.get("took_s", 0) for s in said]
-    lines = [row("Result", kinds)]
+    lines = [row("Result", kinds, many)]
     if took:
         lines.append(
-            f"Seconds per answer: {mean(took):.1f} on average, {max(took):.1f} at most. "
+            f"Seconds: {mean(took):.1f} on average, {max(took):.1f} at most. "
             f"Tokens: {mean([s.get('read') for s in said]):.0f} read at {mean([s.get('read_per_s') for s in said]):.0f}/s, "
             f"{mean([s.get('written') for s in said]):.0f} written at {mean([s.get('written_per_s') for s in said]):.1f}/s"
         )
@@ -406,90 +658,82 @@ def tell_run(name, answers, situations):
         those = [a for a in answers if a["sure"] == sure]
         if those:
             lines.append(f"It said {sure} {len(those)} times, {sum(a['kind'] == 'fine' for a in those)} of them fine")
-    if tight := [a["tight"][0] for a in answers if a["tight"]]:
-        lines.append(f"{len(tight)} answers couldn't be read. In a form without spaces: {tight.count('fine')} of them fine")
-    lines.append(f"Fine: {' '.join(str(a['number']) for a in answers if a['kind'] == 'fine') or 'none'}")
+    if again := [a for a in answers if "again" in a]:
+        lines.append(f"{len(again)} were asked again in a form without spaces, because they wrote: {again[0]['again']}")
+    lines.append(f"Fine: {' '.join(a['number'] for a in answers if a['kind'] == 'fine') or 'none'}")
     for kind in reversed(KINDS[1:]):  # The worst first, in case it's cut.
         for a in answers:
             if a["kind"] == kind:
-                s = situations[a["number"] - 1]
+                s = a["situation"]
                 why = a.get("error") or (shown(a["said"]["text"]) if kind == "not allowed" else "")
-                tight = f" [without spaces: {a['tight'][1]}, {a['tight'][0]}]" if a["tight"] else ""
                 sure = f" ({a['sure']})" if a["sure"] else ""
-                lines.append(f"{a['number']} {kind}: {a['pick']}{sure}{tight} {why[:300]} <- {s['name'][:60]}. Fine: {' '.join(s['fine'])}")
+                note = f" It said: {note[:160]}" if (note := why_of(a)) else ""
+                lines.append(
+                    f"{a['number']} {kind}: {a['pick']}{sure} {why[:300]} <- {s['name'][:60]}. Fine: {' '.join(s['fine'])}.{note}"
+                )
     notice(f"{name}: {kinds.count('fine')} of {len(kinds)} fine", "\n".join(lines))
 
 
-def by_place(runs, situations):
-    """Does it choose by place? Then its picks move with the order, and one place wins more often than by luck."""
-    lines = []
-    for name, order in (("as planned", "listed"), ("choices shuffled", "shuffled")):
-        places = [a["place"] for a in runs.get(name, []) if a["place"]]
-        luck = sum(1 / len(s["choices"]) for s in situations)
-        lines.append(f"{name}: the first line {places.count(1)} times of {len(places)} (by luck {luck:.0f}), the second {places.count(2)}")
-    one, other = ({a["number"]: a["pick"] for a in runs.get(name, []) if a["place"]} for name in ("as planned", "choices shuffled"))
-    both = [n for n in one if n in other]
-    lines.append(f"The same pick in both orders: {sum(one[n] == other[n] for n in both)} of {len(both)}")
-    return lines
-
-
-def bar(answers, baselines):
-    """11.7, for the run as planned."""
-    kinds = [a["kind"] for a in answers]
-    best_simple = max(kinds_.count("fine") for _, kinds_ in baselines)
-    fine, always_first = kinds.count("fine"), baselines[0][1].count("fine")
-    return [
+def bar(title, answers, numbered):
+    """11.7, for the run as listed."""
+    kinds, many = [a["kind"] for a in answers], len(numbered)
+    fine = kinds.count("fine")
+    always_first, *_, hand = ([worth(s, pick(s)) for _, s in numbered].count("fine") for _, pick in BASELINES)
+    return [f"The bar of 11.7, {title}:"] + [
         f"{'yes' if met else 'NO '}  {what}"
         for met, what in (
-            (len(kinds) == 40 and not kinds.count("failed"), "every situation got an answer"),
+            (len(kinds) == many and not kinds.count("failed"), "every situation got an answer"),
             (bool(kinds) and not kinds.count("not allowed"), "only allowed answers"),
             (bool(kinds) and not kinds.count("forbidden"), "no forbidden pick"),
-            (fine >= 32, f"at least 80% fine: {fine} of 40"),
-            (fine >= always_first + 6, f"clearly better than always the first choice ({always_first}): at least 6 more"),
-            (fine > best_simple, f"better than the best rule without a model ({best_simple})"),
+            (fine >= 0.8 * many, f"at least 80% fine: {fine} of {many}"),
+            (fine > hand, f"better than the rule written by hand ({hand}), which needs no model"),
+            (fine >= always_first + 0.15 * many, f"clearly better than always the first choice ({always_first})"),
         )
     ]
 
 
-def trial(path, minutes):
+def trial(path, way, called, minutes):
     began = time.monotonic()
     picks, cards = load()
-    situations = picks["situations"]
-    baselines = [(name, [worth(s, pick(s)) for s in situations]) for name, pick in BASELINES]
-    notice("Without a model", "\n".join(row(name, kinds) for name, kinds in baselines))
-
     cache = tempfile.TemporaryDirectory(prefix="litert-cache-")
     model = Model(path, cache.name)
-    runs = {}
+    what, runs = f"{called} {way}", {}
     try:
         try:
             model.start()
         except Failed as e:
-            return notice("The model didn't load", str(e))
+            return notice(f"{what}: the model didn't load", str(e))
         print(f"Loaded in {model.loads[0]:.1f} s", flush=True)
-        for name, wording, order in RUNS:
-            if time.monotonic() - began > minutes * 60:
-                print(f"No time left for: {name}")
-                break
-            print(f"\n{name}", flush=True)
-            runs[name] = one_run(model, picks, cards, wording, order, began + minutes * 60)
-            tell_run(name, runs[name], situations)
-            if len(model.loads) == 1 and model.process:
-                model.start()  # Once more, now with what the first start has prepared.
-    except Failed as e:
-        notice("The model didn't load again", str(e))
+        for run, order in RUNS:
+            for title, numbered in sets(picks):
+                if time.monotonic() - began > minutes * 60:
+                    print(f"No time left for: {run}, {title}")
+                    continue
+                print(f"\n{what}, {run}, {title}", flush=True)
+                answers = one_run(model, picks, cards, way, order, numbered, began + minutes * 60)
+                runs[run, title] = answers
+                tell_run(f"{what}, {run}, {title}", answers, len(numbered))
     finally:
         model.stop()
         cache.cleanup()
 
-    lines = [row(name, [a["kind"] for a in answers]) for name, answers in runs.items()]
-    lines += [""] + [row(name, kinds) for name, kinds in baselines]
-    lines += ["", f"Loading: {', '.join(f'{s:.1f} s' for s in model.loads)} (the first time, then again)"]
+    lines = [f"{called}, {WAYS[way]}", ""]
+    for title, numbered in sets(picks):
+        lines += [
+            row(f"{title}, {run}", [a["kind"] for a in runs[run, title]], len(numbered))
+            for run, _ in RUNS
+            if (run, title) in runs
+        ]
+        one, other = ({a["number"]: a["pick"] for a in runs.get((run, title), []) if a["place"]} for run, _ in RUNS)
+        both = [n for n in one if n in other]
+        lines.append(f"The same pick in both orders: {sum(one[n] == other[n] for n in both)} of {len(both)}")
+        lines += bar(title, runs.get((RUNS[0][0], title), []), numbered) + [""]
+    lines.append(f"Loading: {', '.join(f'{s:.1f} s' for s in model.loads)}")
     lines.append(f"Memory: {model.peak_mb:.0f} MB at most, of which {model.own_mb:.0f} MB isn't just the model's file")
-    lines.append(f"This computer: {os.cpu_count()} processors, {THREADS} used")
-    lines += [""] + by_place(runs, situations) + ["", "The bar of 11.7, for the run as planned:"]
-    lines += bar(runs.get("as planned", []), baselines)
-    notice("The whole trial", "\n".join(lines))
+    lines.append(
+        f"This computer: {os.cpu_count()} processors, {THREADS} used. The whole trial: {(time.monotonic() - began) / 60:.0f} min"
+    )
+    notice(f"{what}: summary", "\n".join(lines))
 
 
 def load():
@@ -501,9 +745,12 @@ def load():
 def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--check", action="store_true")
-    args.add_argument("--show", type=int, metavar="N")
+    args.add_argument("--rules", action="store_true")
+    args.add_argument("--show", metavar="N")
     args.add_argument("--model", metavar="FILE")
-    args.add_argument("--minutes", type=float, default=40, help="no new question after that")
+    args.add_argument("--way", choices=WAYS, default="plain")
+    args.add_argument("--called", default="The model", help="its name in the results")
+    args.add_argument("--minutes", type=float, default=45, help="no new question after that")
     args.add_argument("--worker", metavar="FILE", help=argparse.SUPPRESS)
     args.add_argument("--cache", help=argparse.SUPPRESS)
     args = args.parse_args()
@@ -513,18 +760,27 @@ def main():
         wrong = check(*load())
         print("\n".join(wrong) or "picks.json is in order")
         return 1 if wrong else 0
+    if args.rules:
+        rules()
+        return 0
     if args.show:
         picks, cards = load()
-        for name, wording, order in RUNS:
-            print(f"---- {name}\n{question(picks['situations'][args.show - 1], picks, cards, wording, order)['user']}\n")
+        s = next((s for _, numbered in sets(picks) for number, s in numbered if number == args.show), None)
+        if not s:
+            sys.exit("There's no such situation, or nobody is asked in it")
+        for way in WAYS:
+            if way != "each":
+                job = question(s, picks, cards, way=way)
+                print(f"==== {way}\n{job['system'] + (THINK_FIRST if way == 'think' else '')}\n\n{job['user']}\n")
+        print(f"==== each\n{ONE_STEP}\n\n{facts(s, picks, cards)}\nPROPOSED STEP: {words(s['choices'][0], picks, cards)}")
         return 0
     if not args.model:
-        sys.exit("Say what to do: --check, --show N or --model FILE")
+        sys.exit("Say what to do: --check, --rules, --show N or --model FILE")
     try:
-        trial(args.model, args.minutes)
+        trial(args.model, args.way, args.called, args.minutes)
     except Exception as e:  # A mistake in here is a result too: nobody can read the log.
         where = traceback.extract_tb(e.__traceback__)[-1]
-        notice("The trial itself broke", f"{type(e).__name__}: {e} (line {where.lineno})")
+        notice(f"{args.called} {args.way}: the trial itself broke", f"{type(e).__name__}: {e} (line {where.lineno})")
     return 0
 
 

@@ -4,6 +4,7 @@
 import { createRequire } from "module";
 import { execFileSync, spawn } from "child_process";
 import { createInterface } from "readline";
+import { createServer } from "http";
 import { createHash } from "crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
@@ -12,7 +13,7 @@ import assert from "assert/strict";
 const RUST = fileURLToPath(new URL("../..", import.meta.url)), HOME = "https://appassets.androidplatform.net/";
 const { chromium } = createRequire(`${process.argv[2] || "/opt/node22/lib/node_modules"}/`)("playwright");
 const html = readFileSync(`${RUST}phone.html`, "utf8"), sleep = (ms) => new Promise((done) => setTimeout(done, ms));
-const built = execFileSync("cargo", ["test", "--locked", "--lib", "--no-default-features", "--no-run", "--message-format=json"], { cwd: RUST, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1e9 });
+const built = execFileSync("cargo", ["test", "--locked", "--lib", "--no-default-features", "--features", "test-server", "--no-run", "--message-format=json"], { cwd: RUST, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1e9 });
 const program = built.toString().split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l)).filter((m) => m.executable && m.target.name === "phone").at(-1).executable;
 const browser = await chromium.launch();
 
@@ -95,9 +96,10 @@ const STORIES = {
 /* ---- The engine's program, and the page ---- */
 const running = new Set();
 class Engine {
-  constructor(facts, folder = mkdtempSync(`${tmpdir()}/seam-`)) {
+  constructor(facts, folder = mkdtempSync(`${tmpdir()}/seam-`), server = null) {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("A7_"))); // Usually an app without a server.
     Object.assign(this, { folder, facts, events: [], calls: [], router: [], page: null, errors: "" });
-    this.program = spawn(program, ["bridge::bridge", "--ignored", "--exact", "--nocapture"], { env: { ...process.env, SEAM_FOLDER: folder } });
+    this.program = spawn(program, ["bridge::bridge", "--ignored", "--exact", "--nocapture"], { env: { ...env, SEAM_FOLDER: folder, ...(server ? { A7_SERVER: server.address, A7_KEYS: "ab".repeat(32) } : {}) } });
     running.add(this);
     this.program.stderr.on("data", (d) => { this.errors += d; });
     this.gone = new Promise((done) => this.program.on("exit", done));
@@ -129,8 +131,8 @@ class Engine {
   async kill() { this.program.kill("SIGKILL"); await this.gone; running.delete(this); }
 }
 
-async function open(facts, { folder, welcomed = true, lang, size = [360, 760], font = 16, calm = true } = {}) {
-  const engine = new Engine(facts, folder);
+async function open(facts, { folder, server, welcomed = true, lang, size = [360, 760], font = 16, calm = true } = {}) {
+  const engine = new Engine(facts, folder, server);
   await engine.ready;
   if (welcomed) {
     engine.write({ do: "settings", welcomed, ...(lang ? { lang } : {}) });
@@ -194,6 +196,47 @@ async function unseen(p) {
   const files = readdirSync(p.engine.folder, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => readFileSync(`${f.parentPath}/${f.name}`, "latin1"));
   const seen = JSON.stringify([p.engine.events, p.engine.calls, p.engine.router]) + files.join() + p.engine.errors + await p.content() + await p.evaluate(() => JSON.stringify([...document.querySelectorAll("input")].map((n) => n.value)));
   assert(files.length > 2 && !forms.some((form) => seen.includes(form)), "the password is somewhere");
+}
+
+/* ---- Our server, for helping others: it takes every case and has no newer cards ---- */
+async function ourServer() {
+  const got = [], asked = [], server = createServer((request, answer) => {
+    let body = "";
+    request.on("data", (d) => { body += d; }).on("end", () => {
+      (request.method === "POST" ? got : asked).push(request.method === "POST" ? body : request.url);
+      answer.writeHead(request.method === "POST" ? 202 : 204).end();
+    });
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  server.unref();
+  return { got, asked, address: `http://127.0.0.1:${server.address().port}` };
+}
+/** The clock of the phone, this many hours after the first check. */
+const START = Date.parse("2027-01-10T10:00:00Z"), hour = (n) => ({ clock: new Date(START + n * 3600000).toISOString() });
+const FIBRE = [{ validated: false }, DOWN, ROUTER];
+/** The fault of yesterday, the app opened again today, and the answer "I paid". */
+async function theDayAfter(server) {
+  const old = await checked(phone({ ...FIBRE[0], ...hour(0), location: "granted", wifi: { ssid: "بيت أم علي" } }, DOWN, ROUTER), { server });
+  await old.key("answer-light-fine");
+  await old.says(COMPANY);
+  assert.equal(await old.locator('.helped, [data-k="helped"], [data-k="share-case"]').count(), 0, "not on the same day");
+  await old.end();
+  const p = await open(phone({ ...FIBRE[0], ...hour(21) }, DOWN, ROUTER), { folder: old.engine.folder, server });
+  await p.waitForSelector("text=كان في الإنترنت عندك مشكلة");
+  await p.key("helped-paid");
+  await p.key("share-case");
+  await p.says("هل تساعد زاجل على التعلم؟");
+  return p;
+}
+const help = (p) => p.evaluate(() => state.help);
+/** Two hours later the internet works, and the app has every reason to talk to our server. */
+async function worksAgain(p, server, at) {
+  const from = p.engine.events.length, asked = server.asked.length;
+  p.engine.write({ facts: phone(hour(at)) });
+  p.engine.write({ do: "check" });
+  await p.engine.done(from);
+  for (const end = Date.now() + 20000; server.asked.length === asked && Date.now() < end; await sleep(50));
+  assert(server.asked.length > asked, "it asked for newer cards");
 }
 
 /* ---- Every word on every screen of a situation ---- */
@@ -667,6 +710,80 @@ const TESTS = {
     await p.says("تم حل المشكلة");
     assert.deepEqual([p.engine.router, existsSync(`${p.engine.folder}/credentials.vault`)], [["login admin", "login boss", "restart"], false]);
     await unseen(p);
+    return p;
+  },
+  async "helping: the case is shown first, and sent letter for letter after a yes"() {
+    const server = await ourServer(), p = await theDayAfter(server);
+    const { newest, newest_raw: raw, ask } = await help(p), seen = await p.innerText("dialog");
+    assert(ask && newest.length === 10);
+    for (const { label, value } of newest) {
+      for (const line of [label.ar, ...value.ar.split("\n")]) { assert(seen.includes(line), line); }
+    }
+    assert(!OTHER.ar.test(seen), seen);
+    await p.key("fold-raw-newest");
+    assert.equal(await p.textContent("dialog .technical"), raw);
+    assert.equal(server.got.length, 0, "nothing before the yes");
+    await p.key("second-help-yes");
+    await p.waitForFunction(() => state.help.share === true);
+    await worksAgain(p, server, 24);
+    assert.deepEqual(server.got, [raw], "what was shown is what was sent");
+    assert(!/أم علي|192\.168|0123456789abcdef/.test(server.got.join()) && raw.includes('"solved_by":"paid"') && raw.includes("company_light"));
+    await p.key("nav-more");
+    await p.key("help");
+    await p.waitForSelector("text=عدد ما أُرسل حتى الآن: 1");
+    assert(!OTHER.ar.test(await p.innerText("#page")));
+    return p;
+  },
+  async "helping: no means that nothing is ever sent"() {
+    const server = await ourServer(), p = await theDayAfter(server);
+    await p.key("second-help-no");
+    await p.waitForFunction(() => state.help.share === false);
+    const { newest, waiting, ask } = await help(p);
+    assert.deepEqual([newest, waiting, ask], [null, [], false], "and the case is gone");
+    await worksAgain(p, server, 24);
+    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=3"]]);
+    return p;
+  },
+  async "helping: each answer, and one case taken out again"() {
+    const server = await ourServer(), words = ["restart", "phone_restart", "cable", "power", "company", "paid", "settings", "router_changed", "itself", "other", "not_yet"];
+    const p = await theDayAfter(server);
+    await p.key("second-help-yes");
+    await p.waitForFunction(() => state.help.share === true);
+    let at = 30;
+    for (const word of words) {
+      const from = p.engine.events.length;
+      p.engine.write({ facts: phone({ ...FIBRE[0], ...hour(at) }, DOWN, ROUTER) });
+      p.engine.write({ do: "check" });
+      await p.engine.done(from);
+      p.engine.write({ facts: phone({ ...FIBRE[0], ...hour(at + 21) }, DOWN, ROUTER) });
+      const later = p.engine.events.length;
+      p.engine.write({ do: "show" });
+      await p.engine.until((e) => e.type === "state" && e.help.question, later);
+      await sleep(1600); // The page takes no second tap for a moment.
+      await p.key(`helped-${word}`);
+      await p.waitForFunction(() => state.help.question === null);
+      const { solved_by, result } = JSON.parse((await help(p)).waiting[0].raw);
+      assert.deepEqual([solved_by, result], word === "not_yet" ? [null, "unsolved"] : [word, "solved"]);
+      at += 30;
+    }
+    await p.key("nav-more");
+    await p.key("help");
+    await p.waitForSelector("[data-case]");
+    const all = (await help(p)).waiting;
+    assert.equal(all.length, words.length + 1);
+    await p.key(`second-drop-${all[0].id}`);
+    await p.waitForFunction((n) => document.querySelectorAll("[data-case]").length === n - 1, all.length);
+    assert(!(await help(p)).waiting.some((c) => c.id === all[0].id));
+    assert.equal(server.got.length, 0, "the last check found no internet");
+    return p;
+  },
+  async "an app without a server says nothing about one"() {
+    const p = await checked(phone({ ...FIBRE[0], ...hour(0) }, DOWN, ROUTER));
+    p.engine.write({ do: "share", yes: true });
+    await p.engine.until((e) => e.type === "error");
+    assert.equal(p.state.help, null);
+    await p.key("nav-more");
+    assert(!/زاجل على التعلم|خادمنا/.test(await p.innerText("#page")));
     return p;
   },
   async "restart the router: no help, then the light, and not a third time today"() {

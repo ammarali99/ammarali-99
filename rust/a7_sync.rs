@@ -3,66 +3,195 @@
 //! The only part of the app that talks to our own server, and only on a phone: it brings
 //! finished faults there if the person agreed, and newer cards back. Nothing ever waits
 //! for it. Without internet, without a server or after a "no", everything else works as
-//! before. What may leave the phone is a fixed list of words, see `cases`.
+//! before. If the app was built without `A7_SERVER` and `A7_KEYS`, it never connects.
+//!
+//! What may leave the phone is a fixed list of words, see `cases`: never a text that
+//! somebody typed or that a device sent. `cases::is_clean` compares every case with that
+//! list again right before it's sent. The person sees the same case on the screen first.
+//!
+//! New cards are only words for the screen. They're used if they carry a signature of one
+//! of the two keys that the app was built with, if A2 understands them completely, and if
+//! their number is higher than that of the present ones. So whoever takes over the server
+//! still can't send any.
 //!
 //! It loads A6 for itself, as A5 does, and knows nothing about A2: the manager passes on
 //! how a library is checked.
 //!
-//! NOT BUILT YET. These are the agreed calls, and none of them does anything: there is no
-//! server, so nothing connects anywhere. The plan has the details.
-//!
 //! VERSION: 0.1.0
 //!
 //! CHANGELOG
-//! 0.1.0 -- First version.
+//! 0.1.0 -- First version: the life of a case, sending it, and fetching cards.
 
 // Other parts of the app load this file too, and none of them uses all of it.
 #![allow(dead_code)]
-// Until the bodies are there.
-#![allow(unused_variables)]
 
 #[path = "a6_cache.rs"]
 mod a6_cache;
 
-use chrono::{DateTime, Utc};
+use a6_cache::{Cache, CaseRow};
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use clap::{CommandFactory, Parser};
+use regex::Regex;
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 pub const VERSION: &str = "0.1.0";
 
-const NOT_BUILT: &str = "this isn't built yet";
+/// To connect, and for one request with its answer.
+const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
+/// Nothing about the phone or the app's version.
+const USER_AGENT: &str = "network-app";
+/// Between two rounds. So also no more than one case.
+const BETWEEN: TimeDelta = TimeDelta::hours(1);
+const LARGEST_SIGNED: usize = 400 * 1024;
+const LARGEST_LIBRARY: usize = 256 * 1024;
+const LARGEST_CASE: usize = 8 * 1024;
+/// The signature stands for this and the library behind it, so it's worth nothing for anything else.
+const SIGNED_TEXT: &[u8] = b"network-app cards 1\n";
 
 /// Where A6 is.
+#[derive(Clone, Copy)]
 pub struct Store<'a> {
     pub db: &'a Path,
     pub key: &'a Path,
 }
 
+impl Store<'_> {
+    fn open(&self) -> Result<Cache, String> {
+        Cache::open(self.db, self.key)
+    }
+}
+
+/// The check, the page and the thread that syncs all change cases. One after the other.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Our server, as the app was built for it.
+#[derive(Clone)]
 pub struct Server {
     address: String,
     /// The public keys, the one in use and the spare one.
     keys: Vec<[u8; 32]>,
+    proxy: Option<String>,
 }
 
 impl Server {
     /// None if the app was built without an address or without a valid key. Then A7 never
     /// connects.
     pub fn built_in() -> Option<Server> {
-        None
+        let (address, keys) = (option_env!("A7_SERVER"), option_env!("A7_KEYS"));
+        #[cfg(feature = "test-server")]
+        {
+            // check_apk.sh looks for these words, so that no customer gets such an app.
+            let marked = !std::hint::black_box("test-server-build").is_empty();
+            let now = |name: &str, built: Option<&str>| std::env::var(name).ok().or(built.map(String::from));
+            let (address, keys) = (now("A7_SERVER", address), now("A7_KEYS", keys));
+            Server::read(address.as_deref()?, keys.as_deref()?, marked)
+        }
+        #[cfg(not(feature = "test-server"))]
+        Server::read(address?, keys?, false)
     }
+
+    /// `testing` also allows a server on this computer, without encryption.
+    fn read(address: &str, keys: &str, testing: bool) -> Option<Server> {
+        static HTTPS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[a-z0-9.-]+(:[0-9]{1,5})?$").unwrap());
+        static NEAR: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^http://(127\.0\.0\.1|10\.0\.2\.2)(:[0-9]{1,5})?$").unwrap());
+        let address = address.trim().trim_end_matches('/');
+        if !(HTTPS.is_match(address) || testing && NEAR.is_match(address)) {
+            return None;
+        }
+        // One that can't be read is a mistake of whoever built the app: then none counts.
+        let keys: Option<Vec<[u8; 32]>> = keys.split(',').map(|key| key_from_hex(key.trim())).collect();
+        let keys = keys.filter(|keys| (1..=2).contains(&keys.len()))?;
+        Some(Server { address: address.into(), keys, proxy: None })
+    }
+
+    /// Through the proxy that the phone's network asks for, as in A1.
+    pub fn through(self, proxy: Option<String>) -> Server {
+        Server { proxy, ..self }
+    }
+
+    /// The library in a signed file, if one of our keys signed exactly these bytes.
+    fn genuine(&self, signed: &[u8]) -> Result<Vec<u8>, Trouble> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Signed {
+            format: u32,
+            library: String,
+            signature: String,
+        }
+        if signed.len() > LARGEST_SIGNED {
+            return Err(Trouble::TooLarge);
+        }
+        let file: Signed = serde_json::from_slice(signed).map_err(|_| Trouble::NotUnderstood)?;
+        let decoded = |text: &str| BASE64_STANDARD.decode(text).map_err(|_| Trouble::NotUnderstood);
+        let (library, signature) = (decoded(&file.library)?, decoded(&file.signature)?);
+        if file.format != 1 {
+            return Err(Trouble::NotUnderstood);
+        }
+        if library.len() > LARGEST_LIBRARY {
+            return Err(Trouble::TooLarge);
+        }
+        let message = [SIGNED_TEXT, &library].concat();
+        let is_ours = |key: &[u8; 32]| UnparsedPublicKey::new(&ED25519, key).verify(&message, &signature).is_ok();
+        if self.keys.iter().any(is_ours) { Ok(library) } else { Err(Trouble::NotGenuine) }
+    }
+
+    /// A new one each time, so no connection stays open and nothing is remembered: no
+    /// cookies, no redirects.
+    fn client(&self) -> ureq::Agent {
+        use ureq::tls::{RootCerts, TlsConfig};
+        // As in A1: asking Android for its certificates needs a Java part of its own.
+        let roots = if cfg!(target_os = "android") { RootCerts::WebPki } else { RootCerts::PlatformVerifier };
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(CONNECT))
+            .timeout_global(Some(PATIENCE))
+            .proxy(self.proxy.as_deref().and_then(|proxy| ureq::Proxy::new(proxy).ok()))
+            .user_agent(USER_AGENT)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .max_idle_connections(0)
+            .tls_config(TlsConfig::builder().root_certs(roots).build())
+            .build()
+            .new_agent()
+    }
+}
+
+fn key_from_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut key = [0; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(key)
 }
 
 /// Why something didn't arrive.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Trouble {
+    /// No connection, or it broke.
     Offline,
+    /// The server doesn't want to talk now.
     Refused,
+    /// Not signed by us, or older than what's here.
     NotGenuine,
     NotUnderstood,
     TooLarge,
+    /// It couldn't be saved.
     DiskFull,
     Stopped,
 }
@@ -74,6 +203,13 @@ pub struct Synced {
     pub library: Option<Vec<u8>>,
 }
 
+/// Whether enough time has passed since the last round. A last one in the future means that
+/// the clock was wrong, and counts as none.
+pub fn is_due(store: &Store, now: DateTime<Utc>) -> Result<bool, String> {
+    let last = store.open()?.kept("sync")?.and_then(|sync| time_in(&sync["last_try"]));
+    Ok(last.is_none_or(|last| last > now || now - last >= BETWEEN))
+}
+
 /// One round: at most one case, then the question for a newer library than the one
 /// `in_use`. `check` says whether A2 understands it.
 pub fn sync(
@@ -83,17 +219,105 @@ pub fn sync(
     in_use: u32,
     check: &dyn Fn(&[u8]) -> Result<u32, String>,
 ) -> Result<Synced, Trouble> {
-    Err(Trouble::Offline)
+    let cache = store.open().map_err(|_| Trouble::DiskFull)?;
+    let last_ok = cache.kept("sync").ok().flatten().map_or(Value::Null, |sync| sync["last_ok"].clone());
+    // Also for a round that fails: a server in trouble needs rest.
+    let note = |last_ok: Value| cache.keep("sync", &json!({"last_try": now.to_rfc3339(), "last_ok": last_ok}));
+    note(last_ok).map_err(|_| Trouble::DiskFull)?;
+    let sent = send_one(server, &cache)?;
+    let library = fetch(server, in_use, check)?;
+    if let Some((version, signed, _)) = &library {
+        cache.write_library(*version, signed).map_err(|_| Trouble::DiskFull)?;
+    }
+    let _ = note(json!(now.to_rfc3339()));
+    Ok(Synced { sent, library: library.map(|(_, _, library)| library) })
 }
 
-/// The stored libraries, newest first, for the start of the app.
-pub fn stored_libraries(store: &Store) -> Result<Vec<Vec<u8>>, String> {
-    Ok(vec![])
+/// Sends the oldest waiting case. Returns how many arrived.
+fn send_one(server: &Server, cache: &Cache) -> Result<u32, Trouble> {
+    let next = || -> Result<Option<(CaseRow, String)>, String> {
+        let _alone = alone();
+        // Asked here once more: the person may just have said no.
+        if cases::shares(cache)? != Some(true) {
+            return Ok(None);
+        }
+        for row in cache.cases(Some("waiting"), 1000)?.into_iter().rev() {
+            match cases::is_clean(&row.payload["case"]) {
+                Ok(()) => {
+                    let body = row.payload["case"].to_string();
+                    return Ok(Some((row, body)));
+                }
+                // This can't happen. If it does, it isn't sent.
+                Err(_) => cache.write_case(Some(row.id), "dropped", &json!({})).map(|_| ())?,
+            }
+        }
+        Ok(None)
+    };
+    let Some((row, body)) = next().map_err(|_| Trouble::DiskFull)? else { return Ok(0) };
+    let answer = server
+        .client()
+        .post(format!("{}/v1/cases", server.address))
+        .header("Content-Type", "application/json")
+        .send(body)
+        .map_err(|_| Trouble::Offline)?;
+    let _alone = alone();
+    let mark = |state: &str| cache.write_case(Some(row.id), state, &row.payload).map_err(|_| Trouble::DiskFull);
+    match answer.status().as_u16() {
+        200..=299 => {
+            mark("sent")?;
+            let before = cache.kept("sent_count").ok().flatten().and_then(|n| n.as_u64()).unwrap_or(0);
+            let _ = cache.keep("sent_count", &json!(before + 1));
+            Ok(1)
+        }
+        // The server doesn't understand it, and won't next time either.
+        400 | 413 | 422 => mark("refused").map(|_| 0),
+        // Too many at the moment, or it's in trouble. The case goes in a later round.
+        _ => Ok(0),
+    }
+}
+
+/// Asks for a newer library, and checks it. Its version, the signed file and the library.
+type Fetched = Option<(u32, Vec<u8>, Vec<u8>)>;
+
+fn fetch(server: &Server, in_use: u32, check: &dyn Fn(&[u8]) -> Result<u32, String>) -> Result<Fetched, Trouble> {
+    let address = format!("{}/v1/cards?have={in_use}", server.address);
+    let mut answer = server.client().get(address).call().map_err(|_| Trouble::Offline)?;
+    match answer.status().as_u16() {
+        200 => {}
+        204 => return Ok(None),
+        _ => return Err(Trouble::Refused),
+    }
+    let mut signed = Vec::new();
+    let most = LARGEST_SIGNED as u64 + 1;
+    answer.body_mut().as_reader().take(most).read_to_end(&mut signed).map_err(|_| Trouble::Offline)?;
+    let library = server.genuine(&signed)?;
+    let version = check(&library).map_err(|_| Trouble::NotUnderstood)?;
+    if version <= in_use {
+        return Err(Trouble::NotGenuine);
+    }
+    Ok(Some((version, signed, library)))
+}
+
+/// The stored libraries, newest first, for the start of the app. Their signatures are checked
+/// again; one that isn't right is left out.
+pub fn stored_libraries(server: &Server, store: &Store) -> Result<Vec<Vec<u8>>, String> {
+    let mut stored = store.open()?.libraries()?;
+    stored.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    Ok(stored.into_iter().filter_map(|(_, signed)| server.genuine(&signed).ok()).collect())
+}
+
+fn time_in(value: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value.as_str()?).ok().map(|time| time.to_utc())
 }
 
 // ---- What may leave the phone ----
 
 /// A fault from its first check to its end, for others to learn from.
+///
+/// In A6 a case is {"place", "first", "last", "solved_at", "fixed", "case"}. Only "case" is
+/// ever sent, and once it's finished the rest is thrown away. A6's states: `open` (the fault
+/// was there at the last check), `asking` (it's over, and nobody has said why), `waiting`
+/// (finished), `sent`, `refused` (by the server) and `dropped` (then nothing of it is kept).
 pub mod cases {
     use super::*;
 
@@ -161,6 +385,125 @@ pub mod cases {
         "just_started",
         "router_starting",
     ];
+    /// The words that A2 has too. This file doesn't load A2, and what may leave the phone
+    /// should stand in one place. A test in manager.rs compares them.
+    pub const SIGNS: [&str; 39] = [
+        "on_wifi",
+        "off_wifi",
+        "hotspot",
+        "goal_home",
+        "goal_mobile",
+        "goal_open",
+        "wifi_off",
+        "home_visible",
+        "others_visible",
+        "home_missing",
+        "sky_empty",
+        "told_home_seen",
+        "told_home_unseen",
+        "told_at_home",
+        "told_away",
+        "told_red",
+        "told_no_red",
+        "told_no_light",
+        "told_restarted",
+        "sim_absent",
+        "sim_locked",
+        "data_off",
+        "signal_none",
+        "signal_weak",
+        "signal_fine",
+        "internet_down",
+        "portal",
+        "router_answers",
+        "router_silent",
+        "router_absent",
+        "waited",
+        "just_started",
+        "wifi_weak",
+        "wifi_strong",
+        "link_down",
+        "link_up",
+        "wan_up",
+        "wan_down",
+        "android_happy",
+    ];
+    pub const PROBLEMS: [&str; 32] = [
+        "phone_airplane_mode",
+        "phone_not_connected",
+        "phone_on_mobile_data",
+        "phone_mobile_data_off",
+        "wifi_radio_software_off",
+        "gateway_not_found",
+        "gateway_unreachable",
+        "gateway_packet_loss",
+        "gateway_high_latency",
+        "phone_fixed_address",
+        "phone_vpn_lock",
+        "phone_app_blocked",
+        "internet_unreachable",
+        "ip_pool_near_exhaustion",
+        "upnp_sanity_note",
+        "telnet_open",
+        "wifi_channel_recommendation",
+        "dns_not_configured",
+        "phone_private_dns_broken",
+        "dns_not_resolving",
+        "proxy_configured",
+        "vpn_active",
+        "pmtu_blackhole",
+        "captive_portal",
+        "wifi_weak_signal",
+        "wps_enabled",
+        "clock_not_synced",
+        "gateway_high_jitter",
+        "throughput_critically_low",
+        "phone_android_unsure",
+        "phone_data_saver",
+        "phone_wifi_open",
+    ];
+    pub const FAMILIES: [&str; 11] = [
+        "tenda_ac",
+        "tenda_n",
+        "tenda_n_old",
+        "tenda_stok",
+        "tplink_rpm",
+        "tplink_cgi",
+        "tplink_gdpr",
+        "tplink_luci",
+        "tplink_c80",
+        "tplink_mr",
+        "tplink_deco",
+    ];
+    pub const WHO: [&str; 7] = ["phone", "router", "line", "company", "signal", "bundle", "mobile"];
+    pub const SURE: [&str; 3] = ["certain", "probably", "unsure"];
+    /// How each maker writes its models, as in router.rs. Anything else isn't a model.
+    pub const MODELS: [(&str, &str); 5] = [
+        ("Tenda", r"(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[A-Z]{1,3}| Pro)?(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?"),
+        (
+            "TP-Link",
+            r"(?:Archer [A-Z]{1,3}\d{1,4}[A-Z]{0,3}|TL-[A-Z]{1,4}\d{2,5}[A-Z]{0,3}|Deco [A-Z]{1,2}\d{1,3})(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?",
+        ),
+        ("Mercusys", r"(?:MW|AC|MR)\d{2,4}[A-Z]{0,3}"),
+        ("Huawei", r"(?:HG|HS|EG|DG|WS|AX)\d{1,4}[A-Z]?\d{0,2}[A-Z]{0,2}"),
+        ("ZTE", r"(?:ZXHN )?[FH]\d{3,4}[A-Z]{0,2}\d?"),
+    ];
+
+    /// The questions that the smart helper can suggest, and its other fixed ids. Besides
+    /// these: `do:` with a word of `TRIED`, and `card:` with a card.
+    pub const PICKS: [&str; 5] = ["ask:light", "ask:at_home", "ask:home_seen", "check:full", "none"];
+    /// Only an answer, not a way in which something was solved.
+    pub const NOT_YET: &str = "not_yet";
+
+    /// The text that a person agreed to. If it changes, everybody is asked again.
+    const TEXT: u32 = 1;
+    /// After the last fault. Until then the person probably still works on it.
+    const ASK_AFTER: TimeDelta = TimeDelta::hours(20);
+    /// Nobody answers any more.
+    const GIVE_UP: TimeDelta = TimeDelta::days(7);
+    const MOST_WAITING: usize = 20;
+    const MOST_SIGNS: usize = 40;
+    const MOST_TRIED: usize = 10;
 
     /// What a check on a phone found.
     pub struct Seen<'a> {
@@ -175,53 +518,368 @@ pub mod cases {
         pub verdict: &'a Value,
     }
 
-    pub fn note_check(s: &Store, seen: &Seen, now: DateTime<Utc>) -> Result<(), String> {
+    /// Whether the person wants to share. None: nobody has asked yet.
+    pub(super) fn shares(cache: &Cache) -> Result<Option<bool>, String> {
+        let kept = cache.kept("share")?.unwrap_or_default();
+        Ok(kept["yes"].as_bool().filter(|yes| !yes || kept["text"] == TEXT))
+    }
+
+    /// The cases that aren't finished, newest first.
+    pub(super) fn unfinished(cache: &Cache) -> Result<Vec<CaseRow>, String> {
+        let rows = cache.cases(None, 1000)?;
+        Ok(rows.into_iter().filter(|row| ["open", "asking"].contains(&row.state.as_str())).collect())
+    }
+
+    /// Nobody answered for a week: it's finished as it is.
+    fn give_up(cache: &Cache, now: DateTime<Utc>) -> Result<(), String> {
+        for mut row in unfinished(cache)? {
+            let asking = row.state == "asking";
+            let since = if asking { &row.payload["solved_at"] } else { &row.payload["last"] };
+            let since = time_in(since).unwrap_or(now);
+            if since > now {
+                // The clock was wrong then or is wrong now. Counting starts anew.
+                let now = json!(now.to_rfc3339());
+                row.payload[if asking { "solved_at" } else { "last" }] = now;
+                cache.write_case(Some(row.id), &row.state, &row.payload)?;
+            } else if now - since >= if asking { GIVE_UP } else { ASK_AFTER + GIVE_UP } {
+                finish(cache, row, if asking { "solved" } else { "unknown" }, None, now)?;
+            }
+        }
         Ok(())
+    }
+
+    /// The last word on a case. From now on there's nothing in it that couldn't be sent.
+    fn finish(
+        cache: &Cache,
+        row: CaseRow,
+        result: &str,
+        solved_by: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let mut case = row.payload["case"].clone();
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).map_err(|e| format!("no random numbers: {e}"))?;
+        case["id"] = json!(id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        case["result"] = json!(result);
+        case["solved_by"] = json!(solved_by);
+        if is_clean(&case).is_err() {
+            return cache.write_case(Some(row.id), "dropped", &json!({})).map(|_| ());
+        }
+        // Without an agreement only the newest is kept, to show what would be sent.
+        let most = if shares(cache)? == Some(true) { MOST_WAITING } else { 1 };
+        let mut others = cache.cases(Some("waiting"), 1000)?;
+        others.sort_by_key(|other| std::cmp::Reverse(time_in(&other.payload["finished"])));
+        for old in others.iter().skip(most - 1) {
+            cache.write_case(Some(old.id), "dropped", &json!({}))?;
+        }
+        cache.write_case(Some(row.id), "waiting", &json!({"finished": now.to_rfc3339(), "case": case})).map(|_| ())
+    }
+
+    pub fn note_check(s: &Store, seen: &Seen, now: DateTime<Utc>) -> Result<(), String> {
+        let _alone = alone();
+        let cache = s.open()?;
+        give_up(&cache, now)?;
+        let mut its = unfinished(&cache)?.into_iter().find(|row| row.payload["place"] == seen.place);
+
+        let Some(card) = seen.verdict["card"].as_str() else {
+            // It works here.
+            let Some(mut row) = its.filter(|row| row.state == "open") else { return Ok(()) };
+            if row.payload["fixed"] == true {
+                return finish(&cache, row, "solved", Some("app"), now);
+            }
+            row.payload["solved_at"] = json!(now.to_rfc3339());
+            return cache.write_case(Some(row.id), "asking", &row.payload).map(|_| ());
+        };
+        if NO_CASE.contains(&card) {
+            return Ok(());
+        }
+        if let Some(row) = its.take_if(|row| row.state == "asking") {
+            // Was it really over? If it was for long, this is a new fault.
+            match time_in(&row.payload["solved_at"]) {
+                Some(over) if now - over >= ASK_AFTER => finish(&cache, row, "solved", None, now)?,
+                _ => its = Some(row),
+            }
+        }
+        let new = json!({
+            "place": seen.place, "first": now.to_rfc3339(), "last": null, "fixed": false,
+            "case": {
+                "format": FORMAT, "id": null, "app": seen.app, "day": now.format("%Y-%m-%d").to_string(), "library": 0,
+                "router": null, "signs": [], "card": null, "who": null, "sure": null, "tried": [], "ai": null,
+                "result": "unknown", "solved_by": null,
+            }
+        });
+        let (id, mut payload) = its.map_or((None, new), |row| (Some(row.id), row.payload));
+        payload["last"] = json!(now.to_rfc3339());
+        payload["fixed"] = json!(false);
+        // Every check asks about the light anew, also the one after a restart. What the person
+        // said about this fault counts more than that nobody has answered again.
+        let knew = |sign: &Value| ["told_red", "told_no_red", "told_no_light"].iter().any(|told| sign == told);
+        if card == "ask_light" && payload["case"]["signs"].as_array().is_some_and(|signs| signs.iter().any(knew)) {
+            return cache.write_case(id, "open", &payload).map(|_| ());
+        }
+        // The router says its name only while the phone is on its Wi-Fi.
+        if payload["case"]["router"].is_null() || !seen.router["brand"].is_null() {
+            payload["case"]["router"] = seen.router.clone();
+        }
+        // Which router it is stands in the case already.
+        let mut signs: Vec<&String> = seen.signs.iter().filter(|sign| is_sign(sign)).collect();
+        signs.sort();
+        signs.dedup();
+        signs.truncate(MOST_SIGNS);
+        payload["case"]["signs"] = json!(signs);
+        payload["case"]["library"] = json!(seen.library);
+        for word in ["card", "who", "sure"] {
+            payload["case"][word] = seen.verdict[word].clone();
+        }
+        cache.write_case(id, "open", &payload)?;
+        // As many places at once would be odd. The oldest go.
+        for old in unfinished(&cache)?.iter().skip(MOST_WAITING) {
+            cache.write_case(Some(old.id), "dropped", &json!({}))?;
+        }
+        Ok(())
+    }
+
+    /// Changes the case that is open at this place, if there's one.
+    fn change(s: &Store, place: &str, change: impl FnOnce(&mut Value)) -> Result<(), String> {
+        let _alone = alone();
+        let cache = s.open()?;
+        let its = unfinished(&cache)?.into_iter().find(|row| row.payload["place"] == place);
+        let Some(mut row) = its else { return Ok(()) };
+        change(&mut row.payload);
+        cache.write_case(Some(row.id), &row.state, &row.payload).map(|_| ())
     }
 
     /// `what` and `end` as A6 has them. Words that aren't in `TRIED` and `ENDS` are left out.
     pub fn note_repair(s: &Store, place: &str, what: &str, end: &str) -> Result<(), String> {
-        Ok(())
+        change(s, place, |payload| {
+            payload["fixed"] = json!(end == "fixed");
+            if let (true, Some(tried)) = (is_step(what, end), payload["case"]["tried"].as_array_mut()) {
+                tried.push(json!({"what": what, "end": end}));
+                let too_many = tried.len().saturating_sub(MOST_TRIED);
+                tried.drain(..too_many);
+            }
+        })
     }
 
     /// What the smart helper suggested.
     pub fn note_advice(s: &Store, place: &str, advice: &Value) -> Result<(), String> {
-        Ok(())
+        let ai = json!({"model": advice["model"], "pick": advice["pick"], "sure": advice["sure"]});
+        if !is_advice(&ai) {
+            return Ok(());
+        }
+        change(s, place, |payload| payload["case"]["ai"] = ai)
     }
 
-    /// {"case":7,"kind":"what_helped"|"is_it_back"}, if there's something to ask now.
+    /// {"case":7,"kind":"what_helped"|"is_it_back","place":".."}, if there's something to ask
+    /// now. Nobody who doesn't share is asked. The place is for the manager, not for the page.
     pub fn question(s: &Store, now: DateTime<Utc>) -> Result<Option<Value>, String> {
-        Ok(None)
+        let _alone = alone();
+        let cache = s.open()?;
+        give_up(&cache, now)?;
+        if shares(&cache)? == Some(false) {
+            return Ok(None);
+        }
+        let ask = |row: &CaseRow| Some(json!({"case": row.id, "kind": kind(row, now)?, "place": row.payload["place"]}));
+        Ok(unfinished(&cache)?.iter().find_map(ask))
     }
 
-    pub fn answer(s: &Store, case: i64, word: &str, now: DateTime<Utc>) -> Result<(), String> {
-        Err(NOT_BUILT.into())
+    /// What can be asked about a case now.
+    fn kind(row: &CaseRow, now: DateTime<Utc>) -> Option<&'static str> {
+        if row.state == "asking" {
+            return Some("what_helped");
+        }
+        let last = time_in(&row.payload["last"])?;
+        (row.state == "open" && now - last >= ASK_AFTER).then_some("is_it_back")
+    }
+
+    /// The words that answer a question of this kind.
+    pub fn answers(kind: &str) -> Vec<&'static str> {
+        let helped = SOLVED_BY.into_iter().filter(|word| *word != "app"); // The app knows that itself.
+        match kind {
+            "what_helped" => helped.collect(),
+            "is_it_back" => helped.chain([NOT_YET]).collect(),
+            _ => vec![],
+        }
+    }
+
+    /// `word` None: don't ask about this one.
+    pub fn answer(s: &Store, case: i64, word: Option<&str>, now: DateTime<Utc>) -> Result<(), String> {
+        let _alone = alone();
+        let cache = s.open()?;
+        let row = unfinished(&cache)?.into_iter().find(|row| row.id == case).ok_or("there's no such case")?;
+        let kind = kind(&row, now).ok_or("nothing was asked about this case")?;
+        match word {
+            None if kind == "what_helped" => finish(&cache, row, "solved", None, now),
+            None => finish(&cache, row, "unknown", None, now),
+            Some(word) if !answers(kind).contains(&word) => Err("that's no answer to this question".into()),
+            Some(NOT_YET) => finish(&cache, row, "unsolved", None, now),
+            Some(word) => finish(&cache, row, "solved", Some(word), now),
+        }
     }
 
     /// Whether the person wants to share. A no also drops all waiting cases.
     pub fn agree(s: &Store, yes: bool, now: DateTime<Utc>) -> Result<(), String> {
-        Err(NOT_BUILT.into())
+        let _alone = alone();
+        let cache = s.open()?;
+        cache.keep("share", &json!({"yes": yes, "text": TEXT, "at": now.to_rfc3339()}))?;
+        if !yes {
+            for row in cache.cases(Some("waiting"), 1000)? {
+                cache.write_case(Some(row.id), "dropped", &json!({}))?;
+            }
+        }
+        Ok(())
     }
 
-    /// {"share":bool|null,"waiting":[{"id":7,"case":{..}}],"sent":[{..}],"newest":{..}|null}
+    /// {"share":bool|null,"waiting":[{"id":7,"case":{..}}],"sent":[{..}],"sent_count":3,
+    /// "newest":{..}|null}. `waiting` is empty as long as nobody agreed. `newest` is the last
+    /// finished one that wasn't sent, or else the last one that was.
     pub fn overview(s: &Store) -> Result<Value, String> {
-        Ok(json!({"share": null, "waiting": [], "sent": [], "newest": null}))
+        let _alone = alone();
+        let cache = s.open()?;
+        let share = shares(&cache)?;
+        let mut waiting = cache.cases(Some("waiting"), 1000)?;
+        waiting.sort_by_key(|row| std::cmp::Reverse(time_in(&row.payload["finished"])));
+        let sent: Vec<Value> = cache.cases(Some("sent"), 20)?.iter().map(|row| row.payload["case"].clone()).collect();
+        let newest = waiting.first().map(|row| &row.payload["case"]).or(sent.first()).cloned();
+        let listed = waiting.iter().filter(|_| share == Some(true));
+        Ok(json!({
+            "share": share,
+            "waiting": listed.map(|row| json!({"id": row.id, "case": row.payload["case"]})).collect::<Vec<_>>(),
+            "sent": sent,
+            "sent_count": cache.kept("sent_count")?.and_then(|n| n.as_u64()).unwrap_or(0),
+            "newest": newest,
+        }))
     }
 
     pub fn drop_waiting(s: &Store, case: i64) -> Result<(), String> {
-        Err(NOT_BUILT.into())
+        let _alone = alone();
+        let cache = s.open()?;
+        if !cache.cases(Some("waiting"), 1000)?.iter().any(|row| row.id == case) {
+            return Err("this case isn't waiting".into());
+        }
+        cache.write_case(Some(case), "dropped", &json!({})).map(|_| ())
     }
 
-    /// Whether a case holds nothing but the fixed list. Also asked right before sending.
+    fn is_one_of(value: &Value, words: &[&str]) -> bool {
+        value.as_str().is_some_and(|word| words.contains(&word))
+    }
+
+    fn is_sign(sign: &str) -> bool {
+        match sign.split_once(':') {
+            None => SIGNS.contains(&sign),
+            Some((kind, problem)) => ["problem", "note"].contains(&kind) && PROBLEMS.contains(&problem),
+        }
+    }
+
+    fn is_step(what: &str, end: &str) -> bool {
+        TRIED.contains(&what) && ENDS.contains(&end)
+    }
+
+    fn is_card(word: &str) -> bool {
+        (1..=40).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    }
+
+    fn is_advice(ai: &Value) -> bool {
+        let pick = ai["pick"].as_str().is_some_and(|pick| {
+            PICKS.contains(&pick)
+                || pick.strip_prefix("do:").is_some_and(|what| TRIED.contains(&what))
+                || pick.strip_prefix("card:").is_some_and(is_card)
+        });
+        pick && ai["model"] == model::Model::built_in().id && is_one_of(&ai["sure"], &HELPER_SURE)
+    }
+
+    /// Whether this is a model as this maker writes them, and nothing else.
+    fn is_model(brand: &Value, text: &str) -> bool {
+        static WHOLE: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
+            MODELS.iter().map(|(maker, models)| (*maker, Regex::new(&format!("^(?:{models})$")).unwrap())).collect()
+        });
+        let fits = |(maker, models): &(&str, Regex)| brand == maker && models.is_match(text);
+        text.is_ascii() && text.len() <= 24 && WHOLE.iter().any(fits)
+    }
+
+    fn has_exactly(value: &Value, fields: &[&str]) -> bool {
+        value.as_object().is_some_and(|o| o.len() == fields.len() && fields.iter().all(|field| o.contains_key(*field)))
+    }
+
+    /// The fields of a case, in the order in which they're sent and shown.
+    pub const FIELDS: [&str; 14] = [
+        "format",
+        "id",
+        "app",
+        "day",
+        "library",
+        "router",
+        "signs",
+        "card",
+        "who",
+        "sure",
+        "tried",
+        "ai",
+        "result",
+        "solved_by",
+    ];
+
+    /// Whether a case holds nothing but the fixed list. Also asked right before sending. The
+    /// error names the field, never what's in it.
     pub fn is_clean(case: &Value) -> Result<(), String> {
-        Err(NOT_BUILT.into())
+        static APP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$").unwrap());
+        let text = |field: &str| case[field].as_str().unwrap_or_default();
+        let list = |field: &str| case[field].as_array().map(Vec::as_slice).unwrap_or_default();
+        if !has_exactly(case, &FIELDS) {
+            return Err("the case has other fields".into());
+        }
+        let (router, ai) = (&case["router"], &case["ai"]);
+        let (brand, model) = (&router["brand"], &router["model"]);
+        let day = text("day");
+        let its_day = day.len() == 10 && NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok();
+        let id = text("id");
+        let its_id = id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let signs: Vec<&str> = list("signs").iter().filter_map(Value::as_str).collect();
+        let its_signs = case["signs"].is_array()
+            && signs.len() == list("signs").len()
+            && signs.len() <= MOST_SIGNS
+            && signs.iter().all(|sign| is_sign(sign))
+            && signs.is_sorted_by(|a, b| a < b);
+        let step = |t: &Value| {
+            has_exactly(t, &["what", "end"])
+                && is_step(t["what"].as_str().unwrap_or_default(), t["end"].as_str().unwrap_or_default())
+        };
+        let tried = case["tried"].is_array() && list("tried").len() <= MOST_TRIED && list("tried").iter().all(step);
+        let solved_by = &case["solved_by"];
+        let checks = [
+            ("format", case["format"] == FORMAT),
+            ("id", its_id),
+            ("app", APP.is_match(text("app"))),
+            ("day", its_day),
+            ("library", case["library"].as_u64().is_some_and(|n| (1..=99_999).contains(&n))),
+            ("router", has_exactly(router, &["brand", "family", "model"])),
+            ("router.brand", brand.is_null() || is_one_of(brand, &BRANDS)),
+            ("router.family", router["family"].is_null() || is_one_of(&router["family"], &FAMILIES)),
+            ("router.model", model.is_null() || model.as_str().is_some_and(|text| is_model(brand, text))),
+            ("signs", its_signs),
+            ("card", is_card(text("card"))),
+            ("who", case["who"].is_null() || is_one_of(&case["who"], &WHO)),
+            ("sure", is_one_of(&case["sure"], &SURE)),
+            ("tried", tried),
+            ("ai", ai.is_null() || has_exactly(ai, &["model", "pick", "sure"]) && is_advice(ai)),
+            ("result", is_one_of(&case["result"], &RESULTS)),
+            ("solved_by", solved_by.is_null() || case["result"] == "solved" && is_one_of(solved_by, &SOLVED_BY)),
+            ("size", case.to_string().len() <= LARGEST_CASE),
+        ];
+        match checks.iter().find(|(_, fine)| !fine) {
+            Some((field, _)) => Err(format!("the case has something else in {field}")),
+            None => Ok(()),
+        }
     }
 
     /// The fixed words that only this file knows, for the server.
     pub fn words() -> Value {
+        let models: serde_json::Map<String, Value> =
+            MODELS.iter().map(|(maker, models)| (maker.to_string(), json!(models))).collect();
         json!({
             "format": FORMAT, "brands": BRANDS, "tried": TRIED, "ends": ENDS, "helper_sure": HELPER_SURE,
-            "results": RESULTS, "solved_by": SOLVED_BY,
+            "results": RESULTS, "solved_by": SOLVED_BY, "models": models, "ai_models": [model::Model::built_in().id],
+            "picks": PICKS,
         })
     }
 }
@@ -247,15 +905,15 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use super::cases::Seen;
     use super::*;
-
-    #[test]
-    fn without_a_server_nothing_happens() {
-        assert!(Server::built_in().is_none());
-        assert_eq!(cases::words()["solved_by"][0], "app");
-        assert!(cases::is_clean(&json!({})).is_err(), "nothing may be sent yet");
-    }
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::{Arc, atomic::AtomicU32, atomic::Ordering};
+    use std::time::Instant;
 
     #[test]
     fn the_models_facts_can_be_read() {
@@ -266,11 +924,886 @@ mod tests {
         // Only once it has shown that it's good enough.
         assert!(!model.offer);
     }
+
+    // ---- A folder, a server and keys for a test ----
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Folder {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let name = format!("a7_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst));
+            let folder = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            Folder(folder)
+        }
+
+        fn with<T>(&self, work: impl FnOnce(&Store) -> T) -> T {
+            let (db, key) = (self.0.join("cache.db"), self.0.join("cache.key"));
+            work(&Store { db: &db, key: &key })
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub type Answer = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
+
+    /// Our server, on this computer. Remembers every byte that it gets.
+    pub struct Web {
+        pub port: u16,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Web {
+        /// `answer` gets the first line. None: it hangs up without a word.
+        pub fn new(answer: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static) -> Web {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (list, answer): (_, Arc<Answer>) = (seen.clone(), Arc::new(answer));
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (list, answer) = (list.clone(), answer.clone());
+                    std::thread::spawn(move || Web::serve(stream, &list, &*answer));
+                }
+            });
+            Web { port, seen }
+        }
+
+        fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>, answer: &Answer) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let (mut whole, mut buffer) = (Vec::new(), [0; 4096]);
+            loop {
+                let text = String::from_utf8_lossy(&whole).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = |line: &str| line.to_lowercase().strip_prefix("content-length:")?.trim().parse().ok();
+                    if body.len() >= head.lines().find_map(length).unwrap_or(0) {
+                        break;
+                    }
+                }
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => whole.extend(&buffer[..n]),
+                }
+            }
+            let request = String::from_utf8(whole).unwrap();
+            let first = request.lines().next().unwrap().to_string();
+            seen.lock().unwrap().push(request);
+            if let Some(reply) = answer(&first) {
+                let _ = stream.write_all(&reply);
+            }
+        }
+
+        /// What came since the last time.
+        pub fn got(&self) -> Vec<String> {
+            std::mem::take(&mut self.seen.lock().unwrap())
+        }
+
+        pub fn server(&self, keys: &[&Ed25519KeyPair]) -> Server {
+            let keys: Vec<String> = keys.iter().map(|key| hex(key.public_key().as_ref())).collect();
+            Server::read(&format!("http://127.0.0.1:{}", self.port), &keys.join(","), true).unwrap()
+        }
+    }
+
+    pub fn reply(status: &str, body: &[u8]) -> Option<Vec<u8>> {
+        let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nSet-Cookie: phone=7\r\n\r\n", body.len());
+        Some([head.as_bytes(), body].concat())
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn key(n: u8) -> Ed25519KeyPair {
+        Ed25519KeyPair::from_seed_unchecked(&[n; 32]).unwrap()
+    }
+
+    pub fn signed(key: &Ed25519KeyPair, library: &[u8]) -> Vec<u8> {
+        let signature = key.sign(&[SIGNED_TEXT, library].concat());
+        let encode = |bytes: &[u8]| BASE64_STANDARD.encode(bytes);
+        json!({"format": 1, "library": encode(library), "signature": encode(signature.as_ref())}).to_string().into()
+    }
+
+    /// In place of A2: any JSON with a version. The real one is tried in manager.rs.
+    fn check(library: &[u8]) -> Result<u32, String> {
+        let library: Value = serde_json::from_slice(library).map_err(|e| e.to_string())?;
+        library["version"].as_u64().map(|n| n as u32).ok_or("no version".into())
+    }
+
+    fn at(time: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(time).unwrap().to_utc()
+    }
+
+    fn start() -> DateTime<Utc> {
+        at("2027-01-10T10:00:00Z")
+    }
+
+    fn hours(n: i64) -> DateTime<Utc> {
+        start() + TimeDelta::hours(n)
+    }
+
+    fn fault() -> Value {
+        json!({"card": "company_light", "who": "company", "sure": "probably", "text": {"title": "MarkerTitle"}})
+    }
+
+    fn seen<'a>(place: &'a str, verdict: &'a Value) -> Seen<'a> {
+        let signs = ["internet_down", "on_wifi", "problem:internet_unreachable", "router_answers", "told_no_red"];
+        Seen {
+            place,
+            app: "0.4.0",
+            library: 4,
+            router: json!({"brand": "TP-Link", "family": "tplink_gdpr", "model": "TL-WR840N"}),
+            signs: signs.map(String::from).into(),
+            verdict,
+        }
+    }
+
+    /// The case in the plan, 4.1.
+    fn example() -> Value {
+        json!({
+            "format": 1, "id": "5f0c6a1e9b7d4c02a3e8f1d6b94c7720", "app": "0.4.0", "day": "2027-01-10", "library": 4,
+            "router": {"brand": "TP-Link", "family": "tplink_gdpr", "model": "TL-WR840N"},
+            "signs": ["internet_down", "on_wifi", "problem:internet_unreachable", "router_answers", "told_no_red"],
+            "card": "company_light", "who": "company", "sure": "probably",
+            "tried": [{"what": "restart_router", "end": "no-help"}],
+            "ai": {"model": "gemma-4-e2b-1", "pick": "card:company_up", "sure": "medium"},
+            "result": "solved", "solved_by": "paid"
+        })
+    }
+
+    /// A case that is finished at `now`.
+    fn finished(s: &Store, place: &str, now: DateTime<Utc>) {
+        cases::note_check(s, &seen(place, &fault()), now).unwrap();
+        cases::note_check(s, &seen(place, &Value::Null), now).unwrap();
+        let question = cases::question(s, now).unwrap().unwrap();
+        cases::answer(s, question["case"].as_i64().unwrap(), Some("company"), now).unwrap();
+    }
+
+    fn waiting(s: &Store) -> Vec<Value> {
+        cases::overview(s).unwrap()["waiting"].as_array().unwrap().clone()
+    }
+
+    // ---- What may leave the phone ----
+
+    #[test]
+    fn only_the_fixed_list_is_clean() {
+        cases::is_clean(&example()).unwrap();
+        let with = |path: &str, value: Value| {
+            let mut case = example();
+            *case.pointer_mut(path).unwrap() = value;
+            cases::is_clean(&case)
+        };
+        let markers = ["MyHome", "192.168.1.1", "a4:2b:b0:11:22:33", "Umm Ali's phone", "07701234567", "secret!", ""];
+        let many = |n: usize| json!(vec![json!({"what": "retest", "end": "failed"}); n]);
+        for (path, good, bad) in [
+            ("/format", vec![], vec![json!(0), json!(2), json!("1"), json!(true), json!(null)]),
+            (
+                "/id",
+                vec![json!("0".repeat(32))],
+                vec![
+                    json!("0".repeat(31)),
+                    json!("0".repeat(33)),
+                    json!("A".repeat(32)),
+                    json!("g".repeat(32)),
+                    json!(null),
+                ],
+            ),
+            (
+                "/app",
+                vec![json!("0.4.0"), json!("12.0.1")],
+                vec![json!("0.4"), json!("0.4.0-ali"), json!("0.4.0\n"), json!(null)],
+            ),
+            (
+                "/day",
+                vec![json!("2028-02-29")],
+                vec![
+                    json!("2027-01-10T10:00"),
+                    json!("2027-13-01"),
+                    json!("2027-1-10"),
+                    json!("10.01.2027"),
+                    json!(null),
+                ],
+            ),
+            (
+                "/library",
+                vec![json!(1), json!(99_999)],
+                vec![json!(0), json!(100_000), json!(-1), json!(1.5), json!("4"), json!(null)],
+            ),
+            ("/router/brand", vec![], vec![json!("tp-link"), json!("Netgear"), json!("other"), json!(5)]),
+            ("/router/family", vec![json!(null), json!("tenda_ac")], vec![json!("tplink_new"), json!(5)]),
+            (
+                "/router/model",
+                vec![json!(null), json!("Archer C6 v2")],
+                vec![json!("AC10"), json!("TL-WR840N 192.168.1.1"), json!("tl-wr840n"), json!("TL-WR840N\n"), json!(5)],
+            ),
+            (
+                "/signs",
+                vec![json!([]), json!(["note:wps_enabled", "on_wifi"])],
+                vec![
+                    json!(null),
+                    json!(["on_wifi", "note:wps_enabled"]),
+                    json!(["on_wifi", "on_wifi"]),
+                    json!(["on_wifi", 5]),
+                    json!(["brand:tp-link"]),
+                    json!(["family:tplink_gdpr"]),
+                    json!(["problem:myhome"]),
+                    json!(["problem:"]),
+                    json!(["wifi:MyHome"]),
+                    json!(cases::SIGNS.iter().chain(&cases::PROBLEMS).collect::<Vec<_>>()),
+                ],
+            ),
+            (
+                "/card",
+                vec![json!("a".repeat(40))],
+                vec![json!("a".repeat(41)), json!("Company"), json!("a b"), json!(null)],
+            ),
+            ("/who", vec![json!(null), json!("line")], vec![json!("neighbour")]),
+            ("/sure", vec![json!("certain")], vec![json!(null), json!("high")]),
+            (
+                "/tried",
+                vec![json!([]), many(10)],
+                vec![
+                    many(11),
+                    json!(null),
+                    json!([{"what": "retest"}]),
+                    json!([{"what": "retest", "end": "fixed", "at": "10:00"}]),
+                    json!([{"what": "repair", "end": "fixed"}]),
+                    json!([{"what": "retest", "end": "well"}]),
+                ],
+            ),
+            ("/ai", vec![json!(null)], vec![json!({}), json!({"model": "gemma-4-e2b-1", "pick": "none"})]),
+            ("/ai/model", vec![], vec![json!("gpt"), json!(null)]),
+            (
+                "/ai/pick",
+                vec![json!("ask:light"), json!("do:restart_router"), json!("none")],
+                vec![json!("ask:name"), json!("do:repair"), json!("card:"), json!("card:My Home"), json!(null)],
+            ),
+            ("/ai/sure", vec![json!("high")], vec![json!("low"), json!(null)]),
+            ("/result", vec![json!("solved")], vec![json!("unsolved"), json!("fine"), json!(null)]),
+            ("/solved_by", vec![json!(null), json!("app")], vec![json!("not_yet"), json!("my son")]),
+        ] {
+            for value in good {
+                assert_eq!(with(path, value.clone()), Ok(()), "{path} {value}");
+            }
+            for value in bad.into_iter().chain(markers.map(|marker| json!(marker))) {
+                let error = with(path, value.clone()).expect_err(&format!("{path} {value}"));
+                let what = value.as_str().unwrap_or("MyHome");
+                assert!(what.is_empty() || !error.contains(what) || path.contains(what), "{error} repeats it");
+            }
+        }
+        // Any field more or less, everywhere.
+        for path in ["", "/router", "/ai", "/tried/0"] {
+            let mut case = example();
+            case.pointer_mut(path).unwrap()["more"] = json!(1);
+            assert!(cases::is_clean(&case).is_err(), "{path}: one more");
+            let fields: Vec<String> = example().pointer(path).unwrap().as_object().unwrap().keys().cloned().collect();
+            for field in fields {
+                let mut case = example();
+                case.pointer_mut(path).unwrap().as_object_mut().unwrap().remove(&field);
+                assert!(cases::is_clean(&case).is_err(), "{path}: no {field}");
+            }
+        }
+        for odd in [json!(null), json!([]), json!("x"), json!({})] {
+            assert!(cases::is_clean(&odd).is_err());
+        }
+        // Without a solution nobody says what helped.
+        for result in ["unsolved", "unknown"] {
+            let mut case = example();
+            (case["result"], case["solved_by"]) = (json!(result), json!(null));
+            assert_eq!(cases::is_clean(&case), Ok(()));
+        }
+        // The other makers have models too, and "other" has none.
+        for (brand, model, fine) in [
+            ("Huawei", "HG8145V5", true),
+            ("ZTE", "ZXHN F670L", true),
+            ("Mercusys", "MW305R", true),
+            ("Tenda", "AC10U V1.0", true),
+            ("Tenda", "٣", false),
+            ("Nokia", "HG8145V5", false),
+            ("other", "AC10", false),
+        ] {
+            let mut case = example();
+            case["router"] = json!({"brand": brand, "family": null, "model": model});
+            assert_eq!(cases::is_clean(&case).is_ok(), fine, "{brand} {model}");
+        }
+    }
+
+    #[test]
+    fn the_words_for_the_server() {
+        let words = cases::words();
+        for list in ["brands", "tried", "ends", "helper_sure", "results", "solved_by", "ai_models", "picks"] {
+            assert!(words[list].as_array().is_some_and(|words| !words.is_empty()), "{list}");
+        }
+        assert!(words["models"].as_object().unwrap().keys().all(|maker| cases::BRANDS.contains(&maker.as_str())));
+        assert_eq!(cases::answers("is_it_back").len(), 11);
+        assert_eq!(cases::answers("what_helped").len(), 10);
+        assert!(!cases::answers("what_helped").contains(&"app") && cases::answers("x").is_empty());
+    }
+
+    // ---- The life of a case ----
+
+    #[test]
+    fn a_fault_from_its_first_check_to_the_answer_of_the_next_day() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            let ask = json!({"card": "ask_light", "who": null, "sure": "unsure"});
+            cases::note_check(s, &seen("home", &ask), start()).unwrap();
+            cases::note_check(s, &seen("home", &fault()), start()).unwrap();
+            cases::note_repair(s, "home", "restart_router", "no-help").unwrap();
+            cases::note_repair(s, "elsewhere", "retest", "failed").unwrap();
+            cases::note_repair(s, "home", "repair", "fixed-by-ali").unwrap();
+            cases::note_advice(
+                s,
+                "home",
+                &json!({"model": "gemma-4-e2b-1", "pick": "card:company_up", "sure": "high", "took_s": 5}),
+            )
+            .unwrap();
+            cases::note_advice(s, "home", &json!({"model": "gemma-4-e2b-1", "pick": null, "sure": null})).unwrap();
+            assert_eq!(cases::question(s, hours(19)).unwrap(), None, "too early");
+            assert_eq!(cases::overview(s).unwrap()["newest"], Value::Null);
+            // The fault is still there in the evening, so the day after counts from then.
+            cases::note_check(s, &seen("home", &fault()), hours(10)).unwrap();
+            assert_eq!(cases::question(s, hours(21)).unwrap(), None);
+            let question = cases::question(s, hours(30)).unwrap().unwrap();
+            assert_eq!(question["kind"], "is_it_back");
+            let id = question["case"].as_i64().unwrap();
+            for wrong in ["app", "MyHome", "solved", ""] {
+                assert!(cases::answer(s, id, Some(wrong), hours(30)).is_err(), "{wrong}");
+            }
+            assert!(cases::answer(s, id + 1, Some("paid"), hours(30)).is_err());
+            assert!(cases::answer(s, id, Some("paid"), hours(11)).is_err(), "nobody was asked yet");
+            cases::answer(s, id, Some("paid"), hours(30)).unwrap();
+            assert!(cases::answer(s, id, Some("paid"), hours(30)).is_err(), "only once");
+            assert_eq!(cases::question(s, hours(30)).unwrap(), None);
+
+            let overview = cases::overview(s).unwrap();
+            assert_eq!((&overview["share"], &overview["waiting"]), (&json!(null), &json!([])), "nobody agreed yet");
+            let mut newest = overview["newest"].clone();
+            cases::is_clean(&newest).unwrap();
+            assert_eq!(newest["id"].as_str().unwrap().len(), 32);
+            newest["id"] = example()["id"].clone();
+            let mut expected = example();
+            expected["ai"]["sure"] = json!("high");
+            assert_eq!(newest, expected, "the day of the first check, and nothing that isn't in the list");
+        });
+    }
+
+    #[test]
+    fn how_a_case_can_end() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            cases::agree(s, true, start()).unwrap();
+            let last = |s: &Store| {
+                let case = waiting(s)[0]["case"].clone();
+                (case["result"].as_str().unwrap().to_string(), case["solved_by"].clone())
+            };
+            let note = |verdict: &Value, now| cases::note_check(s, &seen("home", verdict), now).unwrap();
+            let ask = |now| cases::question(s, now).unwrap();
+            let id = |now| ask(now).unwrap()["case"].as_i64().unwrap();
+            // The app repaired it. Nobody has to say so.
+            note(&fault(), hours(0));
+            cases::note_repair(s, "home", "visit_wifi", "fixed").unwrap();
+            note(&Value::Null, hours(1));
+            assert_eq!((last(s), ask(hours(1))), (("solved".into(), json!("app")), None));
+            // An earlier repair doesn't count.
+            note(&fault(), hours(2));
+            cases::note_repair(s, "home", "visit_wifi", "fixed").unwrap();
+            cases::note_repair(s, "home", "retest", "not-yet").unwrap();
+            note(&Value::Null, hours(3));
+            assert_eq!(ask(hours(3)).unwrap()["kind"], "what_helped");
+            assert!(cases::answer(s, id(hours(3)), Some("not_yet"), hours(3)).is_err(), "it works already");
+            // It wasn't over after all.
+            note(&fault(), hours(4));
+            assert_eq!(ask(hours(4)), None);
+            note(&Value::Null, hours(5));
+            cases::answer(s, id(hours(5)), Some("restart"), hours(5)).unwrap();
+            assert_eq!((last(s), waiting(s).len()), (("solved".into(), json!("restart")), 2));
+            // Don't ask about this one.
+            note(&fault(), hours(6));
+            note(&Value::Null, hours(7));
+            cases::answer(s, id(hours(7)), None, hours(7)).unwrap();
+            assert_eq!(last(s), ("solved".into(), json!(null)));
+            note(&fault(), hours(8));
+            cases::answer(s, id(hours(28)), Some("not_yet"), hours(28)).unwrap();
+            assert_eq!(last(s), ("unsolved".into(), json!(null)));
+            note(&fault(), hours(29));
+            cases::answer(s, id(hours(49)), None, hours(49)).unwrap();
+            assert_eq!(last(s), ("unknown".into(), json!(null)));
+            // Nobody answers for a week.
+            note(&fault(), hours(50));
+            assert!(ask(hours(50 + 20 + 7 * 24 - 1)).is_some());
+            assert!(ask(hours(50 + 20 + 7 * 24)).is_none());
+            assert_eq!((last(s), waiting(s).len()), (("unknown".into(), json!(null)), 6));
+            note(&fault(), hours(300));
+            note(&Value::Null, hours(301));
+            assert!(ask(hours(301 + 7 * 24 - 1)).is_some());
+            assert!(ask(hours(301 + 7 * 24)).is_none());
+            assert_eq!(last(s), ("solved".into(), json!(null)));
+            // Long over without an answer, and then a new fault: that's another case.
+            note(&fault(), hours(500));
+            note(&Value::Null, hours(501));
+            note(&fault(), hours(530));
+            assert_eq!((last(s), waiting(s).len()), (("solved".into(), json!(null)), 8));
+            assert!(ask(hours(551)).is_some());
+        });
+    }
+
+    #[test]
+    fn what_opens_no_case_and_what_closes_none() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            for card in cases::NO_CASE {
+                cases::note_check(s, &seen("home", &json!({"card": card, "who": null, "sure": "unsure"})), start())
+                    .unwrap();
+            }
+            cases::note_check(s, &seen("home", &Value::Null), start()).unwrap();
+            cases::note_repair(s, "home", "retest", "fixed").unwrap();
+            assert_eq!(cases::question(s, hours(30)).unwrap(), None);
+            // Another place is another case, and its internet doesn't close this one.
+            cases::note_check(s, &seen("home", &fault()), hours(40)).unwrap();
+            cases::note_check(s, &seen("mobile", &fault()), hours(40)).unwrap();
+            cases::note_check(s, &seen("office", &Value::Null), hours(41)).unwrap();
+            assert_eq!(cases::question(s, hours(41)).unwrap(), None);
+            // No fault, but a question in between: still the same case.
+            cases::note_check(
+                s,
+                &seen("home", &json!({"card": "router_starting", "who": null, "sure": "unsure"})),
+                hours(41),
+            )
+            .unwrap();
+            cases::note_check(s, &seen("home", &Value::Null), hours(42)).unwrap();
+            assert_eq!(cases::question(s, hours(42)).unwrap().unwrap()["kind"], "what_helped");
+        });
+    }
+
+    /// After a restart the app checks again and hasn't asked about the light yet. What the
+    /// person said before isn't lost by that, but a new answer counts.
+    #[test]
+    fn an_answer_outlives_the_next_check() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            let card = || {
+                let case = s.open().unwrap().cases(Some("open"), 9).unwrap().pop().unwrap().payload["case"].clone();
+                (case["card"].as_str().unwrap().to_string(), case["signs"].to_string())
+            };
+            let ask = json!({"card": "ask_light", "who": null, "sure": "unsure"});
+            let unasked = |verdict| Seen { signs: vec!["on_wifi".into()], ..seen("home", verdict) };
+            cases::note_check(s, &unasked(&ask), start()).unwrap();
+            assert_eq!(card(), ("ask_light".into(), r#"["on_wifi"]"#.into()));
+            cases::note_check(s, &seen("home", &fault()), start()).unwrap();
+            cases::note_repair(s, "home", "restart_router", "no-help").unwrap();
+            cases::note_check(s, &unasked(&ask), hours(1)).unwrap();
+            let (id, signs) = card();
+            assert!(id == "company_light" && signs.contains("told_no_red"), "{id} {signs}");
+            assert_eq!(cases::question(s, hours(20)).unwrap(), None, "the last fault was an hour later");
+            let other = json!({"card": "fibre_cut", "who": "line", "sure": "certain"});
+            cases::note_check(s, &Seen { signs: vec!["told_red".into()], ..seen("home", &other) }, hours(2)).unwrap();
+            assert_eq!(card(), ("fibre_cut".into(), r#"["told_red"]"#.into()));
+        });
+    }
+
+    /// The clock of a phone without internet can be anywhere.
+    #[test]
+    fn a_wrong_clock() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            cases::note_check(s, &seen("home", &fault()), at("2099-01-01T00:00:00Z")).unwrap();
+            assert_eq!(cases::question(s, hours(0)).unwrap(), None, "a clock that went back: not yet time");
+            assert_eq!(cases::question(s, hours(19)).unwrap(), None);
+            assert_eq!(cases::question(s, hours(20)).unwrap().unwrap()["kind"], "is_it_back", "but not never");
+            assert_eq!(cases::question(s, at("1970-01-01T00:00:00Z")).unwrap(), None);
+
+            assert!(is_due(s, start()).unwrap());
+            let web = Web::new(|_| reply("204 No Content", b""));
+            sync(&web.server(&[&key(1)]), s, start(), 3, &check).unwrap();
+            assert!(!is_due(s, start()).unwrap() && !is_due(s, start() + TimeDelta::minutes(59)).unwrap());
+            assert!(is_due(s, hours(1)).unwrap());
+            assert!(is_due(s, hours(-1)).unwrap(), "a round in the future is none");
+        });
+    }
+
+    #[test]
+    fn not_too_many() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            // Without an agreement only the newest is kept.
+            for n in 0..3 {
+                finished(s, &format!("place {n}"), hours(n));
+            }
+            let newest = cases::overview(s).unwrap()["newest"].clone();
+            assert!(newest.is_object());
+            cases::agree(s, true, hours(3)).unwrap();
+            assert_eq!(waiting(s).len(), 1);
+            assert_eq!(waiting(s)[0]["case"], newest, "just what was shown");
+            for n in 0..25 {
+                finished(s, "home", hours(4 + n));
+            }
+            let all = waiting(s);
+            assert_eq!(all.len(), 20);
+            assert!(all.iter().all(|row| row["case"] != newest), "the oldest go first");
+            let ids: std::collections::BTreeSet<&str> =
+                all.iter().map(|row| row["case"]["id"].as_str().unwrap()).collect();
+            assert_eq!(ids.len(), 20, "every case has a number of its own");
+            for n in 0..30 {
+                cases::note_check(s, &seen(&format!("cafe {n}"), &fault()), hours(50)).unwrap();
+            }
+            assert_eq!(cases::unfinished(&s.open().unwrap()).unwrap().len(), 20);
+            for _ in 0..15 {
+                cases::note_repair(s, "cafe 29", "retest", "failed").unwrap();
+            }
+            cases::note_check(s, &seen("cafe 29", &Value::Null), hours(51)).unwrap();
+            let id = cases::question(s, hours(51)).unwrap().unwrap()["case"].as_i64().unwrap();
+            cases::answer(s, id, Some("other"), hours(51)).unwrap();
+            assert_eq!(waiting(s)[0]["case"]["tried"].as_array().unwrap().len(), 10);
+        });
+    }
+
+    /// Of a case that is dropped nothing is kept, not even on the phone.
+    #[test]
+    fn taken_back() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            let web = Web::new(|_| reply("202 Accepted", b"{}"));
+            let server = web.server(&[&key(1)]);
+            finished(s, "home", hours(0));
+            let _ = sync(&server, s, hours(1), 3, &check);
+            assert!(web.got().iter().all(|request| request.starts_with("GET /v1/cards?have=3 ")), "nobody agreed");
+            cases::agree(s, true, hours(2)).unwrap();
+            finished(s, "office", hours(2));
+            let one = waiting(s)[0]["id"].as_i64().unwrap();
+            cases::drop_waiting(s, one).unwrap();
+            assert!(cases::drop_waiting(s, one).is_err() && cases::drop_waiting(s, 999).is_err());
+            assert_eq!(waiting(s).len(), 1);
+            cases::agree(s, false, hours(3)).unwrap();
+            let overview = cases::overview(s).unwrap();
+            assert_eq!(
+                (&overview["share"], &overview["waiting"], &overview["newest"]),
+                (&json!(false), &json!([]), &json!(null))
+            );
+            for row in s.open().unwrap().cases(Some("dropped"), 100).unwrap() {
+                assert_eq!(row.payload, json!({}));
+            }
+            let _ = sync(&server, s, hours(4), 3, &check);
+            // Afterwards nobody is asked, and a new fault stays here.
+            cases::note_check(s, &seen("home", &fault()), hours(5)).unwrap();
+            cases::note_check(s, &seen("home", &Value::Null), hours(5)).unwrap();
+            assert_eq!(cases::question(s, hours(5)).unwrap(), None);
+            cases::question(s, hours(5 + 7 * 24)).unwrap();
+            assert!(cases::overview(s).unwrap()["newest"].is_object());
+            let _ = sync(&server, s, hours(200), 3, &check);
+            assert!(web.got().iter().all(|request| request.starts_with("GET ")), "nothing was sent");
+        });
+    }
+
+    /// If the text of the question changes, an old yes counts no more. An old no does.
+    #[test]
+    fn a_yes_is_for_one_text() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            let share = |kept: Value| {
+                s.open().unwrap().keep("share", &kept).unwrap();
+                cases::overview(s).unwrap()["share"].clone()
+            };
+            assert_eq!(share(json!({"yes": true, "text": 1})), json!(true));
+            assert_eq!(share(json!({"yes": true, "text": 0})), json!(null));
+            assert_eq!(share(json!({"yes": false, "text": 0})), json!(false));
+            for odd in [json!(null), json!(5), json!({"yes": "yes", "text": 1}), json!([])] {
+                assert_eq!(share(odd), json!(null));
+            }
+        });
+    }
+
+    // ---- Sending ----
+
+    /// Every byte that leaves the phone, after a scan full of private words.
+    #[test]
+    fn nothing_private_is_in_any_byte() {
+        let folder = Folder::new();
+        let web = Web::new(|_| reply("202 Accepted", b"{}"));
+        folder.with(|s| {
+            cases::agree(s, true, start()).unwrap();
+            let markers =
+                ["MarkerWifi", "a4:2b:b0:11:22:33", "192.168.77.1", "MARKER-LAPTOP", "MARKERSERIAL", "Marker7!"];
+            let all = markers.join(" ");
+            let mut verdict = fault();
+            for field in ["wifi", "finding_id", "place", "covers", "answered"] {
+                verdict[field] = json!(all);
+            }
+            let mut check = seen(&all, &verdict);
+            check.signs.extend(markers.map(String::from));
+            check.signs.push(format!("brand:{all}"));
+            check.signs.push("problem:MarkerWifi".into());
+            check.signs.push("brand:tp-link".into());
+            cases::note_check(s, &check, start()).unwrap();
+            cases::note_repair(s, &all, &all, "fixed").unwrap();
+            cases::note_repair(s, &all, "restart_router", &all).unwrap();
+            cases::note_advice(s, &all, &json!({"model": all, "pick": all, "sure": "high"})).unwrap();
+            let id = cases::question(s, hours(21)).unwrap().unwrap()["case"].as_i64().unwrap();
+            assert!(cases::answer(s, id, Some(&all), hours(21)).is_err());
+            cases::answer(s, id, Some("other"), hours(21)).unwrap();
+            // Words in places where only fixed ones may be: then there's no case at all.
+            for (n, field) in ["who", "sure", "card"].iter().enumerate() {
+                let mut verdict = fault();
+                verdict[*field] = json!(all);
+                let place = format!("place {n}");
+                cases::note_check(s, &seen(&place, &verdict), hours(22)).unwrap();
+            }
+            for (n, router) in [
+                json!({"brand": all, "family": null, "model": null}),
+                json!({"brand": "Tenda", "family": null, "model": all}),
+                json!(all),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let (verdict, place) = (fault(), format!("router {n}"));
+                let check = Seen { router: router.clone(), ..seen(&place, &verdict) };
+                cases::note_check(s, &check, hours(22)).unwrap();
+            }
+            cases::question(s, hours(400)).unwrap();
+            assert_eq!(waiting(s).len(), 1);
+            let server = web.server(&[&key(1)]);
+            for n in 0..5 {
+                let _ = sync(&server, s, hours(400 + n), 3, &check_none);
+            }
+            let sent = web.got();
+            assert_eq!(sent.iter().filter(|request| request.starts_with("POST /v1/cases ")).count(), 1);
+            for request in &sent {
+                let small = request.to_lowercase();
+                for marker in markers.iter().chain(&["marker", "cookie", "android", "0.1.0"]) {
+                    assert!(!small.contains(&marker.to_lowercase()), "{marker} in {request}");
+                }
+                let mut names: Vec<&str> = request
+                    .split("\r\n\r\n")
+                    .next()
+                    .unwrap()
+                    .lines()
+                    .skip(1)
+                    .map(|l| l.split(':').next().unwrap())
+                    .collect();
+                names.sort_unstable();
+                let allowed = ["accept", "accept-encoding", "content-length", "content-type", "host", "user-agent"];
+                assert!(names.iter().all(|name| allowed.contains(&name.to_lowercase().as_str())), "{names:?}");
+                assert!(small.contains("user-agent: network-app\r\n"));
+            }
+            let body: Value = serde_json::from_str(sent[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+            cases::is_clean(&body).unwrap();
+            assert_eq!(body, cases::overview(s).unwrap()["sent"][0], "the person can see what was sent");
+            assert_eq!(cases::overview(s).unwrap()["sent_count"], 1);
+        });
+    }
+
+    fn check_none(_: &[u8]) -> Result<u32, String> {
+        Err("no library in this test".into())
+    }
+
+    /// If somebody changed what waits in A6, it isn't sent, and the next one is.
+    #[test]
+    fn checked_again_right_before_it_is_sent() {
+        let folder = Folder::new();
+        let web = Web::new(|_| reply("202 Accepted", b"{}"));
+        folder.with(|s| {
+            cases::agree(s, true, start()).unwrap();
+            let mut dirty = example();
+            dirty["wifi"] = json!("MarkerWifi");
+            s.open().unwrap().write_case(None, "waiting", &json!({"finished": "x", "case": dirty})).unwrap();
+            s.open().unwrap().write_case(None, "waiting", &json!({"case": example()})).unwrap();
+            let _ = sync(&web.server(&[&key(1)]), s, start(), 3, &check);
+            let sent = web.got();
+            assert!(sent[0].ends_with(&example().to_string()) && !sent.concat().contains("Marker"), "{sent:?}");
+            assert_eq!(waiting(s), Vec::<Value>::new());
+        });
+    }
+
+    #[test]
+    fn an_answer_that_gets_lost_and_other_answers() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            cases::agree(s, true, start()).unwrap();
+            finished(s, "home", start());
+            // It arrives, but the phone never hears that: the same again, with the same number.
+            let web = Web::new(|_| None);
+            assert_eq!(sync(&web.server(&[&key(1)]), s, start(), 3, &check).unwrap_err(), Trouble::Offline);
+            let first = web.got();
+            assert_eq!((first.len(), waiting(s).len()), (1, 1), "without a connection nothing else is tried");
+            let body = |request: &str| request.split_once("\r\n\r\n").unwrap().1.to_string();
+            // Too many at the moment, or it's in trouble: later.
+            for later in ["429 Too Many Requests", "500 Oh", "503 Busy", "302 Found"] {
+                let web = Web::new(
+                    move |line| if line.starts_with("POST") { reply(later, b"") } else { reply("204 No", b"") },
+                );
+                let synced = sync(&web.server(&[&key(1)]), s, start(), 3, &check).unwrap();
+                let got = web.got();
+                assert_eq!((synced.sent, waiting(s).len(), got.len()), (0, 1, 2), "{later}: the cards still come");
+                assert_eq!(body(&got[0]), body(&first[0]), "{later}");
+            }
+            let web =
+                Web::new(
+                    |line| if line.starts_with("POST") { reply("202 Accepted", b"{}") } else { reply("204 No", b"") },
+                );
+            assert_eq!(sync(&web.server(&[&key(1)]), s, start(), 3, &check).unwrap().sent, 1);
+            assert_eq!((body(&web.got()[0]), waiting(s).len()), (body(&first[0]), 0));
+            // The server doesn't understand it: never again.
+            for never in ["400 Bad", "413 Large", "422 No"] {
+                finished(s, "home", start());
+                let web = Web::new(
+                    move |line| if line.starts_with("POST") { reply(never, b"") } else { reply("204 No", b"") },
+                );
+                for _ in 0..2 {
+                    assert_eq!(sync(&web.server(&[&key(1)]), s, start(), 3, &check).unwrap().sent, 0);
+                }
+                assert_eq!(web.got().iter().filter(|request| request.starts_with("POST")).count(), 1, "{never}");
+                assert_eq!(waiting(s).len(), 0);
+            }
+            assert_eq!(cases::overview(s).unwrap()["sent_count"], 1);
+        });
+    }
+
+    #[test]
+    fn a_dead_a_silent_and_a_leading_server() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            cases::agree(s, true, start()).unwrap();
+            finished(s, "home", start());
+            let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let dead = Web { port: dead, seen: Arc::default() };
+            assert_eq!(sync(&dead.server(&[&key(1)]), s, start(), 3, &check).unwrap_err(), Trouble::Offline);
+            let silent = Web::new(|_| {
+                std::thread::sleep(Duration::from_secs(8));
+                None
+            });
+            let began = Instant::now();
+            assert_eq!(sync(&silent.server(&[&key(1)]), s, start(), 3, &check).unwrap_err(), Trouble::Offline);
+            assert!(began.elapsed() < Duration::from_secs(6));
+            // It leads somewhere else, which must never hear of us.
+            let other = Web::new(|_| reply("200 OK", b"{}"));
+            let to = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/\r\nContent-Length: 0\r\n\r\n",
+                other.port
+            );
+            let leading = Web::new(move |_| Some(to.clone().into_bytes()));
+            assert_eq!(sync(&leading.server(&[&key(1)]), s, start(), 3, &check).unwrap_err(), Trouble::Refused);
+            assert!(other.got().is_empty() && waiting(s).len() == 1);
+        });
+    }
+
+    // ---- New cards ----
+
+    #[test]
+    fn only_genuine_and_newer_cards() {
+        let folder = Folder::new();
+        folder.with(|s| {
+            let good = br#"{"version": 5}"#;
+            let round = |answer: Vec<u8>, keys: &[&Ed25519KeyPair]| {
+                let web = Web::new(move |_| reply("200 OK", &answer));
+                sync(&web.server(keys), s, start(), 3, &check).map(|synced| synced.library.unwrap())
+            };
+            let stored = |keys: &[&Ed25519KeyPair]| stored_libraries(&Web::new(|_| None).server(keys), s).unwrap();
+            let (one, spare, other) = (key(1), key(2), key(3));
+            let ours = [&one, &spare];
+            let mut tampered = signed(&one, good);
+            let at_five =
+                String::from_utf8(tampered.clone()).unwrap().find(&BASE64_STANDARD.encode(good)[..10]).unwrap();
+            tampered[at_five + 5] ^= 1;
+            let twice = |mut file: Value, field: &str, value: Value| {
+                file[field] = value;
+                file.to_string().into_bytes()
+            };
+            let file: Value = serde_json::from_slice(&signed(&one, good)).unwrap();
+            // Signed, but only the library without our text in front.
+            let bare = twice(file.clone(), "signature", json!(BASE64_STANDARD.encode(one.sign(good).as_ref())));
+            for (name, answer, trouble) in [
+                ("another key", signed(&other, good), Trouble::NotGenuine),
+                ("a byte changed", tampered, Trouble::NotGenuine),
+                ("a bare signature", bare, Trouble::NotGenuine),
+                ("no signature", twice(file.clone(), "signature", json!("")), Trouble::NotGenuine),
+                ("not base64", twice(file.clone(), "library", json!("%%")), Trouble::NotUnderstood),
+                ("another format", twice(file.clone(), "format", json!(2)), Trouble::NotUnderstood),
+                ("a field more", twice(file.clone(), "more", json!(2)), Trouble::NotUnderstood),
+                ("older", signed(&one, br#"{"version": 2}"#), Trouble::NotGenuine),
+                ("the same number", signed(&one, br#"{"version": 3}"#), Trouble::NotGenuine),
+                ("not understood by A2", signed(&one, br#"{"cards": 5}"#), Trouble::NotUnderstood),
+                ("257 KB", signed(&one, &vec![b' '; 257 * 1024]), Trouble::TooLarge),
+                ("much too large", vec![b' '; 900 * 1024], Trouble::TooLarge),
+                ("junk", b"<html>Hello".to_vec(), Trouble::NotUnderstood),
+                ("nothing", vec![], Trouble::NotUnderstood),
+            ] {
+                assert_eq!(round(answer, &ours).unwrap_err(), trouble, "{name}");
+                assert!(stored(&ours).is_empty(), "{name}: nothing is saved");
+            }
+            // The app is closed right after it was saved: it's there at the next start.
+            assert_eq!(round(signed(&one, good), &ours).unwrap(), good);
+            assert_eq!(stored(&ours), [good.to_vec()]);
+            // The spare key, and the one before stays as a second choice.
+            assert_eq!(round(signed(&spare, br#"{"version": 6}"#), &ours).unwrap(), br#"{"version": 6}"#);
+            assert_eq!(stored(&ours), [br#"{"version": 6}"#.to_vec(), good.to_vec()]);
+            // An app with other keys, or something else in A6: not used.
+            assert!(stored(&[&other]).is_empty());
+            assert_eq!(stored(&[&one]), [good.to_vec()], "signed with the key that's gone");
+            s.open().unwrap().write_library(9, b"damaged").unwrap();
+            assert_eq!(stored(&ours), [br#"{"version": 6}"#.to_vec()]);
+        });
+    }
+
+    #[test]
+    fn which_servers_and_keys_count() {
+        let (one, two) = ("ab".repeat(32), "CD".repeat(32));
+        let read = |address: &str, keys: &str, testing| {
+            Server::read(address, keys, testing).map(|s| (s.address, s.keys.len()))
+        };
+        let real = "https://cards.example.org";
+        assert_eq!(read(real, &one, false), Some((real.into(), 1)));
+        assert_eq!(read(&format!("{real}:8443/"), &format!("{one}, {two}"), false), Some((format!("{real}:8443"), 2)));
+        for address in [
+            "",
+            "cards.example.org",
+            "http://cards.example.org",
+            "https://",
+            "https://a/b",
+            "https://me@a.org",
+            "https://a.org?x",
+            "http://127.0.0.1:8000",
+            "http://10.0.2.2:8000",
+            "HTTPS://A.ORG",
+            "https://a.org\nHost: b",
+        ] {
+            assert_eq!(read(address, &one, false), None, "{address}");
+        }
+        for address in ["http://127.0.0.1:8000", "http://10.0.2.2:8000", "http://10.0.2.2"] {
+            assert!(read(address, &one, true).is_some(), "{address}");
+        }
+        for address in
+            ["http://10.0.2.20:8000", "http://127.0.0.1.example.org", "http://192.168.1.1", "http://127.0.0.1:8000/x"]
+        {
+            assert_eq!(read(address, &one, true), None, "{address}");
+        }
+        for keys in [
+            "",
+            ",",
+            "ab",
+            &one[1..],
+            &"xy".repeat(32),
+            &format!("{one},"),
+            &format!("{one},{one},{two}"),
+            &"é".repeat(32),
+        ] {
+            assert_eq!(read(real, keys, false), None, "{keys}");
+        }
+        // This build has none, unless somebody sets it.
+        if option_env!("A7_SERVER").is_none() && std::env::var_os("A7_SERVER").is_none() {
+            assert!(Server::built_in().is_none());
+        }
+    }
 }
 
 // ---- The smart helper's model (owner C) ----
 
 /// Loads the one large file of the smart helper, over a Wi-Fi that costs nothing.
+#[allow(unused_variables)] // Until the bodies are there.
 pub mod model {
     use super::Trouble;
     use serde::Deserialize;

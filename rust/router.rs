@@ -28,9 +28,12 @@
 //! How these routers are spoken to comes from notes, not from real routers. What's a
 //! guess is marked with "Guess".
 //!
-//! VERSION: 0.2.1
+//! VERSION: 0.3.0
 //!
 //! CHANGELOG
+//! 0.3.0 -- Says who made the router also if it isn't a Tenda or TP-Link (`maker`), in a
+//!          few fixed words. `for_case` says what a finished fault may tell about a router:
+//!          only known words, never a text that it sent.
 //! 0.2.1 -- An old TP-Link that wants the password readably gets it only if its model
 //!          is known. `is_surely` tells which router a saved password belongs to.
 //! 0.2.0 -- Restarts the router: eleven families, seven of TP-Link and four of Tenda.
@@ -43,14 +46,16 @@
 use super::util::{cap, parallel_map, re};
 use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use regex::Regex;
 use rsa::{BoxedUint, Oaep, Pkcs1v15Encrypt, PublicKey, traits::PublicKeyParts};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.2.1";
+pub const VERSION: &str = "0.3.0";
 
 /// For recognising it. A frozen router must not hold up a check.
 const TIME: Duration = Duration::from_secs(10);
@@ -188,21 +193,69 @@ impl Brand {
 
     /// Its model in a longer text, like "Tenda AC10 Router".
     fn model_in(self, text: &str) -> Option<String> {
-        // "AC1200" and "N300" are speeds that also stand on the box.
-        const SPEEDS: [&str; 10] =
-            ["N150", "N300", "N600", "AC750", "AC1200", "AC1300", "AC1750", "AC1900", "AC2100", "AC2600"];
-        let models = match self {
-            Brand::Tenda => {
-                re!(r"\b(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[A-Z]{1,3}| Pro)?(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?\b")
-            }
-            Brand::TpLink => {
-                re!(
-                    r"\b(?:Archer [A-Z]{1,3}\d{1,4}[A-Z]{0,3}|TL-[A-Z]{1,4}\d{2,5}[A-Z]{0,3}|Deco [A-Z]{1,2}\d{1,3})(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?\b"
-                )
-            }
-        };
+        let models = pattern_of(self.name())?;
         models.find_iter(text).map(|m| m.as_str()).find(|m| !SPEEDS.contains(m)).map(String::from)
     }
+}
+
+/// How each maker writes its models. A7 has the same list for the server, and a test in
+/// manager.rs compares them.
+pub const MODELS: [(&str, &str); 5] = [
+    ("Tenda", r"(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[A-Z]{1,3}| Pro)?(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?"),
+    (
+        "TP-Link",
+        r"(?:Archer [A-Z]{1,3}\d{1,4}[A-Z]{0,3}|TL-[A-Z]{1,4}\d{2,5}[A-Z]{0,3}|Deco [A-Z]{1,2}\d{1,3})(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?",
+    ),
+    ("Mercusys", r"(?:MW|AC|MR)\d{2,4}[A-Z]{0,3}"),
+    ("Huawei", r"(?:HG|HS|EG|DG|WS|AX)\d{1,4}[A-Z]?\d{0,2}[A-Z]{0,2}"),
+    ("ZTE", r"(?:ZXHN )?[FH]\d{3,4}[A-Z]{0,2}\d?"),
+];
+
+/// "AC1200" and "N300" are speeds that also stand on the box.
+const SPEEDS: [&str; 10] =
+    ["N150", "N300", "N600", "AC750", "AC1200", "AC1300", "AC1750", "AC1900", "AC2100", "AC2600"];
+
+/// Finds the models of this maker in a text.
+fn pattern_of(maker: &str) -> Option<&'static Regex> {
+    static PATTERNS: LazyLock<[Option<Regex>; 5]> =
+        LazyLock::new(|| MODELS.map(|(_, models)| Regex::new(&format!(r"\b(?:{models})\b")).ok()));
+    PATTERNS[MODELS.iter().position(|(name, _)| *name == maker)?].as_ref()
+}
+
+/// Every maker that `for_case` can name, for the test that A7 knows them too.
+#[cfg(test)]
+pub fn makers() -> Vec<&'static str> {
+    Brand::ALL.into_iter().map(Brand::name).chain(MAKERS.map(|(name, _)| name)).chain([OTHER]).collect()
+}
+
+/// The makers that a case can name besides Tenda and TP-Link, and how each is written.
+const MAKERS: [(&str, &str); 12] = [
+    ("Mercusys", "mercusys"),
+    ("Huawei", "huawei"),
+    ("ZTE", "zte"),
+    ("FiberHome", "fiberhome"),
+    ("Nokia", "nokia"),
+    ("D-Link", "d-link"),
+    ("D-Link", "dlink"),
+    ("MikroTik", "mikrotik"),
+    ("Xiaomi", "xiaomi"),
+    ("ASUS", "asus"),
+    ("TOTOLINK", "totolink"),
+    ("Netis", "netis"),
+];
+/// Some other maker that is known.
+const OTHER: &str = "other";
+
+/// Which other maker a text names, if any.
+fn maker_in(text: &str) -> Option<&'static str> {
+    if !names_another_maker(text) {
+        return None;
+    }
+    let small = text.to_lowercase();
+    let its = MAKERS
+        .iter()
+        .find(|(_, written)| small.match_indices(written).any(|(at, _)| !small[..at].ends_with(char::is_alphanumeric)));
+    Some(its.map_or(OTHER, |(name, _)| *name))
 }
 
 /// Where a sign comes from. Two signs from the same place count once.
@@ -758,7 +811,7 @@ fn ask_tplink(site: &Site, words: &[String], model: Option<&str>) -> Vec<Found> 
 
 /// What kind of router this is. `upnp` is the list that `upnp_devices` returns.
 ///
-/// `{"brand", "model", "firmware", "family", "kind", "certain", "evidence", "supported", "id"}`:
+/// `{"brand", "maker", "model", "firmware", "family", "kind", "certain", "evidence", "supported", "id"}`:
 /// `family` is one of `FAMILIES`, `kind` one of `KINDS`, and `id` the number that A1 made
 /// from its UPnP name. Each of them can be null.
 pub fn identify(gateway: Ipv4Addr, upnp: &Value) -> Value {
@@ -780,6 +833,7 @@ fn id_in(its: &[&Value]) -> Option<String> {
 #[derive(Default)]
 struct Seen {
     brand: Option<Brand>,
+    maker: Option<&'static str>,
     model: Option<String>,
     firmware: Option<String>,
     family: Option<&'static str>,
@@ -794,6 +848,7 @@ impl Seen {
     fn to_json(&self) -> Value {
         json!({
             "brand": self.brand.map(Brand::name),
+            "maker": self.brand.map(Brand::name).or(self.maker),
             "model": self.model,
             "firmware": self.firmware,
             "family": self.family,
@@ -809,7 +864,7 @@ impl Seen {
 fn look(site: Site, upnp: &Value) -> Value {
     let mut signs: BTreeSet<(Brand, Source)> = BTreeSet::new();
     let mut evidence: Vec<String> = Vec::new();
-    let mut another = false;
+    let mut others: BTreeSet<&str> = BTreeSet::new();
 
     // ---- What it says over UPnP ----
     let ip = site.ip.to_string();
@@ -822,7 +877,7 @@ fn look(site: Site, upnp: &Value) -> Value {
         for brand in Brand::ALL.into_iter().filter(|b| b.is_named_in(&names)) {
             signs.insert((brand, Source::Upnp));
         }
-        another |= names_another_maker(&names);
+        others.extend(maker_in(&names));
         makers.extend(harmless(&maker));
     }
     evidence.extend(makers.iter().map(|maker| format!("UPnP says the maker is {maker}")));
@@ -860,8 +915,9 @@ fn look(site: Site, upnp: &Value) -> Value {
                 signs.insert((brand, Source::Page));
                 evidence.push(format!("its page names {}", brand.name()));
             }
-            if pages.iter().any(|p| names_another_maker(&p.title())) {
-                another = true;
+            let titles: Vec<&str> = pages.iter().filter_map(|page| maker_in(&page.title())).collect();
+            if !titles.is_empty() {
+                others.extend(titles);
                 evidence.push("its page's title names another maker".into());
             }
             texts.extend(pages.iter().map(|page| clean(&page.title())));
@@ -874,7 +930,7 @@ fn look(site: Site, upnp: &Value) -> Value {
 
             // ---- The questions of its brand, not for a router that is something else ----
             let (tenda, tplink) = (named(&signs, Brand::Tenda), named(&signs, Brand::TpLink));
-            if tplink || !tenda && !another {
+            if tplink || !tenda && others.is_empty() {
                 let model = texts.iter().find_map(|text| Brand::TpLink.model_in(text));
                 found = ask_tplink(&site, &words, model.as_deref());
                 for one in &found {
@@ -884,7 +940,7 @@ fn look(site: Site, upnp: &Value) -> Value {
                         family => format!("it told its public key as {family} does"),
                     });
                 }
-            } else if tenda && !another {
+            } else if tenda && others.is_empty() {
                 found = ask_tenda(&site, tenda_login || main_page);
                 for one in found.iter().filter(|one| one.family != "tenda_ac") {
                     signs.insert((Brand::Tenda, Source::Login));
@@ -902,7 +958,7 @@ fn look(site: Site, upnp: &Value) -> Value {
     let firmware = told
         .clone()
         .or_else(|| numbers.into_iter().find(|n| re!(r"^[vV]?\d+(?:\.\d+){3}").is_match(n) && is_firmware(n)));
-    if brands.len() > 1 || another && !brands.is_empty() || found.len() > 1 {
+    if brands.len() > 1 || !others.is_empty() && !brands.is_empty() || found.len() > 1 {
         evidence.push("the signs contradict each other".into());
         return Seen { firmware, evidence, ..Default::default() }.to_json();
     }
@@ -940,7 +996,8 @@ fn look(site: Site, upnp: &Value) -> Value {
     if family.is_some() && !supported {
         evidence.push("not enough is known to sign in".into());
     }
-    Seen { brand, model, firmware, family, kind, certain, evidence, supported, id: id_in(&its) }.to_json()
+    let maker = others.first().copied().filter(|_| others.len() == 1);
+    Seen { brand, maker, model, firmware, family, kind, certain, evidence, supported, id: id_in(&its) }.to_json()
 }
 
 // ---- Packing a password as the router's own page does ----
@@ -1834,8 +1891,16 @@ pub fn name(router: &Value) -> String {
 
 /// What a finished fault says about the router, for A7: {"brand","family","model"}, each a
 /// known word or null. Never a text that the router sent.
-pub fn for_case(_router: &Value) -> Value {
-    json!({"brand": null, "family": null, "model": null}) // Not built yet. Owner A, step34-plan.md 4.2.
+pub fn for_case(router: &Value) -> Value {
+    let named = router["maker"].as_str().or(router["brand"].as_str());
+    let its_own = Brand::ALL.into_iter().map(Brand::name);
+    let maker = its_own.chain(MAKERS.map(|(name, _)| name)).chain([OTHER]).find(|name| Some(*name) == named);
+    let is_model = |text: &&str| {
+        let found = maker.and_then(pattern_of).and_then(|models| models.find(text));
+        text.is_ascii() && text.len() <= 24 && found.is_some_and(|m| m.as_str() == *text) && !SPEEDS.contains(text)
+    };
+    let family = family_of(router).filter(|_| maker.is_some()).map(|family| family.name);
+    json!({"brand": maker, "family": family, "model": router["model"].as_str().filter(is_model)})
 }
 
 // ---- The router check ----
@@ -1961,7 +2026,7 @@ mod tests {
             let keys: Vec<&String> = found.as_object().unwrap().keys().collect();
             assert_eq!(
                 keys,
-                ["brand", "model", "firmware", "family", "kind", "certain", "evidence", "supported", "id"]
+                ["brand", "maker", "model", "firmware", "family", "kind", "certain", "evidence", "supported", "id"]
             );
             found
         }
@@ -2109,6 +2174,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Who made it, also if the app can do nothing with it, and what a case may say.
+    #[test]
+    fn the_maker_of_a_router() {
+        let welcome = || vec![("GET /", ok("<title>Welcome</title>"))];
+        for (pages, upnp, maker, case) in [
+            (welcome(), upnp("Huawei Technologies Co., Ltd", "HG8145V5"), json!("Huawei"), json!("HG8145V5")),
+            (welcome(), upnp("ZTE", "ZXHN F670L"), json!("ZTE"), json!("ZXHN F670L")),
+            (welcome(), upnp("D-Link Corporation", "DIR-615"), json!("D-Link"), json!(null)),
+            (vec![("GET /", ok("<title>FiberHome</title>"))], json!([]), json!("FiberHome"), json!(null)),
+            (welcome(), upnp("NETGEAR", "R7000"), json!("other"), json!(null)),
+            // Not known at all isn't "other", and two makers are none.
+            (welcome(), upnp("MiniUPnP", "HG8145V5"), json!(null), json!(null)),
+            (vec![("GET /", ok("<title>Nokia</title>"))], upnp("Huawei", "HG8145V5"), json!(null), json!(null)),
+            (vec![("GET /", ok("<title>Mercusys</title>"))], upnp("TP-Link", "Archer C6"), json!(null), json!(null)),
+            (vec![], upnp("Tenda", "AC10"), json!("Tenda"), json!("AC10")),
+        ] {
+            let found = Pretend::with(&pages).look(upnp);
+            assert_eq!(found["maker"], maker, "{found}");
+            assert_eq!((&for_case(&found)["brand"], &for_case(&found)["model"]), (&maker, &case), "{found}");
+        }
+        assert_eq!(maker_in("Bazte 5"), None);
+    }
+
+    /// Whatever stands where the model should be: only a model as its maker writes them gets out.
+    #[test]
+    fn a_case_holds_no_text_of_the_router() {
+        let model = |brand: &str, text: Value| for_case(&json!({"brand": brand, "model": text}))["model"].clone();
+        for (brand, good) in [
+            ("Tenda", vec!["AC10", "F3", "N301", "AC10U V1.0", "FH1202", "AC6 Pro"]),
+            ("TP-Link", vec!["TL-WR840N", "Archer C6 v2", "Deco M4", "TL-WR841N v11", "TL-MR6400"]),
+            ("Mercusys", vec!["MW305R", "AC12G", "MR70X"]),
+            ("Huawei", vec!["HG8145V5", "HG8245H", "EG8145V5", "HG532", "WS5200", "AX3"]),
+            ("ZTE", vec!["ZXHN F670L", "F660", "H168N", "ZXHN H108N"]),
+        ] {
+            for text in good {
+                assert_eq!(model(brand, json!(text)), text, "{brand}");
+            }
+            for bad in [
+                json!("MyHome"),
+                json!("Umm Ali's router"),
+                json!("HG8145V5 48575443AABBCCDD"),
+                json!("TL-WR840N 192.168.1.1"),
+                json!("AC10 a4:2b:b0:11:22:33"),
+                json!("F660 07701234567"),
+                json!("AC1200"),
+                json!("٣"),
+                json!("AC٣"),
+                json!(""),
+                json!(5),
+                json!(null),
+                json!(["AC10"]),
+                json!("a".repeat(5000)),
+            ] {
+                assert_eq!(model(brand, bad.clone()), Value::Null, "{brand}: {bad}");
+            }
+        }
+        for unknown in
+            [json!(null), json!([]), json!({}), json!({"brand": "MyHome", "maker": "Umm Ali", "model": "AC10"})]
+        {
+            assert_eq!(for_case(&unknown), json!({"brand": null, "family": null, "model": null}));
+        }
+        let full = json!({"brand": "TP-Link", "maker": "TP-Link", "family": "tplink_gdpr", "model": "TL-WR840N",
+                          "firmware": "1.0.14", "id": "0123456789abcdef", "evidence": ["MyHome"], "kind": "gdpr"});
+        assert_eq!(for_case(&full), json!({"brand": "TP-Link", "family": "tplink_gdpr", "model": "TL-WR840N"}));
+        assert_eq!(for_case(&json!({"brand": "TP-Link", "family": "secret"}))["family"], Value::Null);
     }
 
     #[test]

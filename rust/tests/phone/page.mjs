@@ -140,6 +140,87 @@ const TESTS = {
     assert.deepEqual(await p.locator('[data-k="help"] b, [data-k="ai"] b').allTextContents(), ["Help Zajil learn", "Smart helper"]);
     return p;
   },
+  async "helping: the question, the answer, everything that would be sent, and yes"() {
+    const p = await open({ scenario: "light", checked: true, help: { question: "is_it_back" } });
+    const order = await p.locator("#panel h1, #panel h2, .helped button").evaluateAll((all) => all.map((n) => n.dataset.k || n.tagName));
+    assert.deepEqual([order.slice(0, 2), order.filter((k) => k.startsWith("helped-")).length], [["H2", "helped-not_yet"], 11], "before the old result");
+    assert.equal(await p.locator('[data-k="share-case"]').count(), 0);
+    await p.evaluate(() => { for (let i = 0; i < 3; i += 1) { document.querySelector('[data-k="helped-paid"]')?.click(); } });
+    await p.waitForSelector("#toast >> text=Thank you!");
+    await p.key("share-case");
+    await p.says("Help Zajil learn?");
+    const seen = await p.innerText("dialog");
+    for (const text of ["Exactly this would be sent:", "TP-Link TL-WR840N (tplink_gdpr)", "The LOS light isn't red.", "Solved. I paid or renewed", "Random number", "can't be taken back"]) {
+      assert(seen.includes(text), text);
+    }
+    const [yes, no] = await Promise.all(["yes", "no"].map((x) => p.locator(`[data-k="second-help-${x}"]`).boundingBox()));
+    assert.deepEqual([yes.width, yes.height], [no.width, no.height], "yes and no are the same size");
+    await p.key("fold-raw-newest");
+    assert.equal(JSON.parse(await p.textContent("dialog .technical")).solved_by, "paid");
+    assert(!(await p.sent()).some((c) => c.do === "share"));
+    await p.key("second-help-yes");
+    await p.waitForFunction(() => state.help.share === true && !document.querySelector("dialog").open);
+    assert.deepEqual((await p.sent()).filter((c) => c.do !== "show"), [{ do: "case_answer", case: 7, answer: "paid" }, { do: "share", yes: true }], "tapped three times, sent once");
+    assert.equal(await p.locator('[data-k="share-case"]').count(), 0);
+    assert.equal(await p.evaluate(() => canClose()), false);
+    return p;
+  },
+  async "helping: no, not now, and don't ask"() {
+    const p = await open({ checked: true, help: { newest: true, question: "what_helped" } });
+    await p.key("text-Not now");
+    assert.equal(await p.locator(".helped").count(), 0);
+    await p.key("share-case");
+    await p.back();
+    await p.waitForFunction(() => !document.querySelector("dialog").open);
+    await p.key("share-case");
+    await p.key("second-help-no");
+    await p.waitForFunction(() => state.help.share === false);
+    assert.equal(await p.locator('[data-k="share-case"]').count(), 0);
+    assert.deepEqual((await p.sent()).filter((c) => c.do !== "show"), [{ do: "share", yes: false }]);
+    await p.key("nav-more");
+    await p.key("help");
+    await p.waitForSelector("text=You aren't helping now. Nothing is sent.");
+    assert.equal(await p.locator('main [data-k^="big"], main [data-k^="second"]').count(), 0, "no yes without a case to look at");
+    const q = await open({ checked: true, help: { question: "what_helped" } });
+    await q.key("text-Don't ask about this");
+    await q.waitForFunction(() => window.demoSent.some((c) => c.do === "case_answer" && c.answer === null));
+    return p;
+  },
+  async "helping: a fault of just now comes first, the question is a row under it"() {
+    const p = await open({ scenario: "light", checked: true, help: { question: "is_it_back", under: true } });
+    assert.equal(await p.locator(".helped").count(), 0);
+    await p.key("helped");
+    await p.says("Yesterday something was wrong");
+    await p.key("helped-not_yet");
+    await p.waitForFunction(() => !document.querySelector("dialog").open && state.help.question === null);
+    // While a check runs nothing of it is there.
+    const q = await open({ speed: 2, help: { question: "what_helped" } });
+    await q.waitForSelector(".helped");
+    await q.key("big-check");
+    await q.says("Zajil starts");
+    assert.equal(await q.locator(".helped").count(), 0);
+    return p;
+  },
+  async "helping: the page, one case deleted, and stopped"() {
+    const p = await open({ checked: true, help: { share: true, waiting: 2, sent: 2, library: 5, is_new: true } });
+    await p.key("nav-more");
+    assert((await p.innerText("#page")).includes("The app also asks our server for newer advice"));
+    await p.key("help");
+    for (const text of ["You're helping", "Zajil has learned something new (version 5).", "Waiting to be sent", "Sent so far: 2"]) {
+      await p.waitForSelector(`text=${text}`);
+    }
+    await p.key("second-drop-11");
+    await p.waitForFunction(() => document.querySelectorAll("[data-case]").length === 1);
+    await p.key("second-help-stop");
+    await p.waitForSelector("text=You aren't helping now");
+    assert.equal(await p.locator("[data-case]").count(), 0);
+    assert.deepEqual((await p.sent()).filter((c) => c.do !== "show"), [{ do: "case_drop", case: 11 }, { do: "share", yes: false }]);
+    // An app without a server says nothing about one.
+    const q = await open({ checked: true });
+    await q.key("nav-more");
+    assert(!/server|Help Zajil/.test(await q.innerText("#page")));
+    return p;
+  },
   async "opening and closing quickly keeps Back right"() {
     const p = await open({ checked: true });
     await p.evaluate(() => { for (let i = 0; i < 9; i += 1) { document.querySelector("#at-phone").click(); window.goBack(); } document.querySelector("#at-router").click(); });
@@ -648,10 +729,11 @@ const TESTS = {
 /** Every screen in both languages, both looks and three sizes: nothing sticks out, nothing too small to touch, enough contrast. */
 const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], devices: ["nav-devices"], more: ["nav-more"], history: ["nav-more", "history"], router: ["nav-more", "router"], "no router": ["nav-more", "router"], share: ["share"], place: ["#at-company"], question: ["big-main"],
   password: ["big-main"], saved: ["big-main"], restart: ["about"], "restart question": [], "restart blocked": [], "router can": ["nav-more", "router"], waiting: ["big-main", "answer"], join: ["big-main", "answer"], failed: ["big-main", "answer"], "wrong password": ["big-main", "answer"],
-  goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [] };
+  goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [], helped: [], "helped, a sheet": ["helped"], "share a case": ["share-case", "fold-raw-newest"], helping: ["nav-more", "help", "fold-sent"], "not helping": ["nav-more", "help"] };
 const CAN = { scenario: "restart", answers: { light: "fine" } };
 const PLAYED = { password: { ...CAN, router: { asks_name: true, wifi_unknown: true } }, saved: { ...CAN, router: { saved: true } }, restart: CAN, "restart question": { scenario: "restart" }, "restart blocked": { ...CAN, blocked: "tries" }, "router can": { router: { supported: true, saved: true } },
   waiting: { ...CAN, router: { saved: true }, speed: 1 }, join: { ...CAN, router: { saved: true } }, failed: { ...CAN, router: { saved: true }, after: "not_understood", speed: 100 }, "wrong password": { ...CAN, after: "wrong_password", router: { saved: true }, speed: 100 },
+  helped: { scenario: "light", help: { question: "is_it_back" } }, "helped, a sheet": { scenario: "light", help: { question: "is_it_back", under: true } }, "share a case": { help: { newest: true } }, helping: { help: { share: true, waiting: 1, sent: 1, library: 5, is_new: true } }, "not helping": { help: { newest: true } },
   question: { scenario: "nowifi" }, devices: { scenario: "many" }, "no router": { router: null }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
   ...Object.fromEntries(["fibre", "message", "fault"].map((k) => [k, { scenario: "light", answers: { light: "red" } }])) };
 async function look(name, options) {
