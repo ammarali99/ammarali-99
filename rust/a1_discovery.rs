@@ -10,7 +10,8 @@
 //! 0.21.0 -- Asks the router over UPnP whether its internet side has a wire and a
 //!           signal, and what kind of line it is. On a phone: a router that doesn't
 //!           answer may just be starting, so it gets up to 90 seconds, and the scan
-//!           says whether anything is at its address at all.
+//!           says whether anything is at its address at all, and whether the phone
+//!           itself refuses to send anything there.
 //! 0.20.1 -- On a phone: an answer that isn't protected no longer proves that the
 //!           internet works or what time it is while Android doubts the network.
 //! 0.20.0 -- Runs on an Android phone too (`phone`): what Android says takes the
@@ -5428,11 +5429,21 @@ pub mod phone {
             scan["gateway_latency"] = latency(router);
             if scan["gateway_latency"]["answers_tcp"] == false {
                 scan["gateway_latency"]["present"] = json!(knock(&[router])[0] != Presence::Nobody);
-                if !skip.wait && !skip.internet && may_be_starting(facts) && !internet_works() {
+                let held_back = is_held_back(router);
+                scan["gateway_latency"]["held_back"] = json!(held_back);
+                if !skip.wait
+                    && !skip.internet
+                    && !held_back
+                    && may_be_starting(facts)
+                    && !internet_works(facts, &scan["system_proxy_config"])
+                {
                     let answers = || probes::answers_ping(Os::Android, &router.to_string()) || answers_tcp(router);
                     let (answers, waited) = wait_for(answers, PATIENCE, PAUSE, stage);
                     if answers {
                         scan["gateway_latency"] = latency(router);
+                    } else {
+                        // In 90 seconds a person can also have changed a setting.
+                        scan["gateway_latency"]["held_back"] = json!(is_held_back(router));
                     }
                     scan["gateway_latency"]["waited_s"] = json!(waited);
                 }
@@ -5506,17 +5517,29 @@ pub mod phone {
         latency
     }
 
-    fn internet_works() -> bool {
-        probes::internet_reachability()["reachable"] == true
+    /// Whether the phone itself refuses to send anything of this app, as its firewall
+    /// or an always-on VPN do. Some makers have a firewall of their own that Android
+    /// doesn't tell about. A silent router is no reason to refuse.
+    fn is_held_back(router: Ipv4Addr) -> bool {
+        // An empty packet to the port that is there for throwing things away.
+        let sent = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|socket| socket.send_to(&[], (router, 9)));
+        sent.is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
     }
 
-    /// Whether waiting for a silent router can change anything: not if Android is
-    /// content, waits for somebody to sign in, or has nobody to ask.
+    fn internet_works(facts: &Value, proxy: &Value) -> bool {
+        // The second test is the one that `judge_portal` believes too.
+        probes::internet_reachability()["reachable"] == true
+            || facts["validated"] != false && probes::portal_and_time(proxy).0["status_code"] == 204
+    }
+
+    /// Whether waiting for a silent router can change anything: not if Android waits
+    /// for somebody to sign in or blocks this app, or has nobody to ask. That it's
+    /// content says nothing: it notices a frozen router only after minutes.
     pub(super) fn may_be_starting(facts: &Value) -> bool {
         is_at_home(facts)
-            && facts["validated"] != true
             && facts["captive"] != true
-            && facts["default"] != "none"
+            && facts["blocked"] != true
+            && (facts["default"] != "none" || facts["blocked"] == false)
             && facts["link"]["fixed_address"] != true
     }
 
@@ -5675,6 +5698,10 @@ pub mod phone {
     pub fn settle(scan: &mut Value, facts: &Value) {
         for key in ["validated", "captive"] {
             scan["phone"][key] = facts[key].clone();
+        }
+        // Blocked for a part of the check is enough to make its silence worthless.
+        if facts["blocked"] == true || scan["phone"]["blocked"].is_null() {
+            scan["phone"]["blocked"] = facts["blocked"].clone();
         }
         if facts["validated"] != true {
             scan["clock_drift"] = clock_drift(None);
@@ -5903,12 +5930,17 @@ pub mod phone {
             };
             assert!(may_be_starting(&facts(json!({}))));
             assert!(may_be_starting(&facts(json!({"validated": null, "default": "mobile", "link": {}}))));
+            // Android is content for minutes after a router has frozen.
+            assert!(may_be_starting(&facts(json!({"validated": true, "blocked": false}))));
+            assert!(may_be_starting(&facts(json!({"validated": true, "blocked": null}))));
+            assert!(may_be_starting(&facts(json!({"default": "none", "blocked": false}))));
             for more in [
                 json!({"checked": "mobile"}),
                 json!({"vpn": true}),
-                json!({"validated": true}),
+                json!({"blocked": true}),
                 json!({"captive": true}),
                 json!({"default": "none"}),
+                json!({"default": "none", "blocked": true}),
                 json!({"link": {"fixed_address": true}}),
             ] {
                 assert!(!may_be_starting(&facts(more.clone())), "{more}");
@@ -5970,10 +6002,35 @@ pub mod phone {
                 [(json!(true), json!(false)), (json!(false), json!(null)), (json!(null), json!(null))]
             {
                 let wrong = clock_drift(Some((Utc::now() - chrono::Duration::hours(2)).into()));
-                let mut scan = json!({"phone": {"validated": true}, "clock_drift": wrong});
+                let mut scan = json!({"phone": {"validated": true, "blocked": false}, "clock_drift": wrong});
                 settle(&mut scan, &json!({"validated": validated, "captive": false}));
                 assert_eq!((&scan["clock_drift"]["synchronized"], &scan["phone"]["validated"]), (&verdict, &validated));
                 assert_eq!(scan["clock_drift"]["offset_seconds"].is_null(), verdict.is_null());
+            }
+        }
+
+        /// A silence while the app was blocked says nothing, even if that was over at the end.
+        #[test]
+        fn blocked_for_a_part_of_the_check_is_blocked() {
+            for (before, after, verdict) in [
+                (json!(false), json!(false), json!(false)),
+                (json!(false), json!(true), json!(true)),
+                (json!(true), json!(false), json!(true)),
+                (json!(true), json!(null), json!(true)),
+                (json!(null), json!(false), json!(false)),
+                (json!(null), json!(null), json!(null)),
+            ] {
+                let mut scan = json!({"phone": {"blocked": before}});
+                settle(&mut scan, &json!({"validated": true, "blocked": after}));
+                assert_eq!(scan["phone"]["blocked"], verdict, "{before} {after}");
+            }
+        }
+
+        /// What a real firewall does is tried on the emulators.
+        #[test]
+        fn a_silent_router_does_not_hold_the_app_back() {
+            for router in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 0, 2, 1)] {
+                assert!(!is_held_back(router), "{router}");
             }
         }
 

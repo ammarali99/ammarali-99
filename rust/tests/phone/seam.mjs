@@ -20,7 +20,7 @@ const plain = (x) => Boolean(x) && typeof x === "object" && !Array.isArray(x);
 const merge = (a, b) => (plain(a) && plain(b) ? Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map((k) => [k, k in b ? merge(a[k], b[k]) : a[k]])) : b);
 const device = (n, hostname = null, open_ports = []) => ({ ip: `192.168.1.${n}`, mac: null, vendor: null, hostname, open_ports });
 const GOOD = {
-  api: 36, lang: "ar", airplane: false, wifi_on: true, auto_time: true, checked: "wifi", default: "wifi", network: "432902426637", vpn: false, metered: false, data_saver: false, validated: true, captive: false, stage_ms: 20,
+  api: 36, lang: "ar", airplane: false, wifi_on: true, auto_time: true, checked: "wifi", default: "wifi", network: "432902426637", vpn: false, metered: false, data_saver: false, blocked: false, validated: true, captive: false, stage_ms: 20,
   link: { interface: "wlan0", address: "192.168.1.23", prefix: 24, gateway: "192.168.1.1", dns: ["192.168.1.1"], dhcp_server: "192.168.1.1", fixed_address: false, mtu: 1500, private_dns_name: null, proxy: null },
   wifi: { ssid: null, rssi: -61, frequency: 5180, link_mbps: 390, rx_mbps: 433, standard: "802.11ac", open: false }, networks: [], location: "ask",
   found: {
@@ -64,11 +64,13 @@ const STORIES = {
   "the router is connected to the company": [phone({ validated: false }, DOWN, UPNP("Up", "Connected", "100.64.3.2")), COMPANY, "internet"],
   "the hotspot of another phone": [phone({ validated: false, metered: true }, DOWN), "يبدو أن هذه الشبكة تأتي من هاتف آخر", "internet"],
   "VPN without internet": [phone({ vpn: true, validated: false }, DOWN), "يوجد VPN يعمل ولا يمر شيء", "internet"],
-  "an always-on VPN that isn't running": [phone({ default: "none", validated: false }, DOWN, SILENT), "يمنع هذا التطبيق من الاتصال", "phone"],
-  "the phone keeps the app offline": [phone({ network: "1" }, DOWN, SILENT), "شيء ما في هذا الهاتف يمنع هذا التطبيق", "phone"],
+  "an always-on VPN that isn't running": [phone({ default: "none", blocked: true, validated: false }, DOWN, SILENT), "يمنع هذا التطبيق من الاتصال", "phone"],
+  "the phone keeps the app offline": [phone({ network: "1", blocked: true }, DOWN, SILENT), "شيء ما في هذا الهاتف يمنع هذا التطبيق", "phone"],
+  "the maker's firewall keeps the app offline": [phone({ network: "1" }, DOWN, SILENT, { gateway_latency: { held_back: true } }), "شيء ما في هذا الهاتف يمنع هذا التطبيق", "phone"],
   "mobile data without internet": [phone({ ...MOBILE, ...SIM, validated: false }, DOWN), "بيانات الموبايل لا تمرر شيئاً", "internet"],
   "mobile data is off": [phone({ ...ALONE, mobile: { sim: "ready", data_on: false, level: 3 } }), "بيانات الموبايل مطفأة", "link"],
   "frozen router": [phone({ validated: false }, DOWN, SILENT, WAITED), "الراوتر متوقف عن الاستجابة على الأغلب", "router"],
+  "frozen router, and Android hasn't noticed": [phone({}, DOWN, SILENT, WAITED), "الراوتر متوقف عن الاستجابة على الأغلب", "router"],
   "too far from a silent router": [phone({ validated: false, wifi: { rssi: -84 } }, DOWN, SILENT, WAITED), "الواي فاي هنا أضعف من أن نحكم", "link"],
   "address from another network": [phone({ validated: false, link: { fixed_address: true, dhcp_server: null } }, DOWN, SILENT), "عنوان هذا الهاتف مضبوط يدوياً", "router"],
   "no address": [phone({ validated: false, link: { address: null, gateway: null, dns: [] } }, DOWN), "لم يحصل الهاتف على عنوان من الراوتر", "router"],

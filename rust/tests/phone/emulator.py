@@ -92,6 +92,36 @@ def ends_from_outside():
     return {line for line in text.splitlines() if (found := reason.search(line)) and found[1] in pids}
 
 
+def hangs(before=()):
+    """What Android wrote down when our app didn't answer in time: the reason, how busy the phone was, and where the app's
+    main thread and the one that draws stood. Only code and numbers, no names. `before` holds the notes seen earlier."""
+    lines = []
+    for line in adb("logcat", "-d", "-b", "main,system", "-v", "threadtime").splitlines():
+        part = line.split(None, 6)
+        if len(part) == 7 and (APP in line and re.search(r"ANR in|Reason:", line)
+                               or part[5].startswith("ActivityManager") and re.match(r"(Reason|Load|CPU usage|\s*\+?\d+(\.\d+)?%)", part[6])):
+            lines.append(f"{part[1]} {part[6]}")
+    for line in lines[:14]:
+        print(f"      {line[:260]}")
+    # Newest first. Only root may read them.
+    for file in sh("su 0 ls -t /data/anr").split()[:3]:
+        if file in before or not re.fullmatch(r"[\w.-]+", file):
+            continue
+        # Android writes the threads of several programs into one file, each between "----- pid" and "----- end".
+        text = sh(f"su 0 cat /data/anr/{file}", timeout=90)
+        ours = next((part for part in text.split("----- pid ")[1:] if f"Cmd line: {APP}" in part[:400]), "")
+        print(f"      {file}: {len(text)} letters, {'our threads' if ours else 'nothing about our app'}")
+        for thread in ("main", "RenderThread"):
+            stack = re.search(rf'^"{thread}".*?(?=^$|\Z)', ours, re.M | re.S)
+            steps = [line.strip() for line in stack[0].splitlines()] if stack else ["not there"]
+            shown = [line for line in steps if not line.startswith("|") or "utm=" in line or "state=" in line]
+            print("".join(f"        {line[:190]}\n" for line in shown[:22 if thread == "main" else 9]), end="")
+
+
+def notes_of_hangs():
+    return set(sh("su 0 ls /data/anr").split())
+
+
 def why():
     """After a failure: what is in front, and the last words about our app. Nothing about others."""
     print(f"      in front: {on_top()} / {focus()}; process: {pid() or 'none'}")
@@ -550,7 +580,7 @@ def mobile_data():
 def mend():
     """Takes all our rules out of the emulator's firewall."""
     for tool in ("iptables", "ip6tables"):
-        sh(f"for i in 1 2 3; do su 0 {tool} -w -D INPUT -j {CUT}; done 2>/dev/null; "
+        sh(f"for i in 1 2 3; do su 0 {tool} -w -D INPUT -j {CUT}; su 0 {tool} -w -D OUTPUT -j {CUT}; done 2>/dev/null; "
            f"su 0 {tool} -w -F {CUT} 2>/dev/null; su 0 {tool} -w -X {CUT} 2>/dev/null")
     if CUT in sh("su 0 iptables -w -S; su 0 ip6tables -w -S"):
         raise RuntimeError("the emulator's network couldn't be mended")
@@ -565,10 +595,14 @@ def cut(router=False):
     old = [*stay, "-p udp --dport 68", *([] if router else ["-s 10.0.2.0/24"])]
     new = [*stay, "-p icmpv6", "-p udp --dport 546", *([] if router else ["-s fe80::/10", "-s fec0::/10"])]
     for tool, kept in (("iptables", old), ("ip6tables", new)):
-        steps = [f"-N {CUT}", *(f"-A {CUT} {rule} -j RETURN" for rule in kept), f"-A {CUT} -j DROP", f"-I INPUT -j {CUT}"]
-        text = sh(" && ".join(f"su 0 {tool} -w {step}" for step in steps) + " && echo done")
-        if "done" not in text.split():
-            raise RuntimeError(f"the network can't be cut here ({tool}): {text[-200:]}")
+        firewall(tool, *(f"-A {CUT} {rule} -j RETURN" for rule in kept), f"-A {CUT} -j DROP", f"-I INPUT -j {CUT}")
+
+
+def firewall(tool, *rules):
+    """Makes our place in the emulator's firewall and puts these rules in."""
+    text = sh(" && ".join(f"su 0 {tool} -w {step}" for step in (f"-N {CUT}", *rules)) + " && echo done")
+    if "done" not in text.split():
+        raise RuntimeError(f"the network can't be cut here ({tool}): {text[-200:]}")
 
 
 def android_notices():
@@ -607,16 +641,18 @@ def line_down():
 
 
 def router_silent():
-    """The Wi-Fi is there, but the router says nothing: it's starting, or it's frozen."""
+    """The Wi-Fi is there, but the router says nothing: it's starting, or it's frozen. Android stays content with such a Wi-Fi
+    for minutes, and that must not make the phone look guilty. So nothing here waits for Android to notice."""
     sh("svc data disable")
     try:
         cut(router=True)
-        # Not the phone's fault, although Android was content a moment ago.
-        judged("a silent router: could be starting", check(), "router_starting", who=("router", "unsure"))
-        android_notices()
+        report = check()
+        judged("a silent router: could be starting", report, "router_starting", who=("router", "unsure"))
+        say(report["facts"]["path"]["phone"] == "good", "and the phone is fine", report["facts"]["path"])
+        content = page.js("phone.internet")
         report = check(quick=False, seconds=420)
         judged("still silent after a wait: frozen", report, "router_frozen", who=("router", "probably"))
-        say(page.js("heard.some((e) => e.stage === 'starting')"), "it said that it waits")
+        say(page.js("heard.some((e) => e.stage === 'starting')"), "it said that it waits", f"Android was content before: {content}, after: {page.js('phone.internet')}")
 
         def starts():
             page.wait("the wait for the router", 60, "heard.some((e) => e.stage === 'starting')")
@@ -626,6 +662,44 @@ def router_silent():
         healthy("the router comes back during the wait", check(quick=False, during=starts, seconds=420))
     finally:
         after_a_cut()
+
+
+def shut_out():
+    """The phone itself keeps our app offline, and the network is fine. Then neither the router nor the company is blamed."""
+    uid = re.search(r"\buid:(\d+)", sh(f"pm list packages -U {APP}"))[1]
+
+    def kept_out(name):
+        report = check()
+        judged(name, report, "kept_out", who=("phone", "probably"))
+        say(report["facts"]["path"]["phone"] == "bad" and report["facts"]["path"]["router"] == "unknown", "and the way stops at the phone", report["facts"]["path"])
+
+    try:
+        # Like the firewall that some makers build in: only our app is refused, and Android's own list doesn't have it.
+        for tool in ("iptables", "ip6tables"):
+            firewall(tool, f"-A {CUT} -m owner --uid-owner {uid} -j DROP", f"-I OUTPUT ! -o lo -j {CUT}")
+        kept_out("a firewall for our app only")
+        mend()
+        healthy("our app is allowed again", check())
+        if int(sh("getprop ro.build.version.sdk")) < 34:
+            return
+        # Android's own switch for one app.
+        text = sh(f"cmd connectivity set-chain3-enabled true; cmd connectivity set-package-networking-enabled false {APP}")
+        if "false" not in sh(f"cmd connectivity get-package-networking-enabled {APP}"):
+            print(f"      note: this Android has no switch for one app ({text[:120]})")
+            return
+        kept_out("Android's own switch for one app")
+        allow()
+        healthy_again()
+        healthy("our app is allowed again by Android", check())
+    finally:
+        allow()
+        after_a_cut()
+
+
+def allow():
+    """Android's own switch for one app is as it was."""
+    if int(sh("getprop ro.build.version.sdk")) >= 34:
+        sh(f"cmd connectivity set-package-networking-enabled true {APP}; cmd connectivity set-chain3-enabled false")
 
 
 def mobile_down():
@@ -777,6 +851,7 @@ def put_back():
         mend()
     except RuntimeError as e:
         print(f"      note: {e}")
+    allow()
     adb("emu", "gsm", "signal-profile", "4")
     sh("cmd connectivity airplane-mode disable; svc wifi enable; svc data enable")
     sh("settings put global private_dns_mode opportunistic; settings delete global private_dns_specifier; settings put global auto_time 1")
@@ -786,7 +861,7 @@ def put_back():
 
 def run(test, again=True):
     """One test. It runs a second time only if Android ended the app because of Google's services, and not after a crash."""
-    ends, crashes = ends_from_outside(), len(crashes_of_ours())
+    ends, crashes, notes = ends_from_outside(), len(crashes_of_ours()), notes_of_hangs()
     try:
         test()
     except Exception as e:
@@ -800,6 +875,8 @@ def run(test, again=True):
             return
         say(False, test.__name__, f"{type(e).__name__}: {e}")
         why()
+        if len(crashes_of_ours()) > crashes:
+            hangs(notes)
         put_back()
 
 
@@ -807,6 +884,11 @@ def main():
     folder = Path(sys.argv[1])
     booted()
     say(True, "Android", f"{sh('getprop ro.build.version.sdk')}, {sh('getprop ro.product.model')}")
+    if int(sh("getprop ro.build.version.sdk")) >= 37:
+        # Android colours the line of its gestures by what lies under it. This emulator's graphics service dies of that
+        # (surfaceflinger, RegionSampling), and all of Android with it. The three buttons may not need it.
+        sh("cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.threebutton")
+        time.sleep(5)
     found = re.search(r"Current WebView package.*\(([\w.]+), (\d+)\.", sh("dumpsys webviewupdate"))
     version = int(found[2]) if found else 0
     say(version > 0, "WebView", version)
@@ -820,7 +902,7 @@ def main():
         return
     first_start()
     for test in (checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, mobile_data_off, airplane_mode, wifi_off,
-                 private_dns, wrong_clock, line_down, router_silent, mobile_down, wifi_name, other_screens, page_crash):
+                 private_dns, wrong_clock, line_down, router_silent, shut_out, mobile_down, wifi_name, other_screens, page_crash):
         run(test)
     log("the whole run")
     release(folder / "emulator-release.apk")

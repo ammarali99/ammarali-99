@@ -43,6 +43,8 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -73,6 +75,8 @@ final class Phone implements Engine.Shell {
     private final SharedPreferences memory;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable changed = () -> signal("changed");
+    /** Whether Android keeps this app off a network: for each that is there, as soon as Android has said it. */
+    private final Map<Network, Boolean> blocked = new ConcurrentHashMap<>();
 
     /** The window, while there is one. */
     private volatile MainActivity window;
@@ -161,6 +165,12 @@ final class Phone implements Engine.Shell {
             }
 
             @Override
+            public void onBlockedStatusChanged(Network network, boolean isBlocked) {
+                blocked.put(network, isBlocked);
+                changedSoon();
+            }
+
+            @Override
             public void onLost(Network network) {
                 changedSoon();
             }
@@ -169,7 +179,13 @@ final class Phone implements Engine.Shell {
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build();
-        connectivity.registerNetworkCallback(all, new Watcher());
+        connectivity.registerNetworkCallback(all, new Watcher() {
+            @Override
+            public void onLost(Network network) {
+                blocked.remove(network);
+                super.onLost(network);
+            }
+        });
         connectivity.registerDefaultNetworkCallback(new Watcher());
     }
 
@@ -330,6 +346,8 @@ final class Phone implements Engine.Shell {
         put(facts, "metered", seen.checked != null && !seen.can(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
         put(facts, "data_saver", connectivity.getRestrictBackgroundStatus()
                 == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED);
+        // By an always-on VPN, a saver or a firewall. Android tells it only in a callback; null until it did.
+        put(facts, "blocked", seen.checked == null ? null : blocked.get(seen.checked));
         put(facts, "validated", seen.can(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
         put(facts, "captive", seen.can(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL));
         put(facts, "link", link == null ? null : link(link, seen.kind.equals("wifi") && !seen.vpn));

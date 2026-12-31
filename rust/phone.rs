@@ -219,7 +219,10 @@ impl Phone {
         let works = found("internet", "reachable", true) && found("dns_resolution", "any_working", true);
         let (limit, seldom) = match facts["validated"].as_bool() {
             Some(false) if works && facts["captive"] != true => (TESTING, ASK_AGAIN),
-            Some(true) if found("internet", "reachable", false) && facts["vpn"] != true => (TESTING_AGAIN, DOUBT_AGAIN),
+            // It doesn't test a network for an app that it blocks.
+            Some(true) if found("internet", "reachable", false) && facts["vpn"] != true && facts["blocked"] != true => {
+                (TESTING_AGAIN, DOUBT_AGAIN)
+            }
             _ => return facts,
         };
         // Once the line is back, Android's doubt is a new question.
@@ -785,7 +788,7 @@ mod tests {
         json!({
             "api": 36, "lang": "ar", "airplane": false, "wifi_on": true, "auto_time": true, "checked": "wifi",
             "default": "wifi", "network": "432902426637", "vpn": false, "metered": false, "data_saver": false,
-            "validated": true, "captive": false,
+            "blocked": false, "validated": true, "captive": false,
             "link": {"interface": "wlan0", "address": "192.168.1.23", "prefix": 24, "gateway": "192.168.1.1",
                      "dns": ["192.168.1.1"], "dhcp_server": "192.168.1.1", "fixed_address": false, "mtu": 1500,
                      "private_dns_name": null, "proxy": null},
@@ -974,14 +977,14 @@ mod tests {
             ),
             (
                 "an always-on VPN that isn't running lets nothing out",
-                with(at_home(), json!({"default": "none", "networks": []})),
+                with(at_home(), json!({"default": "none", "blocked": true, "networks": []})),
                 silent(),
                 vec![("phone_vpn_lock", CRITICAL)],
                 "bad unknown unknown unknown unknown",
             ),
             (
                 "the same, and Android doubts the Wi-Fi",
-                with(at_home(), json!({"default": "none", "validated": false, "networks": []})),
+                with(at_home(), json!({"default": "none", "blocked": null, "validated": false, "networks": []})),
                 silent(),
                 vec![("phone_vpn_lock", CRITICAL)],
                 "bad unknown unknown unknown unknown",
@@ -989,13 +992,34 @@ mod tests {
             (
                 "the phone's maker lets the app use no Wi-Fi",
                 with(at_home(), json!({"networks": []})),
+                with(silent(), json!({"gateway_latency": {"held_back": true}})),
+                vec![("phone_app_blocked", CRITICAL)],
+                "bad unknown unknown unknown unknown",
+            ),
+            (
+                "Android lets the app use no Wi-Fi",
+                with(at_home(), json!({"blocked": true, "networks": []})),
                 silent(),
                 vec![("phone_app_blocked", CRITICAL)],
                 "bad unknown unknown unknown unknown",
             ),
             (
+                "the router froze, and Android hasn't noticed",
+                with(at_home(), json!({"networks": []})),
+                silent(),
+                vec![("gateway_unreachable", CRITICAL)],
+                "good good bad unknown unknown",
+            ),
+            (
+                "blocked for a moment, but the router answers",
+                with(at_home(), json!({"blocked": true, "networks": []})),
+                no_internet(),
+                vec![("internet_unreachable", CRITICAL)],
+                "good good good bad unknown",
+            ),
+            (
                 "the app may use no mobile data",
-                with(on_mobile(), json!({"default": "none", "wifi_on": false})),
+                with(on_mobile(), json!({"default": "none", "blocked": true, "wifi_on": false})),
                 no_internet(),
                 vec![("phone_app_blocked", CRITICAL), ("wifi_radio_software_off", INFO)],
                 "bad unknown unknown unknown unknown",
@@ -1580,6 +1604,7 @@ mod tests {
         assert_eq!(ask(unsure("4"), &working), (json!(true), 1), "the line is back, and Android should know");
         assert_eq!(ask(unsure("4"), &working), (json!(false), 0), "works anyway, so that can wait");
         assert_eq!(ask(with(sure("5"), json!({"vpn": true})), &dead), (json!(true), 0));
+        assert_eq!(ask(with(sure("7"), json!({"blocked": true})), &dead), (json!(true), 0), "it wouldn't look");
         // Android that doesn't answer costs a few seconds, once.
         let begin = Instant::now();
         assert_eq!(ask(with(unsure("6"), json!({"retested": null})), &working), (json!(false), 1));

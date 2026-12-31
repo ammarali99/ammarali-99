@@ -21,8 +21,9 @@
 //! CHANGELOG
 //! 0.14.0 -- A verdict on a scan of a phone: who is at fault, how sure that is, the
 //!           signs it comes from, and one question if a look can tell more. A new
-//!           rule for mobile data that is switched off. Nothing changes for a
-//!           computer.
+//!           rule for mobile data that is switched off. The phone is no longer
+//!           blamed for a router that froze while Android was still content.
+//!           Nothing changes for a computer.
 //! 0.13.1 -- On a phone: says so when a VPN or a setting keeps this app offline, instead
 //!           of blaming the router. A VPN without internet and an address set by hand
 //!           are the main problem. A dead Private DNS server is always recognised.
@@ -980,17 +981,23 @@ fn phone_fixed_address(scan: &Value) -> Findings {
     let Some(phone) = phone(scan) else { return vec![] };
     let silent = scan["gateway_latency"]["loss_percent"].as_f64() == Some(100.0) && !router_answers(scan);
     let fixed = checked(phone) == "wifi" && phone["vpn"] != true && phone["link"]["fixed_address"] == true;
-    if !fixed || !silent || Internet::of(scan) != Internet::Down {
+    if !fixed || !silent || held_back(scan) || Internet::of(scan) != Internet::Down {
         return vec![];
     }
     let summary = "This Wi-Fi is set to a fixed address, and neither the router nor the internet answers.";
     phone_finding("phone_fixed_address", "dhcp", CRITICAL, phone, summary)
 }
 
-/// Nothing answers this app, not even the router, but Android says that all is
-/// well or that this app has no network at all. Then the phone itself keeps the
-/// app offline, and the router and the provider are not to blame. Mobile data
-/// has no router to ask, so there only Android's "no network at all" counts.
+/// Whether the phone itself keeps this app offline: Android says so, or refused
+/// to send something to the router.
+fn held_back(scan: &Value) -> bool {
+    scan["phone"]["blocked"] == true || scan["gateway_latency"]["held_back"] == true
+}
+
+/// Nothing answers this app, and the phone itself is the reason. Then the router
+/// and the provider are not to blame. That Android is content with the network
+/// proves nothing: it stays so for minutes after a router has frozen. If Android
+/// doesn't say whether it blocks the app, "this app has no network" has to do.
 fn phone_shut_out(scan: &Value) -> Findings {
     let Some(phone) = phone(scan) else { return vec![] };
     // Without an address from the router there's another problem.
@@ -1003,14 +1010,13 @@ fn phone_shut_out(scan: &Value) -> Findings {
     {
         return vec![];
     }
-    let wifi = checked(phone) != "mobile";
-    if phone["default"] == "none" && wifi {
+    if !held_back(scan) && (phone["default"] != "none" || phone["blocked"] == false) {
+        return vec![];
+    }
+    if phone["default"] == "none" && checked(phone) != "mobile" {
         let summary = "The phone is connected, but gives this app no network. An always-on VPN that isn't running does \
                        that.";
         return phone_finding("phone_vpn_lock", "wan", CRITICAL, phone, summary);
-    }
-    if phone["default"] != "none" && !(wifi && phone["validated"] == true) {
-        return vec![];
     }
     let summary = "The phone is connected, but nothing answers this app, so a setting may keep it offline.";
     phone_finding("phone_app_blocked", "wan", CRITICAL, phone, summary)
@@ -1837,7 +1843,8 @@ mod tests {
     fn the_signs_are_the_ones_in_the_list() {
         let source = include_str!("a2_rules.rs");
         let start = source.find("fn signs(").unwrap();
-        let code = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        // Windows may have the file with other line ends.
+        let code = &source[start..start + source[start..].find("\n}").unwrap()];
         let marked: Vec<&str> =
             code.split("mark(").skip(1).filter_map(|part| part.split(");").next()?.split('"').nth_back(1)).collect();
         assert_eq!(marked, SIGNS);

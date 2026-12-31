@@ -1020,15 +1020,16 @@ pub fn way(scan: &Value) -> Value {
         yes_no(internet)
     };
     // The phone keeps this app offline. A2 has the same condition, with the reasons.
+    let held_back = phone["blocked"] == true || latency["held_back"] == true;
+    let no_network = phone["default"] == "none" && phone["blocked"] != false;
     let kept_out = ["wifi", "cable"].contains(&checked)
         && phone["vpn"] != true
         && phone["captive"] != true
         && internet == Some(false)
         && router == "bad"
         && !scan["gateway"].is_null()
-        && phone["link"]["fixed_address"] != true
-        && (phone["default"] == "none" || phone["validated"] == true)
-        || checked == "mobile" && phone["default"] == "none" && internet == Some(false);
+        && (held_back || no_network && phone["link"]["fixed_address"] != true)
+        || checked == "mobile" && internet == Some(false) && (held_back || no_network);
     let places = [
         (
             "phone",

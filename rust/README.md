@@ -150,19 +150,22 @@ LOS light is red"), goes down the 39 cards in `data/cards.json`, and takes the f
   doesn't. It holds no addresses or Wi-Fi names.
 - **A silent router gets up to 90 seconds** in a whole check, because most need 1 to 2 minutes to start after the power
   comes back. Only then it may be called frozen. It waits once per check, also if the person leaves the app meanwhile
-  to look at the router.
+  to look at the router. Android still calls such a Wi-Fi fine for minutes, so its word doesn't count here.
+- **The phone is blamed for silence only on evidence**: Android says that it blocks this app, or the phone itself refuses
+  to send the app's packets to the router, as a maker's own firewall does.
 - To add a verdict: a card with its signs and its words in both languages, and a situation for it in
   `tests/phone/cases.json`. Order matters. A test refuses unknown signs, missing words, and blaming nobody for certain.
 
 **Tests**, none of which need Android except the last:
 
-    cargo test --lib --no-default-features    # 94 situations and their verdicts, and a pretend Android
+    cargo test --lib --no-default-features    # 104 situations and their verdicts, and a pretend Android
     node tests/phone/page.mjs                 # the page with a pretend engine (needs Playwright)
     node tests/phone/seam.mjs                 # the page with the real engine, on a pretend phone
     tests/phone/engine.sh                     # the library as Java loads it (needs a JDK)
     tests/phone/emulator.py                   # the whole app on an emulator, with real faults. GitHub runs it
 
-The emulator test really cuts the network (airplane mode, a dead line, a silent router, dead mobile data) and mends it.
+The emulator test really cuts the network (airplane mode, a dead line, a silent router, dead mobile data, a firewall for
+this app only) and mends it. If the app ever doesn't answer Android in time, it prints the reason and where it stood.
 When Google's own services die there and Android ends our app with them, it repeats that one test once and says so. Our
 own crashes always count.
 
@@ -178,8 +181,9 @@ own crashes always count.
 - On a phone with two SIM cards only the one chosen for mobile data is looked at.
 - The Arabic texts need a check by a native reader.
 - It hasn't been tried on a real phone yet, only on emulators. Phone makers name and place some settings differently.
-- When this app gets no answer from anything while Android is content, it can't tell an always-on VPN from a maker's own
-  switch for each app. It says what's likeliest and names the other.
+- When the phone keeps this app offline, Android doesn't say what does it: an always-on VPN or a switch for each app. The
+  app says what's likeliest and names the other.
+- A firewall of the phone's maker that swallows only the answers, and not what the app sends, looks like a silent router.
 - A Wi-Fi with a wrong clock and no trust from Android gets no word about the clock: nothing trustworthy tells the time.
 - Checks don't run by themselves in the background.
 
