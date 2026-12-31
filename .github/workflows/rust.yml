@@ -39,7 +39,10 @@ jobs:
       - name: Test
         timeout-minutes: 25
         # The engines contain each other's files, and with them their tests. Each test runs once, in its own engine.
+        # On Windows the usual folder for temporary files is on a disk that is ten times slower than the one we work on,
+        # and tests that save a lot ran out of time there.
         run: >
+          export TMP="$RUNNER_TEMP" TEMP="$RUNNER_TEMP";
           cargo test --locked --no-fail-fast -- --skip a1_discovery:: --skip a2_rules:: --skip a3_fix:: --skip a4_rollback::
           --skip a5_report:: --skip a6_cache:: --skip a7_sync:: --skip ai1_advisor:: --skip manager:: > cargo_all.txt 2>&1 || { cat cargo_all.txt; exit 1; }
       - run: cargo build --release --locked && cargo build --locked --bins --examples
