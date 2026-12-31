@@ -585,7 +585,8 @@ def mobile_data():
 def mend():
     """Takes all our rules out of the emulator's firewall."""
     for tool in ("iptables", "ip6tables"):
-        sh(f"for i in 1 2 3; do su 0 {tool} -w -D INPUT -j {CUT}; su 0 {tool} -w -D OUTPUT -j {CUT}; done 2>/dev/null; "
+        sh(f"for i in 1 2 3; do su 0 {tool} -w -D INPUT -j {CUT}; su 0 {tool} -w -D OUTPUT -j {CUT}; "
+           f"su 0 {tool} -w -D OUTPUT ! -o lo -j {CUT}; done 2>/dev/null; "
            f"su 0 {tool} -w -F {CUT} 2>/dev/null; su 0 {tool} -w -X {CUT} 2>/dev/null")
     if CUT in sh("su 0 iptables -w -S; su 0 ip6tables -w -S"):
         raise RuntimeError("the emulator's network couldn't be mended")

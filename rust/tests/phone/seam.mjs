@@ -630,7 +630,11 @@ const TESTS = {
     assert.deepEqual(p.engine.router, ["login admin", "restart", "login admin", "restart"]);
     await p.engine.done(from);
     await unseen(p);
-    p.engine.write({ do: "forget_router" });
+    // The short check after it still knows the router, so its password can be deleted right away.
+    await p.evaluate(() => { goHome(); tab = "more"; draw(); });
+    await p.key("router");
+    await p.waitForSelector("text=يستطيع التطبيق إعادة تشغيل هذا الراوتر");
+    await p.key("second-forget");
     await p.engine.until((e) => e.type === "state" && e.router_check && !e.router_check.saved, from);
     assert(!existsSync(vault));
     return p;
@@ -674,7 +678,7 @@ const TESTS = {
       } else {
         p.engine.write({ do: "check" });
         await p.engine.done(again);
-        await p.waitForSelector("text=أعاد التطبيق تشغيل الراوتر مرتين اليوم");
+        await p.waitForSelector("text=طلب التطبيق من الراوتر إعادة التشغيل مرتين اليوم");
         assert.equal(await p.locator('[data-k="second-restart"]').count(), 0);
       }
     }
@@ -700,7 +704,7 @@ const TESTS = {
     const other = { network: "9", link: { gateway: "10.0.0.1", address: "10.0.0.7" } }, p = await readyToRestart(stuck({ states: ["silent"], then: other }));
     await p.key("big-main");
     await restart(p, SECRET);
-    await p.waitForSelector("text=خرج الهاتف من شبكتك");
+    await p.waitForSelector("text=يبدو أن الهاتف خرج من شبكتك");
     await p.key("big-wifi");
     await sleep(100);
     assert.deepEqual(p.engine.calls.slice(1), [["open", "wifi_panel"]]);
@@ -726,6 +730,48 @@ const TESTS = {
     await restart(p, SECRET);
     await p.waitForSelector("text=غيّر الهاتف شبكته");
     assert.deepEqual([p.engine.router, existsSync(`${p.engine.folder}/credentials.vault`)], [[], false]);
+    // The old result would only stop again, so a new check comes first.
+    assert.equal(await p.locator('#panel [data-k="second-retry"]').count(), 0);
+    await p.key("big-check");
+    await p.says(LINE);
+    await p.waitForSelector('[data-k="second-restart"]:enabled');
+    await p.key("second-restart");
+    await restart(p, SECRET);
+    await p.says("تم حل المشكلة");
+    assert.deepEqual(p.engine.router, ["login admin", "restart"]);
+    return p;
+  },
+  async "restart the router: the internet company's router ignores it"() {
+    const p = await readyToRestart(stuck({ states: ["back"] }, false));
+    await p.key("big-main");
+    await restart(p, SECRET);
+    const end = await p.engine.until((e) => e.type === "visited");
+    assert.deepEqual([end.status, end.text.en.includes("didn't restart")], ["failed", true]);
+    await p.says("لم يحل ذلك المشكلة");
+    await p.key("big-guide");
+    await p.says("افصل الراوتر عن الكهرباء");
+    await p.evaluate(() => { goHome(); outcome = null; draw(); });
+    assert.equal(await p.locator('#panel [data-k="second-restart"]').count(), 0, "not the same button again");
+    return p;
+  },
+  async "restart the router: it's slow, and comes back after the app gave up"() {
+    const p = await readyToRestart(stuck({ states: ["silent"] }));
+    await p.key("big-main");
+    await restart(p, SECRET);
+    await p.waitForSelector(`text=${OPEN}`);
+    // While it starts the Wi-Fi is gone too.
+    p.engine.write({ facts: { ...phone(ALONE), router_plays: { states: ["silent"] } } });
+    const end = await p.engine.until((e) => e.type === "visited");
+    assert.equal(end.status, "unconfirmed");
+    const from = p.engine.events.length;
+    p.engine.write({ facts: merge(stuck(), { network: "10" }) });
+    await sleep(500);
+    p.engine.write({ do: "check" });
+    await p.engine.done(from);
+    await p.says(LINE);
+    const panel = await p.panel();
+    assert.equal(await p.locator('[data-k="second-restart"]').count(), 0, "it was just restarted");
+    assert(!panel.includes("افصل"), panel);
     return p;
   },
   async "a router that isn't answering yet isn't marked as broken"() {

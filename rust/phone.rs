@@ -2109,6 +2109,29 @@ mod tests {
         assert_eq!(shell.bound.load(Ordering::SeqCst), 0);
     }
 
+    /// Between the check and the yes the last bit of internet went too. The phone is still on
+    /// its Wi-Fi, so nobody may say that it changed its network.
+    #[test]
+    fn a_problem_that_got_worse_is_not_another_network() {
+        let names = json!({"found": {"internet": {"reachable": true}, "dns_resolution": {"raw_working": false}}});
+        let facts = at_home_without_internet();
+        let (app, shell, events) = app("restart-worse", with(facts.clone(), names), true);
+        app.handle(r#"{"do":"check"}"#);
+        let state = wait_for_end(&events).pop().unwrap();
+        let problem = &state["report"]["problems"][0];
+        assert_eq!((&problem["rule_id"], &problem["button"]["kind"]), (&json!("dns_not_resolving"), &json!("restart")));
+        app.handle(&json!({"do": "fix", "finding_id": problem["finding_id"]}).to_string());
+        wait_for(&events, "question");
+        *locked(&shell.facts) = facts;
+        app.handle(&json!({"do": "answer", "yes": true, "password": SECRET}).to_string());
+        let said = wait_for_end(&events);
+        let end = said.iter().find(|e| e["type"] == "visited").unwrap();
+        let (en, ar) = (end["text"]["en"].as_str().unwrap(), end["text"]["ar"].as_str().unwrap());
+        assert!(en.contains("or the problem changed") && en.ends_with("Check again."), "{en}");
+        assert!(ar.contains("أو تغيّرت المشكلة") && ar.ends_with("افحص مرة أخرى."), "{ar}");
+        assert!(locked(&shell.router.log).is_empty(), "nothing was sent");
+    }
+
     /// What A3 knows of the router in that check.
     fn known() -> Known {
         let router = json!({"brand": "TP-Link", "model": "TL-WR840N", "family": "tplink_gdpr", "kind": "pkcs1",

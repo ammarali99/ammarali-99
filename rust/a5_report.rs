@@ -961,6 +961,7 @@ pub fn describe_restart() -> Restart {
 pub fn describe_restart_end(reason: &str) -> Text {
     match reason {
         "solved" => t("The router was restarted, and the internet works again.", "أُعيد تشغيل الراوتر وعاد الإنترنت."),
+        "works" => t("The internet works again.", "عاد الإنترنت للعمل."),
         "no_internet" => {
             t("The router was restarted, but there's still no internet.", "أُعيد تشغيل الراوتر، لكن الإنترنت لم يعد.")
         }
@@ -969,8 +970,9 @@ pub fn describe_restart_end(reason: &str) -> Text {
             "لم يعد الراوتر للعمل بعد. انتظر دقيقتين. إذا بقيت أضواؤه مطفأة، افصله عن الكهرباء 30 ثانية.",
         ),
         "other_network" => t(
-            "The phone isn't on your Wi-Fi, so the app can't see whether it helped. Join it and check again.",
-            "الهاتف ليس على شبكتك، لذلك لا يعرف التطبيق إن أفاد ذلك. اتصل بها ثم افحص مرة أخرى.",
+            "It looks like the phone isn't on your Wi-Fi, so the app can't see whether it helped. Join it and check \
+             again.",
+            "يبدو أن الهاتف ليس على شبكتك، لذلك لا يعرف التطبيق إن أفاد ذلك. اتصل بها ثم افحص مرة أخرى.",
         ),
         "still_on" => t(
             "The router didn't restart. Unplug it for 30 seconds instead.",
@@ -998,8 +1000,9 @@ pub fn describe_restart_end(reason: &str) -> Text {
             "لا يعرف التطبيق هذا الراوتر جيداً. أعد تشغيله بنفسك.",
         ),
         "stopped" => t(
-            "The phone changed its network, so the app stopped. Nothing was changed.",
-            "غيّر الهاتف شبكته فتوقف التطبيق. لم يتغير شيء.",
+            "The phone changed its network, or the problem changed, so the app stopped. The router wasn't restarted. \
+             Check again.",
+            "غيّر الهاتف شبكته أو تغيّرت المشكلة، فتوقف التطبيق. لم تتم إعادة تشغيل الراوتر. افحص مرة أخرى.",
         ),
         _ => t("It was interrupted. Check again to see how things are.", "انقطعت العملية. افحص مرة أخرى لترى النتيجة."),
     }
@@ -1010,8 +1013,8 @@ pub fn describe_restart_end(reason: &str) -> Text {
 pub fn describe_restart_step(step: &str, join: bool) -> Text {
     match step {
         _ if join => t(
-            "The phone left your Wi-Fi. Open the Wi-Fi settings and choose your network.",
-            "خرج الهاتف من شبكتك. افتح إعدادات الواي فاي واختر شبكتك.",
+            "It looks like the phone left your Wi-Fi. Open the Wi-Fi settings and choose your network.",
+            "يبدو أن الهاتف خرج من شبكتك. افتح إعدادات الواي فاي واختر شبكتك.",
         ),
         "signing_in" => t("Talking to the router...", "جارٍ الاتصال بالراوتر..."),
         "back" => t("The router is back. Waiting for the internet...", "عاد الراوتر للعمل. بانتظار الإنترنت..."),
@@ -1030,8 +1033,8 @@ pub fn describe_blocked(why: &str) -> Text {
             "كانت كلمة المرور خاطئة 3 مرات. للأمان ينتظر التطبيق حتى الغد.",
         ),
         "twice" => t(
-            "The app has restarted this router twice today. More won't help.",
-            "أعاد التطبيق تشغيل الراوتر مرتين اليوم. المزيد لن يفيد.",
+            "The app has already told this router to restart twice today. More won't help.",
+            "طلب التطبيق من الراوتر إعادة التشغيل مرتين اليوم. المزيد لن يفيد.",
         ),
         // These say themselves how long to wait.
         ended => describe_restart_end(ended),
@@ -2203,10 +2206,10 @@ mod tests {
         };
         let mut ends = find(
             a3,
-            r#"(?m)^(?:pub )?const (?:SOLVED|NO_INTERNET|NOT_BACK|OTHER_NETWORK|STILL_ON|CUT_OFF): &str = "([a-z_]+)";"#,
+            r#"(?m)^(?:pub )?const (?:SOLVED|WORKS|NO_INTERNET|NOT_BACK|OTHER_NETWORK|STILL_ON|CUT_OFF): &str = "([a-z_]+)";"#,
         );
         let troubles = find(router, r#"Trouble::\w+ => "([a-z_]+)","#);
-        assert_eq!((ends.len(), troubles.len()), (6, 8));
+        assert_eq!((ends.len(), troubles.len()), (7, 8));
         ends.extend(troubles);
         let mut seen = std::collections::HashSet::new();
         for reason in &ends {
@@ -2229,6 +2232,18 @@ mod tests {
         for text in [describe_restart().button, describe_restart().what, describe_restart().about] {
             for_a_phone(&json!(text), "question");
         }
+    }
+
+    /// A router that comes back with another address looks like another network. One that
+    /// ignored the app twice wasn't restarted twice.
+    #[test]
+    fn a_restart_claims_no_more_than_was_seen() {
+        for text in [describe_restart_end("other_network"), describe_restart_step("restarting", true)] {
+            assert!(text.en.starts_with("It looks like") && text.ar.starts_with("يبدو أن"), "{}", text.en);
+        }
+        let twice = describe_blocked("twice");
+        assert!(twice.en.contains("told this router to restart") && twice.ar.contains("طلب التطبيق"), "{}", twice.en);
+        assert!(!describe_restart_end("works").en.contains("restarted"), "nobody saw that");
     }
 
     /// In the history, and without a way to undo it.

@@ -106,6 +106,8 @@ const JOIN_AFTER: Duration = seconds(60);
 const UNSEEN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 20 });
 /// A restart that was cut off longer ago than this isn't watched any more.
 const TOO_OLD: Duration = Duration::from_secs(10 * 60);
+/// How long after its restart a router that is seen again was still "just restarted".
+const LATE: Duration = Duration::from_secs(30 * 60);
 /// So often in 24 hours the app restarts one router.
 const MAX_RESTARTS: usize = 2;
 /// So often in 24 hours it takes a wrong password. Some routers lock after 5.
@@ -971,8 +973,10 @@ impl RestartStep {
 
 /// How a restart can end that was sent, in the words that A6 keeps and A5 explains. One
 /// that wasn't sent ends with a word of `Trouble`, or with `CUT_OFF` too.
-pub const RESTART_ENDS: [&str; 6] = [SOLVED, NO_INTERNET, NOT_BACK, OTHER_NETWORK, STILL_ON, CUT_OFF];
+pub const RESTART_ENDS: [&str; 7] = [SOLVED, WORKS, NO_INTERNET, NOT_BACK, OTHER_NETWORK, STILL_ON, CUT_OFF];
 pub const SOLVED: &str = "solved";
+/// It works again, but nobody knows whether the router was restarted at all.
+pub const WORKS: &str = "works";
 pub const NO_INTERNET: &str = "no_internet";
 pub const NOT_BACK: &str = "not_back";
 const OTHER_NETWORK: &str = "other_network";
@@ -1297,7 +1301,9 @@ impl Engine<'_> {
                 // It must have been the internet of this router, not of another network.
                 state = look(&mut watch, RestartStep::Back, &anywhere);
                 if state == RouterState::Back {
-                    return (Status::Fixed, SOLVED);
+                    // "waiting" is noted only after the restart left.
+                    let sent = gone || details["phase"] == "waiting";
+                    return (Status::Fixed, if sent { SOLVED } else { WORKS });
                 }
             }
             gone |= state == RouterState::Silent;
@@ -1700,22 +1706,38 @@ fn age(at: &str, now: SystemTime) -> Option<Duration> {
     chrono::DateTime::<chrono::Utc>::from(now).signed_duration_since(at).to_std().ok()
 }
 
+/// Whether that restart was of the router that this check saw. One of the two may know
+/// less about it, and that must not make it another one.
+fn is_about(restart: &Fix, scan: &Value) -> bool {
+    let (here, key) = (router::key(text(scan, "gateway"), &scan["router"]), text(&restart.details["router"], "key"));
+    let (a, b): (Vec<&str>, Vec<&str>) = (here.split('|').collect(), key.split('|').collect());
+    let either = |i: usize| a[i] == b[i] || a[i] == "-" || b[i] == "-";
+    a.len() == 4 && b.len() == 4 && a[..2] == b[..2] && either(2) && either(3)
+}
+
+/// Whether this check is the first one that sees a router again that the app has just
+/// restarted, and that wasn't back yet when the app stopped waiting for it.
+pub fn came_back_late(cache: &Cache, scan_id: i64, scan: &Value) -> Result<bool, String> {
+    let past = cache.fixes(None, 200)?;
+    let Some(last) = past.iter().find(|f| f.action == RESTART_ROUTER && is_about(f, scan)) else { return Ok(false) };
+    let missed = last.details["gone"] == true && [NOT_BACK, OTHER_NETWORK].iter().any(|r| last.details["reason"] == *r);
+    let young = age(text(&last.details, "sent_at"), SystemTime::now()).is_some_and(|age| age < LATE);
+    if !missed || !young {
+        return Ok(false);
+    }
+    let since = last.details["scan_id"].as_i64().unwrap_or(scan_id)..scan_id;
+    let mut between = cache.scans(20)?.into_iter().filter(|s| since.contains(&s.id) && since.start != s.id);
+    Ok(!between.any(|s| is_about(last, &s.discovery)))
+}
+
 /// Why this check's router may not be restarted now: one of `BLOCKED`. There's no way
 /// around it: a router that is asked too often locks its page for everybody.
 pub fn blocked(cache: &Cache, scan: &Value) -> Result<Option<&'static str>, String> {
     if !scan["router"].is_object() {
         return Ok(None);
     }
-    let here = router::key(text(scan, "gateway"), &scan["router"]);
-    // A short check sees less of it, and that must not make it another one.
-    let is_it = |f: &Fix| {
-        let key = text(&f.details["router"], "key");
-        let (a, b): (Vec<&str>, Vec<&str>) = (here.split('|').collect(), key.split('|').collect());
-        let either = |i: usize| a[i] == b[i] || a[i] == "-" || b[i] == "-";
-        a.len() == 4 && b.len() == 4 && a[..2] == b[..2] && either(2) && either(3)
-    };
     let past = cache.fixes(None, 200)?;
-    let its: Vec<&Fix> = past.iter().filter(|f| f.action == RESTART_ROUTER && is_it(f)).collect();
+    let its: Vec<&Fix> = past.iter().filter(|f| f.action == RESTART_ROUTER && is_about(f, scan)).collect();
     let now = SystemTime::now();
     // A time in the future comes from a clock that was wrong, then or now.
     let within = |f: &&&Fix, hours: i64| {
@@ -2843,6 +2865,18 @@ mod tests {
                 assert_eq!(engine.resume_restart(&fix), end);
             });
         }
+        // The app died right before or right after the restart left, and nobody saw the router go. If the
+        // internet is back, that's all that can be said.
+        with_cache("nobody-knows", |cache| {
+            let details = json!({"phase": "sending", "sent_at": now_utc(), "gateway": "192.168.1.1",
+                                 "router": known(&at_home()).router, "target": "internet"});
+            cache.start_fix("x", "internet_unreachable", RESTART_ROUTER, STARTED, &details).unwrap();
+            let Some(CutOff::Watchable(fix)) = cut_off_restart(cache).unwrap() else { panic!() };
+            let pc = Restarting { solved_at: 0, ..Restarting::new(cache, |_| Back) };
+            pc.sent_at.set(Some(Duration::ZERO));
+            let engine = Engine { pc: &pc, cache, ask: &|_| false, say: &|_| {} };
+            assert_eq!(engine.resume_restart(&fix), (Status::Fixed, WORKS));
+        });
         // Long ago, and from the future.
         for sent_at in ["2020-01-01T00:00:00.000000+00:00", "2199-01-01T00:00:00.000000+00:00", "x"] {
             with_cache("old", |cache| {
@@ -2852,6 +2886,72 @@ mod tests {
                 assert_eq!(statuses(cache), ["unconfirmed"]);
             });
         }
+    }
+
+    /// Whatever the router, the phone and its clock do: one restart, an end in time, and no
+    /// end that says more than the last looks have shown.
+    #[test]
+    fn a_restart_ends_honestly_whatever_happens() {
+        let mut random = super::a4_rollback::a1_discovery::util::broken::Random(7);
+        with_cache("anything", |cache| {
+            let mut ends = std::collections::BTreeSet::new();
+            for round in 0..300 {
+                // For so many "seconds" each.
+                let mut parts = vec![(random.below(8) as u64, Back)];
+                for _ in 0..1 + random.below(6) {
+                    parts.push((
+                        random.below(150) as u64,
+                        [Back, Back, Silent, Silent, Away, Elsewhere][random.below(6)],
+                    ));
+                }
+                let state_at = |second: u64| {
+                    let mut end = 0;
+                    let now = parts.iter().find(|(long, _)| {
+                        end += long;
+                        second < end
+                    });
+                    now.or(parts.last()).unwrap().1
+                };
+                let looks = RefCell::new(vec![]);
+                let states = |second| {
+                    looks.borrow_mut().push(state_at(second));
+                    state_at(second)
+                };
+                let solved_at = [0, 90, 200, 9999][random.below(4)];
+                let mut pc = Restarting { solved_at, ..Restarting::new(cache, states) };
+                if random.below(3) == 0 {
+                    pc.sleeps = Cell::new(Some((random.below(200) as u64, seconds(random.below(4000) as u64))));
+                }
+                let slept = pc.sleeps.get().map_or(0, |(_, long)| (long.as_millis() / seconds(1).as_millis()) as u64);
+                let (end, _, _) = restart(&pc, cache);
+                let (status, reason) = end.unwrap();
+                let looks = looks.borrow();
+                let (last, story) =
+                    (*looks.last().unwrap(), format!("{round}: {parts:?} {solved_at} {slept}: {reason}"));
+                assert_eq!((pc.count("login"), pc.count("restart")), (1, 1), "{story}");
+                assert!(pc.second() <= slept + 60 * 7, "{story}: {} seconds", pc.second());
+                let away = [Away, Elsewhere].contains(&last);
+                assert_eq!(status == Status::Fixed, reason == SOLVED, "{story}");
+                let fits = match reason {
+                    SOLVED => {
+                        last == Back && pc.second() >= solved_at && looks.iter().filter(|l| **l == Back).count() > 1
+                    }
+                    NO_INTERNET => !away && looks.iter().any(|l| *l != Back),
+                    NOT_BACK => last == Silent,
+                    OTHER_NETWORK => away,
+                    STILL_ON => !looks.windows(2).any(|two| !two.contains(&Back)),
+                    CUT_OFF => slept > 0,
+                    other => panic!("{other}"),
+                };
+                assert!(fits, "{story} {looks:?}");
+                ends.insert(reason);
+            }
+            assert_eq!(
+                ends.len(),
+                RESTART_ENDS.len() - 1,
+                "all but WORKS, which is for an app that was closed: {ends:?}"
+            );
+        });
     }
 
     /// The phone slept while the router was gone, so nobody can say that it wasn't.

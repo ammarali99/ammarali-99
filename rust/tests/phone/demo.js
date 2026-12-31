@@ -130,7 +130,7 @@
   };
 
   /** A restart of the router, in the words of A5. */
-  const RESTART = T("Restart the router", "أعد تشغيل الراوتر"), LEFT = T("The phone left your Wi-Fi. Open the Wi-Fi settings and choose your network.", "خرج الهاتف من شبكتك. افتح إعدادات الواي فاي واختر شبكتك.");
+  const RESTART = T("Restart the router", "أعد تشغيل الراوتر"), LEFT = T("It looks like the phone left your Wi-Fi. Open the Wi-Fi settings and choose your network.", "يبدو أن الهاتف خرج من شبكتك. افتح إعدادات الواي فاي واختر شبكتك.");
   const DOING = { signing_in: T("Talking to the router...", "جارٍ الاتصال بالراوتر..."), restarting: T("The router is restarting. This takes about 3 minutes. Keep the app open.", "الراوتر يعيد التشغيل. يستغرق ذلك حوالي 3 دقائق. اترك التطبيق مفتوحاً."),
     back: T("The router is back. Waiting for the internet...", "عاد الراوتر للعمل. بانتظار الإنترنت...") };
   const HAND = T("The app doesn't know this router well enough. Restart it by hand.", "لا يعرف التطبيق هذا الراوتر جيداً. أعد تشغيله بنفسك.");
@@ -138,14 +138,14 @@
   const ENDS = {
     solved: ["fixed", T("The router was restarted, and the internet works again.", "أُعيد تشغيل الراوتر وعاد الإنترنت."), true], no_internet: ["no-help", T("The router was restarted, but there's still no internet.", "أُعيد تشغيل الراوتر، لكن الإنترنت لم يعد."), true],
     not_back: ["unconfirmed", T("The router hasn't come back yet. Wait 2 minutes. If its lights stay off, unplug it for 30 seconds.", "لم يعد الراوتر للعمل بعد. انتظر دقيقتين. إذا بقيت أضواؤه مطفأة، افصله عن الكهرباء 30 ثانية."), true],
-    other_network: ["unconfirmed", T("The phone isn't on your Wi-Fi, so the app can't see whether it helped. Join it and check again.", "الهاتف ليس على شبكتك، لذلك لا يعرف التطبيق إن أفاد ذلك. اتصل بها ثم افحص مرة أخرى.")],
+    other_network: ["unconfirmed", T("It looks like the phone isn't on your Wi-Fi, so the app can't see whether it helped. Join it and check again.", "يبدو أن الهاتف ليس على شبكتك، لذلك لا يعرف التطبيق إن أفاد ذلك. اتصل بها ثم افحص مرة أخرى.")],
     cut_off: ["unconfirmed", T("It was interrupted. Check again to see how things are.", "انقطعت العملية. افحص مرة أخرى لترى النتيجة.")], still_on: ["failed", T("The router didn't restart. Unplug it for 30 seconds instead.", "لم يُعد الراوتر التشغيل. افصله عن الكهرباء 30 ثانية بدلاً من ذلك.")],
     wrong_password: ["failed", T("The router didn't accept the password. Nothing was changed.", "لم يقبل الراوتر كلمة المرور. لم يتغير شيء.")], locked: ["failed", T("The router accepts no sign-in right now, after too many tries. Try again in 2 hours.", "لا يقبل الراوتر الدخول الآن بسبب كثرة المحاولات. حاول بعد ساعتين.")],
     busy: ["failed", T("Somebody else is signed in to the router. Close its page and try again.", "شخص آخر داخل صفحة الراوتر الآن. أغلق الصفحة وحاول مرة أخرى.")], no_answer: ["failed", T("The router didn't answer. Nothing was changed.", "لم يرد الراوتر. لم يتغير شيء.")],
     no_password: ["failed", T("This router has no password. Set one in its settings page first.", "لا توجد كلمة مرور لهذا الراوتر. ضع كلمة مرور في صفحة إعداداته أولاً.")], not_understood: ["failed", HAND], refused: ["failed", HAND],
-    stopped: ["failed", T("The phone changed its network, so the app stopped. Nothing was changed.", "غيّر الهاتف شبكته فتوقف التطبيق. لم يتغير شيء.")],
+    stopped: ["failed", T("The phone changed its network, or the problem changed, so the app stopped. The router wasn't restarted. Check again.", "غيّر الهاتف شبكته أو تغيّرت المشكلة، فتوقف التطبيق. لم تتم إعادة تشغيل الراوتر. افحص مرة أخرى.")],
   };
-  const BLOCKED = { twice: T("The app has restarted this router twice today. More won't help.", "أعاد التطبيق تشغيل الراوتر مرتين اليوم. المزيد لن يفيد."), tries: T("The password was wrong 3 times. To be safe, the app waits until tomorrow.", "كانت كلمة المرور خاطئة 3 مرات. للأمان ينتظر التطبيق حتى الغد.") };
+  const BLOCKED = { twice: T("The app has already told this router to restart twice today. More won't help.", "طلب التطبيق من الراوتر إعادة التشغيل مرتين اليوم. المزيد لن يفيد."), tries: T("The password was wrong 3 times. To be safe, the app waits until tomorrow.", "كانت كلمة المرور خاطئة 3 مرات. للأمان ينتظر التطبيق حتى الغد.") };
 
   const story = SCENARIOS[options.scenario] || SCENARIOS.good;
   let busy = false, now = null, report = null, solvedAll = false, reply = null, phone = { ...story.phone, permissions: { nearby: "not_needed", wifi_name: "ask", ...(options.permissions || {}) } };

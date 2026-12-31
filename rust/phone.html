@@ -1247,7 +1247,9 @@ function drawPanel() {
   const said = nodes.find((n) => n && n.tagName === "H1");
   box.replaceChildren(...nodes.filter(Boolean));
   if (said) {
-    speak(said.textContent + (now && now.text ? `. ${say(now.text)}` : ""));
+    // Also why something ended: the heading alone is only "The app stopped here".
+    const more = now ? now.text && say(now.text) : news ? say(news) : outcome && said.nextElementSibling && said.nextElementSibling.tagName === "P" && said.nextElementSibling.textContent;
+    speak(said.textContent + (more ? `. ${more}` : ""));
   }
 }
 
@@ -1385,7 +1387,7 @@ function restartOutcome(p, done) {
   const guide = p.steps.length > 0 && { label: t("guide"), click: () => go("guide", { id: p.finding_id, i: 0 }), k: "guide" }, again = { label: t("again"), click: check, k: "check" };
   const [first, next] = why === "wrong_password" && can ? [{ label: t("rs_retype"), click: can.click, k: "retype" }, guide]
     : why === "other_network" ? [{ label: t("open_wifi"), click: () => send({ do: "open", what: "wifi" }), icon: "i-out", k: "wifi" }, again]
-      : unsure ? [again, guide]
+      : unsure || why === "stopped" ? [again, guide] // Trying the old result once more would only stop again.
         : BY_HAND.includes(why) ? [guide || again, why !== "still_on" && state.router_check && { label: t("rs_check"), click: () => go("router"), k: "router" }]
           : [guide || again, can && { label: t("try_again"), click: can.click, k: "retry" }];
   return [...notes(), heading(unsure ? say(p.title) : t(["still_on", "no_internet"].includes(why) ? "no_luck" : "nothing_changed")), para(say(p.result.text)), blocked(p), big(first.label, first.click, first), next && second(next.label, next.click, next),

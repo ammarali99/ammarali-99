@@ -178,6 +178,11 @@ pub fn look_around(facts: &Value, skip: Skip, stage: &dyn Fn(&'static str)) -> V
         return scan;
     }
     for (key, value) in found {
+        let mut value = value.clone();
+        if key == "router" && skip.upnp && value["supported"] == true {
+            // Most routers tell their model only over UPnP.
+            (value["supported"], value["model"], value["id"]) = (json!(false), Value::Null, Value::Null);
+        }
         let left_out = match key.as_str() {
             "devices" | "pool_usage" => skip.devices || scan["gateway"].is_null(),
             "gateway_latency" => scan["gateway"].is_null(),
@@ -189,7 +194,7 @@ pub fn look_around(facts: &Value, skip: Skip, stage: &dyn Fn(&'static str)) -> V
             _ => false,
         };
         if !left_out {
-            scan[key] = value.clone();
+            scan[key] = value;
         }
     }
     if !waits && let Some(latency) = scan["gateway_latency"].as_object_mut() {

@@ -579,7 +579,9 @@ impl Manager {
             pmtu: quick,
             nat_type: quick,
             mdns: quick,
-            upnp: quick,
+            // Most routers tell their model only this way. Without it a phone wouldn't know its own router again
+            // after a restart, nor the password saved for it.
+            upnp: quick && !self.on_phone(),
             dhcp_probe: quick,
             throughput: quick || by_itself,
             wait: quick,
@@ -603,7 +605,9 @@ impl Manager {
         if let Some(goal) = goal.filter(|_| off_wifi(&scan)) {
             cache.write_answer(scan_id, "goal", Some(goal))?;
         }
-        if restarted.is_some_and(|router| scan["gateway"] == router) && scan["phone"]["checked"] == "wifi" {
+        let restarted = restarted.is_some_and(|router| scan["gateway"] == router)
+            || self.on_phone() && a3_fix::came_back_late(&cache, scan_id, &scan)?;
+        if restarted && scan["phone"]["checked"] == "wifi" {
             // So that nobody is told to do it again.
             cache.write_answer(scan_id, a2_rules::RESTARTED, Some("yes"))?;
         }
@@ -858,14 +862,17 @@ impl Manager {
         let text = if gone { self.describe(status) } else { a5_report::describe_restart_end(reason) };
         let result = json!({"status": status.name(), "text": text, "technical": reason});
         locked(&self.results)[finding_id.as_str().unwrap_or_default()] = result;
-        self.report_again(cache)?;
+        // The person hears how it ended even if nothing can be saved any more.
+        let saved = self.report_again(cache);
         // First the news, as after a visit to the settings.
         self.show(self.state()?);
         self.show(json!({"type": "visited", "finding_id": finding_id, "status": status.name(), "text": text}));
-        if gone || [a3_fix::SOLVED, a3_fix::NO_INTERNET, a3_fix::NOT_BACK].contains(&reason) {
+        saved?;
+        let works = gone || [a3_fix::SOLVED, a3_fix::WORKS].contains(&reason);
+        if works || [a3_fix::NO_INTERNET, a3_fix::NOT_BACK].contains(&reason) {
             drop(lock);
-            let restarted = gateway.as_str().filter(|_| !gone);
-            self.check_now(gone || reason == a3_fix::SOLVED, false, None, restarted)?;
+            let restarted = gateway.as_str().filter(|_| !gone && reason != a3_fix::WORKS);
+            self.check_now(works, false, None, restarted)?;
         }
         Ok(())
     }
@@ -2049,10 +2056,12 @@ mod tests {
     struct HomePhone(Arc<Home>);
 
     impl Machine for HomePhone {
-        fn scan(&self, _: Skip, _: &dyn Fn(&'static str)) -> Value {
-            let router = json!({"brand": "TP-Link", "model": *self.0.model.lock().unwrap(), "firmware": null,
+        fn scan(&self, skip: Skip, _: &dyn Fn(&'static str)) -> Value {
+            // Like most routers it tells its model only over UPnP.
+            let model = (!skip.upnp).then_some(*self.0.model.lock().unwrap());
+            let router = json!({"brand": "TP-Link", "model": model, "firmware": null,
                                 "family": "tplink_gdpr", "kind": "pkcs1", "certain": true, "evidence": [],
-                                "supported": true, "id": null});
+                                "supported": model.is_some(), "id": null});
             json!({"gateway": "192.168.1.1", "gateway_latency": {"received": 4}, "router": router,
                    "dns_servers": ["192.168.1.1"],
                    "internet": {"reachable": self.0.internet.load(Ordering::SeqCst)},
@@ -2424,6 +2433,108 @@ mod tests {
             m.resume();
             assert!(home.logins.lock().unwrap().is_empty() && home.restarts.load(Ordering::SeqCst) == 0, "{phase}");
             drop(m);
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    /// Every button is tapped twice, and the page asks for the state in between.
+    #[test]
+    fn two_taps_are_one_login_and_one_restart() {
+        let folder = folder("restart-twice");
+        let home = Home::new(true);
+        let (m, events) = open(&folder, HomePhone(home.clone()));
+        m.check(true, false).ok().unwrap();
+        let fix = json!({"do": "fix", "finding_id": first(&m.state().unwrap())["finding_id"]});
+        drain(&events);
+        [&fix, &fix].into_iter().for_each(|command| m.handle(command.clone()));
+        wait_for(&events, "question");
+        let yes = json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin", "remember": true});
+        [&yes, &yes, &fix, &yes].into_iter().for_each(|command| m.handle(command.clone()));
+        while m.busy.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+        let fixes = m.cache().unwrap().fixes(None, 9).unwrap();
+        assert_eq!((fixes.len(), fixes[0].status.as_str()), (1, "fixed"));
+        drop(m);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The phone's storage gets full while the router restarts. The person still hears how it
+    /// ended, the app can be used again, and the next start doesn't restart anything.
+    #[test]
+    fn a_full_disk_in_the_middle_of_a_restart() {
+        for helps in [true, false] {
+            let folder = folder(&format!("restart-full-{helps}"));
+            let home = Home::new(helps);
+            let (m, events) = open(&folder, HomePhone(home.clone()));
+            m.check(false, false).ok().unwrap();
+            drain(&events);
+            m.handle(json!({"do": "fix", "finding_id": first(&m.state().unwrap())["finding_id"]}));
+            wait_for(&events, "question");
+            m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin", "remember": true}));
+            while wait_for(&events, "repair")["step"] != "restarting" {}
+            let full = a3_fix::a4_rollback::a1_discovery::a6_cache::connect(&m.db()).unwrap();
+            for (table, what) in ["scans", "findings", "fixes", "reports", "verdicts", "answers"]
+                .iter()
+                .flat_map(|table| ["INSERT", "UPDATE"].map(|what| (table, what)))
+            {
+                let sql = format!(
+                    "CREATE TRIGGER full_{table}_{what} BEFORE {what} ON {table} \
+                     BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
+                );
+                full.execute(&sql, []).unwrap();
+            }
+            let said = until_over(&events);
+            let error = said.iter().find(|e| e["type"] == "error").unwrap();
+            assert!(error["text"]["en"].as_str().unwrap().starts_with("The phone's storage is full"), "{error}");
+            let end = if helps { "fixed" } else { "no-help" };
+            assert_eq!(visited(&said).0, end, "how the restart ended is told all the same");
+            assert_eq!(first(said.last().unwrap())["result"]["status"], end);
+            drop(m);
+            let (m, _) = open(&folder, HomePhone(home.clone()));
+            m.resume();
+            while m.busy.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+            drop(m);
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    /// The app gave up waiting for a router that is only slow. The first check that sees it
+    /// again knows that it was just restarted, and doesn't ask for the same once more.
+    #[test]
+    fn a_router_that_came_back_late_was_restarted_too() {
+        for (name, minutes, reason, gone, just) in [
+            ("late", 6, "not_back", true, true),
+            ("late-on-another-network", 6, "other_network", true, true),
+            ("never-seen-to-go", 6, "other_network", false, false),
+            ("yesterday", 24 * 60, "not_back", true, false),
+            ("from-the-future", -60, "not_back", true, false),
+            ("solved", 6, "solved", true, false),
+        ] {
+            let folder = folder(name);
+            let (m, _events) = open(&folder, HomePhone(Home::new(false)));
+            m.check(false, false).ok().unwrap();
+            let id = first(&m.state().unwrap())["finding_id"].clone();
+            let cache = m.cache().unwrap();
+            let at = (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+            let details = json!({"phase": "waiting", "sent_at": at, "scan_id": 1, "changes": [], "reason": reason,
+                                 "gone": gone, "router": {"key": "192.168.1.1|tplink_gdpr|TL-WR840N|-"}});
+            let id =
+                cache.start_fix(id.as_str().unwrap(), "internet_unreachable", "restart_router", "started", &details);
+            cache.finish_fix(id.unwrap(), "unconfirmed", &details).unwrap();
+            for look in [just, false] {
+                m.check(false, false).ok().unwrap();
+                let state = m.state().unwrap();
+                let problem = first(&state);
+                assert_eq!(problem["button"].is_null(), look, "{name}: only the first one: {problem}");
+                let unplug = problem["steps"].as_array().unwrap().iter().any(|s| s["picture"] == "plug");
+                assert_eq!(unplug, !look, "{name}");
+            }
+            drop((m, cache));
             std::fs::remove_dir_all(folder).unwrap();
         }
     }

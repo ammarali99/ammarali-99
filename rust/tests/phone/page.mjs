@@ -364,7 +364,7 @@ const TESTS = {
       ["not_back", "Your router works", "hasn't come back yet", null, []], ["other_network", "probably at your internet company", "isn't on your Wi-Fi", "big-wifi", ["second-check"]], ["cut_off", "probably at your internet company", "interrupted", "big-check", ["second-guide"]],
       ["still_on", "That didn't solve it", "didn't restart", "big-guide", []], ["locked", "The app stopped here", "too many tries", "big-guide", ["second-retry"]], ["busy", "The app stopped here", "Somebody else", "big-guide", ["second-retry"]],
       ["no_answer", "The app stopped here", "didn't answer", "big-guide", ["second-retry"]], ["no_password", "The app stopped here", "no password", "big-guide", ["second-retry", "second-Open the router's page"]], ["not_understood", "The app stopped here", "well enough", "big-guide", ["second-router"]],
-      ["refused", "The app stopped here", "well enough", "big-guide", ["second-router"]], ["stopped", "The app stopped here", "changed its network", "big-guide", ["second-retry"]]]) {
+      ["refused", "The app stopped here", "well enough", "big-guide", ["second-router"]], ["stopped", "The app stopped here", "changed its network", "big-check", ["second-guide"]]]) {
       const p = await open({ scenario: "restart", checked: true, speed: 25, answers: { light: "fine" }, after, router: { saved: true } });
       await p.key("big-main");
       await p.click("dialog .big");
@@ -373,11 +373,13 @@ const TESTS = {
         await p.waitForSelector(`#panel .note >> text=${words}`);
         await p.says("No internet reaches your router");
         await p.waitForSelector(`#panel .note >> text=${words}`);
+        assert((await p.textContent("#aloud")).includes(words), "said aloud too");
       } else {
         await p.says(title);
         await p.waitForSelector(`#panel >> text=${words}`);
         assert.deepEqual(await p.locator("#panel .big, #panel .second").evaluateAll((all) => all.map((n) => n.dataset.k)), [first, ...others], after);
         assert.equal(await p.locator("#panel .note").count(), 0, "said once");
+        assert((await p.textContent("#aloud")).includes(words), `who can't see the screen hears why: ${await p.textContent("#aloud")}`);
         await p.key("text-Close");
         await p.says("probably at your internet company");
         assert.equal(await p.locator('#panel .big').textContent(), ["still_on", "not_understood", "refused"].includes(after) ? "Show me step by step" : "Restart the router");
