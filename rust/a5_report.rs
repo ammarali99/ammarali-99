@@ -1597,6 +1597,29 @@ fn apply_verdict(report: &mut Value, verdict: &Value) {
     }
 }
 
+// ---- Helping others (A7) ----
+// Not built yet. Owner A, step34-plan.md 8.4 and 12.
+
+/// A case as rows for a person, one for each of its fields: [{"label":{},"value":{}}].
+pub fn describe_case(_case: &Value) -> Vec<Value> {
+    vec![]
+}
+
+/// What the app asks about a case, "what_helped" or "is_it_back":
+/// {"text":{},"answers":[{"id":"company","text":{}}]}.
+pub fn describe_case_question(_kind: &str) -> Value {
+    Value::Null
+}
+
+// ---- The smart helper (AI1) ----
+// Not built yet. Owner C, step34-plan.md 11.5.
+
+/// An advice as A6 has it, with all its words for the page. `card` is `a2_rules::card_text`
+/// of the card that it picked, or null.
+pub fn describe_advice(_advice: &Value, _card: &Value) -> Value {
+    Value::Null
+}
+
 // ---- The report ----
 
 /// Everything a report is made of.

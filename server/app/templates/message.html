@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{% block title %}That didn't work{% endblock %}
+{% block main %}
+<div class="box"><h1>That didn't work</h1><p>{{ words }}</p><p>Nothing was changed. Use your browser's back button to try again{% if signed_in %}, or go to the <a href="/">situations</a>{% endif %}.</p></div>
+{% endblock %}

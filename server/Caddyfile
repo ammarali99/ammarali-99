@@ -1,0 +1,28 @@
+# Caddy gets the certificate for https by itself and passes everything on to the server.
+{
+	admin off
+	# Nothing about who asked, not even when something goes wrong: these reports would hold the address.
+	log default {
+		exclude http.log.error http.log.access http.handlers.reverse_proxy
+	}
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 20s
+			idle 1m
+		}
+	}
+}
+
+{$DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+		-Via
+	}
+	request_body {
+		max_size 1MB
+	}
+	# Caddy itself writes X-Forwarded-For, and doesn't believe one that a visitor sends.
+	reverse_proxy app:8000
+}

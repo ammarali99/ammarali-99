@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Nothing may be loaded or sent: this page works with your key. Only the one script below runs, by its fingerprint.
+     After a change of the script the test says what the new fingerprint is. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-8q54c3rg01Gk4dDbYxvRROVI5g0/wIeCl/HR+p6RIOE='; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign Zajil's cards</title>
+<style>
+:root { color-scheme: light dark; --page: #f4eddb; --paper: #fffcf4; --ink: #17264a; --soft: #4a5775; --line: #d8cfb9; --good: #146b47; --good-bg: #d8efdf; --bad: #a81c36; --bad-bg: #fbdcdc; }
+@media (prefers-color-scheme: dark) { :root { --page: #0e1830; --paper: #162343; --ink: #f8f1df; --soft: #bcc5dc; --line: #38497a; --good: #7fdcab; --good-bg: #17443c; --bad: #ffa6ae; --bad-bg: #552338; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; overflow-wrap: anywhere; }
+main { max-width: 42rem; margin: auto; padding: 1rem 1rem 4rem; }
+h1 { font-size: 1.5rem; } h2 { font-size: 1.15rem; margin: 0 0 .5rem; }
+section { background: var(--paper); border: 1px solid var(--line); border-radius: 14px; padding: 1rem; margin: 1rem 0; }
+label { display: block; font-weight: 600; margin: .75rem 0 .25rem; }
+input { font: inherit; width: 100%; padding: .55rem .7rem; border: 1px solid var(--soft); border-radius: 10px; background: var(--paper); color: var(--ink); }
+button { font: inherit; font-weight: 600; padding: .6rem 1rem; margin: 1rem 0 0; border-radius: 12px; border: 0; border-bottom: 3px solid #c98600; background: #ffbf29; color: #17264a; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+.soft { color: var(--soft); font-size: .9rem; } .key { font: .95rem ui-monospace, monospace; user-select: all; }
+[role=status]:not(:empty) { border-radius: 10px; padding: .7rem 1rem; margin: 1rem 0 0; background: var(--good-bg); color: var(--good); }
+[role=status].bad { background: var(--bad-bg); color: var(--bad); }
+li p { margin: .1rem 0 .5rem; } [lang=ar] { display: block; }
+</style>
+</head>
+<body>
+<main>
+<h1>Sign Zajil's cards</h1>
+<p class="soft">This page works without internet and sends nothing. Your key and your password stay on this computer.</p>
+
+<section>
+<h2>Sign new cards</h2>
+<label for="key-file">1. Your key (cards-key.json, from the USB stick)</label><input type="file" id="key-file" accept=".json,application/json">
+<label for="password">2. Its password</label><input type="password" id="password" autocomplete="off">
+<label for="cards-file">3. The cards from the server (cards-5.json or similar)</label><input type="file" id="cards-file" accept=".json,application/json">
+<div id="cards" hidden>
+<p><b id="what"></b></p>
+<p class="soft">Look through them. Phones will show these words.</p>
+<details><summary>All cards</summary><ol id="titles"></ol></details>
+</div>
+<button id="sign" disabled>Sign</button>
+<div id="sign-says" role="status"></div>
+</section>
+
+<section>
+<h2>Make a key</h2>
+<p>Do this once for the key you use, and once more for a spare one. Save each on its own USB sticks, two of each. Not on the server, not in a
+cloud, not on GitHub. Write the password on paper and keep it somewhere else.</p>
+<p><b>Nobody can replace a lost key or a forgotten password.</b></p>
+<label for="new">A password, 12 letters or more</label><input type="password" id="new" autocomplete="off">
+<label for="again">The same again</label><input type="password" id="again" autocomplete="off">
+<button id="make">Make a key</button>
+<div id="make-says" role="status"></div>
+<div id="made" hidden><p>The public key. It isn't secret: the server and the app need it.</p><p class="key" id="public"></p></div>
+</section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id), text = new TextEncoder();
+const HEAD = "network-app cards 1\n", ROUNDS = 600000;
+const hex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+const to64 = (bytes) => { let s = ""; for (const b of new Uint8Array(bytes)) { s += String.fromCharCode(b); } return btoa(s); };
+const from64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+/** A mistake in words for the person. Anything else is a fault of this page. */
+class Say extends Error {}
+function say(where, words, bad = false) { $(where).textContent = words; $(where).className = bad ? "bad" : ""; }
+
+/** Runs one button's work, with the button off meanwhile. */
+function work(button, where, job) {
+  $(button).addEventListener("click", async () => {
+    $(button).disabled = true;
+    say(where, "One moment...");
+    try { say(where, await job()); } catch (e) { say(where, e instanceof Say ? e.message : `That didn't work (${e.name}). Try the newest Chrome, Edge or Firefox.`, true); }
+    $(button).disabled = false;
+  });
+}
+
+function save(name, what) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([what], { type: "application/json" }));
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+/* ---- The key ---- */
+async function lock(password, salt, rounds) {
+  const typed = await crypto.subtle.importKey("raw", text.encode(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: rounds }, typed, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+work("make", "make-says", async () => {
+  $("made").hidden = true;
+  const password = $("new").value;
+  if (password.length < 12) { throw new Say("The password needs 12 letters or more."); }
+  if (password !== $("again").value) { throw new Say("The two passwords aren't the same."); }
+  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const locked = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await lock(password, salt, ROUNDS), await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+  const open = hex(await crypto.subtle.exportKey("raw", pair.publicKey));
+  save("cards-key.json", JSON.stringify({ format: 1, public: open, salt: to64(salt), iv: to64(iv), rounds: ROUNDS, locked: to64(locked) }));
+  $("new").value = $("again").value = "";
+  $("public").textContent = open;
+  $("made").hidden = false;
+  return "Done. Your browser has saved cards-key.json. Move it to the USB sticks now, and delete it from this computer.";
+});
+
+async function openKey(file, password) {
+  let key;
+  try { key = JSON.parse(await file.text()); } catch { key = null; }
+  if (key?.format !== 1 || !/^[0-9a-f]{64}$/.test(key.public) || !key.locked || !(key.rounds >= 100000 && key.rounds <= 10000000)) { throw new Say("The first file isn't a key. Choose cards-key.json."); }
+  let bytes;
+  try { bytes = await crypto.subtle.decrypt({ name: "AES-GCM", iv: from64(key.iv) }, await lock(password, from64(key.salt), key.rounds), from64(key.locked)); }
+  catch { throw new Say("The password is wrong, or the key file is damaged."); }
+  return { sign: await crypto.subtle.importKey("pkcs8", bytes, "Ed25519", false, ["sign"]), verify: await crypto.subtle.importKey("raw", Uint8Array.from(key.public.match(/../g), (h) => parseInt(h, 16)), "Ed25519", false, ["verify"]) };
+}
+
+/* ---- The cards ---- */
+let cards = null;   // { bytes, version } of the chosen file, exactly as it is
+
+$("cards-file").addEventListener("change", async () => {
+  cards = null;
+  $("sign").disabled = $("cards").hidden = true;
+  say("sign-says", "");
+  const file = $("cards-file").files[0];
+  if (!file) { return; }
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const library = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (!Number.isInteger(library.version) || library.version < 1 || !Array.isArray(library.cards) || bytes.length > 256 * 1024) { throw new Error(); }
+    $("what").textContent = `Version ${library.version}, ${library.cards.length} cards`;
+    $("titles").replaceChildren(...library.cards.map(describe));
+    cards = { bytes, version: library.version };
+    $("sign").disabled = $("cards").hidden = false;
+  } catch { say("sign-says", "This isn't a file with cards. Choose the one that the server's page gave you, not one that is signed already.", true); }
+});
+
+/** One card, only ever as text: nothing in the file can become part of this page. */
+function describe(card) {
+  const item = document.createElement("li"), words = card.text;
+  const line = (tag, both) => ["en", "ar"].map((lang) => Object.assign(document.createElement(tag), { lang, dir: lang === "ar" ? "rtl" : "ltr", textContent: String(both[lang]) }));
+  if (!words) { item.textContent = `${card.id}: the app's own words`; return item; }
+  item.append(...line("b", words.title), ...line("p", words.meaning), ...words.steps.flatMap((step, i) => line("p", { en: `${i + 1}. ${step.en}`, ar: `${i + 1}. ${step.ar}` })));
+  return item;
+}
+
+work("sign", "sign-says", async () => {
+  const chosen = cards, file = $("key-file").files[0];
+  if (!file) { throw new Say("Choose your key first."); }
+  const key = await openKey(file, $("password").value);
+  const head = text.encode(HEAD), message = new Uint8Array(head.length + chosen.bytes.length);
+  message.set(head);
+  message.set(chosen.bytes, head.length);
+  const signature = await crypto.subtle.sign("Ed25519", key.sign, message);
+  if (!(await crypto.subtle.verify("Ed25519", key.verify, signature, message))) { throw new Say("The key file is damaged: its two halves don't belong together."); }
+  const name = `cards-${chosen.version}.signed.json`;
+  save(name, JSON.stringify({ format: 1, library: to64(chosen.bytes), signature: to64(signature) }));
+  $("password").value = "";
+  return `Signed. Your browser has saved ${name}. Upload it on the server's page.`;
+});
+
+if (!globalThis.crypto?.subtle) { say("sign-says", "This browser can't do it. Open the page in the newest Chrome, Edge or Firefox.", true); }
+</script>
+</body>
+</html>

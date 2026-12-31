@@ -1,0 +1,7 @@
+.env
+backups/
+model/
+.pytest_cache/
+# Never a key: they stay on the owner's USB sticks.
+cards-key*.json
+*.signed.json

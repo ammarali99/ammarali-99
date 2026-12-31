@@ -55,7 +55,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
@@ -1304,6 +1304,46 @@ pub const SIGNS: [&str; 39] = [
     "android_happy",
 ];
 
+/// Every problem (`rule_id`) that a phone can have. The others are about things that no
+/// app can see there.
+pub const PROBLEMS: [&str; 32] = [
+    "phone_airplane_mode",
+    "phone_not_connected",
+    "phone_on_mobile_data",
+    "phone_mobile_data_off",
+    "wifi_radio_software_off",
+    "gateway_not_found",
+    "gateway_unreachable",
+    "gateway_packet_loss",
+    "gateway_high_latency",
+    "phone_fixed_address",
+    "phone_vpn_lock",
+    "phone_app_blocked",
+    "internet_unreachable",
+    "ip_pool_near_exhaustion",
+    "upnp_sanity_note",
+    "telnet_open",
+    "wifi_channel_recommendation",
+    "dns_not_configured",
+    "phone_private_dns_broken",
+    "dns_not_resolving",
+    "proxy_configured",
+    "vpn_active",
+    "pmtu_blackhole",
+    "captive_portal",
+    "wifi_weak_signal",
+    "wps_enabled",
+    "clock_not_synced",
+    "gateway_high_jitter",
+    "throughput_critically_low",
+    "phone_android_unsure",
+    "phone_data_saver",
+    "phone_wifi_open",
+];
+
+/// The questions that a card can ask.
+const QUESTIONS: [&str; 4] = ["goal", "at_home", "home_seen", "light"];
+
 /// What a person can answer to a question of the app. Empty for a question that
 /// doesn't exist.
 pub fn allowed_answers(question: &str) -> &'static [&'static str] {
@@ -1462,6 +1502,22 @@ const WHO: [&str; 7] = ["phone", "router", "line", "company", "signal", "bundle"
 const SURE: [&str; 3] = ["certain", "probably", "unsure"];
 const PLACES: [&str; 5] = ["phone", "link", "router", "internet", "websites"];
 const TELL: [&str; 2] = ["company", "mobile"];
+/// The routers that a card can be about, as `brand:` and `family:`. A test compares the
+/// families with those of router.rs.
+pub const BRANDS: [&str; 5] = ["tenda", "tp-link", "mercusys", "huawei", "zte"];
+pub const FAMILIES: [&str; 11] = [
+    "tenda_ac",
+    "tenda_n",
+    "tenda_n_old",
+    "tenda_stok",
+    "tplink_rpm",
+    "tplink_cgi",
+    "tplink_gdpr",
+    "tplink_luci",
+    "tplink_c80",
+    "tplink_mr",
+    "tplink_deco",
+];
 
 /// Those findings that a verdict stands for: they say where the way stops, and it
 /// says why.
@@ -1532,14 +1588,17 @@ pub struct Library {
     pub cards: Vec<Card>,
 }
 
+/// The cards that are in the app.
+pub const BUILT_IN: &str = include_str!("data/cards.json");
+const FORMAT: u32 = 2;
+
 static LIBRARY: LazyLock<Library> =
-    LazyLock::new(|| Library::read(include_str!("data/cards.json")).expect("a test reads the app's own cards"));
+    LazyLock::new(|| Library::read(BUILT_IN).expect("a test reads the app's own cards"));
 
 impl Library {
     /// Refuses the whole library if anything in it isn't understood: half of one
     /// could blame the wrong one.
     pub fn read(json: &str) -> Result<Library, String> {
-        const FORMAT: u32 = 2;
         if json.len() > 256 * 1024 {
             return Err("the library is too large".into());
         }
@@ -1676,6 +1735,61 @@ pub fn cards() -> impl Iterator<Item = &'static str> {
     LIBRARY.cards.iter().map(|c| c.id.as_str())
 }
 
+// ---- Newer cards, and what AI1 needs of them. Not built yet: owner A, step34-plan.md 5 ----
+
+/// Checks a library and uses it from now on if its version is higher than the present
+/// one. Returns the version in use.
+pub fn install(_json: &[u8]) -> Result<u32, String> {
+    Err("newer cards can't be used yet".into())
+}
+
+/// Only checks a library. Returns its version.
+pub fn check(json: &[u8]) -> Result<u32, String> {
+    let json = std::str::from_utf8(json).map_err(|e| format!("this isn't a library: {e}"))?;
+    Library::read(json).map(|library| library.version)
+}
+
+/// The version in use.
+pub fn library_version() -> u32 {
+    LIBRARY.version
+}
+
+/// All signs of a scan, with problem:, note:, brand: and family:, sorted, each once. What a
+/// case holds is this without brand: and family:.
+pub fn signs_of(_scan: &Value, _answers: &Value, _usual: &[String]) -> Vec<String> {
+    vec![]
+}
+
+/// The card for these signs alone, as `diagnose` would pick it.
+pub fn choose(_signs: &[String]) -> Option<String> {
+    None
+}
+
+/// The cards that nearly fit, for AI1: [{"id","title":{en,ar},"who"}].
+pub fn nearly(_signs: &[String]) -> Vec<Value> {
+    vec![]
+}
+
+/// One card as a verdict's "text", for the helper's suggestion.
+pub fn card_text(_id: &str) -> Option<Value> {
+    None
+}
+
+/// All the fixed words, for the server.
+fn words() -> Value {
+    let questions: Map<String, Value> =
+        QUESTIONS.iter().map(|question| (question.to_string(), json!(allowed_answers(question)))).collect();
+    json!({
+        "format": FORMAT, "signs": SIGNS[..], "problems": PROBLEMS[..], "brands": BRANDS, "families": FAMILIES, "who": WHO,
+        "sure": SURE, "places": PLACES, "questions": questions, "tell": TELL, "restart_helps": RESTART_HELPS,
+    })
+}
+
+/// Tries a library on situations whose card is known. Returns whether every one got its card.
+fn check_library(_library: &Path, _situations: &Path) -> Value {
+    json!({"ok": false, "problem": "not built yet", "version": null, "cards": 0, "situations": 0, "wrong": []})
+}
+
 // ---- The program: options and printing ----
 
 /// Offline rule engine (Module A2): reads an A1 scan and flags known issues
@@ -1700,6 +1814,15 @@ struct Args {
     /// With --cache, judge this scan instead of the latest
     #[arg(long, value_name = "ID", requires = "cache")]
     cache_scan_id: Option<i64>,
+    /// Print all the fixed words of a card library as JSON
+    #[arg(long, exclusive = true)]
+    words: bool,
+    /// Try a card library on the situations of --situations
+    #[arg(long, value_name = "PATH", requires = "situations")]
+    check_library: Option<PathBuf>,
+    /// Situations and the card that each has to get
+    #[arg(long, value_name = "PATH", requires = "check_library")]
+    situations: Option<PathBuf>,
 }
 
 fn load_input(path: Option<&str>) -> Result<Value, String> {
@@ -1799,7 +1922,17 @@ fn run(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run(&Args::parse()) {
+    let args = Args::parse();
+    if args.words {
+        println!("{}", words());
+        return ExitCode::SUCCESS;
+    }
+    if let (Some(library), Some(situations)) = (&args.check_library, &args.situations) {
+        let result = check_library(library, situations);
+        println!("{result}");
+        return if result["ok"] == true { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
@@ -1873,6 +2006,82 @@ mod tests {
         let marked: Vec<&str> =
             code.split("mark(").skip(1).filter_map(|part| part.split(");").next()?.split('"').nth_back(1)).collect();
         assert_eq!(marked, SIGNS);
+    }
+
+    /// Every rule in the code is in `PROBLEMS`, or is one that a phone can't have.
+    #[test]
+    fn the_problems_are_the_ones_in_the_source() {
+        let only_on_a_computer = [
+            "wifi_radio_hardware_off",
+            "interface_disabled",
+            "interface_not_connected",
+            "interface_dns_missing",
+            "firewall_blocking_connectivity",
+            "rogue_dhcp_servers",
+            "duplicate_ip",
+            "multiple_default_routes",
+            "hosts_file_hijack",
+            "wifi_power_saving_enabled",
+        ];
+        let source = include_str!("a2_rules.rs");
+        let rules = &source[source.find("fn wifi_radio_off(").unwrap()..source.find("const RULES").unwrap()];
+        // These two take their name from somewhere else than the call.
+        let mut found: Vec<&str> =
+            ["wifi_radio_software_off", "wifi_radio_hardware_off", "interface_disabled", "interface_not_connected"]
+                .into();
+        let named = regex::Regex::new(r#"(?:phone_finding|\bfinding|\badd)\(\s*("([a-z_]+)"|\S+)"#).unwrap();
+        let mut others = Vec::new();
+        for call in named.captures_iter(rules) {
+            match call.get(2) {
+                Some(rule) => found.push(rule.as_str()),
+                None => others.push(call[1].to_string()),
+            }
+        }
+        // Whoever adds a rule in another way has to look here.
+        assert_eq!(others, ["&format!(\"wifi_radio_{kind}_off\"),", "rule,", "rule,", "rule:", "rule,"]);
+        assert!(rules.contains("\"interface_disabled\"") && rules.contains("\"interface_not_connected\""));
+        found.sort();
+        found.dedup();
+        let mut known: Vec<&str> = PROBLEMS.into_iter().chain(only_on_a_computer).collect();
+        known.sort();
+        assert_eq!(found, known);
+        assert!(PHONE_VISITS.iter().all(|rule| PROBLEMS.contains(rule)));
+    }
+
+    #[test]
+    fn the_words_are_complete() {
+        let words = words();
+        assert_eq!(words["signs"].as_array().unwrap().len(), SIGNS.len());
+        assert_eq!(words["questions"]["light"], json!(["red", "fine", "none"]));
+        assert!(
+            words["questions"].as_object().unwrap().values().all(|answers| !answers.as_array().unwrap().is_empty())
+        );
+        // Every question that a card asks is among them.
+        assert!(LIBRARY.cards.iter().filter_map(|c| c.question.as_deref()).all(|q| QUESTIONS.contains(&q)));
+        assert_eq!(check(BUILT_IN.as_bytes()), Ok(library_version()));
+        assert!(check(b"{}").is_err() && check(&[0xFF]).is_err());
+    }
+
+    /// The file that the server and `--check-library` use.
+    #[test]
+    fn the_situations_have_known_signs_and_cards() {
+        let file: Value = serde_json::from_str(include_str!("tests/phone/cases_signs.json")).unwrap();
+        let situations = file["situations"].as_array().unwrap();
+        assert!(situations.len() >= 5);
+        let mut names = Vec::new();
+        for situation in situations {
+            let name = situation["name"].as_str().unwrap();
+            assert!(!names.contains(&name), "{name} is there twice");
+            names.push(name);
+            let signs: Vec<&str> = situation["signs"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+            assert!(signs.is_sorted_by(|a, b| a < b), "{name}: sorted, and each once");
+            for sign in signs {
+                let problem = sign.strip_prefix("problem:").or(sign.strip_prefix("note:"));
+                assert!(problem.map_or(SIGNS.contains(&sign), |p| PROBLEMS.contains(&p)), "{name}: {sign}");
+            }
+            let card = &situation["card"];
+            assert!(card.is_null() || cards().any(|id| card == id), "{name}: {card}");
+        }
     }
 
     #[test]

@@ -131,6 +131,15 @@ const TESTS = {
     assert.equal(await p.evaluate(() => window.goBack()), false);
     return p;
   },
+  async "the rows for helping others and for the smart helper only show when the engine has them"() {
+    const p = await open({ checked: true });
+    await p.key("nav-more");
+    assert.equal(await p.locator('[data-k="help"], [data-k="ai"]').count(), 0);
+    assert.equal(await p.evaluate(() => state.help === null && state.ai === null), true);
+    await p.evaluate(() => window.receive({ ...state, help: {}, ai: {} }));
+    assert.deepEqual(await p.locator('[data-k="help"] b, [data-k="ai"] b').allTextContents(), ["Help Zajil learn", "Smart helper"]);
+    return p;
+  },
   async "opening and closing quickly keeps Back right"() {
     const p = await open({ checked: true });
     await p.evaluate(() => { for (let i = 0; i < 9; i += 1) { document.querySelector("#at-phone").click(); window.goBack(); } document.querySelector("#at-router").click(); });

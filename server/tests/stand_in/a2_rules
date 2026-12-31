@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Stands in for the real `a2_rules` where that isn't built: `--words` and `--check-library`, in Python, for the tests only.
+The tests take the real one if A2_RULES says where it is (see conftest.py). It follows `Library::read` and `diagnose`."""
+
+import json
+import re
+import sys
+
+WORDS = {
+    "format": 3,
+    "signs": """on_wifi off_wifi hotspot goal_home goal_mobile goal_open wifi_off home_visible others_visible home_missing sky_empty
+        told_home_seen told_home_unseen told_at_home told_away told_red told_no_red told_no_light told_restarted sim_absent sim_locked
+        data_off signal_none signal_weak signal_fine internet_down portal router_answers router_silent router_absent waited just_started
+        wifi_weak wifi_strong link_down link_up wan_up wan_down android_happy""".split(),
+    "problems": """phone_airplane_mode phone_not_connected phone_on_mobile_data phone_mobile_data_off wifi_radio_software_off
+        gateway_not_found gateway_unreachable gateway_packet_loss gateway_high_latency phone_fixed_address phone_vpn_lock phone_app_blocked
+        internet_unreachable ip_pool_near_exhaustion upnp_sanity_note telnet_open wifi_channel_recommendation dns_not_configured
+        phone_private_dns_broken dns_not_resolving proxy_configured vpn_active pmtu_blackhole captive_portal wifi_weak_signal wps_enabled
+        clock_not_synced gateway_high_jitter throughput_critically_low phone_android_unsure phone_data_saver phone_wifi_open""".split(),
+    "brands": ["tenda", "tp-link", "mercusys", "huawei", "zte"],
+    "families": """tenda_ac tenda_n tenda_n_old tenda_stok tplink_rpm tplink_cgi tplink_gdpr tplink_luci tplink_c80 tplink_mr
+        tplink_deco""".split(),
+    "who": ["phone", "router", "line", "company", "signal", "bundle", "mobile"], "sure": ["certain", "probably", "unsure"],
+    "places": ["phone", "link", "router", "internet", "websites"],
+    "questions": {"goal": ["home", "mobile"], "at_home": ["yes", "no", "other"], "home_seen": ["yes", "no"], "light": ["red", "fine", "none"]},
+    "tell": ["company", "mobile"], "restart_helps": ["internet_unreachable", "dns_not_resolving"]}
+KEYS = {"id", "all", "any", "none", "finding", "who", "sure", "place", "severity", "show", "button", "question", "tell", "text"}
+SIGNS = {*WORDS["signs"], *(f"{k}:{p}" for k in ("problem", "note") for p in WORDS["problems"]),
+         *(f"brand:{b}" for b in WORDS["brands"]), *(f"family:{f}" for f in WORDS["families"])}
+
+
+def trouble(library) -> str | None:
+    if library.keys() != {"format", "version", "cards"} or library["format"] != WORDS["format"]:
+        return "the library has another format"
+    ids = [c.get("id") for c in library["cards"]]
+    if not 0 < len(ids) <= 200 or not {"ask_light", "router_frozen", "names"} <= set(ids):
+        return "the library lacks cards"
+    for card in library["cards"]:
+        if ids.count(card["id"]) > 1:
+            return f"card \"{card['id']}\" is there twice"
+        if wrong := card_trouble(card):
+            return f"card \"{card['id']}\" {wrong}"
+
+
+def card_trouble(c) -> str | None:
+    if c.keys() - {"restart"} != KEYS:
+        return "has other fields"
+    if unknown := [s for s in c["all"] + c["any"] + c["none"] if s not in SIGNS] + [s for s in c["show"] if s not in WORDS["signs"]]:
+        return f"has the unknown sign \"{unknown[0]}\""
+    if not (c["who"] in [None, *WORDS["who"]] and c["sure"] in WORDS["sure"] and c["place"] in [None, *WORDS["places"]]
+            and c["severity"] in ("critical", "warning") and c["tell"] in [None, *WORDS["tell"]]
+            and (c["question"] is None or c["question"] in WORDS["questions"]) and re.fullmatch("[a-z_]+", c["id"])
+            and set(c["finding"]) <= set(WORDS["problems"])):
+        return "has an unknown word"
+    if not c["all"] and not c["any"]:
+        return "needs no signs at all"
+    if c["who"] is None and c["sure"] != "unsure" or c["button"] and not c["finding"] \
+            or c.get("restart") and not set(c["finding"]) & set(WORDS["restart_helps"]):
+        return "contradicts itself"
+    if c["text"] is None:
+        return None if c["finding"] else "has no words"
+    text = c["text"]
+    if len(text["steps"]) > 6:
+        return "has too many steps"
+    for both, most in [(text["title"], 90), (text["meaning"], 320), *((s, 220) for s in text["steps"])]:
+        for words in (both["en"], both["ar"]):
+            if not words.strip():
+                return "isn't in both languages"
+            if len(words) > most:
+                return "has a text that is too long"
+            if re.search(r"http|www\.|://|[@<>\x00-\x1f\x7f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]|\d{5}", words):
+                return "has a link, a number or a mark that isn't allowed"
+
+
+def choose(cards, signs) -> str | None:
+    signs = set(signs)
+    there = lambda c: any(f"{k}:{f}" in signs for k in ("problem", "note") for f in c["finding"])
+    return next((c["id"] for c in cards if set(c["all"]) <= signs and (not c["any"] or signs & set(c["any"]))
+                 and not signs & set(c["none"]) and (c["text"] or there(c))), None)
+
+
+def check(library_file, situations_file) -> dict:
+    answer = {"ok": False, "problem": None, "version": None, "cards": 0, "situations": 0, "wrong": []}
+    raw = open(library_file, "rb").read()
+    try:
+        library = json.loads(raw)
+        answer["problem"] = "the library is too large" if len(raw) > 256 * 1024 else trouble(library)
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        answer["problem"] = f"this isn't a library: {type(e).__name__}"
+    if answer["problem"]:
+        return answer
+    situations = json.load(open(situations_file, encoding="utf-8"))["situations"]
+    for s in situations:
+        got = choose(library["cards"], s["signs"])
+        if got != s["card"]:
+            answer["wrong"].append({"name": s["name"], "signs": s["signs"], "expected": s["card"], "got": got})
+    return {**answer, "ok": not answer["wrong"], "version": library["version"], "cards": len(library["cards"]), "situations": len(situations)}
+
+
+if __name__ == "__main__":
+    match sys.argv[1:]:
+        case ["--words"]:
+            print(json.dumps(WORDS))
+        case ["--check-library", library, "--situations", situations]:
+            result = check(library, situations)
+            print(json.dumps(result, ensure_ascii=False))
+            sys.exit(0 if result["ok"] else 1)
+        case _:
+            sys.exit("only --words and --check-library")

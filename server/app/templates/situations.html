@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Situations{% endblock %}
+{% block main %}
+<h1>What phones reported</h1>
+<p class="soft">Cases with the same signs are one situation. The numbers are hints, not proof: anybody can send a case.</p>
+<div class="numbers">
+<div><b>{{ in_all.cases }}</b><small>cases</small></div>
+<div><b>{{ in_all.situations }}</b><small>situations</small></div>
+<div><b>{% if in_all.known %}{{ (100 * in_all.solved / in_all.known) | round | int }}%{% else %}–{% endif %}</b><small>solved</small></div>
+</div>
+<div class="filter" role="navigation" aria-label="Which ones">
+{% for key, (name, _) in shown.items() %}<a href="/?only={{ key }}&amp;sort={{ sort }}"{% if key == only %} aria-current="true"{% endif %}>{{ name }}</a>
+{% endfor %}
+</div>
+<p class="small">Order: {% for key, (name, _) in sorts.items() %}{% if key == sort %}<b>{{ name }}</b>{% else %}<a href="/?only={{ only }}&amp;sort={{ key }}">{{ name }}</a>{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+{% for g in groups %}
+<a class="box group" href="/situations/{{ g.key }}">
+<div class="many"><b>{{ g.n }}</b><small>{{ "case" if g.n == 1 else "cases" }}</small>{% if g.n < few %}<br><span class="chip warn">few</span>{% endif %}</div>
+<div>
+<h2>{{ g.title }}</h2>
+<p class="small soft">{{ g.signs | map("sign_words") | join(" · ") }}</p>
+{% if g.known %}<progress max="{{ g.known }}" value="{{ g.solved }}" aria-label="Solved"></progress>{% endif %}
+<p class="small">{% if g.known %}{{ (100 * g.solved / g.known) | round | int }}% solved{% else %}Nobody said how it ended{% endif %}{% for h in g.helped[:3] %}{{ ": " if loop.first else ", " }}{{ plain.HELPED.get(h.what, h.what) }} ({{ h.n }}){% endfor %}</p>
+<p>{% if only == "all" and g.state != "new" %}<span class="chip">{{ plain.STATES[g.state] }}</span> {% endif %}{% for r in g.routers[:4] %}<span class="chip">{{ r.what }} {{ r.n }}</span> {% endfor %}
+{% if g.presort %}<span class="chip good">helper: {{ g.presort.pick or "none fits" }}</span>{% endif %}</p>
+{% if g.note %}<p class="small"><b>Note:</b> {{ g.note }}</p>{% endif %}
+</div>
+</a>
+{% else %}
+<div class="box"><p>Nothing here{% if only == "new" %}. Every situation has been looked at, or no phone has sent a case yet{% endif %}.</p></div>
+{% endfor %}
+<div class="row">
+{% if page > 1 %}<a class="button" href="/?only={{ only }}&amp;sort={{ sort }}&amp;page={{ page - 1 }}">Back</a>{% endif %}
+{% if more %}<a class="button" href="/?only={{ only }}&amp;sort={{ sort }}&amp;page={{ page + 1 }}">More</a>{% endif %}
+</div>
+<p class="small soft">The titles are the cards that phones with version {{ version }} show for these signs.</p>
+{% endblock %}

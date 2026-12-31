@@ -50,6 +50,7 @@ use a1_discovery::phone::run as look_around;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 #[cfg(test)]
 use bridge::{driver, look_around};
+use chrono::{DateTime, Utc};
 use manager::a3_fix::a4_rollback::Outcome;
 use manager::a3_fix::a4_rollback::a1_discovery::a6_cache::Cache;
 use manager::a3_fix::a4_rollback::a1_discovery::router::{self, Login, Trouble};
@@ -57,6 +58,7 @@ use manager::a3_fix::a4_rollback::a1_discovery::util::Os;
 use manager::a3_fix::a4_rollback::a1_discovery::{self, Skip};
 use manager::a3_fix::a4_rollback::diff::Difference;
 use manager::a3_fix::{Check, Computer, Connection, Known, OneOff, RouterState, Screen, a2_rules, wifi_has_password};
+use manager::a7_sync;
 use manager::credential_manager::KeyLock;
 use manager::{Emit, Lang, Machine, Manager, Problem, locked, text};
 use serde_json::{Value, json};
@@ -354,6 +356,24 @@ impl Machine for PhoneMachine {
     }
     fn version(&self) -> &'static str {
         VERSION
+    }
+    fn now(&self) -> DateTime<Utc> {
+        self.0.now()
+    }
+    fn strength(&self) -> Option<Value> {
+        self.0.strength()
+    }
+    fn think(&self, job: &Value, limit: Duration) -> Option<String> {
+        self.0.think(job, limit)
+    }
+    fn stop_thinking(&self) {
+        self.0.stop_thinking();
+    }
+    fn on_free_wifi(
+        &self,
+        part: &mut dyn FnMut() -> Result<u64, a7_sync::Trouble>,
+    ) -> Option<Result<u64, a7_sync::Trouble>> {
+        self.0.on_free_wifi(part)
     }
 }
 
@@ -676,6 +696,7 @@ impl App {
         let manager = Arc::new(Manager::new(folder, Arc::new(PhoneMachine(phone.clone())), emit)?);
         // Before the page can ask for anything else.
         manager.resume();
+        manager.start_helpers();
         Ok(App { phone, manager, last_live: Mutex::new(Value::Null) })
     }
 
@@ -704,6 +725,11 @@ impl App {
         if ["changed", "resumed"].contains(&what) {
             let app = self.clone();
             std::thread::spawn(move || app.show_live(false));
+        }
+        if what == "stopped" {
+            // Android waits for this call.
+            let app = self.clone();
+            std::thread::spawn(move || app.manager.leaving());
         }
     }
 
@@ -828,7 +854,7 @@ mod java {
     }
 
     /// Answers with nothing, and says why only in the phone's own log.
-    struct Nothing;
+    pub(super) struct Nothing;
 
     impl<T: Default> ErrorPolicy<T, Error> for Nothing {
         type Captures<'a: 'b, 'b> = ();
@@ -940,6 +966,64 @@ mod java {
         env.with_env(|env| {
             let nonce = nonce.try_to_string(env)?;
             env.new_string(page(&nonce))
+        })
+        .resolve::<Nothing>()
+    }
+}
+
+// ---- Helping others (A7) ----
+// Not built yet. Owner A, step34-plan.md 4 to 8.
+
+impl Phone {
+    /// The time. A test can set the clock.
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+// ---- The smart helper (AI1) ----
+// Not built yet. Owner C, step34-plan.md 8 and 11.
+
+impl Phone {
+    /// What Android says this phone is capable of.
+    fn strength(&self) -> Option<Value> {
+        None
+    }
+
+    /// Asks the model in the app's other process, at most this long.
+    fn think(&self, _job: &Value, _limit: Duration) -> Option<String> {
+        None
+    }
+
+    /// Ends that process.
+    fn stop_thinking(&self) {}
+
+    /// Runs `part` with our sockets on a Wi-Fi that costs nothing, if the phone is on one.
+    fn on_free_wifi(
+        &self,
+        _part: &mut dyn FnMut() -> Result<u64, a7_sync::Trouble>,
+    ) -> Option<Result<u64, a7_sync::Trouble>> {
+        None
+    }
+}
+
+/// What Engine.java calls in the process of the smart helper, which has no `App`.
+#[cfg(feature = "phone")]
+mod java_helper {
+    use super::java::Nothing;
+    use super::manager::ai1_advisor;
+    use jni::EnvUnowned;
+    use jni::objects::{JClass, JString};
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_io_github_ammarali99_networkapp_Engine_think<'a>(
+        mut env: EnvUnowned<'a>,
+        _: JClass<'a>,
+        job: JString<'a>,
+    ) -> JString<'a> {
+        env.with_env(|env| {
+            let job = job.try_to_string(env)?;
+            ai1_advisor::think(&job).map_or(Ok(JString::null()), |answer| env.new_string(answer))
         })
         .resolve::<Nothing>()
     }
@@ -1441,6 +1525,7 @@ mod tests {
                 let class = f["fix_classification"].as_str().unwrap();
                 let button = manager::a3_fix::button(Os::Android, f["rule_id"].as_str().unwrap());
                 assert_eq!(button.is_some(), class != a2_rules::FIX_NONE, "{name}");
+                assert!(a2_rules::PROBLEMS.contains(&f["rule_id"].as_str().unwrap()), "{name}");
             }
             let path = manager::a5_report::way(&scan);
             let path: Vec<&str> =

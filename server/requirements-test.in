@@ -1,0 +1,5 @@
+# Only for the tests:
+#   pip-compile --generate-hashes --allow-unsafe --strip-extras requirements-test.in
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0

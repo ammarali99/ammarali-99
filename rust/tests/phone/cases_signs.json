@@ -1,0 +1,9 @@
+{
+"about": "What a scan says, as signs alone, and the card that has to come out. Used by a2_rules --check-library, on the server too. The first five situations; the rest is made from cases.json.",
+"situations": [
+  {"name": "a healthy phone at home", "signs": ["note:wps_enabled", "on_wifi", "router_answers", "wifi_strong"], "card": null},
+  {"name": "nothing is at the router's address, even after a wait", "signs": ["internet_down", "note:wps_enabled", "on_wifi", "problem:gateway_unreachable", "router_absent", "router_silent", "waited", "wifi_strong"], "card": "router_gone"},
+  {"name": "the restart didn't help, and the light isn't red", "signs": ["internet_down", "note:wps_enabled", "on_wifi", "problem:internet_unreachable", "router_answers", "told_no_red", "told_restarted", "wifi_strong"], "card": "company_light"},
+  {"name": "good signal, no internet", "signs": ["android_happy", "goal_mobile", "internet_down", "note:phone_on_mobile_data", "off_wifi", "problem:internet_unreachable", "signal_fine"], "card": "mobile_down"},
+  {"name": "no names are found", "signs": ["note:wps_enabled", "on_wifi", "problem:dns_not_resolving", "router_answers", "wifi_strong"], "card": "names"}
+]}

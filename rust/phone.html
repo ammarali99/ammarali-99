@@ -636,7 +636,7 @@ let news = null;
 /** The fields of the open sheet that asks for the router's password. They are made once, so that drawing again never touches what is typed. */
 let login = null;
 /** When the page heard how long the router has been restarting. */
-let heard = 0, forgot = false;
+let heardAt = 0, forgot = false;
 let look = "auto";
 try { look = localStorage.getItem("look") || "auto"; } catch { /* no storage: it follows the phone */ }
 
@@ -696,7 +696,7 @@ const EVENTS = {
     waiting = true;
     fixing = fixing || e.finding_id;
     now = e;
-    heard = performance.now();
+    heardAt = performance.now();
   },
   visited(e) {
     fixing = e.finding_id;
@@ -1327,19 +1327,19 @@ function panel() {
   const checkedAt = report && el("p", { class: "soft" }, `${t("checked")} `, el("bdi", {}, when(report.scanned_at)));
   if (!report || isOld()) {
     const fine = phone && phone.internet;
-    return [...notes(), heading(t(fine ? "ready_fine" : "hello")), para(t(fine ? "ready_fine_text" : "hello_text")), checkButton(t("check")),
+    return [...notes(), ...followUp("first"), heading(t(fine ? "ready_fine" : "hello")), para(t(fine ? "ready_fine_text" : "hello_text")), checkButton(t("check")),
       report && para(t(outdated() ? "outdated" : "other_network"), "soft"), checkedAt];
   }
   const { title, what, text } = verdict(), [top, ...others] = unsolved();
   const info = problems().filter((p) => !p.solved && p.severity === "info"), solved = problems().filter((p) => p.solved);
   const list = (ps) => el("ul", { class: "rows" }, ps.map((p) => el("li", {}, problemRow(p))));
   const other = needsGoal() && goalNow() && link(t("goal_other"), () => showSheet({ name: "goal" }));
-  return [...notes(), heading(title), ...(top && top.verdict ? verdictPanel(top, text) : [what && el("h2", {}, what), para(text), top && actionButton(top)]), top && link(t("about"), () => go("problem", { id: top.finding_id })),
+  return [...notes(), ...followUp("first"), heading(title), ...(top && top.verdict ? verdictPanel(top, text) : [what && el("h2", {}, what), para(text), top && actionButton(top)]), top && link(t("about"), () => go("problem", { id: top.finding_id })), ...advice(top),
     others.length > 0 && el("h2", { class: "group" }, t("also")), others.length > 0 && list(others),
     top ? checkButton(t("again"), false) : checkButton(t("again")), other,
     checkedAt,
     solved.length > 0 && fold(`${t("solved_list")} (${solved.length})`, "solved", list(solved)), info.length > 0 && fold(`${t("good_to_know")} (${info.length})`, "info", list(info)),
-    row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share")];
+    row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share"), ...followUp("under")];
 }
 
 /** Who is at fault, and how sure that is. Before the first answer there's nothing to say about it. */
@@ -1516,7 +1516,8 @@ const PAGES = {
       can("auto_check", true) && choices(t("auto"), s.check_every_hours, Object.entries(t("every")).map(([h, text]) => [Number(h), text]), (hours) => { s.check_every_hours = hours; send({ do: "settings", check_every_hours: hours }); draw(); }),
       el("ul", { class: "rows", style: "margin-top:.5rem" }, el("li", {}, row(pic("p-diary", "pic"), t("history"), t("history_text"), () => go("history"), "history")),
         state.report && el("li", {}, row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share")),
-        el("li", {}, row(pic("d-router", "pic device"), t("rc"), t("rc_why"), () => go("router"), "router"))),
+        el("li", {}, row(pic("d-router", "pic device"), t("rc"), t("rc_why"), () => go("router"), "router")),
+        state.help && el("li", {}, row(pic("zajil", "pic"), t("help"), null, () => go("help"), "help")), state.ai && el("li", {}, row(pic("d-other", "pic device"), t("ai"), null, () => go("ai"), "ai"))),
       (permission("nearby", "", "") || permission("wifi_name", "", "")) && el("h2", {}, t("permissions")),
       el("ul", { class: "rows" }, permission("nearby", t("p_nearby"), t("may_look_text")), permission("wifi_name", t("p_wifi"), t("p_wifi_text"))),
       el("h2", {}, t("privacy")), el("div", { class: "row" }, pic("p-lock", "pic"), el("div", {}, t("privacy_text"))),
@@ -1616,7 +1617,7 @@ function tick() {
 
 /* Counts how long the router has been restarting. Only the number changes, so nothing is read aloud every second. */
 function sinceText() {
-  const all = Math.max(0, Math.floor((Number(now.since) || 0) + (performance.now() - heard) / 1000));
+  const all = Math.max(0, Math.floor((Number(now.since) || 0) + (performance.now() - heardAt) / 1000));
   return `${Math.floor(all / 60)}:${String(all % 60).padStart(2, "0")}`;
 }
 setInterval(() => {
@@ -1720,6 +1721,21 @@ const SHEETS = {
       facts.length > 0 && fold(t("technical"), "device", el("dl", {}, facts.flatMap(([k, v]) => [el("dt", {}, t(k)), el("dd", {}, el("bdi", {}, tidy(v, 200)))]))), link(t("close"), goBack)];
   },
 };
+
+/* ---- Helping others (A7). Not built yet: owner A, step34-plan.md 12. The words of it belong here too. ---- */
+Object.assign(WORDS.en, { help: "Help Zajil learn" });
+Object.assign(WORDS.ar, { help: "ساعد زاجل على التعلم" });
+/** What the panel shows of it: the question after a fault, "first" if there's no new fault and "under" the report if there is, and the offer to share, always "under" it. */
+const followUp = (place) => [];
+PAGES.help = () => gone();
+SHEETS.share = () => null;
+
+/* ---- The smart helper (AI1). Not built yet: owner C, step34-plan.md 11.5 and 12. The words of it belong here too. ---- */
+Object.assign(WORDS.en, { ai: "Smart helper" });
+Object.assign(WORDS.ar, { ai: "المساعد الذكي" });
+/** What it suggests for the main problem, between the verdict and "Check again". `p` can be missing. */
+const advice = (p) => [];
+PAGES.ai = () => gone();
 
 /* ---- Start ---- */
 $("bird").firstElementChild.replaceChildren(...[...document.getElementById("zajil").children].map((n) => n.cloneNode(true)));

@@ -1,0 +1,93 @@
+"""The fixed words in plain English, for the owner's page. Only for showing: a word without a line here still works
+and is shown as it is. What's allowed comes from our own programs, never from here."""
+
+SIGNS = {
+    "on_wifi": "On a Wi-Fi", "off_wifi": "Not on a Wi-Fi", "hotspot": "The Wi-Fi comes from another phone",
+    "goal_home": "Wants the internet at home", "goal_mobile": "Wants mobile data", "goal_open": "Hasn't said what to fix",
+    "wifi_off": "Wi-Fi is switched off", "home_visible": "A Wi-Fi used before is in sight",
+    "others_visible": "Other Wi-Fi networks are in sight", "home_missing": "The usual Wi-Fi isn't in sight",
+    "sky_empty": "No Wi-Fi network in sight at all", "told_home_seen": "Says: my Wi-Fi is in the list",
+    "told_home_unseen": "Says: my Wi-Fi isn't in the list", "told_at_home": "Says: I'm at home",
+    "told_away": "Says: I'm not at home", "told_red": "Says: the LOS light is red",
+    "told_no_red": "Says: the LOS light isn't red", "told_no_light": "Says: I can't find the LOS light",
+    "told_restarted": "The router was restarted, and it didn't help", "sim_absent": "No SIM card",
+    "sim_locked": "The SIM card is locked", "data_off": "Mobile data is switched off", "signal_none": "No mobile signal",
+    "signal_weak": "Weak mobile signal", "signal_fine": "Good mobile signal", "internet_down": "Nothing from the internet arrives",
+    "portal": "Another page answers in place of the websites", "router_answers": "The router answers",
+    "router_silent": "The router answers nothing at all", "router_absent": "Nothing is at the router's address",
+    "waited": "The app waited and asked the router again", "just_started": "The router began to answer during the check",
+    "wifi_weak": "Weak Wi-Fi signal", "wifi_strong": "Strong Wi-Fi signal", "link_down": "Router: my internet side isn't plugged in",
+    "link_up": "Router: my internet side is plugged in", "wan_up": "Router: I'm connected to the company",
+    "wan_down": "Router: I have no connection to the company", "android_happy": "The phone itself says the internet works",
+}
+
+PROBLEMS = {
+    "phone_airplane_mode": "Airplane mode is on", "phone_not_connected": "The phone is on no network",
+    "phone_on_mobile_data": "The phone is on mobile data", "phone_mobile_data_off": "Mobile data is off",
+    "wifi_radio_software_off": "Wi-Fi is off", "gateway_not_found": "No address from the router",
+    "gateway_unreachable": "The router doesn't answer", "gateway_packet_loss": "Messages to the router get lost",
+    "gateway_high_latency": "The router answers slowly", "gateway_high_jitter": "The router answers unevenly",
+    "phone_fixed_address": "Address set by hand", "phone_vpn_lock": "An always-on VPN blocks everything",
+    "phone_app_blocked": "The phone keeps the app offline", "internet_unreachable": "No internet",
+    "ip_pool_near_exhaustion": "Nearly no free addresses", "upnp_sanity_note": "Odd numbers from the router",
+    "telnet_open": "Telnet is open", "wifi_channel_recommendation": "A better Wi-Fi channel",
+    "dns_not_configured": "No DNS server set", "dns_not_resolving": "Names of websites aren't found (DNS)",
+    "phone_private_dns_broken": "Private DNS doesn't work", "proxy_configured": "A proxy is set", "vpn_active": "A VPN is on",
+    "pmtu_blackhole": "Large messages get lost", "captive_portal": "The network wants a sign-in",
+    "wifi_weak_signal": "The Wi-Fi is weak", "wps_enabled": "WPS is on", "clock_not_synced": "The clock is wrong",
+    "throughput_critically_low": "Very slow internet", "phone_android_unsure": "Android isn't sure about this Wi-Fi",
+    "phone_data_saver": "Data Saver is on", "phone_wifi_open": "The Wi-Fi has no password",
+}
+
+WHO = {"phone": "The phone", "router": "The router", "line": "The line", "company": "The internet company",
+       "signal": "The mobile signal", "bundle": "The data bundle", "mobile": "The mobile company", None: "Nobody"}
+SURE = {"certain": "Certain", "probably": "Probably", "unsure": "Not sure"}
+PLACES = {"phone": "At the phone", "link": "Between phone and router", "router": "At the router",
+          "internet": "Between router and company", "websites": "At the websites", None: "Not shown"}
+QUESTIONS = {"goal": "What do you want to fix?", "at_home": "Are you at home?", "home_seen": "Do you see your Wi-Fi?",
+             "light": "What colour is the LOS light?", None: "No question"}
+TELL = {"company": "The internet company", "mobile": "The mobile company", None: "Nobody"}
+SEVERITY = {"critical": "Serious (red)", "warning": "A warning (yellow)"}
+STATES = {"new": "New", "later": "Later", "done": "Done", "ignored": "Ignored"}
+
+HELPED = {"app": "The app's repair", "restart": "Restarted the router", "phone_restart": "Restarted the phone",
+          "cable": "A wire was loose", "power": "The electricity came back", "company": "The company fixed it",
+          "paid": "Paid or renewed", "settings": "Changed a setting", "router_changed": "New router or router setting",
+          "itself": "Came back by itself", "other": "Something else", None: "No answer"}
+RESULTS = {"solved": "Solved", "unsolved": "Not solved", "unknown": "Not known"}
+TRIED = {"retest": "Checked again", "restart_router": "Restarted the router with the app", "visit_wifi_panel": "Opened the Wi-Fi list",
+         "visit_wifi": "Opened Wi-Fi settings", "visit_airplane": "Opened airplane mode", "visit_vpn": "Opened VPN settings",
+         "visit_network": "Opened network settings", "visit_date": "Opened date settings",
+         "visit_data_usage": "Opened data usage", "visit_mobile": "Opened mobile data settings", "visit_app": "Opened app settings"}
+ENDS = {"fixed": "it worked", "already-gone": "was fine already", "not-yet": "not yet", "no-help": "didn't help",
+        "unconfirmed": "couldn't tell", "failed": "failed"}
+FIELDS = {"all": "must be there", "any": "one of these", "none": "must not be there", "text": "words", "who": "who",
+          "sure": "how sure", "finding": "problem", "show": "signs shown", "place": "place in the picture",
+          "severity": "how serious", "button": "button", "restart": "router restart", "question": "question", "tell": "message for"}
+
+
+def sign(word: str) -> str:
+    kind, _, rest = word.rpartition(":")
+    match kind:
+        case "":
+            return SIGNS.get(word) or word.replace("_", " ")
+        case "problem" | "note":
+            return PROBLEMS.get(rest) or rest.replace("_", " ")
+        case "brand":
+            return f"Router brand: {rest.title()}"
+        case "family":
+            return f"Router family: {rest}"
+    return word
+
+
+def title(card: dict | None, card_id: str | None = None) -> str:
+    """How the owner recognises a card. One without words of its own uses those of its problem."""
+    if card is None:
+        return card_id.replace("_", " ").capitalize() if card_id else "No card fits"
+    if card["text"]:
+        return card["text"]["title"]["en"]
+    if card["question"]:
+        return QUESTIONS.get(card["question"], card["question"])
+    if card["finding"]:
+        return sign(f"problem:{card['finding'][0]}")
+    return card["id"]  # Not finished yet.

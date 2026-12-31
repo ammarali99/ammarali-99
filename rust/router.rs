@@ -1832,6 +1832,12 @@ pub fn name(router: &Value) -> String {
     [brand.map(String::from), model].into_iter().flatten().collect::<Vec<_>>().join(" ")
 }
 
+/// What a finished fault says about the router, for A7: {"brand","family","model"}, each a
+/// known word or null. Never a text that the router sent.
+pub fn for_case(_router: &Value) -> Value {
+    json!({"brand": null, "family": null, "model": null}) // Not built yet. Owner A, step34-plan.md 4.2.
+}
+
 // ---- The router check ----
 
 /// What a tester sends: only what's needed to teach the app this router. Read

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Cards{% endblock %}
+{% block main %}
+<h1>The cards</h1>
+<p class="soft">This is your draft. The app goes through the list from the top and shows the first card whose signs fit, so the order decides.</p>
+{% if checked.problem %}<p class="bad">These cards can't be used yet: {{ checked.problem }}</p>
+{% elif checked.wrong %}<p class="warn">{{ checked.wrong | length }} of {{ checked.situations }} tests {{ "fails" if checked.wrong | length == 1 else "fail" }}. <a href="/version">See which</a></p>
+{% elif changes %}<p class="good">All {{ checked.situations }} tests pass. <a href="/version">Make a new version</a></p>
+{% else %}<p class="good">The same cards as in version {{ version }}.</p>{% endif %}
+{% if behind %}<p class="warn">The app came with newer cards meanwhile, and your draft started from older ones. Under <a href="/version">New version</a> you see what would get lost.
+To start from the newer ones, use “Go back to these cards” under <a href="/versions">Versions</a>, at the version that is built into the app.</p>{% endif %}
+<div class="row"><a class="button main" href="/cards/new">New card</a></div>
+<ol class="cards">
+{% for card in cards %}
+<li id="{{ card.id }}">
+<span class="place">{{ loop.index }}</span>
+<a href="/cards/{{ card.id }}"><b>{{ plain.title(card) }}</b>
+<span class="id">{{ card.id }}</span> <span class="small soft">{{ plain.WHO.get(card.who, card.who) }}, {{ plain.SURE.get(card.sure, card.sure) | lower }}</span>
+{% for kind in changes.get(card.id, []) %}<span class="chip warn">{{ kind }}</span>{% endfor %}</a>
+<form method="post" action="/cards/{{ card.id }}">{{ hidden() }}
+<button class="arrow" name="what" value="up" aria-label="Move {{ card.id }} up"{% if loop.first %} disabled{% endif %}>↑</button>
+<button class="arrow" name="what" value="down" aria-label="Move {{ card.id }} down"{% if loop.last %} disabled{% endif %}>↓</button></form>
+</li>
+{% endfor %}
+</ol>
+{% if gone %}<p class="soft">Not in the draft any more: {{ gone | join(", ") }}</p>{% endif %}
+{% endblock %}

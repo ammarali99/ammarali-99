@@ -14,7 +14,8 @@
 //! The window (`app.rs`) sends commands and shows events; the manager has no
 //! screen of its own, so it can also run without the window.
 //!
-//! AI1 and A7 aren't built. AI1 would come after A2, and A7 after everything.
+//! AI1 and A7 aren't built, but their places are here: two blocks at the end, that the
+//! rest calls when a report is ready, a repair is over, and the app starts or is left.
 //!
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
@@ -56,6 +57,11 @@ pub mod a3_fix;
 #[allow(clippy::duplicate_mod)]
 #[path = "a5_report.rs"]
 pub mod a5_report;
+#[allow(clippy::duplicate_mod)]
+#[path = "a7_sync.rs"]
+pub mod a7_sync;
+#[path = "ai1_advisor.rs"]
+pub mod ai1_advisor;
 #[path = "credential_manager.rs"]
 pub mod credential_manager;
 
@@ -68,6 +74,7 @@ use a3_fix::a4_rollback::diff::Difference;
 use a3_fix::{Button, Computer, CutOff, Engine, Progress, RestartStep, Status, Step, Work, a2_rules, a4_rollback};
 pub use a5_report::Lang;
 use a5_report::Text;
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use credential_manager::{KeyLock, Login, SystemLock, Vault};
 use serde_json::{Value, json};
@@ -115,6 +122,29 @@ pub trait Machine: Send + Sync {
     /// The app's version.
     fn version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
+    }
+    /// The time. The tests set the clock.
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+
+    // For the smart helper. Only a phone may have it.
+
+    /// What the phone is capable of: {"arm64","library","ram_mb","free_ram_mb","low_ram","api","free_mb"}.
+    fn strength(&self) -> Option<Value> {
+        None
+    }
+    /// Asks the model in a process of its own, at most this long. None: no answer.
+    fn think(&self, _job: &Value, _limit: Duration) -> Option<String> {
+        None
+    }
+    fn stop_thinking(&self) {}
+    /// Runs `part` with our sockets on a Wi-Fi that costs nothing. None if there is none now.
+    fn on_free_wifi(
+        &self,
+        _part: &mut dyn FnMut() -> Result<u64, a7_sync::Trouble>,
+    ) -> Option<Result<u64, a7_sync::Trouble>> {
+        None
     }
 }
 
@@ -274,6 +304,8 @@ pub struct Manager {
     results: Mutex<Value>,
     /// Something the customer should know since the app started.
     notice: Mutex<Option<Text>>,
+    helping: Helping,
+    advising: Advising,
 }
 
 pub fn text(en: &str, ar: &str) -> Text {
@@ -374,6 +406,8 @@ impl Manager {
             answer: Mutex::new(None),
             results: Mutex::new(json!({})),
             notice: Mutex::new(None),
+            helping: Helping::default(),
+            advising: Advising::default(),
         };
         let (cache, moved) = Cache::open_or_replace(&manager.db(), &manager.key())?;
         if let Some(folder) = moved {
@@ -655,6 +689,7 @@ impl Manager {
             self.report(scan_id)?;
         }
         cache.remove_old_scans(KEEP_SCANS)?;
+        self.after_report(scan_id);
         Ok(())
     }
 
@@ -777,6 +812,7 @@ impl Manager {
             Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {} }.try_again(finding_id)?;
         }
         let rule = finding["rule_id"].as_str().unwrap_or_default();
+        let mut action = "";
         if let Some(scan) = cache.scan(scan_id)?.filter(|_| self.on_phone()) {
             let report = cache.report(scan_id)?.unwrap_or_default();
             let first = &report["problems"][0];
@@ -791,12 +827,14 @@ impl Manager {
             {
                 return Err(Problem { plain: a5_report::describe_blocked(why), technical: why.into() });
             }
+            action = offers.first().map_or("", |offer| offer.action);
         }
         let status = self.repair(&cache, finding, &|step| match step.work {
             Work::Visit(_) => self.ask_to_visit(finding),
             _ => self.ask(json!({"type": "question", "kind": "change", "text": step_text(step), "undo": false})),
         })?;
         self.report(scan_id)?;
+        self.after_repair(scan_id, action, status);
         let visited = matches!(a3_fix::button(self.machine.os(), rule), Some(Button::Visit(_)));
         if visited && matches!(status, Status::Fixed | Status::NotYet | Status::AlreadyGone) {
             let text = self.describe(status);
@@ -884,6 +922,9 @@ impl Manager {
         locked(&self.results)[finding_id.as_str().unwrap_or_default()] = result;
         // The person hears how it ended even if nothing can be saved any more.
         let saved = self.report_again(cache);
+        if let Some((scan_id, _)) = cache.scan_times(1).ok().and_then(|mut latest| latest.pop()) {
+            self.after_repair(scan_id, a3_fix::RESTART_ROUTER, status);
+        }
         // First the news, as after a visit to the settings.
         self.show(self.state()?);
         self.show(json!({"type": "visited", "finding_id": finding_id, "status": status.name(), "text": text}));
@@ -1009,6 +1050,7 @@ impl Manager {
         }
         cache.write_answer(scan_id, question, answer)?;
         self.report(scan_id)?;
+        self.after_report(scan_id);
         Ok(())
     }
 
@@ -1138,6 +1180,11 @@ impl Manager {
                 p["button"] = json!(shown.map(|(kind, label)| json!({"kind": kind, "label": label})));
                 p["result"] = results[p["finding_id"].as_str().unwrap_or_default()].clone();
             }
+            if let advice @ Value::Object(_) = self.aside(|| self.advice_for_page(&cache, scan.id))
+                && let Some(first) = report["problems"].as_array_mut().and_then(|all| all.first_mut())
+            {
+                first["advice"] = advice;
+            }
             map = network_map(&scan.discovery);
             router_check = router::for_page(&scan.discovery, &self.app_name(), last_trouble(&cache, &scan.discovery)?);
             if router_check.is_object() {
@@ -1185,6 +1232,8 @@ impl Manager {
             "checks": checks,
             "history": a5_report::history(&self.db(), &self.key(), 50, &a3_fix::undoable(&cache)?)?,
             "logins": logins,
+            "help": self.aside(|| self.help_for_page(&cache)),
+            "ai": self.aside(|| self.ai_for_page(&cache)),
         }))
     }
 
@@ -1339,6 +1388,7 @@ impl Manager {
                 }
                 self.tell(number("scan_id")?, word("question"), answer.as_str())
             }
+            "fix" if self.on_phone() && !command["action"].is_null() => self.fix_chosen(command),
             "fix" => self.fix(word("finding_id"), command["again"] == true).map(drop),
             "undo" => self.undo_after_asking(number("fix_id")?),
             "restore" => {
@@ -1348,6 +1398,8 @@ impl Manager {
             }
             "settings" => self.change_settings(command),
             "forget_router" if self.on_phone() => self.forget_router(),
+            "share" | "case_answer" | "case_drop" if self.on_phone() => self.help_command(command),
+            "ai" if self.on_phone() => self.ai_command(command),
             "close_notice" => {
                 *locked(&self.notice) = None;
                 Ok(())
@@ -1390,6 +1442,130 @@ impl Manager {
         }
         *locked(&self.pause) = None;
         Ok(busy.is_some())
+    }
+}
+
+/// What helps besides the rules. The jobs above call these, at moments that both blocks
+/// below share, and each of these calls A7's part and then AI1's.
+///
+/// They run in the middle of a job, so a part only notes something and returns. What takes
+/// longer, or needs the internet, belongs on a thread that `start_helpers` started, and has
+/// to give way as soon as `busy` is set.
+impl Manager {
+    /// Only for phones. Whatever goes wrong in there is dropped, also a crash: no check and no
+    /// repair ever suffers from it.
+    fn aside<T: Default>(&self, part: impl FnOnce() -> Result<T, String>) -> T {
+        if !self.on_phone() {
+            return T::default();
+        }
+        catch_unwind(AssertUnwindSafe(part)).ok().and_then(Result::ok).unwrap_or_default()
+    }
+
+    /// The report on the latest check was written, after a check or an answer.
+    fn after_report(&self, scan_id: i64) {
+        self.aside(|| self.help_after_report(scan_id));
+        self.aside(|| self.ai_after_report(scan_id));
+    }
+
+    /// Something was tried, and this is how it ended. `action` is its name in A6. Not called
+    /// if the person said no.
+    fn after_repair(&self, scan_id: i64, action: &str, status: Status) {
+        if status != Status::NeedsYes {
+            self.aside(|| self.help_after_repair(scan_id, action, status));
+            self.aside(|| self.ai_after_repair(scan_id, action, status));
+        }
+    }
+
+    /// The app has started. Called once.
+    pub fn start_helpers(self: &Arc<Self>) {
+        self.aside(|| self.start_helping());
+        self.aside(|| self.start_advising());
+    }
+
+    /// The person left the app. It may be ended at any moment from now on.
+    pub fn leaving(&self) {
+        self.aside(|| self.stop_helping());
+        self.aside(|| self.stop_advising());
+    }
+}
+
+// ---- Helping others (A7) ----
+// Not built yet. Owner A, step34-plan.md 4 to 8.
+
+/// What A7's part has to remember while the app runs.
+#[derive(Default)]
+struct Helping {}
+
+impl Manager {
+    fn start_helping(self: &Arc<Self>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn stop_helping(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn help_after_report(&self, _scan_id: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn help_after_repair(&self, _scan_id: i64, _action: &str, _status: Status) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The commands "share", "case_answer" and "case_drop".
+    fn help_command(&self, command: &Value) -> Done {
+        Err(Problem::from(format!("unknown command {}", command["do"])))
+    }
+
+    /// `help` in the state. Null: the app was built without a server.
+    fn help_for_page(&self, _cache: &Cache) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+}
+
+// ---- The smart helper (AI1) ----
+// Not built yet. Owner C, step34-plan.md 8 and 11.
+
+/// What AI1's part has to remember while the app runs.
+#[derive(Default)]
+struct Advising {}
+
+impl Manager {
+    fn start_advising(self: &Arc<Self>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn stop_advising(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn ai_after_report(&self, _scan_id: i64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn ai_after_repair(&self, _scan_id: i64, _action: &str, _status: Status) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The command "ai".
+    fn ai_command(&self, command: &Value) -> Done {
+        Err(Problem::from(format!("unknown command {}", command["do"])))
+    }
+
+    /// The command "fix" with an `action` of its own, that A3 has to offer at this moment.
+    fn fix_chosen(&self, command: &Value) -> Done {
+        Err(Problem::from(format!("{} isn't offered now", command["action"])))
+    }
+
+    /// `ai` in the state. Null: this phone can't have it.
+    fn ai_for_page(&self, _cache: &Cache) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    /// `problems[0].advice` in the state. Null: there's none.
+    fn advice_for_page(&self, _cache: &Cache, _scan_id: i64) -> Result<Value, String> {
+        Ok(Value::Null)
     }
 }
 
@@ -2600,7 +2776,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
-            drop(m);
+            drop((m, full)); // Windows removes nothing that is still open.
             std::fs::remove_dir_all(folder).unwrap();
         }
     }
@@ -2751,6 +2927,59 @@ mod tests {
         drop(cache);
         std::thread::sleep(Duration::from_millis(300)); // The job of that command ends.
         drop(m);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A2 has its own list, because it doesn't load router.rs.
+    #[test]
+    fn the_families_of_a_card_are_those_of_the_router() {
+        assert_eq!(router::FAMILIES.map(|family| family.name), a2_rules::FAMILIES);
+    }
+
+    /// Helping others and the smart helper aren't built: nobody sees them, and what a page
+    /// could ask of them does nothing.
+    #[test]
+    fn what_is_not_built_yet_does_nothing() {
+        let folder = folder("aside");
+        let home = Home::new(true);
+        let (m, events) = open(&folder, HomePhone(home.clone()));
+        m.start_helpers();
+        m.check(true, false).ok().unwrap();
+        m.leaving();
+        let state = m.state().unwrap();
+        assert!(state["help"].is_null() && state["ai"].is_null());
+        assert!(first(&state)["restart"].is_object() && first(&state).get("advice").is_none());
+        for command in [
+            json!({"do": "share", "yes": true}),
+            json!({"do": "case_answer", "case": 1, "answer": "paid"}),
+            json!({"do": "case_drop", "case": 1}),
+            json!({"do": "ai", "what": "get"}),
+            json!({"do": "fix", "finding_id": first(&state)["finding_id"], "action": "restart_router"}),
+        ] {
+            drain(&events);
+            m.handle(command.clone());
+            let said = until_over(&events);
+            assert!(said.iter().any(|e| e["type"] == "error"), "{command}");
+            assert!(!said.iter().any(|e| e["type"] == "question"), "{command}");
+        }
+        let cache = m.cache().unwrap();
+        assert!(cache.fixes(None, 9).unwrap().is_empty() && cache.cases(None, 9).unwrap().is_empty());
+        assert!(["share", "sync", "model"].iter().all(|name| cache.kept(name).unwrap().is_none()));
+
+        // A failure or a crash in there stays there.
+        assert_eq!(m.aside(|| Ok(json!(1))), json!(1));
+        assert_eq!(m.aside(|| Err::<Value, _>("a pretend failure".into())), Value::Null);
+        assert_eq!(m.aside(|| -> Result<Value, String> { panic!("a pretend crash") }), Value::Null);
+        drop((cache, m));
+        let _ = std::fs::remove_dir_all(&folder);
+
+        let (computer, _events) = manager("aside-computer", Pretend::default());
+        computer.start_helpers();
+        computer.aside(|| -> Result<(), String> { panic!("a computer has none of it") });
+        let state = computer.state().unwrap();
+        assert!(state["help"].is_null() && state["ai"].is_null());
+        let folder = computer.folder.clone();
+        drop(computer);
         let _ = std::fs::remove_dir_all(folder);
     }
 

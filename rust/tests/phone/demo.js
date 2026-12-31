@@ -197,7 +197,7 @@
     type: "state", busy, admin: true, windows: false, notice: options.notice || null, platform: "android", version: "0.1.0", features: { restore: false, logins: false, auto_check: false, save: true, share: true }, settings: { ...settings }, now,
     report, report_text: report ? Object.fromEntries(["en", "ar"].map((l) => [l, `${report.headline[l]}\n${report.summary[l]}\n\n${report.problems.map((p) => `${p.title[l]}\n${p.meaning[l]}\n${p.steps.map((s, i) => `${i + 1}. ${s[l]}`).join("\n")}`).join("\n\n")}\n\n${iso("192.168.1.1")}`])) : { en: "", ar: "" },
     map: report && { local_ip: "192.168.1.5", router: report.facts.router, internet: report.facts.internet, wifi: phone.wifi, second_router: false, devices: (story.devices || few).map((d) => ({ mac: null, router: false, this: false, ...d })) },
-    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [],
+    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [], help: null, ai: null,
   });
   const show = (event) => { now = event; emit(event); };
   const end = () => { busy = false; now = null; emit(state()); };

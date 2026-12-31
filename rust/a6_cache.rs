@@ -11,9 +11,13 @@
 //! copied database, not a computer someone else controls. The Credential
 //! Manager needs the operating system's key store; A6 should move with it.
 //!
-//! VERSION: 0.9.0
+//! VERSION: 0.10.0
 //!
 //! CHANGELOG
+//! 0.10.0 -- Four new tables for a phone: finished faults that may help others (`cases`),
+//!          newer cards with their signature (`libraries`), what the smart helper
+//!          suggested on a scan (`advice`), and single values such as "share" (`kept`).
+//!          Databases from older versions get them when they're opened.
 //! 0.9.0 -- A repair that takes minutes, such as a restart of the router, can note how
 //!          far it is while it's running.
 //! 0.8.0 -- Stores what a person answered to the app's questions, and A2's verdict
@@ -48,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub const VERSION: &str = "0.9.0";
+pub const VERSION: &str = "0.10.0";
 
 pub const DEFAULT_DB: &str = "network_cache.db";
 pub const DEFAULT_KEY: &str = "network_cache.key";
@@ -56,6 +60,14 @@ pub const DEFAULT_KEY: &str = "network_cache.key";
 /// Finding fields stored readable, and those stored encrypted.
 const PLAIN: [&str; 6] = ["finding_id", "rule_id", "category", "severity", "fix_classification", "detected_at"];
 const SENSITIVE: [&str; 4] = ["target", "summary", "detail", "evidence"];
+
+/// The states of a row in `cases`. The last three are over: nothing changes them any more.
+pub const CASE_STATES: [&str; 6] = ["open", "asking", "waiting", "sent", "refused", "dropped"];
+const CASE_OVER: [&str; 3] = ["sent", "refused", "dropped"];
+/// So many of each kind that is over are kept, to show them.
+const KEEP_CASES: u32 = 20;
+/// The library in use and the one before it.
+const KEEP_LIBRARIES: u32 = 2;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS scans (
@@ -112,6 +124,29 @@ CREATE TABLE IF NOT EXISTS verdicts (
     scan_id INTEGER PRIMARY KEY REFERENCES scans(id),
     created_at TEXT NOT NULL,
     source_version TEXT,
+    payload BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    opened_at TEXT NOT NULL,
+    changed_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    payload BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS libraries (
+    version INTEGER PRIMARY KEY,
+    got_at TEXT NOT NULL,
+    payload BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS advice (
+    scan_id INTEGER PRIMARY KEY REFERENCES scans(id),
+    created_at TEXT NOT NULL,
+    source_version TEXT,
+    payload BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kept (
+    name TEXT PRIMARY KEY,
+    changed_at TEXT NOT NULL,
     payload BLOB NOT NULL
 );
 ";
@@ -278,6 +313,17 @@ pub struct Fix {
     pub details: Value,
 }
 
+/// A fault that may help others once it's over. Nothing links it to a scan, because old
+/// scans are removed.
+pub struct CaseRow {
+    pub id: i64,
+    pub opened_at: String,
+    pub changed_at: String,
+    /// One of `CASE_STATES`.
+    pub state: String,
+    pub payload: Value,
+}
+
 /// Which findings to return. Leave a field empty to not filter on it.
 #[derive(Default)]
 pub struct FindingFilter<'a> {
@@ -370,15 +416,21 @@ impl Cache {
     }
 
     fn decrypt(&self, blob: &[u8]) -> Result<Value, String> {
-        let text = std::str::from_utf8(blob).ok().and_then(|token| unlock(&self.fernet, token));
-        text.and_then(|t| serde_json::from_slice(&t).ok()).ok_or_else(|| {
-            self.damaged.set(true);
-            format!(
-                "Could not decrypt a row in {} with the key at {} -- wrong key file, or the database was tampered with.",
-                self.db.display(),
-                self.key.display()
-            )
-        })
+        self.decrypt_bytes(blob).and_then(|text| serde_json::from_slice(&text).map_err(|_| self.unreadable()))
+    }
+
+    fn decrypt_bytes(&self, blob: &[u8]) -> Result<Vec<u8>, String> {
+        let bytes = std::str::from_utf8(blob).ok().and_then(|token| unlock(&self.fernet, token));
+        bytes.ok_or_else(|| self.unreadable())
+    }
+
+    fn unreadable(&self) -> String {
+        self.damaged.set(true);
+        format!(
+            "Could not decrypt a row in {} with the key at {} -- wrong key file, or the database was tampered with.",
+            self.db.display(),
+            self.key.display()
+        )
     }
 
     /// Stores one A1 scan and returns its id.
@@ -682,6 +734,114 @@ impl Cache {
         Ok(row.map(|payload| self.decrypt(&payload)).transpose()?.filter(|v| !v.is_null()))
     }
 
+    /// Stores a case, in place of the one with this number if there's one, and returns its
+    /// number. Of those that are over only the newest stay.
+    pub fn write_case(&self, id: Option<i64>, state: &str, payload: &Value) -> Result<i64, String> {
+        if !CASE_STATES.contains(&state) {
+            return Err(format!("a case can't be {state:?}"));
+        }
+        let (now, blob) = (now_utc(), self.encrypt(payload));
+        let store = || -> rusqlite::Result<Option<i64>> {
+            let tx = self.conn.unchecked_transaction()?;
+            let id = match id {
+                Some(id) => {
+                    let sql = "UPDATE cases SET changed_at = ?1, state = ?2, payload = ?3 WHERE id = ?4";
+                    if tx.execute(sql, params![now, state, blob, id])? == 0 {
+                        return Ok(None);
+                    }
+                    id
+                }
+                None => {
+                    let sql = "INSERT INTO cases (opened_at, changed_at, state, payload) VALUES (?1, ?1, ?2, ?3)";
+                    tx.execute(sql, params![now, state, blob])?;
+                    tx.last_insert_rowid()
+                }
+            };
+            if CASE_OVER.contains(&state) {
+                let old = "SELECT id FROM cases WHERE state = ?1 ORDER BY id DESC LIMIT -1 OFFSET ?2";
+                tx.execute(&format!("DELETE FROM cases WHERE id IN ({old})"), params![state, KEEP_CASES])?;
+            }
+            tx.commit()?;
+            Ok(Some(id))
+        };
+        store().map_err(|e| self.fail(e))?.ok_or_else(|| "there's no such case".into())
+    }
+
+    /// Newest first, all or only those in this state.
+    pub fn cases(&self, state: Option<&str>, limit: u32) -> Result<Vec<CaseRow>, String> {
+        let rows = self.query(
+            "SELECT id, opened_at, changed_at, state, payload FROM cases WHERE ?1 IS NULL OR state = ?1
+             ORDER BY id DESC LIMIT ?2",
+            params![state, limit],
+            |r| {
+                let case = CaseRow {
+                    id: r.get(0)?,
+                    opened_at: r.get(1)?,
+                    changed_at: r.get(2)?,
+                    state: r.get(3)?,
+                    payload: Value::Null,
+                };
+                Ok((case, r.get::<_, Vec<u8>>(4)?))
+            },
+        )?;
+        rows.into_iter().map(|(case, payload)| Ok(CaseRow { payload: self.decrypt(&payload)?, ..case })).collect()
+    }
+
+    /// Stores a library of cards as it came, with its signature. Only the two with the
+    /// highest versions stay.
+    pub fn write_library(&self, version: u32, signed: &[u8]) -> Result<(), String> {
+        let blob = self.fernet.encrypt(signed).into_bytes();
+        let store = || -> rusqlite::Result<()> {
+            let tx = self.conn.unchecked_transaction()?;
+            let sql = "INSERT OR REPLACE INTO libraries (version, got_at, payload) VALUES (?1, ?2, ?3)";
+            tx.execute(sql, params![version, now_utc(), blob])?;
+            let old = "SELECT version FROM libraries ORDER BY version DESC LIMIT -1 OFFSET ?1";
+            tx.execute(&format!("DELETE FROM libraries WHERE version IN ({old})"), [KEEP_LIBRARIES])?;
+            tx.commit()
+        };
+        store().map_err(|e| self.fail(e))
+    }
+
+    /// The highest version first.
+    pub fn libraries(&self) -> Result<Vec<(u32, Vec<u8>)>, String> {
+        let sql = "SELECT version, payload FROM libraries ORDER BY version DESC";
+        let rows = self.query(sql, [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        rows.into_iter().map(|(version, payload)| Ok((version, self.decrypt_bytes(&payload)?))).collect()
+    }
+
+    /// Stores what the smart helper said about a scan, in place of an earlier advice.
+    pub fn write_advice(&self, scan_id: i64, source_version: &str, advice: &Value) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO advice (scan_id, created_at, source_version, payload) VALUES (?1, ?2, ?3, ?4)",
+                params![scan_id, now_utc(), source_version, self.encrypt(advice)],
+            )
+            .map(drop)
+            .map_err(|e| self.fail(e))
+    }
+
+    pub fn advice(&self, scan_id: i64) -> Result<Option<Value>, String> {
+        let sql = "SELECT payload FROM advice WHERE scan_id = ?1";
+        let row = self.query(sql, [scan_id], |r| r.get::<_, Vec<u8>>(0))?.pop();
+        row.map(|payload| self.decrypt(&payload)).transpose()
+    }
+
+    /// Keeps a single value under a name, in place of an earlier one: "share", "sync", "model".
+    pub fn keep(&self, name: &str, value: &Value) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO kept (name, changed_at, payload) VALUES (?1, ?2, ?3)",
+                params![name, now_utc(), self.encrypt(value)],
+            )
+            .map(drop)
+            .map_err(|e| self.fail(e))
+    }
+
+    pub fn kept(&self, name: &str) -> Result<Option<Value>, String> {
+        let row = self.query("SELECT payload FROM kept WHERE name = ?1", [name], |r| r.get::<_, Vec<u8>>(0))?.pop();
+        row.map(|payload| self.decrypt(&payload)).transpose()
+    }
+
     /// Number and time of the latest scans, newest first, without reading them.
     pub fn scan_times(&self, limit: u32) -> Result<Vec<(i64, String)>, String> {
         self.query("SELECT id, scanned_at FROM scans ORDER BY id DESC LIMIT ?1", [limit], |r| r.try_into())
@@ -693,7 +853,7 @@ impl Cache {
         let old = "(SELECT id FROM scans ORDER BY id DESC LIMIT -1 OFFSET ?1)";
         let mut remove = || -> rusqlite::Result<usize> {
             let tx = self.conn.transaction()?;
-            for table in ["reports", "verdicts", "answers", "findings"] {
+            for table in ["reports", "verdicts", "answers", "advice", "findings"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE scan_id IN {old}"), [keep])?;
             }
             tx.execute(&format!("UPDATE snapshots SET source_scan_id = NULL WHERE source_scan_id IN {old}"), [keep])?;
@@ -717,6 +877,12 @@ impl Cache {
             self.report(id)?;
             self.answers(id)?;
             self.verdict(id)?;
+            self.advice(id)?;
+        }
+        self.cases(None, u32::MAX)?;
+        self.libraries()?;
+        for name in self.query("SELECT name FROM kept", [], |r| r.get::<_, String>(0))? {
+            self.kept(&name)?;
         }
         self.findings(&FindingFilter::default())?;
         self.fixes(None, u32::MAX)?;
@@ -802,13 +968,26 @@ fn selftest_in(db: &Path, key: &Path) -> Result<(), String> {
     let no_verdict = cache.verdict(scan_id)?;
     cache.write_verdict(scan_id, "selftest", &state)?;
 
+    cache.write_advice(scan_id, "selftest", &state)?;
+    cache.write_case(None, "open", &state)?;
+    cache.write_library(1, SECRET.as_bytes())?;
+    cache.keep("selftest", &state)?;
+
     let scan = cache.scan(scan_id)?.ok_or("the scan wasn't found again")?;
     let found = cache.findings(&FindingFilter { scan_id: Some(scan_id), ..Default::default() })?;
     let snapshot = cache.snapshot(snapshot_id)?.ok_or("the snapshot wasn't found again")?;
     let fix = cache.fixes(Some("selftest_finding"), 1)?.pop().ok_or("the fix wasn't found again")?;
     let report = cache.report(scan_id)?.ok_or("the report wasn't found again")?;
     let (answers, verdict) = (cache.answers(scan_id)?, cache.verdict(scan_id)?);
+    let (advice, case) = (cache.advice(scan_id)?, cache.cases(Some("open"), 1)?.pop().map(|case| case.payload));
+    let (libraries, kept) = (cache.libraries()?, cache.kept("selftest")?);
     drop(cache);
+    if [&advice, &case, &kept].iter().any(|found| found.as_ref() != Some(&state)) {
+        return Err("the advice, the case or the kept value came back different".into());
+    }
+    if libraries != [(1, SECRET.into())] {
+        return Err("the library came back different".into());
+    }
     // As text, because the order counts.
     let (answers, expected) = (answers.to_string(), json!({"last": "x", "first": SECRET}).to_string());
     if answers != expected {
@@ -1121,6 +1300,10 @@ mod tests {
             cache.write_verdict(scan, "v", &json!({"n": i})).unwrap();
             cache.write_snapshot("t", "k", &json!({"n": i}), Some("why"), Some(scan)).unwrap();
             cache.start_fix("f", "r", "a", "fixed", &json!({"n": i})).unwrap();
+            cache.write_advice(scan, "v", &json!({"n": i})).unwrap();
+            cache.write_case(None, "open", &json!({"n": i})).unwrap();
+            cache.write_library(i + 1, b"signed").unwrap();
+            cache.keep(["share", "sync"][i as usize], &json!({"n": i})).unwrap();
         }
     }
 
@@ -1129,10 +1312,16 @@ mod tests {
         let reports: Vec<_> = scans.iter().map(|s| cache.report(s.id)).collect::<Result<_, _>>()?;
         let answers: Vec<_> = scans.iter().map(|s| cache.answers(s.id)).collect::<Result<_, _>>()?;
         let verdicts: Vec<_> = scans.iter().map(|s| cache.verdict(s.id)).collect::<Result<_, _>>()?;
+        let advice: Vec<_> = scans.iter().map(|s| cache.advice(s.id)).collect::<Result<_, _>>()?;
+        let kept: Vec<_> = ["share", "sync"].iter().map(|name| cache.kept(name)).collect::<Result<_, _>>()?;
         Ok(scans.len()
             + reports.iter().flatten().count()
             + answers.iter().map(|a| a.as_object().unwrap().len()).sum::<usize>()
             + verdicts.iter().flatten().count()
+            + advice.iter().flatten().count()
+            + cache.cases(None, 99)?.len()
+            + cache.libraries()?.len()
+            + kept.iter().flatten().count()
             + cache.findings(&FindingFilter::default())?.len()
             + cache.fixes(None, 99)?.len()
             + cache.snapshots(None, None, 99)?.len())
@@ -1152,7 +1341,7 @@ mod tests {
             let (cache, moved) = Cache::open_or_replace(&db, &key).unwrap_or_else(|e| panic!("{len} bytes: {e}"));
             // Only the last byte may be missed, and only if nothing was in it.
             let Some(moved) = moved else {
-                assert!(part == 11 && read_all(&cache) == Ok(14), "{len} of {} bytes went unnoticed", good_db.len());
+                assert!(part == 11 && read_all(&cache) == Ok(22), "{len} of {} bytes went unnoticed", good_db.len());
                 continue;
             };
             assert_eq!(read_all(&cache), Ok(0));
@@ -1178,13 +1367,16 @@ mod tests {
     #[test]
     fn a_damaged_row_is_found_at_the_start() {
         let mut blocked = Vec::new();
-        for table in ["scans", "findings", "reports", "snapshots", "fixes", "answers", "verdicts"] {
+        let new = ["advice", "cases", "libraries", "kept"];
+        for table in
+            ["scans", "findings", "reports", "snapshots", "fixes", "answers", "verdicts"].into_iter().chain(new)
+        {
             for row in 1..=2 {
                 let t = Temp::new(&format!("row-{table}{row}"));
                 let (db, key) = t.paths();
                 fill(&mut Cache::open(&db, &key).unwrap());
-                let id = if ["reports", "verdicts"].contains(&table) { "scan_id" } else { "id" };
-                let damage = format!("UPDATE {table} SET payload = zeroblob(100) WHERE {id} = {row}");
+                // The row's own number, whatever its column is called.
+                let damage = format!("UPDATE {table} SET payload = zeroblob(100) WHERE rowid = {row}");
                 assert_eq!(connect(&db).unwrap().execute(&damage, []).unwrap(), 1);
                 let (cache, _) = Cache::open_or_replace(&db, &key).unwrap();
                 if read_all(&cache).is_err() {
@@ -1227,7 +1419,7 @@ mod tests {
         let t = Temp::new("older");
         let (db, key) = t.paths();
         fill(&mut Cache::open(&db, &key).unwrap());
-        for missing in ["verdicts", "answers", "reports", "fixes"] {
+        for missing in ["kept", "advice", "libraries", "cases", "verdicts", "answers", "reports", "fixes"] {
             connect(&db).unwrap().execute_batch(&format!("DROP TABLE {missing}")).unwrap();
             let (cache, moved) = Cache::open_or_replace(&db, &key).unwrap();
             assert!(moved.is_none() && cache.scans(9).unwrap().len() == 2);
@@ -1236,6 +1428,10 @@ mod tests {
             cache.start_fix("f", "r", "a", "fixed", &json!({})).unwrap();
             cache.write_answer(latest, "q", Some("b")).unwrap();
             cache.write_verdict(latest, "v", &json!({})).unwrap();
+            cache.write_case(None, "open", &json!({})).unwrap();
+            cache.write_library(9, b"x").unwrap();
+            cache.write_advice(latest, "v", &json!({})).unwrap();
+            cache.keep("share", &json!({})).unwrap();
             assert!(read_all(&cache).is_ok());
         }
     }
@@ -1258,6 +1454,91 @@ mod tests {
         cache.write_answer(ids[0], "q", None).unwrap();
         cache.write_verdict(ids[0], "v", &Value::Null).unwrap();
         assert_eq!((cache.answers(ids[0]).unwrap(), cache.verdict(ids[0]).unwrap()), (json!({}), None));
+    }
+
+    #[test]
+    fn an_advice_goes_with_its_scan() {
+        let t = Temp::new("advice");
+        let (db, key) = t.paths();
+        let mut cache = Cache::open(&db, &key).unwrap();
+        fill(&mut cache);
+        cache.write_advice(2, "v", &json!({"state": "done"})).unwrap();
+        assert_eq!(cache.advice(2).unwrap(), Some(json!({"state": "done"})), "the newer one counts");
+        assert!(cache.write_advice(99, "v", &json!({})).is_err(), "there's no such scan");
+        assert_eq!(cache.advice(99).unwrap(), None);
+        assert_eq!(cache.remove_old_scans(1).unwrap(), 1);
+        assert_eq!((cache.advice(1).unwrap(), cache.advice(2).unwrap().is_some()), (None, true));
+        // What doesn't belong to a scan stays.
+        assert_eq!((cache.cases(None, 9).unwrap().len(), cache.libraries().unwrap().len()), (2, 2));
+    }
+
+    #[test]
+    fn a_case_goes_through_its_states() {
+        let t = Temp::new("cases");
+        let (db, key) = t.paths();
+        let cache = Cache::open(&db, &key).unwrap();
+        let first = cache.write_case(None, "open", &json!({"n": 1})).unwrap();
+        let second = cache.write_case(None, "open", &json!({"n": 2})).unwrap();
+        let opened = cache.cases(None, 9).unwrap().pop().unwrap().opened_at;
+        assert_eq!(cache.write_case(Some(first), "waiting", &json!({"n": 3})).unwrap(), first);
+        let ids = |state| cache.cases(state, 9).unwrap().iter().map(|case| case.id).collect::<Vec<_>>();
+        assert_eq!((ids(None), ids(Some("open")), ids(Some("sent"))), (vec![second, first], vec![second], vec![]));
+        let case = cache.cases(Some("waiting"), 9).unwrap().pop().unwrap();
+        assert_eq!((case.payload, &case.state[..], &case.opened_at), (json!({"n": 3}), "waiting", &opened));
+        assert!(case.changed_at >= opened);
+        assert_eq!(cache.cases(None, 1).unwrap().len(), 1);
+        // Neither a state nor a case that doesn't exist.
+        assert!(cache.write_case(None, "lost", &json!({})).is_err());
+        assert!(cache.write_case(Some(99), "open", &json!({})).is_err());
+        assert_eq!(cache.cases(None, 9).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn only_the_newest_cases_that_are_over_stay() {
+        let t = Temp::new("over");
+        let (db, key) = t.paths();
+        let cache = Cache::open(&db, &key).unwrap();
+        for state in CASE_STATES {
+            for n in 0..KEEP_CASES + 3 {
+                cache.write_case(None, state, &json!({"n": n})).unwrap();
+            }
+        }
+        for state in CASE_STATES {
+            let left = cache.cases(Some(state), 99).unwrap();
+            let expected = if CASE_OVER.contains(&state) { KEEP_CASES } else { KEEP_CASES + 3 };
+            assert_eq!((left.len() as u32, &left[0].payload["n"]), (expected, &json!(KEEP_CASES + 2)), "{state}");
+        }
+    }
+
+    #[test]
+    fn the_two_newest_libraries_are_kept_as_they_came() {
+        let t = Temp::new("libraries");
+        let (db, key) = t.paths();
+        let cache = Cache::open(&db, &key).unwrap();
+        assert_eq!(cache.libraries().unwrap(), []);
+        // Any bytes, also such that are no text.
+        cache.write_library(4, b"four").unwrap();
+        cache.write_library(6, &[0, 255, 10]).unwrap();
+        cache.write_library(5, b"five").unwrap();
+        assert_eq!(cache.libraries().unwrap(), [(6, vec![0, 255, 10]), (5, b"five".to_vec())]);
+        cache.write_library(5, b"again").unwrap();
+        cache.write_library(u32::MAX, b"last").unwrap();
+        assert_eq!(cache.libraries().unwrap(), [(u32::MAX, b"last".to_vec()), (6, vec![0, 255, 10])]);
+    }
+
+    #[test]
+    fn a_kept_value_takes_the_place_of_the_last_one() {
+        let t = Temp::new("kept");
+        let (db, key) = t.paths();
+        let cache = Cache::open(&db, &key).unwrap();
+        assert_eq!(cache.kept("share").unwrap(), None);
+        cache.keep("share", &json!({"yes": false})).unwrap();
+        cache.keep("sync", &json!({"last_try": "x"})).unwrap();
+        cache.keep("share", &json!({"yes": true, "text": 1})).unwrap();
+        drop(cache);
+        let cache = Cache::open(&db, &key).unwrap();
+        assert_eq!(cache.kept("share").unwrap(), Some(json!({"yes": true, "text": 1})));
+        assert_eq!(cache.kept("sync").unwrap(), Some(json!({"last_try": "x"})));
     }
 
     /// The first start, with a double click.

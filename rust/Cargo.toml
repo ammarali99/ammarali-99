@@ -18,6 +18,8 @@ self-test = ["window"]
 # The app on Android: the library that the Java part in android/ loads.
 # cargo ndk ... build --lib --profile phone --no-default-features --features phone
 phone = ["dep:jni"]
+# A7 also speaks with a server on this computer, for the tests. Never in what customers get.
+test-server = []
 
 [lib]
 name = "phone"
@@ -57,6 +59,14 @@ name = "a6_cache"
 path = "a6_cache.rs"
 
 [[bin]]
+name = "a7_sync"
+path = "a7_sync.rs"
+
+[[bin]]
+name = "ai1_advisor"
+path = "ai1_advisor.rs"
+
+[[bin]]
 name = "credential_manager"
 path = "credential_manager.rs"
 
@@ -68,6 +78,8 @@ path = "manager.rs"
 # For talking to routers in their own way (router.rs): aes, base64, cbc, hmac, md-5,
 # rsa, sha1. Routers ask for old kinds. The app's own files are locked by fernet.
 aes = "0.8.4"
+# Signatures and checksums for A7. `ureq` brings it along anyway, with the same features.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 cbc = { version = "0.1.2", features = ["alloc"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

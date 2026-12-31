@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}New version{% endblock %}
+{% macro card(title, id) %}{% if id %}{{ title }} <span class="id">{{ id }}</span>{% else %}no card{% endif %}{% endmacro %}
+{% block main %}
+<h1>New version</h1>
+<div class="box"><h2>What changes compared with version {{ used }}</h2>
+{% if changes %}<table>
+{% for d in changes %}<tr><td><b>{{ d.title }}</b> <span class="id">{{ d.id }}</span>{% if d.fields %}<br><small class="soft">{% for f in d.fields %}{{ plain.FIELDS.get(f, f) }}{% if not loop.last %}, {% endif %}{% endfor %}</small>{% endif %}</td><td class="n"><span class="chip warn">{{ d.kind }}</span></td></tr>{% endfor %}
+</table>{% else %}<p>Nothing. <a href="/cards">Change a card</a> first.</p>{% endif %}
+</div>
+{% if moved %}<div class="box"><h2>Real situations that get another card</h2><table>
+{% for m in moved[:20] %}<tr><td><a href="/situations/{{ m.key }}">{{ m.n }} {{ "case" if m.n == 1 else "cases" }}</a><br><small>{{ m.old or "no card" }} → {{ m.new or "no card" }}</small></td></tr>{% endfor %}
+</table>{% if moved | length > 20 %}<p class="soft">And {{ moved | length - 20 }} more.</p>{% endif %}</div>{% endif %}
+
+<div class="box"><h2>The check</h2>
+{% if checked.problem %}<p class="bad">These cards can't be used: {{ checked.problem }}</p>
+{% elif checked.wrong %}<p class="bad">{{ checked.wrong | length }} of {{ checked.situations }} tests {{ "fails" if checked.wrong | length == 1 else "fail" }}. Most often a card stands too far up, or needs one sign more.</p>
+{% else %}<p class="good">Clean: all {{ checked.situations }} tests get the card they should.</p>{% endif %}
+</div>
+{% if went_back and checked.wrong | length > 1 %}
+<form class="box" method="post" action="/version/tests">{{ hidden() }}<h2>You're going back to earlier cards</h2>
+<p>These cards were checked and used once. Tests that came later expect something else.</p>
+<label for="why-all">Why all of these tests should expect the earlier cards again</label><input type="text" id="why-all" name="why" maxlength="500" required>
+<div class="row"><button name="what" value="all">Change all {{ checked.wrong | length }}</button></div></form>
+{% endif %}
+{% for t in checked.wrong %}
+<div class="box"><h2>{{ t.name }}</h2>
+<p>Should get: <b>{{ card(t.expected_title, t.card) }}</b><br>Gets now: <b>{{ card(t.got_title, t.got) }}</b></p>
+<p class="small soft">{{ t.signs | map("sign_words") | join(" · ") }}</p>
+{% if t.why %}<p class="small">Changed before: {{ t.why }}</p>{% endif %}
+<details><summary>Change what this test expects</summary>
+<form method="post" action="/version/tests">{{ hidden() }}<input type="hidden" name="test" value="{{ t.id }}"><input type="hidden" name="got" value="{{ t.got or "" }}">
+<p class="small soft">Only if the new answer is really the better one. Otherwise change the cards.</p>
+<label for="why-{{ t.id }}">Why is “{{ t.got_title }}” right here?</label><input type="text" id="why-{{ t.id }}" name="why" maxlength="500" required>
+<div class="row"><button name="what" value="one">Expect this from now on</button></div></form></details>
+</div>
+{% endfor %}
+{% if changes and checked.ok %}
+<form class="box" method="post" action="/version">{{ hidden() }}
+<label for="why">What changes, and why?</label><input type="text" id="why" name="why" maxlength="500" value="{{ why }}" required>
+<p class="small soft">One line, for yourself in a year.</p>
+<div class="row"><button class="main">Check and make version {{ version }}</button></div></form>
+{% endif %}
+{% endblock %}
