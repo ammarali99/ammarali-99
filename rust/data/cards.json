@@ -1,6 +1,6 @@
 {
-"format": 1,
-"version": 1,
+"format": 2,
+"version": 2,
 "cards": [
   {"id": "airplane",
    "all": ["problem:phone_airplane_mode"], "any": [], "none": [],
@@ -315,7 +315,7 @@
   {"id": "company_up",
    "all": ["router_answers", "internet_down", "wan_up"], "any": [], "none": [],
    "finding": ["internet_unreachable"], "who": "company", "sure": "probably", "place": "internet", "severity": "critical",
-   "show": ["wan_up", "link_up", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
+   "show": ["told_restarted", "wan_up", "link_up", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": null, "tell": "company",
    "text": {
      "title": {"en": "The problem is probably at your internet company", "ar": "المشكلة على الأغلب عند شركة الإنترنت"},
      "meaning": {"en": "Your router is connected to the company, but no internet comes through.", "ar": "الراوتر متصل بالشركة، لكن الإنترنت لا يصل."},
@@ -326,7 +326,7 @@
   {"id": "company_light",
    "all": ["router_answers", "internet_down", "told_no_red"], "any": [], "none": [],
    "finding": ["internet_unreachable"], "who": "company", "sure": "probably", "place": "internet", "severity": "critical",
-   "show": ["told_no_red", "wan_down", "link_up", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
+   "show": ["told_restarted", "told_no_red", "wan_down", "link_up", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": null, "tell": "company",
    "text": {
      "title": {"en": "The problem is probably at your internet company", "ar": "المشكلة على الأغلب عند شركة الإنترنت"},
      "meaning": {"en": "Your Wi-Fi, the router and the fibre light look fine, but no internet arrives. An unpaid subscription can also be the reason.", "ar": "الواي فاي والراوتر وضوء الفايبر سليمة، لكن الإنترنت لا يصل. قد يكون السبب أيضاً اشتراكاً غير مدفوع."},
@@ -337,7 +337,7 @@
   {"id": "line_or_company",
    "all": ["router_answers", "internet_down", "told_no_light"], "any": [], "none": [],
    "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
-   "show": ["told_no_light", "wan_down", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
+   "show": ["told_restarted", "told_no_light", "wan_down", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": null, "tell": "company",
    "text": {
      "title": {"en": "The line or the internet company", "ar": "الخط أو شركة الإنترنت"},
      "meaning": {"en": "Your Wi-Fi and router work, but no internet arrives. From here the app can't tell which of the two it is.", "ar": "الواي فاي والراوتر يعملان، لكن الإنترنت لا يصل. لا يستطيع التطبيق معرفة أيهما السبب."},
@@ -348,7 +348,7 @@
   {"id": "ask_light",
    "all": ["router_answers", "internet_down"], "any": [], "none": [],
    "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
-   "show": ["on_wifi", "router_answers", "internet_down", "wan_down"], "button": false, "question": "light", "tell": "company",
+   "show": ["told_restarted", "on_wifi", "router_answers", "internet_down", "wan_down"], "button": false, "restart": true, "question": "light", "tell": "company",
    "text": {
      "title": {"en": "No internet reaches your router", "ar": "الإنترنت لا يصل إلى الراوتر"},
      "meaning": {"en": "Your Wi-Fi works and the router answers. One look at the fibre box tells more.", "ar": "الواي فاي يعمل والراوتر يستجيب. نظرة واحدة إلى جهاز الفايبر توضح أكثر."},
@@ -364,7 +364,7 @@
   {"id": "names",
    "all": ["on_wifi"], "any": ["problem:dns_not_resolving", "problem:dns_not_configured"], "none": [],
    "finding": ["dns_not_resolving", "dns_not_configured"], "who": null, "sure": "unsure", "place": null, "severity": "critical",
-   "show": ["on_wifi"], "button": true, "question": null, "tell": null,
+   "show": ["told_restarted", "on_wifi"], "button": true, "restart": true, "question": null, "tell": null,
    "text": null}
 ]
 }

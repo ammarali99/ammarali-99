@@ -142,7 +142,7 @@ jobs:
             android: google_apis_playstore
             only: release
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 70
     continue-on-error: ${{ matrix.api == 37 }}
     defaults:
       run:
@@ -160,6 +160,8 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      # The emulator finds this computer at the address of its router. A pretend one answers there, on a router's port.
+      - run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80
       # Newer ones are called 37.0, or only come with 16 KB pages.
       - name: Find the system image
         id: image

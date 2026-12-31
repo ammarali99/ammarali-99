@@ -7,6 +7,7 @@
 //!             that need no question, and A5 updates the report
 //!   an answer on a phone: A2 says again who is at fault, then A5. No new scan
 //!   a repair: A3 (which uses A4), then A5
+//!   a restart of the router from a phone: A3, then A5 and a new check
 //!   a rollback: A3 (with what A4 found different), then A5
 //!
 //! Every step of a check works on the same scan number. One job runs at a time.
@@ -22,8 +23,10 @@
 //!
 //! CHANGELOG
 //! 0.5.0 -- The page gets what the last check found out about the router, and the
-//!          text of the router check to send. In the making: the button, the question
-//!          and the password for restarting the router from a phone.
+//!          text of the router check to send. On a phone a button restarts the
+//!          router, after a question that takes the router's password. It's kept only
+//!          if the router took it and the person wants that. A restart that was going
+//!          on when Android ended the app is watched to its end the next time.
 //! 0.4.0 -- On a phone: a check can be for the internet at home or for mobile data, a
 //!          person can answer the app's questions about the latest check, and A2's
 //!          verdict is saved before every report. After joining a Wi-Fi the whole
@@ -51,7 +54,7 @@ pub mod a3_fix;
 #[path = "a5_report.rs"]
 pub mod a5_report;
 #[path = "credential_manager.rs"]
-mod credential_manager;
+pub mod credential_manager;
 
 use a3_fix::a4_rollback::Comparison;
 use a3_fix::a4_rollback::a1_discovery::a6_cache::{Cache, Fix, Scan};
@@ -59,11 +62,11 @@ use a3_fix::a4_rollback::a1_discovery::router;
 use a3_fix::a4_rollback::a1_discovery::util::Os;
 use a3_fix::a4_rollback::a1_discovery::{self, Skip};
 use a3_fix::a4_rollback::diff::Difference;
-use a3_fix::{Button, Computer, Engine, Progress, Status, Step, Work, a2_rules, a4_rollback};
+use a3_fix::{Button, Computer, CutOff, Engine, Progress, RestartStep, Status, Step, Work, a2_rules, a4_rollback};
 pub use a5_report::Lang;
 use a5_report::Text;
 use clap::Parser;
-use credential_manager::{Login, Vault};
+use credential_manager::{KeyLock, Login, SystemLock, Vault};
 use serde_json::{Value, json};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -101,6 +104,10 @@ pub trait Machine: Send + Sync {
     /// The language to start with.
     fn lang(&self) -> &'static str {
         "en"
+    }
+    /// What locks the key of the saved logins.
+    fn key_lock(&self) -> Box<dyn KeyLock> {
+        Box::new(SystemLock)
     }
     /// The app's version.
     fn version(&self) -> &'static str {
@@ -247,8 +254,10 @@ pub struct Manager {
     /// Whether A1 is at work, and whether the customer doesn't want to wait for it.
     scanning: AtomicBool,
     stop: AtomicBool,
-    /// The running job's last event, for a page that is opened in the middle of it.
-    now: Mutex<Value>,
+    /// The running job's last event and its time, for a page that is opened in the middle.
+    now: Mutex<(Value, Instant)>,
+    /// A restart of the router that was going on when the app was closed.
+    unfinished: Mutex<Option<Fix>>,
     /// Held while the state is read and shown, so an older one never comes last.
     showing: Mutex<()>,
     /// Held while the settings are read, changed and saved.
@@ -329,7 +338,7 @@ struct Busy<'a>(&'a Manager);
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        *locked(&self.0.now) = Value::Null;
+        locked(&self.0.now).0 = Value::Null;
         self.0.changing.store(false, Ordering::SeqCst);
         self.0.busy.store(false, Ordering::SeqCst);
     }
@@ -354,7 +363,8 @@ impl Manager {
             closing: AtomicBool::new(false),
             scanning: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            now: Mutex::new(Value::Null),
+            now: Mutex::new((Value::Null, Instant::now())),
+            unfinished: Mutex::new(None),
             showing: Mutex::new(()),
             saving: Mutex::new(()),
             pause: Mutex::new(None),
@@ -397,6 +407,21 @@ impl Manager {
                 "أهلاً بعودتك. افحص مرة أخرى لترى إن حُلّت المشكلة.",
             ));
         }
+        if manager.on_phone() {
+            match a3_fix::cut_off_restart(&cache)? {
+                None => {}
+                Some(CutOff::Watchable(fix)) => *locked(&manager.unfinished) = Some(*fix),
+                Some(CutOff::BeforeSending) => {
+                    *locked(&manager.notice) = Some(text(
+                        "It was interrupted before the router was restarted.",
+                        "انقطعت العملية قبل إعادة تشغيل الراوتر.",
+                    ));
+                }
+                Some(CutOff::TooLate) => {
+                    *locked(&manager.notice) = Some(a5_report::describe_restart_end("cut_off"));
+                }
+            }
+        }
         Ok(manager)
     }
 
@@ -416,7 +441,54 @@ impl Manager {
     }
     fn vault(&self) -> Result<Vault, String> {
         check_folder(&self.folder)?;
-        Vault::open(&self.folder.join(credential_manager::DEFAULT_FILE))
+        Vault::open_with(&self.vault_file(), &*self.machine.key_lock())
+    }
+    fn vault_file(&self) -> PathBuf {
+        self.folder.join(credential_manager::DEFAULT_FILE)
+    }
+
+    /// The saved logins on a phone, if there are any. It holds nothing that can't be
+    /// typed again, so one that Android can't open any more is removed.
+    fn phone_vault(&self) -> Option<Vault> {
+        check_folder(&self.folder).ok()?;
+        if !Vault::exists(&self.vault_file()) {
+            return None;
+        }
+        let vault = self.vault();
+        if vault.is_err() {
+            let _ = Vault::erase(&self.vault_file());
+        }
+        vault.ok()
+    }
+
+    /// The saved login of this check's router, and of no other one at its address.
+    fn router_login(&self, scan: &Value) -> Option<router::Login> {
+        let key = router_key(scan)?;
+        let vault = self.phone_vault()?;
+        let login = vault.of_router(|saved| router::is_same(saved, &key))?;
+        Some(router::Login { username: login.username.clone(), password: login.password.clone() })
+    }
+
+    /// Keeps the login of this check's router, or removes it. Without any the files go too.
+    fn save_router_login(&self, scan: &Value, login: Option<&router::Login>) -> Result<(), String> {
+        let Some(key) = router_key(scan) else { return Ok(()) };
+        let login = login.map(|login| Login {
+            device: scan["gateway"].as_str().unwrap_or_default().into(),
+            username: login.username.clone(),
+            password: login.password.clone(),
+            router: key.clone(),
+        });
+        // Looked at first: what can't be opened makes room for the new one.
+        let mut vault = match self.phone_vault() {
+            Some(vault) => vault,
+            None if login.is_none() => return Ok(()),
+            None => self.vault()?,
+        };
+        vault.set_router(|saved| router::is_same(saved, &key), login)?;
+        if vault.list().next().is_none() {
+            Vault::erase(&self.vault_file())?;
+        }
+        Ok(())
     }
 
     fn start(&self) -> Result<Busy<'_>, Problem> {
@@ -486,7 +558,7 @@ impl Manager {
     /// up data every time.
     pub fn check(&self, quick: bool, by_itself: bool) -> Done {
         let _busy = self.start()?;
-        self.check_now(quick, by_itself, None)
+        self.check_now(quick, by_itself, None, None)
     }
 
     /// A check on a phone for what the person wants to fix: "home" or "mobile".
@@ -495,10 +567,11 @@ impl Manager {
             return Err(Problem::from(format!("unknown goal {goal:?}")));
         }
         let _busy = self.start()?;
-        self.check_now(quick, false, goal)
+        self.check_now(quick, false, goal, None)
     }
 
-    fn check_now(&self, quick: bool, by_itself: bool, goal: Option<&str>) -> Done {
+    /// `restarted` is the address of the router that the app has just restarted.
+    fn check_now(&self, quick: bool, by_itself: bool, goal: Option<&str>, restarted: Option<&str>) -> Done {
         let goal = goal.filter(|_| self.on_phone());
         self.show(json!({"type": "check", "stage": "computer"}));
         let skip = Skip {
@@ -529,6 +602,10 @@ impl Manager {
         *locked(&self.results) = json!({});
         if let Some(goal) = goal.filter(|_| off_wifi(&scan)) {
             cache.write_answer(scan_id, "goal", Some(goal))?;
+        }
+        if restarted.is_some_and(|router| scan["gateway"] == router) && scan["phone"]["checked"] == "wifi" {
+            // So that nobody is told to do it again.
+            cache.write_answer(scan_id, a2_rules::RESTARTED, Some("yes"))?;
         }
         if !errors.is_empty() {
             self.show(json!({"type": "error", "text": text(
@@ -620,33 +697,40 @@ impl Manager {
         describe(status.name())
     }
 
+    /// Shows how far a repair is.
+    fn say(&self, finding_id: &Value, progress: Progress) {
+        // The page may show something else while the customer is away.
+        let visiting = matches!(&progress, Progress::Doing(step) if matches!(step.work, Work::Visit(_)));
+        let shown = match &progress {
+            Progress::Doing(_) if visiting => {
+                text("Do the step in Settings, then come back here.", "نفّذ الخطوة في الإعدادات ثم عُد إلى هنا.")
+            }
+            Progress::CheckingAgain => text("Checking if it's solved...", "جارٍ التحقق من حل المشكلة..."),
+            Progress::Checking => text("Checking the problem...", "جارٍ التحقق من المشكلة..."),
+            Progress::Doing(step) => {
+                let what = step_text(step);
+                Text { en: format!("{}...", what.en), ar: format!("{}...", what.ar) }
+            }
+            Progress::Waiting(_) => text("Waiting for the connection...", "بانتظار الاتصال..."),
+            Progress::Restart { step, join, .. } => a5_report::describe_restart_step(step.name(), *join),
+            Progress::Note(note) => {
+                text(note, "تعذر حفظ نتيجة الإصلاح.") // The only note there is.
+            }
+        };
+        let mut event = json!({"type": "repair", "finding_id": finding_id, "text": shown});
+        if visiting {
+            event["waiting"] = json!(true);
+        }
+        if let Progress::Restart { step, since, join } = progress {
+            (event["step"], event["since"], event["join"]) = (json!(step.name()), json!(since), json!(join));
+        }
+        self.show(event);
+    }
+
     /// Lets A3 work on one problem and remembers how it ended.
     fn repair(&self, cache: &Cache, finding: &Value, ask: &dyn Fn(&Step) -> bool) -> Result<Status, Problem> {
         let id = &finding["finding_id"];
-        let say = |progress: Progress| {
-            // The page may show something else while the customer is away.
-            let visiting = matches!(&progress, Progress::Doing(step) if matches!(step.work, Work::Visit(_)));
-            let shown = match &progress {
-                Progress::Doing(_) if visiting => {
-                    text("Do the step in Settings, then come back here.", "نفّذ الخطوة في الإعدادات ثم عُد إلى هنا.")
-                }
-                Progress::CheckingAgain => text("Checking if it's solved...", "جارٍ التحقق من حل المشكلة..."),
-                Progress::Checking => text("Checking the problem...", "جارٍ التحقق من المشكلة..."),
-                Progress::Doing(step) => {
-                    let what = step_text(step);
-                    Text { en: format!("{}...", what.en), ar: format!("{}...", what.ar) }
-                }
-                Progress::Waiting(_) => text("Waiting for the connection...", "بانتظار الاتصال..."),
-                Progress::Note(note) => {
-                    text(note, "تعذر حفظ نتيجة الإصلاح.") // The only note there is.
-                }
-            };
-            let mut event = json!({"type": "repair", "finding_id": id, "text": shown});
-            if visiting {
-                event["waiting"] = json!(true);
-            }
-            self.show(event);
-        };
+        let say = |progress: Progress| self.say(id, progress);
         let computer = self.machine.computer();
         let report = Engine { pc: computer.as_ref(), cache, ask, say: &say }.fix(finding)?;
         let result = json!({
@@ -677,10 +761,15 @@ impl Manager {
             let report = cache.report(scan_id)?.unwrap_or_default();
             let first = &report["problems"][0];
             let verdict = if first["finding_id"] == finding_id { &first["verdict"] } else { &Value::Null };
-            let blocked = self.restart_blocked(&cache, &scan.discovery)?;
+            let blocked = a3_fix::blocked(&cache, &scan.discovery)?;
             let offers = a3_fix::offers(self.machine.os(), rule, verdict, &scan.discovery, blocked);
             if offers.first().is_some_and(|offer| offer.button == Button::Restart) {
-                return self.restart_router(&cache, finding, &scan.discovery);
+                return self.restart_router(&cache, finding, &scan, lock);
+            }
+            if let (Some(why), [], true) =
+                (blocked, &offers[..], a3_fix::can_restart(Os::Android, verdict, &scan.discovery))
+            {
+                return Err(Problem { plain: a5_report::describe_blocked(why), technical: why.into() });
             }
         }
         let status = self.repair(&cache, finding, &|step| match step.work {
@@ -700,53 +789,119 @@ impl Manager {
                 let goal = cache.answers(scan_id)?["goal"].as_str().map(str::to_string);
                 // The phone may be at home now, so there's a router to look at.
                 let joined = ["phone_on_mobile_data", "phone_not_connected", "wifi_radio_software_off"].contains(&rule);
-                self.check_now(!joined, false, goal.as_deref())?;
+                self.check_now(!joined, false, goal.as_deref(), None)?;
             }
         }
         Ok(status)
     }
 
-    /// Why the router of this check may not be restarted now: "twice" or "tries". The
-    /// limits aren't built yet, and neither is what they would stop.
-    fn restart_blocked(&self, _cache: &Cache, _scan: &Value) -> Result<Option<&'static str>, String> {
-        Ok(None)
-    }
-
-    /// Whether the password of this router is saved. None is saved yet.
-    fn has_router_login(&self, _scan: &Value) -> bool {
-        false
-    }
-
     /// Asks, with the password if there's none saved, and lets A3 restart the router.
-    /// Only the question is built: A3 doesn't restart anything yet, and what was typed
-    /// is forgotten here.
-    fn restart_router(&self, cache: &Cache, finding: &Value, scan: &Value) -> Result<Status, Problem> {
-        let saved = self.has_router_login(scan);
+    fn restart_router(
+        &self,
+        cache: &Cache,
+        finding: &Value,
+        scan: &Scan,
+        lock: std::fs::File,
+    ) -> Result<Status, Problem> {
+        let found = &scan.discovery;
+        let saved = self.router_login(found);
         let words = a5_report::describe_restart();
         let question = json!({
             "type": "question", "kind": "restart", "undo": false,
             "text": words.what, "about": words.about, "yes": words.button,
-            "router": router::name(&scan["router"]), "saved": saved,
-            "asks_name": router::asks_name(&scan["router"]), "name": "admin",
+            "router": router::name(&found["router"]), "saved": saved.is_some(),
+            "asks_name": router::asks_name(&found["router"]), "name": "admin",
         });
-        let answer = self.ask_for(question, true, !saved);
-        let Some(typed) = answer.typed.filter(|_| answer.yes) else { return Ok(Status::NeedsYes) };
-        let username = if typed.name.trim().is_empty() { "admin".into() } else { typed.name };
-        let login = router::Login { username, password: typed.password };
+        let answer = self.ask_for(question, true, saved.is_none());
+        if !answer.yes {
+            return Ok(Status::NeedsYes);
+        }
+        let (typed, remember) = match answer.typed {
+            Some(Typed { name, password, remember }) => {
+                let username = if name.trim().is_empty() { "admin".into() } else { name };
+                (Some(router::Login { username, password }), remember)
+            }
+            None => (None, false),
+        };
+        let is_typed = typed.is_some();
+        let Some(login) = typed.or(saved) else { return Ok(Status::NeedsYes) };
+
+        let id = &finding["finding_id"];
+        // Not kept before the router took it, and a phone that can't keep it asks again.
+        let accepted = || {
+            if is_typed {
+                let _ = self.save_router_login(found, remember.then_some(&login));
+            }
+        };
+        let say = |progress: Progress| self.say(id, progress);
         let computer = self.machine.computer();
-        let engine = Engine { pc: computer.as_ref(), cache, ask: &|_| false, say: &|_| {} };
-        let (status, reason) = engine.restart_router(finding, scan, &login)?;
-        let (id, text) = (&finding["finding_id"], a5_report::describe_restart_end(&reason));
-        let result = json!({"status": status.name(), "text": text, "technical": reason});
-        locked(&self.results)[id.as_str().unwrap_or_default()] = result;
-        self.show(self.state()?);
-        self.show(json!({"type": "visited", "finding_id": id, "status": status.name(), "text": text}));
+        let engine = Engine { pc: computer.as_ref(), cache, ask: &|_| false, say: &say };
+        let (status, reason) = engine.restart_router(finding, found, &login, &accepted)?;
+        if !is_typed && reason == router::Trouble::WrongPassword.name() {
+            self.save_router_login(found, None)?;
+        }
+        self.after_restart(cache, id, &found["gateway"], status, reason, lock)?;
         Ok(status)
     }
 
-    /// Removes the saved password of the latest check's router. There's none yet.
-    fn forget_router(&self) -> Done {
+    /// Tells how a restart ended, and checks again if that can show something new.
+    fn after_restart(
+        &self,
+        cache: &Cache,
+        finding_id: &Value,
+        gateway: &Value,
+        status: Status,
+        reason: &str,
+        lock: std::fs::File,
+    ) -> Done {
+        let gone = status == Status::AlreadyGone;
+        let text = if gone { self.describe(status) } else { a5_report::describe_restart_end(reason) };
+        let result = json!({"status": status.name(), "text": text, "technical": reason});
+        locked(&self.results)[finding_id.as_str().unwrap_or_default()] = result;
+        self.report_again(cache)?;
+        // First the news, as after a visit to the settings.
+        self.show(self.state()?);
+        self.show(json!({"type": "visited", "finding_id": finding_id, "status": status.name(), "text": text}));
+        if gone || [a3_fix::SOLVED, a3_fix::NO_INTERNET, a3_fix::NOT_BACK].contains(&reason) {
+            drop(lock);
+            let restarted = gateway.as_str().filter(|_| !gone);
+            self.check_now(gone || reason == a3_fix::SOLVED, false, None, restarted)?;
+        }
         Ok(())
+    }
+
+    /// Goes on with a restart of the router that was going on when the app was closed.
+    /// Busy at once, so that the page's first state says so. Never restarts it again.
+    pub fn resume(self: &Arc<Self>) {
+        let Some(fix) = locked(&self.unfinished).take() else { return };
+        let Ok(busy) = self.start() else { return };
+        std::mem::forget(busy); // The thread frees it.
+        let id = json!(fix.finding_id);
+        let sent = fix.details["sent_at"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+        let since = sent.map_or(0, |at| chrono::Utc::now().signed_duration_since(at).num_seconds().max(0) as u64);
+        self.say(&id, Progress::Restart { step: RestartStep::Restarting, since, join: false });
+        let manager = self.clone();
+        std::thread::spawn(move || {
+            manager.job(|| {
+                let _busy = Busy(&manager);
+                let lock = manager.start_changing()?;
+                let cache = manager.cache()?;
+                let computer = manager.machine.computer();
+                let say = |progress: Progress| manager.say(&id, progress);
+                let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &say };
+                let (status, reason) = engine.resume_restart(&fix);
+                manager.after_restart(&cache, &id, &fix.details["gateway"], status, reason, lock)?;
+                Ok(true)
+            });
+        });
+    }
+
+    /// Removes the saved password of the latest check's router.
+    fn forget_router(&self) -> Done {
+        match self.cache()?.scans(1)?.pop() {
+            Some(scan) => Ok(self.save_router_login(&scan.discovery, None)?),
+            None => Ok(()),
+        }
     }
 
     /// Asks before sending the customer to the phone's settings, and says what to
@@ -817,7 +972,8 @@ impl Manager {
     fn tell(&self, scan_id: i64, question: &str, answer: Option<&str>) -> Done {
         let _busy = self.start()?;
         let allowed = a2_rules::allowed_answers(question);
-        if allowed.is_empty() || answer.is_some_and(|a| !allowed.contains(&a)) {
+        // That the router was restarted only the app itself says.
+        if question == a2_rules::RESTARTED || allowed.is_empty() || answer.is_some_and(|a| !allowed.contains(&a)) {
             return Err(Problem::from(format!("{answer:?} is no answer to {question:?}")));
         }
         let cache = self.cache()?;
@@ -898,9 +1054,20 @@ impl Manager {
     fn show(&self, event: Value) {
         if ["check", "repair", "question"].iter().any(|kind| event["type"] == *kind) {
             let closed = event["type"] == "question" && event["text"].is_null();
-            *locked(&self.now) = if closed { Value::Null } else { event.clone() };
+            *locked(&self.now) = (if closed { Value::Null } else { event.clone() }, Instant::now());
         }
         (self.emit)(event);
+    }
+
+    /// What is going on. The seconds of a restart have gone on since it was told.
+    fn now(&self) -> Value {
+        let (mut now, at) = locked(&self.now).clone();
+        if let Some(since) = now["since"].as_u64()
+            && now["step"] != RestartStep::SigningIn.name()
+        {
+            now["since"] = json!(since + at.elapsed().as_secs());
+        }
+        now
     }
 
     /// Everything the window needs, read from A6.
@@ -917,15 +1084,16 @@ impl Manager {
                 None => self.report(scan.id)?,
             };
             let results = locked(&self.results);
-            let blocked = self.restart_blocked(&cache, &scan.discovery)?;
+            let blocked = a3_fix::blocked(&cache, &scan.discovery)?;
+            let saved = self.router_login(&scan.discovery).is_some();
             let its_router = &scan.discovery["router"];
             for p in report["problems"].as_array_mut().into_iter().flatten() {
                 let rule = p["rule_id"].as_str().unwrap_or_default();
                 let offers = a3_fix::offers(os, rule, &p["verdict"], &scan.discovery, blocked);
                 let button = offers.first().map(|offer| offer.button);
                 // A restart that would be offered, also if it's blocked now.
-                let restarts = p["verdict"]["restart"] == true && its_router["supported"] == true;
-                let restarts = self.on_phone() && restarts && button.is_none_or(|b| b == Button::Restart);
+                let restarts = a3_fix::can_restart(os, &p["verdict"], &scan.discovery);
+                let restarts = restarts && button.is_none_or(|b| b == Button::Restart);
                 let shown = button.map(|b| match b {
                     Button::Repair => ("repair", text("Fix", "إصلاح")),
                     Button::Visit(_) => ("visit", a5_report::describe_visit(rule).button),
@@ -936,7 +1104,7 @@ impl Manager {
                 if restarts {
                     let why = blocked.map(|why| json!({"id": why, "text": a5_report::describe_blocked(why)}));
                     p["restart"] = json!({
-                        "router": router::name(its_router), "saved": self.has_router_login(&scan.discovery),
+                        "router": router::name(its_router), "saved": saved,
                         "asks_name": router::asks_name(its_router), "blocked": why,
                     });
                 }
@@ -946,7 +1114,7 @@ impl Manager {
             map = network_map(&scan.discovery);
             router_check = router::for_page(&scan.discovery, &self.app_name(), last_trouble(&cache, &scan.discovery)?);
             if router_check.is_object() {
-                router_check["saved"] = json!(self.has_router_login(&scan.discovery));
+                router_check["saved"] = json!(saved);
             }
             if self.on_phone() {
                 // The person changed something in the settings after this check.
@@ -959,7 +1127,7 @@ impl Manager {
         let text = json!({"en": text(Lang::En), "ar": text(Lang::Ar)});
         let phone = self.on_phone();
         let logins = if phone {
-            json!([]) // Passwords are never kept on a phone, so there's no file for them.
+            json!([]) // Only the router's, which `restart.saved` tells.
         } else {
             match self.vault() {
                 Ok(vault) => json!(vault.list().map(|(d, u)| json!({"device": d, "username": u})).collect::<Vec<_>>()),
@@ -980,7 +1148,7 @@ impl Manager {
             "version": self.machine.version(),
             "features": {"restore": !phone, "logins": !phone, "auto_check": !phone, "save": true, "share": phone,
                          "stop": true},
-            "now": *locked(&self.now),
+            "now": self.now(),
             "notice": *locked(&self.notice),
             "settings": self.settings(),
             "report_text": text,
@@ -1161,7 +1329,9 @@ impl Manager {
                 let word = |key: &str| word(key).trim().to_string();
                 // A space at the end of a password may be meant.
                 let password = command["password"].as_str().unwrap_or_default().to_string();
-                Ok(self.vault()?.set(Login { device: word("device"), username: word("username"), password })?)
+                let login =
+                    Login { device: word("device"), username: word("username"), password, router: String::new() };
+                Ok(self.vault()?.set(login)?)
             }
             "remove_login" => Ok(self.vault()?.remove(word("device")).map(drop)?),
             other => Err(Problem::from(format!("unknown command {other:?}"))),
@@ -1189,7 +1359,7 @@ impl Manager {
         // Not if a button was just quicker.
         let busy = if due { self.start().ok() } else { None };
         if busy.is_some() {
-            self.check_now(false, true, None)?;
+            self.check_now(false, true, None, None)?;
         }
         *locked(&self.pause) = None;
         Ok(busy.is_some())
@@ -1209,11 +1379,13 @@ fn step_text(step: &Step) -> Text {
 
 /// Why the last restart of this check's router didn't happen.
 fn last_trouble(cache: &Cache, scan: &Value) -> Result<Option<router::Trouble>, String> {
-    if !scan["router"].is_object() {
-        return Ok(None);
-    }
-    let key = router::key(scan["gateway"].as_str().unwrap_or_default(), &scan["router"]);
-    a3_fix::last_trouble(cache, &key)
+    router_key(scan).map_or(Ok(None), |key| a3_fix::last_trouble(cache, &key))
+}
+
+/// Which router this check saw. None if none was.
+fn router_key(scan: &Value) -> Option<String> {
+    let its = &scan["router"];
+    its.is_object().then(|| router::key(scan["gateway"].as_str().unwrap_or_default(), its))
 }
 
 /// Problems that are solved in the router's own page.
@@ -1835,42 +2007,199 @@ mod tests {
         fn wait(&self, _: u64) {}
     }
 
-    /// What the page gets for a restart, once a card asks for one and the router is
-    /// supported. Until then it gets nothing of this.
+    // ---- Restarting the router from a phone ----
+
+    const SECRET: &str = "Zq7!geheim";
+
+    /// A home whose internet comes back when its router is restarted, or not.
+    struct Home {
+        password: &'static str,
+        /// Whether a restart helps.
+        helps: bool,
+        /// Goes away for good.
+        dies: bool,
+        internet: AtomicBool,
+        logins: Mutex<Vec<String>>,
+        restarted: Mutex<Option<Instant>>,
+        restarts: std::sync::atomic::AtomicU32,
+        model: Mutex<&'static str>,
+        /// Android's key for the vault. Another number is another key.
+        lock: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl Home {
+        fn new(helps: bool) -> Arc<Home> {
+            Arc::new(Home {
+                password: SECRET,
+                helps,
+                dies: false,
+                internet: AtomicBool::new(false),
+                logins: Default::default(),
+                restarted: Default::default(),
+                restarts: Default::default(),
+                model: Mutex::new("TL-WR840N"),
+                lock: Arc::new(7.into()),
+            })
+        }
+        fn passed(&self) -> Duration {
+            self.restarted.lock().unwrap().map_or(Duration::MAX, |at| at.elapsed())
+        }
+    }
+
+    struct HomePhone(Arc<Home>);
+
+    impl Machine for HomePhone {
+        fn scan(&self, _: Skip, _: &dyn Fn(&'static str)) -> Value {
+            let router = json!({"brand": "TP-Link", "model": *self.0.model.lock().unwrap(), "firmware": null,
+                                "family": "tplink_gdpr", "kind": "pkcs1", "certain": true, "evidence": [],
+                                "supported": true, "id": null});
+            json!({"gateway": "192.168.1.1", "gateway_latency": {"received": 4}, "router": router,
+                   "dns_servers": ["192.168.1.1"],
+                   "internet": {"reachable": self.0.internet.load(Ordering::SeqCst)},
+                   "phone": {"checked": "wifi", "wifi_on": true, "network": "7"}})
+        }
+        fn computer(&self) -> Box<dyn Computer> {
+            Box::new(HomePhone(self.0.clone()))
+        }
+        fn os(&self) -> Os {
+            Os::Android
+        }
+        fn key_lock(&self) -> Box<dyn KeyLock> {
+            struct Numbered(u32);
+            impl KeyLock for Numbered {
+                fn lock(&self, key: &[u8]) -> Result<Vec<u8>, String> {
+                    Ok(self.0.to_le_bytes().iter().chain(key).copied().collect())
+                }
+                fn unlock(&self, stored: &[u8]) -> Result<Vec<u8>, String> {
+                    stored.strip_prefix(&self.0.to_le_bytes()).map(<[u8]>::to_vec).ok_or("another key".into())
+                }
+            }
+            Box::new(Numbered(self.0.lock.load(Ordering::SeqCst)))
+        }
+    }
+
+    impl Computer for HomePhone {
+        fn os(&self) -> Os {
+            Os::Android
+        }
+        fn check(&self, f: &Value) -> Check {
+            if self.0.internet.load(Ordering::SeqCst) { Check::Gone } else { Check::Still(vec![f.clone()]) }
+        }
+        fn connection(&self) -> Connection {
+            Connection::Nothing
+        }
+        fn network(&self) -> Value {
+            Value::Null
+        }
+        fn working_dns(&self, _: &[String]) -> Vec<String> {
+            vec![]
+        }
+        fn current(&self, _: &Difference) -> Result<Value, String> {
+            Err("no".into())
+        }
+        fn change(&self, _: &Difference) -> Outcome {
+            Err("no".into())
+        }
+        fn one_off(&self, _: &Cache, _: &OneOff) -> Outcome {
+            Err("no".into())
+        }
+        fn is_admin(&self) -> bool {
+            true
+        }
+        fn wait(&self, _: u64) {}
+        fn restart_router(
+            &self,
+            _: &a3_fix::Known,
+            login: &router::Login,
+            signed_in: &dyn Fn() -> bool,
+        ) -> Result<(), router::Trouble> {
+            self.0.logins.lock().unwrap().push(format!("{}:{}", login.username, login.password));
+            if login.password != self.0.password {
+                return Err(router::Trouble::WrongPassword);
+            }
+            assert!(signed_in());
+            *self.0.restarted.lock().unwrap() = Some(Instant::now());
+            self.0.restarts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn router_state(&self, _: &a3_fix::Known) -> a3_fix::RouterState {
+            match self.0.passed().as_millis() {
+                ..50 => a3_fix::RouterState::Back,
+                _ if self.0.dies => a3_fix::RouterState::Silent,
+                50..400 => a3_fix::RouterState::Silent,
+                _ => {
+                    self.0.internet.fetch_or(self.0.helps, Ordering::SeqCst);
+                    a3_fix::RouterState::Back
+                }
+            }
+        }
+    }
+
+    fn drain(events: &Receiver<Value>) {
+        while events.try_recv().is_ok() {}
+    }
+
+    /// All events until the job is over, with the last state at the end.
+    fn until_over(events: &Receiver<Value>) -> Vec<Value> {
+        let mut said = vec![];
+        loop {
+            let event = events.recv_timeout(Duration::from_secs(20)).unwrap();
+            let over = event["type"] == "state" && event["busy"] == false;
+            said.push(event);
+            if over {
+                return said;
+            }
+        }
+    }
+
+    fn first(state: &Value) -> &Value {
+        &state["report"]["problems"][0]
+    }
+
+    /// Presses the button and says yes, and returns the question and what came then.
+    fn press(m: &Arc<Manager>, events: &Receiver<Value>, answer: Value) -> (Value, Vec<Value>) {
+        drain(events);
+        m.handle(json!({"do": "fix", "finding_id": first(&m.state().unwrap())["finding_id"]}));
+        let question = wait_for(events, "question");
+        let mut command = json!({"do": "answer", "yes": true});
+        command.as_object_mut().unwrap().extend(answer.as_object().unwrap().clone());
+        m.handle(command);
+        (question, until_over(events))
+    }
+
+    fn visited(said: &[Value]) -> (&str, &str) {
+        let visited = said.iter().find(|e| e["type"] == "visited").unwrap();
+        (visited["status"].as_str().unwrap(), visited["text"]["en"].as_str().unwrap())
+    }
+
+    /// The button, the question, the password, the waiting and the end. And nothing of
+    /// the password is left anywhere but in the vault.
     #[test]
     fn the_restart_button_its_question_and_its_password() {
-        let secret = "Zq7!geheim";
-        let router = json!({"brand": "TP-Link", "model": "TL-WR840N", "firmware": null, "family": "tplink_gdpr",
-                            "kind": "pkcs1", "certain": true, "evidence": [], "supported": true, "id": null});
-        let scan = json!({"gateway": "192.168.1.1", "gateway_latency": {"received": 4}, "router": router,
-                          "internet": {"reachable": false}, "phone": {"checked": "wifi", "wifi_on": true, "network": "7"}});
         let folder = folder("restart");
-        let (m, events) = open(&folder, PhoneLike(Mutex::new(vec![scan]), Default::default()));
+        let home = Home::new(true);
+        let (m, events) = open(&folder, HomePhone(home.clone()));
         m.check(true, false).ok().unwrap();
         let state = m.state().unwrap();
-        let first = &state["report"]["problems"][0];
-        assert!(first["verdict"]["restart"] == false && first["button"].is_null() && first.get("restart").is_none());
+        let label = json!({"en": "Restart the router", "ar": "أعد تشغيل الراوتر"});
+        let problem = first(&state);
+        assert_eq!(problem["verdict"]["card"], "ask_light");
+        assert_eq!(
+            (&problem["button"], &problem["can_fix"]),
+            (&json!({"kind": "restart", "label": label}), &json!(true))
+        );
+        assert_eq!(
+            problem["restart"],
+            json!({"router": "TP-Link TL-WR840N", "saved": false, "asks_name": true, "blocked": null})
+        );
         assert_eq!(
             (&state["router_check"]["supported"], &state["router_check"]["saved"]),
             (&json!(true), &json!(false))
         );
 
-        // As a card will say it one day.
-        let cache = m.cache().unwrap();
-        let mut report = cache.report(1).unwrap().unwrap();
-        report["problems"][0]["verdict"]["restart"] = json!(true);
-        cache.write_report(1, "test", &report).unwrap();
-        let state = m.state().unwrap();
-        let first = &state["report"]["problems"][0];
-        let label = json!({"en": "Restart the router", "ar": "أعد تشغيل الراوتر"});
-        assert_eq!((&first["button"], &first["can_fix"]), (&json!({"kind": "restart", "label": label}), &json!(true)));
-        assert_eq!(
-            first["restart"],
-            json!({"router": "TP-Link TL-WR840N", "saved": false, "asks_name": true, "blocked": null})
-        );
-
-        while events.try_recv().is_ok() {}
-        let fix = json!({"do": "fix", "finding_id": first["finding_id"]});
+        let mut all = vec![];
+        drain(&events);
+        let fix = json!({"do": "fix", "finding_id": problem["finding_id"]});
         m.handle(fix.clone());
         let question = wait_for(&events, "question");
         for (key, value) in [
@@ -1887,24 +2216,230 @@ mod tests {
         m.handle(json!({"do": "answer", "yes": true, "password": "", "name": "admin", "remember": true}));
         assert!(events.recv_timeout(Duration::from_millis(300)).is_err());
         assert_eq!(m.state().unwrap()["now"], question);
-        m.handle(json!({"do": "answer", "yes": true, "password": secret, "name": "admin", "remember": true}));
-        let mut said = vec![];
-        while said.iter().filter(|e: &&Value| e["type"] == "state").count() < 2 {
-            said.push(events.recv_timeout(Duration::from_secs(20)).unwrap());
-        }
-        let visited = said.iter().find(|e| e["type"] == "visited").unwrap();
-        assert_eq!((&visited["status"], &visited["finding_id"]), (&json!("failed"), &fix["finding_id"]));
-        assert!(!json!(said).to_string().contains(secret));
-        assert!(!format!("{:?}", Manager::read_answer(&json!({"yes": true, "password": secret}))).contains(secret));
-        assert!(cache.fixes(None, 9).unwrap().is_empty(), "nothing was done, so nothing is in the history");
+        m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": " ", "remember": true}));
+        let said = until_over(&events);
+        assert_eq!(visited(&said), ("fixed", "The router was restarted, and the internet works again."));
+        let steps: Vec<&str> = said.iter().filter_map(|e| e["step"].as_str()).collect();
+        assert_eq!(steps, ["signing_in", "restarting", "back"]);
+        let event = said.iter().find(|e| e["step"] == "restarting").unwrap();
+        assert_eq!((&event["type"], &event["since"], &event["join"]), (&json!("repair"), &json!(0), &json!(false)));
+        assert_eq!(event["finding_id"], fix["finding_id"]);
+        // First the news, then the end, then the new check.
+        let order: Vec<&str> = said.iter().filter_map(|e| e["type"].as_str()).filter(|t| *t != "repair").collect();
+        assert_eq!(order[..4], ["question", "state", "visited", "check"]);
+        let state = said.last().unwrap();
+        assert_eq!((&state["busy"], &state["checks"].as_array().unwrap().len()), (&json!(false), &2));
+        assert_eq!((&state["report"]["problems"], &state["report"]["status"]), (&json!([]), &json!("good")));
+        assert_eq!(state["router_check"]["saved"], true);
+        let entry = &state["history"][0];
+        assert_eq!((&entry["what"]["en"], &entry["can_undo"]), (&json!("Restarted the router"), &json!(false)));
+        all.extend(said);
 
-        // No is an answer without a password, and what's typed with it is dropped.
-        m.handle(fix);
-        wait_for(&events, "question");
-        m.handle(json!({"do": "answer", "yes": false, "password": secret}));
-        wait_for(&events, "state");
+        // The next day it needs no typing.
+        home.internet.store(false, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        let (question, said) = press(&m, &events, json!({}));
+        assert_eq!((question["saved"].clone(), visited(&said).0), (json!(true), "fixed"));
+        assert_eq!(*home.logins.lock().unwrap(), [format!("admin:{SECRET}"), format!("admin:{SECRET}")]);
+        all.extend(said);
+
+        // A third time today is too much. The page can't insist either.
+        home.internet.store(false, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        let state = m.state().unwrap();
+        let problem = first(&state);
+        assert_eq!((&problem["button"], &problem["restart"]["blocked"]["id"]), (&Value::Null, &json!("twice")));
+        assert!(problem["restart"]["blocked"]["text"]["en"].as_str().unwrap().contains("twice today"));
+        drain(&events);
+        m.handle(json!({"do": "fix", "finding_id": problem["finding_id"], "again": true}));
+        assert_eq!(wait_for(&events, "error")["technical"], "twice");
+        assert_eq!(home.restarts.load(Ordering::SeqCst), 2);
+        until_over(&events);
+
+        // ---- The search ----
+        let shapes = credential_manager::search::shapes("admin", SECRET);
+        let clean = |what: &str, text: String| credential_manager::search::is_clean(what, text.as_bytes(), &shapes);
+        all.push(m.state().unwrap());
+        all.iter().for_each(|event| clean("an event", event.to_string()));
+        credential_manager::search::folder_is_clean(&folder, &shapes);
+        let cache = m.cache().unwrap();
+        for fix in cache.fixes(None, 100).unwrap() {
+            clean("a repair", format!("{} {} {}", fix.details, fix.action, fix.status));
+        }
+        for scan in cache.scans(100).unwrap() {
+            clean("a check", scan.discovery.to_string());
+            let kept = (cache.answers(scan.id), cache.verdict(scan.id), cache.report(scan.id));
+            clean("what belongs to a check", format!("{kept:?}"));
+        }
+        for lang in [Lang::En, Lang::Ar] {
+            clean("a report", m.export(lang, true).unwrap() + &m.export(lang, false).unwrap());
+        }
+        clean("the router check", m.router_check().unwrap().unwrap());
+        let answer = Manager::read_answer(&json!({"yes": true, "password": SECRET, "name": "admin"}));
+        clean("Debug", format!("{answer:?} {:?}", m.router_login(&cache.scans(1).unwrap()[0].discovery)));
+        // Only here, and sealed.
+        assert!(folder.join("credentials.vault").exists() && folder.join("credentials.key.vault").exists());
+        assert_eq!(m.vault().unwrap().of_router(|_| true).unwrap().password, SECRET);
+
+        // "Forget the password".
+        m.run(&json!({"do": "forget_router"})).ok().unwrap();
+        assert!(!Vault::exists(&folder.join("credentials.vault")));
+        assert_eq!(m.state().unwrap()["router_check"]["saved"], false);
         m.run(&json!({"do": "forget_router"})).ok().unwrap();
         drop((m, cache));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_password_a_forgotten_one_and_another_router() {
+        let folder = folder("restart-wrong");
+        let home = Home::new(false);
+        let (m, events) = open(&folder, HomePhone(home.clone()));
+        let vault = folder.join("credentials.vault");
+        m.check(true, false).ok().unwrap();
+        // No is an answer without a password, and what's typed with it is dropped.
+        m.handle(json!({"do": "fix", "finding_id": first(&m.state().unwrap())["finding_id"]}));
+        wait_for(&events, "question");
+        m.handle(json!({"do": "answer", "yes": false, "password": SECRET}));
+        until_over(&events);
+        assert!(home.logins.lock().unwrap().is_empty() && !Vault::exists(&vault));
+
+        let (_, said) = press(&m, &events, json!({"password": "wrong", "name": "admin", "remember": true}));
+        assert_eq!(visited(&said), ("failed", "The router didn't accept the password. Nothing was changed."));
+        let state = said.last().unwrap();
+        assert_eq!(
+            (&first(state)["button"]["kind"], &first(state)["restart"]["saved"]),
+            (&json!("restart"), &json!(false))
+        );
+        assert_eq!(state["checks"].as_array().unwrap().len(), 1, "nothing happened, so nothing to check");
+        assert!(!Vault::exists(&vault), "a wrong one isn't kept");
+
+        // Right, but not to be remembered.
+        let (_, said) = press(&m, &events, json!({"password": SECRET, "name": "admin", "remember": false}));
+        assert_eq!(visited(&said), ("no-help", "The router was restarted, but there's still no internet."));
+        assert!(!Vault::exists(&vault));
+        // The same card again, which knows that this was tried.
+        let state = said.last().unwrap();
+        let verdict = &first(state)["verdict"];
+        assert_eq!((&verdict["card"], &verdict["restart"]), (&json!("ask_light"), &json!(false)));
+        assert_eq!((&first(state)["button"], first(state).get("restart")), (&Value::Null, None));
+        assert_eq!(verdict["question"]["id"], "light");
+        assert_eq!(verdict["answered"], Value::Null, "nothing that a person could take back");
+        assert!(verdict["signs"].to_string().contains("was restarted, and it didn't help"));
+        assert!(first(state)["steps"].as_array().unwrap().iter().all(|s| s["picture"] != "plug"));
+        // Only the app says so.
+        let id = state["report"]["scan_id"].clone();
+        for answer in [json!("yes"), json!(null)] {
+            let tell = json!({"do": "tell", "scan_id": id, "question": "restarted", "answer": answer});
+            assert!(m.run(&tell).is_err(), "{answer}");
+        }
+        m.run(&json!({"do": "tell", "scan_id": id, "question": "light", "answer": "fine"})).ok().unwrap();
+        let state = m.state().unwrap();
+        assert_eq!(
+            (&first(&state)["verdict"]["card"], &first(&state)["button"]),
+            (&json!("company_light"), &Value::Null)
+        );
+
+        // Remembered, for this router only.
+        m.check(true, false).ok().unwrap();
+        press(&m, &events, json!({"password": SECRET, "name": "admin", "remember": true}));
+        assert_eq!(m.state().unwrap()["router_check"]["saved"], true);
+        *home.model.lock().unwrap() = "TL-WR841N";
+        m.check(true, false).ok().unwrap();
+        assert_eq!(first(&m.state().unwrap())["restart"]["saved"], false, "another router at the same address");
+        *home.model.lock().unwrap() = "TL-WR840N";
+        m.check(true, false).ok().unwrap();
+        assert_eq!(first(&m.state().unwrap())["restart"]["saved"], true);
+        // Android lost its key: the app asks again, and nothing else is broken.
+        home.lock.store(8, Ordering::SeqCst);
+        assert_eq!(first(&m.state().unwrap())["restart"]["saved"], false);
+        assert!(!Vault::exists(&vault));
+        drop(m);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The router's password was changed after it was saved.
+    #[test]
+    fn a_saved_password_that_is_refused_goes_at_once() {
+        let folder = folder("restart-refused");
+        let home = Home::new(true);
+        let (m, events) = open(&folder, HomePhone(home.clone()));
+        m.check(true, false).ok().unwrap();
+        let scan = m.cache().unwrap().scans(1).unwrap().remove(0).discovery;
+        let old = router::Login { username: "admin".into(), password: "an old one".into() };
+        m.save_router_login(&scan, Some(&old)).unwrap();
+        let (question, said) = press(&m, &events, json!({}));
+        assert_eq!((question["saved"].clone(), visited(&said).0), (json!(true), "failed"));
+        assert_eq!(first(said.last().unwrap())["restart"]["saved"], false);
+        assert!(!Vault::exists(&folder.join("credentials.vault")));
+        assert_eq!(*home.logins.lock().unwrap(), ["admin:an old one"]);
+        drop(m);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Android ended the app while the router restarted, or before.
+    #[test]
+    fn a_restart_goes_on_after_the_app_was_closed() {
+        for (phase, sent, dies, notice) in [
+            ("waiting", Some(20), false, None),
+            ("sending", Some(20), true, None),
+            ("waiting", Some(3600), false, Some("It was interrupted. Check again")),
+            ("signing_in", None, false, Some("It was interrupted before the router was restarted.")),
+        ] {
+            let folder = folder(&format!("restart-again-{phase}-{}", sent.unwrap_or(0)));
+            let home = Arc::new(Home { dies, ..Arc::into_inner(Home::new(true)).unwrap() });
+            let (m, _) = open(&folder, HomePhone(home.clone()));
+            m.check(true, false).ok().unwrap();
+            let finding = first(&m.state().unwrap()).clone();
+            let mut details = json!({"phase": phase, "scan_id": 1, "changes": [], "gateway": "192.168.1.1",
+                                     "router": {"key": "192.168.1.1|tplink_gdpr|TL-WR840N|-"}, "target": "internet"});
+            if let Some(ago) = sent {
+                let at = chrono::Utc::now() - chrono::Duration::seconds(ago);
+                details["sent_at"] = json!(at.to_rfc3339());
+            }
+            let id = finding["finding_id"].as_str().unwrap();
+            m.cache().unwrap().start_fix(id, "internet_unreachable", "restart_router", "started", &details).unwrap();
+            drop(m);
+
+            *home.restarted.lock().unwrap() = Some(Instant::now());
+            let (m, events) = open(&folder, HomePhone(home.clone()));
+            m.resume();
+            let state = m.state().unwrap();
+            if let Some(notice) = notice {
+                assert!(state["notice"]["en"].as_str().unwrap().starts_with(notice), "{}", state["notice"]);
+                assert_eq!((&state["busy"], &state["now"]), (&json!(false), &Value::Null));
+                assert_ne!(state["history"][0]["status"], "started");
+            } else {
+                // A page that opens now shows it, and nothing else can be started.
+                assert_eq!((&state["busy"], &state["now"]["type"]), (&json!(true), &json!("repair")), "{phase}");
+                assert!(state["now"]["since"].as_u64().unwrap() >= 20 && state["now"]["step"] == "restarting");
+                assert!(m.check(true, false).is_err());
+                let said = until_over(&events);
+                let end = if dies { "unconfirmed" } else { "fixed" };
+                assert_eq!(visited(&said).0, end, "{phase}");
+                let state = said.last().unwrap();
+                assert_eq!((&state["history"][0]["status"], &state["notice"]), (&json!(end), &Value::Null));
+                assert_eq!(state["checks"].as_array().unwrap().len(), 2, "{phase}: and then a check");
+            }
+            m.resume();
+            assert!(home.logins.lock().unwrap().is_empty() && home.restarts.load(Ordering::SeqCst) == 0, "{phase}");
+            drop(m);
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    /// The seconds go on for a page that is opened in the middle.
+    #[test]
+    fn the_seconds_of_a_restart_go_on() {
+        let folder = folder("since");
+        let (m, _) = open(&folder, HomePhone(Home::new(true)));
+        let later = |step: &str| {
+            let event = json!({"type": "repair", "step": step, "since": 5, "join": false});
+            *locked(&m.now) = (event, Instant::now() - Duration::from_secs(40));
+            m.now()["since"].as_u64().unwrap()
+        };
+        assert_eq!([later("signing_in"), later("restarting"), later("back")], [5, 45, 45]);
+        drop(m);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

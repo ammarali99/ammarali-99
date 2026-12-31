@@ -1,79 +1,102 @@
 //! The router: recognising it without a password, and restarting it with one.
 //!
 //! A1 (`a1_discovery.rs`) loads this file and uses the first half, `identify`. The
-//! second half is the driver that A3 uses for a restart. It isn't built yet:
-//! `restart` refuses, and no family is `ready`, so `supported` is always false and
-//! nobody gets a button.
+//! second half is the driver that A3 uses: `restart` signs in once and restarts once.
 //!
-//! Recognising asks the router's own page a few questions that need no login, and
-//! only these:
+//! Everything goes to the router's private address on port 80 and to nothing else. It
+//! follows no redirect, uses no proxy and looks up no name. The addresses it may ask
+//! are only those in this file, and a test holds the list.
+//!
+//! Recognising asks a few questions that need no login. It changes nothing and sends
+//! nothing like a password:
 //!
 //!   GET   /, /login.html, /index.html, and one page of its own that the front
 //!         page leads to
-//!   POST  the three questions in `KEYS`, with which a TP-Link router tells its
-//!         public key before somebody logs in
+//!   GET   a Tenda: how its login works. A TP-Link: one script of its login page
+//!   POST  the questions with which a TP-Link router tells its public key, its
+//!         certificate and its model before somebody logs in
 //!
-//! Nothing here logs in, changes anything, or sends anything like a password. It
-//! talks to the router's private address on port 80 and to nothing else.
+//! "certain" is about the brand: two signs that don't depend on each other, and none
+//! against it. "supported" needs more: exactly one family, a kind that can be told
+//! apart from the others, and nothing about the model that speaks against it. In doubt
+//! a router isn't supported, and the customer gets the steps.
 //!
-//! "certain" is about the brand: two signs that don't depend on each other, and
-//! none against it. The family says how a router of that brand is spoken to.
+//! A restart is one login, a proof that we're in, `signed_in`, and one request. Nothing
+//! is ever tried twice, also not another family. What a router answers never gets into
+//! an error or a message: only a word of `Trouble` comes out.
 //!
-//! The questions come from notes, not from real routers. What's a guess is
-//! marked with "Guess".
+//! How these routers are spoken to comes from notes, not from real routers. What's a
+//! guess is marked with "Guess".
 //!
 //! VERSION: 0.2.0
 //!
 //! CHANGELOG
-//! 0.2.0 -- In the making: restarting the router. So far what A1, A3 and the manager
-//!          use of it, the list of families, and `kind` and `id` in the result.
+//! 0.2.0 -- Restarts the router: eleven families, seven of TP-Link and four of Tenda.
+//!          Its own small HTTP client, because old routers are particular about how
+//!          they're asked. Recognising tells the kinds of login apart (`kind`), and
+//!          which router of a model it is (`id`).
 //! 0.1.0 -- First version: Tenda (AC, N/F) and three TP-Link families, and the
 //!          "router check", a short text that testers can send.
 
 use super::util::{cap, parallel_map, re};
+use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use rsa::{BoxedUint, Oaep, Pkcs1v15Encrypt, PublicKey, traits::PublicKeyParts};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::io::Read;
-use std::net::Ipv4Addr;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 pub const VERSION: &str = "0.2.0";
 
-/// For everything together. A frozen router must not hold up a check.
-const TIME: Duration = Duration::from_secs(8);
-/// For one question.
+/// For recognising it. A frozen router must not hold up a check.
+const TIME: Duration = Duration::from_secs(10);
+/// For one question before the login.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// For a whole restart, and for one request in it. An old router needs a while to think.
+const RESTART_TIME: Duration = Duration::from_secs(20);
+const RESTART_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 5 });
+/// A reply that doesn't say how long it is has ended when nothing more comes.
+const QUIET: Duration = Duration::from_millis(1500);
 /// Cheap routers fall over when many ask at once.
 const AT_ONCE: usize = 2;
 /// Of a longer reply only the beginning is read.
-const LONGEST_REPLY: u64 = 128 * 1024;
+const LONGEST_REPLY: usize = 256 * 1024;
+const LONGEST_HEAD: usize = 16 * 1024;
 const LONGEST_TEXT: usize = 60;
+/// Of a name or password. Routers take less.
+const LONGEST_WORD: usize = 64;
 
-const LOGIN_PAGE: &str = "/login.html";
-const INDEX_PAGE: &str = "/index.html";
+const FORM: &str = "application/x-www-form-urlencoded";
+const FORM_UTF8: &str = "application/x-www-form-urlencoded; charset=UTF-8";
+const JSON: &str = "application/json";
+const PLAIN: &str = "text/plain";
+
+// ---- Families ----
 
 /// A kind of router that is spoken to in one way.
 pub struct Family {
     pub name: &'static str,
     /// Whether its owner may have another user name than "admin".
     pub asks_name: bool,
-    /// Whether the app may restart such a router. The one place to switch that on.
+    /// Whether the app may restart such a router. The one place to switch that off.
     pub ready: bool,
 }
 
 /// All of them. Everything that depends on the family reads this list.
 pub const FAMILIES: [Family; 11] = [
-    Family { name: "tenda_ac", asks_name: false, ready: false },
-    Family { name: "tenda_n", asks_name: false, ready: false },
-    Family { name: "tenda_n_old", asks_name: false, ready: false },
-    Family { name: "tenda_stok", asks_name: false, ready: false },
-    Family { name: "tplink_rpm", asks_name: true, ready: false },
-    Family { name: "tplink_cgi", asks_name: true, ready: false },
-    Family { name: "tplink_gdpr", asks_name: true, ready: false },
-    Family { name: "tplink_luci", asks_name: false, ready: false },
-    Family { name: "tplink_c80", asks_name: false, ready: false },
-    Family { name: "tplink_mr", asks_name: true, ready: false },
-    Family { name: "tplink_deco", asks_name: false, ready: false },
+    Family { name: "tenda_ac", asks_name: false, ready: true },
+    Family { name: "tenda_n", asks_name: false, ready: true },
+    Family { name: "tenda_n_old", asks_name: false, ready: true },
+    Family { name: "tenda_stok", asks_name: false, ready: true },
+    Family { name: "tplink_rpm", asks_name: true, ready: true },
+    Family { name: "tplink_cgi", asks_name: true, ready: true },
+    Family { name: "tplink_gdpr", asks_name: true, ready: true },
+    Family { name: "tplink_luci", asks_name: false, ready: true },
+    Family { name: "tplink_c80", asks_name: false, ready: true },
+    Family { name: "tplink_mr", asks_name: true, ready: true },
+    Family { name: "tplink_deco", asks_name: false, ready: true },
 ];
 
 /// The variants within a family: how a password is packed, or which login it has.
@@ -84,47 +107,51 @@ fn family_of(router: &Value) -> Option<&'static Family> {
     FAMILIES.iter().find(|family| router["family"] == family.name)
 }
 
-/// A question to which a TP-Link family answers with its public key.
-struct Key {
-    family: &'static str,
-    path: &'static str,
-    body: &'static str,
-    is_answer: fn(&str) -> bool,
+/// What speaks for or against a model, once the router has answered as this family
+/// does. Some models look the same until a login fails, and those aren't tried.
+fn fits(family: &str, kind: Option<&str>, model: Option<&str>, firmware: Option<&str>) -> bool {
+    // "Wireless Router" is no model.
+    let model = model.filter(|m| m.contains(|c: char| c.is_ascii_digit()));
+    let is = |models: &regex::Regex| model.is_some_and(|m| models.is_match(m));
+    // One that is written in another way than usual isn't an unknown one.
+    let unknown = model.is_none();
+    let known = model.is_some_and(|m| Brand::TpLink.model_in(m).as_deref() == Some(m));
+    // Not sold as routers here, or with a login of their own.
+    if is(re!(r"^(?:TD-|TL-R\d)")) {
+        return false;
+    }
+    // Newer logins that can't be told apart, also from the older ones.
+    let odd = is(re!(r"^Archer (?:MR|VR|NX|NE|EX|HX|VX|XC|XGB)\d|^TL-MR\d"));
+    match family {
+        "tenda_ac" => unknown || is(re!(r"^AC\d|^RX3\b")),
+        "tenda_n" => unknown || is(re!(r"^N30[01]\b|^FH?\d")),
+        "tenda_n_old" => {
+            is(re!(r"^(?:N301|F3)\b")) && firmware.is_some_and(|f| re!(r"^[vV]?(?:11\.|12\.01\.)").is_match(f))
+        }
+        "tenda_stok" => unknown || is(re!(r"^[RT]X\d")),
+        // These send the password readably, or lock after a few wrong tries, so the
+        // model has to be known.
+        "tplink_cgi" | "tplink_gdpr" => known && !odd && !is(re!(r"^Deco")),
+        "tplink_luci" => known && !odd && !is(re!(r"^Deco|^Archer (?:C1200|C5400X|AX72)\b")),
+        "tplink_mr" => model.is_some_and(|m| kind.is_some() && kind == mobile_kind(m, false)),
+        "tplink_deco" => is(re!(r"^Deco (?:M4|M5|M9|P7|X20|X50|X55|X60|X90|XE75)\b")),
+        "tplink_rpm" => !odd,
+        "tplink_c80" => true,
+        _ => false,
+    }
 }
 
-const KEYS: [Key; 3] = [
-    // Archer C50 v4, WR841N v14, MR.
-    Key { family: "tplink_gdpr", path: "/cgi/getParm", body: "", is_answer: is_gdpr },
-    // Archer C6, C7, AX.
-    Key {
-        family: "tplink_luci",
-        path: "/cgi-bin/luci/;stok=/login?form=keys&operation=read",
-        body: "",
-        is_answer: is_luci,
-    },
-    // Archer C80, C24, WR844N. Guess: the exact address.
-    Key { family: "tplink_c80", path: "/?code=2&asyn=1", body: "0|1,0,0", is_answer: is_c80 },
-];
-
-/// `var ee="10001"; var nn="<hex>"; var seq="123";`
-fn is_gdpr(text: &str) -> bool {
-    re!(r#"\bee\s*=\s*"[0-9A-Fa-f]{1,8}""#).is_match(text)
-        && re!(r#"\bnn\s*=\s*"[0-9A-Fa-f]{128,1024}""#).is_match(text)
-        && re!(r#"\bseq\s*=\s*"\d{1,20}""#).is_match(text)
-}
-
-/// `{"data": {"password": ["<hex>", "010001"]}}`
-fn is_luci(text: &str) -> bool {
-    let answer: Value = serde_json::from_str(text).unwrap_or_default();
-    let hex = |v: &Value, least: usize| {
-        v.as_str().is_some_and(|s| s.len() >= least && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    };
-    let key = &answer["data"]["password"];
-    key.as_array().is_some_and(|parts| parts.len() == 2) && hex(&key[0], 256) && hex(&key[1], 1)
-}
-
-fn is_c80(text: &str) -> bool {
-    text.starts_with("00000")
+/// Which of the two logins a TP-Link router with a SIM card has. The newest have a
+/// third one. Where the version decides, it has to be known.
+fn mobile_kind(model: &str, user_setting: bool) -> Option<&'static str> {
+    let version = |models: &regex::Regex| models.is_match(model);
+    if version(re!(r"^Archer MR200 [vV]2(?:\.|$)|^TL-MR6400 [vV]7(?:\.|$)|^Archer VR400 [vV]2(?:\.|$)")) {
+        return Some("pkcs1");
+    }
+    let first = version(re!(
+        r"^Archer MR200 [vV][56](?:\.|$)|^Archer MR600 [vV][123](?:\.|$)|^TL-MR6400 [vV]5(?:\.|$)|^Archer MR(?:400|550)\b|^TL-MR(?:100|105|110|150)\b"
+    ));
+    (first && !user_setting).then_some("raw")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -228,29 +255,351 @@ fn is_firmware(text: &str) -> bool {
     re!(r"(?i)^v?\d{1,4}(\.\d{1,4}){1,4}(_[a-z0-9]{1,12})?( build \d{6,8})?( rel\.?\s?\w{1,8})?$").is_match(text)
 }
 
+// ---- The client ----
+
+/// Not a library: old routers want the header names written as browsers do, answer
+/// "chunked" without being it or without any header at all, and remember a visitor by
+/// the connection. And it has to be known whether a request left.
+struct Client {
+    ip: Ipv4Addr,
+    port: u16,
+    until: Instant,
+    patience: Duration,
+    /// Kept for the next request, if the last reply was read to its end.
+    stream: Option<TcpStream>,
+}
+
+/// No reply. `sent`: whether the request had been written completely.
+#[derive(Debug)]
+struct Lost {
+    sent: bool,
+}
+
+#[derive(Debug, Default)]
 struct Reply {
+    /// 0 for a text without any header.
     status: u16,
-    /// Where it sends us instead.
-    location: Option<String>,
-    /// What an old router says when it asks for a password.
-    realm: String,
+    headers: Vec<(String, String)>,
     text: String,
+    /// Whether all of it arrived.
+    whole: bool,
 }
 
 impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    /// Where it sends us instead.
+    fn location(&self) -> Option<&str> {
+        self.header("Location").filter(|_| (300..400).contains(&self.status))
+    }
+
+    /// "name=value" of the first cookie whose name fits, to send it back.
+    fn cookie(&self, fits: impl Fn(&str) -> bool) -> Option<String> {
+        let set = self.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("Set-Cookie"));
+        let mut cookies = set.filter_map(|(_, value)| value.split(';').next()?.trim().split_once('='));
+        let (name, value) = cookies.find(|(name, value)| fits(name) && !["", "deleted"].contains(value))?;
+        let cookie = format!("{name}={value}");
+        (cookie.len() <= 1024 && cookie.bytes().all(|b| (b' '..=b'~').contains(&b))).then_some(cookie)
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(self.text.trim()).unwrap_or_default()
+    }
+
     /// The words that can name the router. Not from an error page.
     fn words(&self) -> String {
         match self.status {
-            200 => format!("{}\n{}", self.realm, self.text),
-            401 => self.realm.clone(),
+            200 => format!("{}\n{}", self.realm(), self.text),
+            401 => self.realm().into(),
             _ => String::new(),
         }
     }
 
+    /// What an old router says when it asks for a password.
+    fn realm(&self) -> &str {
+        self.header("WWW-Authenticate").unwrap_or_default()
+    }
+
     fn title(&self) -> String {
         let title = cap(re!(r"(?is)<title[^<>]{0,80}>([^<]{0,300})"), &self.words()).unwrap_or_default();
-        format!("{} {title}", self.realm)
+        format!("{} {title}", self.realm())
     }
+}
+
+impl Client {
+    fn new(ip: Ipv4Addr, port: u16, until: Instant, patience: Duration) -> Client {
+        Client { ip, port, until, patience, stream: None }
+    }
+
+    /// Written as a browser does: without the usual port.
+    fn host(&self) -> String {
+        if self.port == 80 { self.ip.to_string() } else { format!("{}:{}", self.ip, self.port) }
+    }
+
+    /// One request and its reply. With `body` it's a POST. A redirect is only reported.
+    fn send(&mut self, path: &str, headers: &[(&str, &str)], body: Option<&str>) -> Result<Reply, Lost> {
+        const NOT_SENT: Lost = Lost { sent: false };
+        // Nothing that a router told may become a line of its own.
+        let in_line = |text: &str| !text.chars().any(char::is_control);
+        if !path.starts_with('/')
+            || !path.bytes().all(|b| b.is_ascii_graphic())
+            || !headers.iter().all(|h| in_line(h.1))
+        {
+            return Err(NOT_SENT);
+        }
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nConnection: keep-alive\r\n",
+            self.host()
+        );
+        for (name, value) in headers {
+            request += &format!("{name}: {value}\r\n");
+        }
+        if let Some(body) = body {
+            request += &format!("Content-Length: {}\r\n", body.len());
+        }
+        request += "\r\n";
+        request += body.unwrap_or_default();
+
+        let end = self.until.min(Instant::now() + self.patience);
+        let kept = self.stream.take().filter(is_open);
+        let mut stream = match kept {
+            Some(stream) => stream,
+            None => {
+                let address = SocketAddr::from((self.ip, self.port));
+                TcpStream::connect_timeout(&address, left(end).ok_or(NOT_SENT)?).map_err(|_| NOT_SENT)?
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(left(end).ok_or(NOT_SENT)?));
+        // A request that got stuck halfway can't be carried out: its end is missing.
+        stream.write_all(request.as_bytes()).map_err(|_| NOT_SENT)?;
+        let (reply, reusable) = read_reply(&mut stream, end).ok_or(Lost { sent: true })?;
+        self.stream = reusable.then_some(stream);
+        Ok(reply)
+    }
+}
+
+fn left(end: Instant) -> Option<Duration> {
+    end.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
+}
+
+/// Whether the router still holds a kept connection, and has said nothing on its own.
+fn is_open(stream: &TcpStream) -> bool {
+    let quiet = stream.set_nonblocking(true).is_ok()
+        && stream.peek(&mut [0]).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock);
+    quiet && stream.set_nonblocking(false).is_ok()
+}
+
+/// What comes from the router, until `end`.
+struct Incoming<'a> {
+    stream: &'a mut TcpStream,
+    end: Instant,
+    raw: Vec<u8>,
+}
+
+impl Incoming<'_> {
+    /// False once nothing more comes, for whatever reason.
+    fn more(&mut self, patience: Duration) -> bool {
+        let Some(left) = left(self.end) else { return false };
+        let _ = self.stream.set_read_timeout(Some(left.min(patience)));
+        let mut piece = [0; 8192];
+        let len = self.stream.read(&mut piece).unwrap_or(0);
+        self.raw.extend_from_slice(&piece[..len]);
+        len > 0
+    }
+
+    /// Everything until the other side is quiet. Returns whether that was all.
+    fn rest(&mut self) -> bool {
+        while self.raw.len() <= LONGEST_REPLY && self.more(QUIET) {}
+        let whole = self.raw.len() <= LONGEST_REPLY && left(self.end).is_some();
+        self.raw.truncate(LONGEST_REPLY);
+        whole
+    }
+}
+
+/// The reply, and whether the connection can be used again. None if there was none.
+fn read_reply(stream: &mut TcpStream, end: Instant) -> Option<(Reply, bool)> {
+    let lossy = |raw: &[u8]| String::from_utf8_lossy(raw).into_owned();
+    let mut from = Incoming { stream, end, raw: Vec::new() };
+    let head = loop {
+        let raw = &from.raw;
+        if !b"HTTP/".starts_with(&raw[..raw.len().min(5)]) {
+            let whole = from.rest();
+            return Some((Reply { text: lossy(&from.raw), whole, ..Default::default() }, false));
+        }
+        match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(at) if at <= LONGEST_HEAD => break at,
+            None if raw.len() <= LONGEST_HEAD => {
+                if !from.more(RESTART_PATIENCE) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    };
+    let body = from.raw.split_off(head + 4);
+    let head = lossy(&std::mem::replace(&mut from.raw, body));
+    let mut lines = head.split('\n');
+    let status = lines.next()?;
+    let headers = lines.filter_map(|line| line.trim().split_once(':'));
+    let headers = headers.map(|(name, value)| (name.trim().to_string(), value.trim().to_string())).collect();
+    let mut reply = Reply { status: status.split(' ').nth(1)?.trim().parse().ok()?, headers, ..Default::default() };
+    let says = |name: &str, word: &str| reply.header(name).is_some_and(|v| v.to_ascii_lowercase().contains(word));
+    let stays = !says("Connection", "close") && (status.starts_with("HTTP/1.1") || says("Connection", "keep-alive"));
+
+    let mut ended = false; // Where the reply itself says that it ends.
+    if matches!(reply.status, 100..200 | 204 | 304) {
+        (reply.whole, ended) = (true, from.raw.is_empty());
+        from.raw.clear();
+    } else if says("Transfer-Encoding", "chunked") {
+        loop {
+            let (text, state) = unpack(&from.raw);
+            let patience = match state {
+                Chunks::More => RESTART_PATIENCE,
+                Chunks::Done { clean: false } => QUIET,
+                _ => Duration::ZERO,
+            };
+            if !patience.is_zero() && from.raw.len() <= LONGEST_REPLY && from.more(patience) {
+                continue;
+            }
+            if state == Chunks::Plain {
+                reply.whole = from.rest();
+                from.raw = unpack(&from.raw).0;
+            } else {
+                reply.whole = matches!(state, Chunks::Done { .. });
+                ended = state == Chunks::Done { clean: true };
+                from.raw = text;
+            }
+            break;
+        }
+    } else if let Some(len) = reply.header("Content-Length").and_then(|len| len.parse::<usize>().ok()) {
+        while from.raw.len() < len.min(LONGEST_REPLY) && from.more(RESTART_PATIENCE) {}
+        reply.whole = from.raw.len() >= len && len <= LONGEST_REPLY;
+        ended = from.raw.len() == len;
+        from.raw.truncate(len.min(LONGEST_REPLY));
+    } else {
+        reply.whole = from.rest();
+    }
+    reply.text = lossy(&from.raw);
+    Some((reply, ended && stays))
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Chunks {
+    /// `clean`: with the empty line after the last one, and nothing else.
+    Done {
+        clean: bool,
+    },
+    More,
+    /// They say "chunked" and send the text as it is.
+    Plain,
+}
+
+/// Puts the pieces of a chunked reply together, as far as they came.
+fn unpack(mut raw: &[u8]) -> (Vec<u8>, Chunks) {
+    let mut text = Vec::new();
+    loop {
+        let line = raw.split(|b| *b == b'\n').next().unwrap_or_default();
+        let size = String::from_utf8_lossy(&line[..line.len().min(20)]).into_owned();
+        let size = size.split(';').next().unwrap_or_default().trim_end_matches('\r');
+        let is_size = size.len() <= 8 && size.bytes().all(|b| b.is_ascii_hexdigit());
+        let ends = line.len() < raw.len();
+        if !is_size || ends && size.is_empty() {
+            text.extend_from_slice(raw);
+            return (text, Chunks::Plain);
+        }
+        if !ends {
+            return (text, Chunks::More);
+        }
+        let size = usize::from_str_radix(size, 16).unwrap_or(usize::MAX);
+        raw = &raw[line.len() + 1..];
+        if size == 0 {
+            return (text, Chunks::Done { clean: raw == b"\r\n" });
+        }
+        text.extend_from_slice(&raw[..size.min(raw.len())]);
+        if raw.len() < size.saturating_add(2) {
+            return (text, Chunks::More);
+        }
+        raw = &raw[size..];
+        raw = raw.strip_prefix(b"\r\n").unwrap_or(raw);
+    }
+}
+
+// ---- Recognising it ----
+
+/// How a login works, asked of a Tenda.
+const TOKEN_N: &str = "/goform/getstok";
+const TOKEN_AX: &str = "/goform/stokCfg?rand=0.5";
+const HOME_INFO: &str = "/goform/getHomePageInfo?modules=loginAuth";
+/// The public keys and what goes with them, asked of a TP-Link.
+const PARAMETERS: &str = "/cgi/getParm";
+const SCRIPT: &str = "/js/tpEncrypt.js";
+const LUCI_KEY: &str = "/cgi-bin/luci/;stok=/login?form=keys&operation=read";
+const LUCI_AUTH: &str = "/cgi-bin/luci/;stok=/login?form=auth&operation=read";
+const LUCI_CONFIG: &str = "/cgi-bin/luci/;stok=/device_config?form=config";
+const C80_READ: &str = "/?code=2&asyn=1";
+const C80_NAME: &str = "0|1,0,0";
+
+const LOGIN_PAGE: &str = "/login.html";
+const INDEX_PAGE: &str = "/index.html";
+
+/// `ee="010001"; nn="<hex>"; seq="123";`, as a script.
+struct Parameters {
+    ee: String,
+    nn: String,
+    seq: u64,
+    /// A newer login that looks the same otherwise.
+    user_setting: bool,
+}
+
+fn parameters_in(text: &str) -> Option<Parameters> {
+    Some(Parameters {
+        ee: cap(re!(r#"\bee\s*=\s*"([0-9A-Fa-f]{1,8})""#), text)?,
+        nn: cap(re!(r#"\bnn\s*=\s*"([0-9A-Fa-f]{128,1024})""#), text)?,
+        seq: cap(re!(r#"\bseq\s*=\s*"(\d{1,18})""#), text)?.parse().ok()?,
+        user_setting: text.contains("userSetting"),
+    })
+}
+
+/// A public key as `[modulus, exponent]` in hex.
+fn key_in(value: &Value) -> Option<(&str, &str)> {
+    let [n, e] = value.as_array()?.as_slice() else { return None };
+    let hex = |v: &'_ Value| v.as_str().is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let (n, e) = (Some(n).filter(|v| hex(v))?.as_str()?, Some(e).filter(|v| hex(v))?.as_str()?);
+    ((128..=1024).contains(&n.len()) && (1..=8).contains(&e.len())).then_some((n, e))
+}
+
+/// Where the answers of the newer TP-Link routers have their content: Deco differs.
+fn luci_content(answer: &Value) -> Option<(&'static str, &Value)> {
+    if answer["data"].is_object() {
+        return Some(("tplink_luci", &answer["data"]));
+    }
+    (answer["result"].is_object() && !answer["error_code"].is_null()).then(|| ("tplink_deco", &answer["result"]))
+}
+
+/// How a newer TP-Link router packs the password, from what it says before the login.
+fn luci_kind(password_key: usize, auth: Option<&Value>, config: Option<&Value>) -> Option<&'static str> {
+    let certificates = config.map(|c| c["data"]["certification"].to_string()).unwrap_or_default();
+    if ["SG CLS L1 STAGE2", "EU CE RED"].iter().any(|name| certificates.contains(name)) {
+        return Some("sg");
+    }
+    let auth_key = auth.and_then(luci_content).and_then(|(_, content)| key_in(&content["key"])).map(|(n, _)| n.len());
+    match (password_key, auth_key) {
+        // Newer, but without saying so.
+        (_, Some(128)) => None,
+        (512.., _) => Some("plain"),
+        (256, Some(_)) => Some("classic"),
+        _ => None,
+    }
+}
+
+/// The model in the readable answer of an Archer C80 and its relatives.
+fn c80_model(text: &str) -> Option<String> {
+    let name = cap(re!(r"(?m)^\s*modelName\s+(.{1,60})$"), text)?;
+    Brand::TpLink.model_in(&clean(&name))
 }
 
 /// The router's own page.
@@ -261,34 +610,16 @@ struct Site {
 }
 
 impl Site {
-    /// Asks one thing. None if there's no answer in time.
-    fn ask(&self, path: &str, body: Option<&str>) -> Option<Reply> {
-        let left = self.until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero())?;
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(left.min(PATIENCE)))
-            .proxy(None)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .http_status_as_error(false)
-            .build()
-            .new_agent();
-        // Written as a browser does: without the usual port.
-        let port = if self.port == 80 { String::new() } else { format!(":{}", self.port) };
-        let base = format!("http://{}{port}", self.ip);
-        let url = format!("{base}{path}");
-        let mut reply = match body {
-            None => agent.get(&url).call(),
-            Some(body) => agent.post(&url).header("Referer", format!("{base}/")).send(body),
-        }
-        .ok()?;
-        let header = |name: &str| reply.headers().get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
-        let (status, location) = (reply.status().as_u16(), header("location"));
-        let realm = header("www-authenticate").unwrap_or_default();
-        let mut text = Vec::new();
+    /// Asks one thing, with a body as POST. None if there's no answer in time.
+    fn ask(&self, path: &str, body: Option<(&str, &str)>) -> Option<Reply> {
+        #[cfg(test)]
+        let _asking = tests::Asking::new(self.port);
+        let mut client = Client::new(self.ip, self.port, self.until, PATIENCE);
+        let referer = format!("http://{}/", client.host());
+        let headers = body.map(|(kind, _)| [("Referer", referer.as_str()), ("Content-Type", kind)]);
+        let headers = headers.as_ref().map_or(&[][..], |headers| headers);
         // If it stops in the middle, the beginning still tells something.
-        let _ = reply.body_mut().as_reader().take(LONGEST_REPLY).read_to_end(&mut text);
-        let location = location.filter(|_| (300..400).contains(&status));
-        Some(Reply { status, location, realm, text: String::from_utf8_lossy(&text).into_owned() })
+        client.send(path, headers, body.map(|(_, text)| text)).ok()
     }
 
     /// The path of a page that the front page sends us to, if it's an ordinary
@@ -307,12 +638,125 @@ impl Site {
     }
 }
 
+/// What a router answered to the questions for one family.
+#[derive(Default)]
+struct Found {
+    family: &'static str,
+    kind: Option<&'static str>,
+    /// Whether everything that has to be known about the login is.
+    enough: bool,
+    model: Option<String>,
+    firmware: Option<String>,
+}
+
+/// Asks a Tenda which login it has. `ac`: its page looks like that of an AC model.
+fn ask_tenda(site: &Site, ac: bool) -> Vec<Found> {
+    let answers = parallel_map(&[TOKEN_N, TOKEN_AX], AT_ONCE, |path| site.ask(path, None));
+    let json: Vec<Value> = answers.iter().map(|reply| reply.as_ref().map(Reply::json).unwrap_or_default()).collect();
+    let mut found = Vec::new();
+    if json[0]["random"].is_string() {
+        found.push(Found { family: "tenda_n", enough: true, ..Default::default() });
+    }
+    if !json[1]["stokCfg"].is_null() {
+        found.push(Found { family: "tenda_stok", enough: true, ..Default::default() });
+    }
+    if !found.is_empty() {
+        return found;
+    }
+    let home = site.ask(HOME_INFO, None);
+    if home.as_ref().is_some_and(|reply| !reply.json()["loginAuth"].is_null()) {
+        let firmware = home.and_then(|reply| firmware_in(&reply.text));
+        found.push(Found { family: "tenda_n_old", enough: true, firmware, ..Default::default() });
+    } else if ac {
+        // Silence is no "no".
+        let enough = home.is_some() && answers.iter().all(Option::is_some);
+        found.push(Found { family: "tenda_ac", enough, ..Default::default() });
+    }
+    found
+}
+
+/// Asks a TP-Link which login it has. `words` are those of its pages, and `model` is
+/// what's known of the model.
+fn ask_tplink(site: &Site, words: &[String], model: Option<&str>) -> Vec<Found> {
+    let page_has = |name: &str| words.iter().any(|w| w.contains(name));
+    let (old, middle) = (page_has("/userRpm/LoginRpm.htm"), page_has("oid_str.js"));
+    if old && !middle {
+        return vec![Found { family: "tplink_rpm", enough: true, ..Default::default() }];
+    }
+    let parameters = || site.ask(PARAMETERS, Some((PLAIN, "")));
+    if middle {
+        let Some(reply) = parameters() else { return vec![] };
+        let script = site.ask(SCRIPT, None);
+        let is_there = script.as_ref().is_some_and(|reply| reply.status == 200);
+        let Some(told) = parameters_in(&reply.text).filter(|_| reply.status == 200) else {
+            // Without a key in any form, and without what the later ones pack the password
+            // with, it's the oldest of this group.
+            let enough = !old && !re!(r"\bnn\b").is_match(&reply.text) && script.is_some() && !is_there;
+            return vec![Found { family: "tplink_cgi", enough, ..Default::default() }];
+        };
+        let enough = !old && told.nn.len() == 128;
+        if model.is_some_and(|m| re!(r"\bMR\d|^TL-MR\d").is_match(m)) || told.user_setting {
+            let kind = model.and_then(|m| mobile_kind(m, told.user_setting));
+            return vec![Found { family: "tplink_mr", kind, enough: enough && kind.is_some(), ..Default::default() }];
+        }
+        let script = script.filter(|reply| is_there && reply.whole).map(|reply| reply.text).unwrap_or_default();
+        let ways: BTreeSet<String> =
+            re!(r"\b512\s*,\s*([01])\s*\)").captures_iter(&script).map(|c| c[1].to_string()).collect();
+        let kind = match ways.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["0"] => Some("raw"),
+            ["1"] => Some("pkcs1"),
+            _ => None,
+        };
+        return vec![Found { family: "tplink_gdpr", kind, enough: enough && kind.is_some(), ..Default::default() }];
+    }
+
+    let mut found = Vec::new();
+    let answers =
+        parallel_map(
+            &[true, false],
+            AT_ONCE,
+            |luci| {
+                if *luci { site.ask(LUCI_KEY, Some((FORM, ""))) } else { parameters() }
+            },
+        );
+    let answers: Vec<Reply> = answers.into_iter().map(|reply| reply.unwrap_or_default()).collect();
+    if answers[1].status == 200 && parameters_in(&answers[1].text).is_some() {
+        // Without the page that belongs to it.
+        found.push(Found { family: "tplink_gdpr", ..Default::default() });
+    }
+    let keys = answers[0].json();
+    let key = luci_content(&keys).filter(|_| answers[0].status == 200);
+    if let Some((family, (key, _))) = key.and_then(|(family, content)| Some((family, key_in(&content["password"])?))) {
+        let more = [(LUCI_AUTH, ""), (LUCI_CONFIG, "operation=read")];
+        let more = parallel_map(&more, AT_ONCE, |(path, body)| site.ask(path, Some((FORM, body))));
+        let json: Vec<Option<Value>> = more.iter().map(|reply| reply.as_ref().map(Reply::json)).collect();
+        let kind = luci_kind(key.len(), json[0].as_ref(), json[1].as_ref());
+        // One that kept silent about its certificate could be the newer kind.
+        let enough = json.iter().all(Option::is_some)
+            && if family == "tplink_deco" { kind == Some("classic") } else { kind.is_some() };
+        found.push(Found { family, kind, enough, ..Default::default() });
+    }
+    if found.is_empty()
+        && let Some(reply) = site.ask(C80_READ, Some((PLAIN, C80_NAME)))
+        && reply.status == 200
+        && reply.text.trim_start().starts_with("00000")
+    {
+        let model = c80_model(&reply.text);
+        found.push(Found { family: "tplink_c80", enough: model.is_some(), model, ..Default::default() });
+    }
+    found
+}
+
 /// What kind of router this is. `upnp` is the list that `upnp_devices` returns.
+///
+/// `{"brand", "model", "firmware", "family", "kind", "certain", "evidence", "supported", "id"}`:
+/// `family` is one of `FAMILIES`, `kind` one of `KINDS`, and `id` the number that A1 made
+/// from its UPnP name. Each of them can be null.
 pub fn identify(gateway: Ipv4Addr, upnp: &Value) -> Value {
     if !gateway.is_private() {
         // Then it isn't somebody's own router.
         let why = vec!["the address isn't a private one, so it wasn't asked".into()];
-        return result(None, None, None, None, false, why, None);
+        return Seen { evidence: why, ..Default::default() }.to_json();
     }
     look(Site { ip: gateway, port: 80, until: Instant::now() + TIME }, upnp)
 }
@@ -324,35 +768,38 @@ fn id_in(its: &[&Value]) -> Option<String> {
     router["udn_hash"].as_str().filter(|id| re!(r"^[0-9a-f]{16}$").is_match(id)).map(String::from)
 }
 
-fn result(
+#[derive(Default)]
+struct Seen {
     brand: Option<Brand>,
     model: Option<String>,
     firmware: Option<String>,
-    family: Option<&str>,
+    family: Option<&'static str>,
+    kind: Option<&'static str>,
     certain: bool,
     evidence: Vec<String>,
+    supported: bool,
     id: Option<String>,
-) -> Value {
-    // Nothing tells the kinds apart yet.
-    let kind: Option<&str> = None;
-    let ready = FAMILIES.iter().any(|f| Some(f.name) == family && f.ready);
-    json!({
-        "brand": brand.map(Brand::name),
-        "model": model,
-        "firmware": firmware,
-        "family": family,
-        "kind": kind,
-        "certain": certain,
-        "evidence": evidence,
-        "supported": certain && ready,
-        "id": id,
-    })
+}
+
+impl Seen {
+    fn to_json(&self) -> Value {
+        json!({
+            "brand": self.brand.map(Brand::name),
+            "model": self.model,
+            "firmware": self.firmware,
+            "family": self.family,
+            "kind": self.kind,
+            "certain": self.certain,
+            "evidence": self.evidence,
+            "supported": self.supported,
+            "id": self.id,
+        })
+    }
 }
 
 fn look(site: Site, upnp: &Value) -> Value {
     let mut signs: BTreeSet<(Brand, Source)> = BTreeSet::new();
     let mut evidence: Vec<String> = Vec::new();
-    let mut families: BTreeSet<&'static str> = BTreeSet::new();
     let mut another = false;
 
     // ---- What it says over UPnP ----
@@ -370,13 +817,17 @@ fn look(site: Site, upnp: &Value) -> Value {
         makers.extend(harmless(&maker));
     }
     evidence.extend(makers.iter().map(|maker| format!("UPnP says the maker is {maker}")));
+    let described = ["model_name", "model_number", "friendly_name"];
+    let mut texts: Vec<String> = described.iter().flat_map(|key| its.iter().map(|d| field(d, key))).collect();
 
     // ---- Its pages ----
     let mut pages: Vec<Reply> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
+    let named = |signs: &BTreeSet<(Brand, Source)>, brand| signs.iter().any(|(b, _)| *b == brand);
     match site.ask("/", None) {
         None => evidence.push("the router's page didn't answer".into()),
         Some(front) => {
-            let next = front.location.as_deref().map(|to| site.own_page(to));
+            let next = front.location().map(|to| site.own_page(to));
             match &next {
                 Some(Some(path)) => evidence.push(format!("the front page leads to {}", clean(path))),
                 Some(None) => evidence.push("the front page leads somewhere else, which wasn't opened".into()),
@@ -404,30 +855,31 @@ fn look(site: Site, upnp: &Value) -> Value {
                 another = true;
                 evidence.push("its page's title names another maker".into());
             }
+            texts.extend(pages.iter().map(|page| clean(&page.title())));
             // Guess: that the page itself holds this address, and not only its scripts.
-            if words.iter().any(|w| re!(r#"["'/]login/Auth\b"#).is_match(w)) {
+            let tenda_login = words.iter().any(|w| re!(r#"["'/]login/Auth\b"#).is_match(w));
+            if tenda_login {
                 signs.insert((Brand::Tenda, Source::Login));
-                families.insert("tenda_ac");
-                evidence.push("its page logs in as a Tenda AC does".into());
-            } else if main_page && signs.iter().any(|(brand, _)| *brand == Brand::Tenda) {
-                families.insert("tenda_ac");
+                evidence.push("its page logs in as a Tenda does".into());
             }
 
-            // ---- TP-Link's questions, not for a router that is something else ----
-            let named = |brand| signs.iter().any(|(b, _)| *b == brand);
-            if named(Brand::TpLink) || !named(Brand::Tenda) && !another {
-                let ask = |key: &Key| {
-                    let reply = site.ask(key.path, Some(key.body));
-                    reply.is_some_and(|r| r.status == 200 && (key.is_answer)(r.text.trim_start())).then_some(key.family)
-                };
-                let mut answered = parallel_map(&KEYS[..2], AT_ONCE, ask);
-                if answered.iter().all(Option::is_none) {
-                    answered.push(ask(&KEYS[2]));
-                }
-                for family in answered.into_iter().flatten() {
+            // ---- The questions of its brand, not for a router that is something else ----
+            let (tenda, tplink) = (named(&signs, Brand::Tenda), named(&signs, Brand::TpLink));
+            if tplink || !tenda && !another {
+                let model = texts.iter().find_map(|text| Brand::TpLink.model_in(text));
+                found = ask_tplink(&site, &words, model.as_deref());
+                for one in &found {
                     signs.insert((Brand::TpLink, Source::Login));
-                    families.insert(family);
-                    evidence.push(format!("it told its public key as {family} does"));
+                    evidence.push(match one.family {
+                        "tplink_rpm" | "tplink_cgi" => format!("its page is made as {} does", one.family),
+                        family => format!("it told its public key as {family} does"),
+                    });
+                }
+            } else if tenda && !another {
+                found = ask_tenda(&site, tenda_login || main_page);
+                for one in found.iter().filter(|one| one.family != "tenda_ac") {
+                    signs.insert((Brand::Tenda, Source::Login));
+                    evidence.push(format!("it answered as {} does", one.family));
                 }
             }
         }
@@ -435,34 +887,745 @@ fn look(site: Site, upnp: &Value) -> Value {
 
     // ---- The verdict ----
     let brands: BTreeSet<Brand> = signs.iter().map(|(brand, _)| *brand).collect();
-    let firmware = pages.iter().find_map(|page| firmware_in(&page.words()));
-    if brands.len() > 1 || another && !brands.is_empty() || families.len() > 1 {
+    let told = pages.iter().find_map(|page| firmware_in(&page.words()));
+    let told = told.or_else(|| found.iter().find_map(|one| one.firmware.clone()));
+    let numbers = its.iter().map(|d| field(d, "model_number"));
+    let firmware = told
+        .clone()
+        .or_else(|| numbers.into_iter().find(|n| re!(r"^[vV]?\d+(?:\.\d+){3}").is_match(n) && is_firmware(n)));
+    if brands.len() > 1 || another && !brands.is_empty() || found.len() > 1 {
         evidence.push("the signs contradict each other".into());
-        return result(None, None, firmware, None, false, evidence, None);
+        return Seen { firmware, evidence, ..Default::default() }.to_json();
     }
     let brand = brands.first().copied();
-    let described = ["model_name", "model_number", "friendly_name"];
-    let described = described.iter().flat_map(|key| its.iter().map(|d| field(d, key)));
-    let titles = pages.iter().map(|page| clean(&page.title()));
-    let model = brand.and_then(|b| described.chain(titles).find_map(|text| b.model_in(&text))).or_else(|| {
+    let found = found.pop().unwrap_or_default();
+    let known = found.model.or_else(|| brand.and_then(|b| texts.iter().find_map(|text| b.model_in(text))));
+    let model = known.clone().or_else(|| {
         // A model that isn't written in a known way, only from the field meant for it.
         let named = its.iter().filter_map(|d| harmless(&field(d, "model_name")));
         named.into_iter().find(|m| brand.is_none_or(|b| !m.eq_ignore_ascii_case(b.name())))
     });
+    let mut family = Some(found.family).filter(|family| !family.is_empty());
+    let mut odd = false;
     if brand == Some(Brand::Tenda) {
         // Guess: that the model's letters tell the family.
-        match model.as_deref() {
-            Some(m) if re!(r"^AC\d").is_match(m) => drop(families.insert("tenda_ac")),
-            Some(m) if re!(r"^(?:N|FH?)\d").is_match(m) => drop(families.insert("tenda_n")),
-            _ => {}
+        let of_model: &[&str] = match known.as_deref() {
+            Some(m) if re!(r"^AC\d").is_match(m) => &["tenda_ac"],
+            Some(m) if re!(r"^(?:N|FH?)\d").is_match(m) => &["tenda_n", "tenda_n_old"],
+            _ => &[],
+        };
+        match family {
+            Some(its) => odd = !of_model.is_empty() && !of_model.contains(&its),
+            None => family = of_model.first().copied(),
         }
     }
-    let family = if families.len() == 1 { families.first().copied() } else { None };
-    if families.len() > 1 {
+    if odd {
         evidence.push("the model and the page belong to different families".into());
+        family = None;
     }
-    let certain = signs.len() >= 2 && families.len() <= 1;
-    result(brand, model, firmware, family, certain, evidence, id_in(&its))
+    let certain = signs.len() >= 2 && !odd;
+    let kind = found.kind.filter(|_| family.is_some());
+    let ready = FAMILIES.iter().any(|f| Some(f.name) == family && f.ready);
+    let fits = family.is_some_and(|f| fits(f, kind, model.as_deref(), firmware.as_deref()));
+    let supported = certain && ready && found.enough && fits;
+    if family.is_some() && !supported {
+        evidence.push("not enough is known to sign in".into());
+    }
+    Seen { brand, model, firmware, family, kind, certain, evidence, supported, id: id_in(&its) }.to_json()
+}
+
+// ---- Packing a password as the router's own page does ----
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn md5_hex(text: &str) -> String {
+    use md5::Digest;
+    hex(&md5::Md5::digest(text))
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest;
+    hex(&sha2::Sha256::digest(text))
+}
+
+/// Percent-encoded, except letters, digits and `kept`.
+fn percent(text: &str, kept: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || kept.as_bytes().contains(&b);
+    text.bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// A number that some routers write as text.
+fn number(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())
+}
+
+/// The key that both sides use for one login: AES-128, with digits as the page has them.
+struct Lock {
+    key: String,
+    iv: String,
+}
+
+impl Lock {
+    fn new() -> Lock {
+        let digits = || {
+            let all = std::iter::repeat_with(super::util::random_bytes::<32>).flatten();
+            // From 250 on the digits wouldn't be equally likely.
+            all.filter(|b| *b < 250).take(16).map(|b| char::from(b'0' + b % 10)).collect()
+        };
+        Lock { key: digits(), iv: digits() }
+    }
+
+    fn close(&self, text: &str) -> Option<String> {
+        let cipher = cbc::Encryptor::<aes::Aes128>::new_from_slices(self.key.as_bytes(), self.iv.as_bytes()).ok()?;
+        Some(BASE64_STANDARD.encode(cipher.encrypt_padded_vec_mut::<Pkcs7>(text.as_bytes())))
+    }
+
+    fn open(&self, sealed: &str) -> Option<String> {
+        let sealed: String = sealed.split_whitespace().collect();
+        let sealed = BASE64_STANDARD.decode(sealed).ok()?;
+        let cipher = cbc::Decryptor::<aes::Aes128>::new_from_slices(self.key.as_bytes(), self.iv.as_bytes()).ok()?;
+        let text = cipher.decrypt_padded_vec_mut::<Pkcs7>(&sealed).ok()?;
+        Some(String::from_utf8_lossy(&text).into_owned())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Padding {
+    /// Nothing but zeros at the end. Weak, but it's what these routers do.
+    Raw,
+    Pkcs1,
+    Oaep,
+}
+
+/// The router's public key.
+struct Key {
+    key: PublicKey,
+    padding: Padding,
+}
+
+impl Key {
+    /// None if it's a senseless one.
+    fn new((modulus, exponent): (&str, &str), padding: Padding) -> Option<Key> {
+        let number = |hex: &str| BoxedUint::from_str_radix_vartime(hex, 16).ok();
+        let key = PublicKey::new_with_size_limits(number(modulus)?, number(exponent)?, 512..=4096).ok()?;
+        Some(Key { key, padding })
+    }
+
+    /// One piece, which has to fit, as hex of the key's own length.
+    fn seal(&self, text: &[u8]) -> Option<String> {
+        let mut random = getrandom_04::rand_core::UnwrapErr(getrandom_04::SysRng);
+        let size = self.key.size();
+        let sealed = match self.padding {
+            Padding::Raw => {
+                let mut block = vec![0; size];
+                block.get_mut(..text.len())?.copy_from_slice(text);
+                let block = BoxedUint::from_be_slice_vartime(&block);
+                rsa::hazmat::rsa_encrypt(&self.key, &block).ok()?.to_be_bytes_trimmed_vartime().to_vec()
+            }
+            Padding::Pkcs1 => self.key.encrypt(&mut random, Pkcs1v15Encrypt, text).ok()?,
+            Padding::Oaep => self.key.encrypt(&mut random, Oaep::<sha1::Sha1>::new(), text).ok()?,
+        };
+        Some(format!("{:0>1$}", hex(&sealed), size * 2))
+    }
+
+    /// Any length, in pieces as long as the page makes them.
+    fn sign(&self, text: &str) -> Option<String> {
+        let size = self.key.size();
+        let piece = match self.padding {
+            Padding::Raw => size,
+            Padding::Pkcs1 => size.checked_sub(11)?.min(53),
+            Padding::Oaep => size.checked_sub(42)?.min(53),
+        };
+        text.as_bytes().chunks(piece.max(1)).map(|piece| self.seal(piece)).collect()
+    }
+}
+
+// ---- Talking to it ----
+
+/// One request, written down before it's needed.
+struct Request {
+    path: String,
+    /// Which of its pages it seems to come from.
+    from: String,
+    /// The kind of text, and the text. With it, it's a POST.
+    body: Option<(&'static str, String)>,
+}
+
+fn get(path: impl Into<String>) -> Request {
+    Request { path: path.into(), from: "/".into(), body: None }
+}
+
+fn post(path: impl Into<String>, kind: &'static str, body: impl Into<String>) -> Request {
+    Request { path: path.into(), from: "/".into(), body: Some((kind, body.into())) }
+}
+
+impl Request {
+    fn from(self, page: &str) -> Request {
+        Request { from: page.into(), ..self }
+    }
+}
+
+struct Talk {
+    client: Client,
+    /// Sent with every request once there is one.
+    cookie: String,
+    token: String,
+}
+
+impl Talk {
+    fn send(&mut self, request: &Request) -> Result<Reply, Lost> {
+        let referer = format!("http://{}{}", self.client.host(), request.from);
+        let mut headers = vec![("Referer", referer.as_str())];
+        headers.extend([("Cookie", &*self.cookie), ("TokenID", &*self.token)].into_iter().filter(|h| !h.1.is_empty()));
+        headers.extend(request.body.as_ref().map(|(kind, _)| ("Content-Type", *kind)));
+        self.client.send(&request.path, &headers, request.body.as_ref().map(|(_, text)| text.as_str()))
+    }
+
+    /// For everything before the restart: half a reply is none.
+    fn ask(&mut self, request: &Request) -> Result<Reply, Trouble> {
+        self.send(request).ok().filter(|reply| reply.whole).ok_or(Trouble::NoAnswer)
+    }
+
+    /// Signs out, so that the owner can get in. Many routers let in only one at a time.
+    fn leave(&mut self, logout: Option<&Request>) {
+        if let Some(logout) = logout {
+            self.client.until = self.client.until.max(Instant::now() + PATIENCE);
+            let _ = self.send(logout);
+        }
+    }
+
+    /// Signs out if this went wrong.
+    fn or_leave<T>(&mut self, logout: Option<&Request>, result: Result<T, Trouble>) -> Result<T, Trouble> {
+        if result.is_err() {
+            self.leave(logout);
+        }
+        result
+    }
+}
+
+/// We're in, and this is what comes next.
+struct Session {
+    restart: Request,
+    logout: Option<Request>,
+    /// Whether the reply to the restart is a clear no.
+    says_no: Box<dyn Fn(&str) -> bool>,
+}
+
+type Opened = Result<Session, Trouble>;
+
+/// What can't be anything but a wrong password, and what can't be understood.
+const WRONG: Opened = Err(Trouble::WrongPassword);
+const ODD: Trouble = Trouble::NotUnderstood;
+
+/// The one login of a restart. Every family says for itself what proves that we're in.
+fn open(family: &str, kind: Option<&str>, talk: &mut Talk, user: &str, password: &str) -> Opened {
+    match (family, kind) {
+        ("tenda_ac", None) => tenda_ac(talk, password),
+        ("tenda_n", None) => tenda_n(talk, password),
+        ("tenda_n_old", None) => tenda_n_old(talk, password),
+        ("tenda_stok", None) => tenda_stok(talk, password),
+        ("tplink_rpm", None) => tplink_rpm(talk, user, password),
+        ("tplink_cgi", None) => tplink_cgi(talk, user, password),
+        ("tplink_gdpr", Some("raw")) => tplink_gdpr(talk, user, password, Padding::Raw),
+        ("tplink_gdpr", Some("pkcs1")) => tplink_gdpr(talk, user, password, Padding::Pkcs1),
+        ("tplink_mr", Some("raw")) => tplink_mr(talk, user, password),
+        ("tplink_mr", Some("pkcs1")) => tplink_mr_readable(talk, user, password),
+        ("tplink_luci", Some("plain")) => tplink_luci_plain(talk, password),
+        ("tplink_luci", Some("classic")) => tplink_luci(talk, password, Luci::Classic),
+        ("tplink_luci", Some("sg")) => tplink_luci(talk, password, Luci::Sg),
+        ("tplink_deco", Some("classic")) => tplink_luci(talk, password, Luci::Deco),
+        ("tplink_c80", None) => tplink_c80(talk, password),
+        _ => Err(ODD),
+    }
+}
+
+// ---- Tenda ----
+
+fn tenda_ac(talk: &mut Talk, password: &str) -> Opened {
+    let login = format!("username=admin&password={}", md5_hex(password));
+    let reply = talk.ask(&post("/login/Auth", FORM_UTF8, login))?;
+    let back = reply.location().map(|to| to.contains("login"));
+    match (back, reply.cookie(|name| name == "password")) {
+        (Some(false), Some(cookie)) => talk.cookie = cookie,
+        (Some(true), None) => return WRONG,
+        (None, None) if reply.text.trim() == "1" => return WRONG,
+        _ => return Err(ODD),
+    }
+    let status = talk.ask(&get("/goform/GetRouterStatus"))?.json();
+    if !["wanInfo", "lanMAC", "curVersion"].iter().any(|key| !status[*key].is_null()) {
+        return Err(ODD);
+    }
+    // Some ignore an empty text.
+    let restart = post("/goform/SysToolReboot", FORM_UTF8, "action=0");
+    Ok(Session { restart, logout: None, says_no: Box::new(|_| false) })
+}
+
+fn tenda_n(talk: &mut Talk, password: &str) -> Opened {
+    let told = talk.ask(&get(TOKEN_N).from(LOGIN_PAGE))?.json();
+    let random = told["random"].as_str().filter(|random| (1..=128).contains(&random.len())).ok_or(ODD)?;
+    let packed = md5_hex(&(BASE64_STANDARD.encode(password) + random));
+    tenda_n_login(talk, &packed)
+}
+
+fn tenda_n_old(talk: &mut Talk, password: &str) -> Opened {
+    talk.cookie = "bLanguage=en".into();
+    let told = talk.ask(&get(HOME_INFO).from(LOGIN_PAGE))?.json();
+    let auth = &told["loginAuth"];
+    if auth.is_null() {
+        return Err(ODD);
+    }
+    let has_password = if auth["hasLoginPwd"].is_null() { &told["hasLoginPwd"] } else { &auth["hasLoginPwd"] };
+    if ["false", "0", "\"false\"", "\"0\""].contains(&&*has_password.to_string()) {
+        return Err(Trouble::NoPassword);
+    }
+    tenda_n_login(talk, &percent(&BASE64_STANDARD.encode(password), "-_.~"))
+}
+
+fn tenda_n_login(talk: &mut Talk, packed: &str) -> Opened {
+    let login = post("/login/Auth", FORM_UTF8, format!("password={packed}")).from(LOGIN_PAGE);
+    let reply = talk.ask(&login)?;
+    match (reply.location(), reply.cookie(|name| name == "ecos_pw")) {
+        (Some(to), _) if to.contains("login") => return WRONG,
+        (Some(_), Some(cookie)) if talk.cookie.is_empty() => talk.cookie = cookie,
+        (Some(_), Some(cookie)) => talk.cookie = format!("{cookie}; {}", talk.cookie),
+        _ => return Err(ODD),
+    }
+    let logout = Some(post("/goform/loginOut", FORM_UTF8, "action=loginout").from(INDEX_PAGE));
+    let proof = talk.ask(&get("/goform/getStatus?modules=systemInfo").from(INDEX_PAGE));
+    let proof = proof.and_then(|reply| if reply.json().is_object() { Ok(()) } else { Err(ODD) });
+    talk.or_leave(logout.as_ref(), proof)?;
+    let restart = post("/goform/sysReboot", FORM_UTF8, "module1=sysOperate&action=reboot").from(INDEX_PAGE);
+    let says_no = Box::new(|text: &str| tenda_code(text).is_some_and(|code| code != 0 && code != 100));
+    Ok(Session { restart, logout, says_no })
+}
+
+fn tenda_code(text: &str) -> Option<u64> {
+    number(&serde_json::from_str::<Value>(text.trim()).ok()?["errCode"])
+}
+
+fn tenda_stok(talk: &mut Talk, password: &str) -> Opened {
+    let info = talk.ask(&get("/goform/loginInfo"))?;
+    let tries = cap(re!(r#""leftTimes"\s*:\s*"?(\d{1,6})\b"#), &info.text).and_then(|n| n.parse::<u32>().ok());
+    if tries.is_some_and(|tries| tries < 2) {
+        return Err(Trouble::Locked);
+    }
+    let login = json!({"userName": "admin", "password": md5_hex(password).to_uppercase()}).to_string();
+    let reply = talk.ask(&post("/login/Auth", JSON, login))?;
+    if reply.text.trim_start().starts_with('<') {
+        return Err(Trouble::Locked);
+    }
+    match tenda_code(&reply.text) {
+        Some(0) => {}
+        Some(4) => return WRONG,
+        _ => return Err(ODD),
+    }
+    let told = reply.json();
+    let word = |key: &str, shape: &regex::Regex| told[key].as_str().filter(|s| shape.is_match(s)).map(String::from);
+    let stok = word("stok", re!(r"^[0-9A-Fa-f]{32}$")).ok_or(ODD)?;
+    let sign = word("sign", re!(r"^[!-~]{16}$")).ok_or(ODD)?;
+    talk.cookie = reply.cookie(|name| name.starts_with("_:USERNAME:_")).ok_or(ODD)?;
+    let lock = Lock { key: sign, iv: "EU5H62G9ICGRNI43".into() };
+    let sealed = lock.close(&json!({"systemReboot": {}}).to_string()).ok_or(ODD)?;
+    let restart = post(
+        format!("/;stok={stok}/goform/setModules?modules=systemReboot"),
+        JSON,
+        json!({"data": sealed}).to_string(),
+    );
+    let says_no = Box::new(move |text: &str| {
+        let reply: Value = serde_json::from_str(text.trim()).unwrap_or_default();
+        let inside = reply["data"].as_str().and_then(|data| lock.open(data));
+        tenda_code(inside.as_deref().unwrap_or(text)).is_some_and(|code| code != 0 && code != 100)
+    });
+    Ok(Session { restart, logout: None, says_no })
+}
+
+// ---- TP-Link: the oldest ----
+
+fn tplink_rpm(talk: &mut Talk, user: &str, password: &str) -> Opened {
+    const LOGIN: &str = "/userRpm/LoginRpm.htm";
+    let front = talk.ask(&get("/"))?.text;
+    if !front.contains(LOGIN) {
+        return Err(ODD);
+    }
+    let way = re!(r"\bhttpAutErrorArray\s*=\s*(?:new\s+Array\s*\(|\[)\s*-?\d+\s*,\s*(\d+)");
+    let sent = match cap(way, &front).as_deref() {
+        Some("1") => md5_hex(password),
+        Some(_) => password.into(),
+        None if !front.contains("httpAutErrorArray") => md5_hex(password),
+        None => return Err(ODD),
+    };
+    let word = format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{sent}")));
+    talk.cookie = format!("Authorization={}", percent(&word, "-_.~"));
+    let reply = talk.ask(&get(format!("{LOGIN}?Save=Save")))?;
+    if ![200, 401].contains(&reply.status) || reply.text.trim().is_empty() {
+        return Err(ODD);
+    }
+    let Some(session) = cap(re!(r"/([A-Z]{8,32})/userRpm/Index\.htm"), &reply.text) else { return WRONG };
+    let page = format!("/{session}/userRpm/SysRebootRpm.htm");
+    let restart = get(format!("{page}?Reboot=Reboot")).from(&page);
+    let logout = Some(get(format!("/{session}/userRpm/LogoutRpm.htm")));
+    Ok(Session { restart, logout, says_no: Box::new(|_| false) })
+}
+
+const CGI_REBOOT: &str = "[ACT_REBOOT#0,0,0,0,0,0#0,0,0,0,0,0]0,0\r\n";
+const CGI_LOGOUT: &str = "[/cgi/logout#0,0,0,0,0,0#0,0,0,0,0,0]0,0\r\n";
+
+/// The number after the last "[error]", 0 if all went well.
+fn cgi_error(text: &str) -> Option<u32> {
+    re!(r"\[error\](\d{1,9})").captures_iter(text).last()?[1].parse().ok()
+}
+
+fn cgi_says_no(text: &str) -> bool {
+    cgi_error(text).is_some_and(|code| code != 0)
+}
+
+fn tplink_cgi(talk: &mut Talk, user: &str, password: &str) -> Opened {
+    // It holds the password readably. This router's own page does it like that.
+    talk.cookie = format!("Authorization=Basic {}", BASE64_STANDARD.encode(format!("{user}:{password}")));
+    // A small question that only somebody signed in gets an answer to.
+    let proof = "[LAN_HOST_ENTRY#0,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nhostName\r\n";
+    let reply = talk.ask(&post("/cgi?5", PLAIN, proof))?;
+    match (reply.status, cgi_error(&reply.text)) {
+        (200, Some(0)) => {}
+        (401 | 403, _) | (_, Some(71111)) => return WRONG,
+        (500, _) => return Err(Trouble::Busy),
+        _ => return Err(ODD),
+    }
+    let restart = post("/cgi?7", PLAIN, CGI_REBOOT);
+    let logout = Some(post("/cgi?8", PLAIN, CGI_LOGOUT));
+    Ok(Session { restart, logout, says_no: Box::new(cgi_says_no) })
+}
+
+// ---- TP-Link: packed with the router's key ----
+
+/// What each request of the "gdpr" logins is packed with.
+struct Sealer {
+    lock: Lock,
+    key: Key,
+    hash: String,
+    seq: u64,
+}
+
+impl Sealer {
+    /// Asks the router for its key. Each login gets a new one.
+    fn new(talk: &mut Talk, user: &str, password: &str, padding: Padding) -> Result<Sealer, Trouble> {
+        talk.ask(&get("/"))?;
+        let told = parameters_in(&talk.ask(&post(PARAMETERS, PLAIN, ""))?.text).ok_or(ODD)?;
+        let key = Key::new((&told.nn, &told.ee), padding).ok_or(ODD)?;
+        Ok(Sealer { lock: Lock::new(), key, hash: md5_hex(&format!("{user}{password}")), seq: told.seq })
+    }
+
+    /// The text, and the sign that belongs to it.
+    fn pack(&self, text: &str) -> Option<(String, String)> {
+        let data = self.lock.close(text)?;
+        let Lock { key, iv } = &self.lock;
+        let sign = format!("key={key}&iv={iv}&h={}&s={}", self.hash, self.seq + data.len() as u64);
+        Some((data, self.key.sign(&sign)?))
+    }
+
+    fn request(&self, text: &str) -> Result<Request, Trouble> {
+        let (data, sign) = self.pack(text).ok_or(ODD)?;
+        Ok(post("/cgi_gdpr", PLAIN, format!("sign={sign}\r\ndata={data}\r\n")))
+    }
+
+    /// The restart, the way out, and how to read the reply.
+    fn session(self) -> Opened {
+        let restart = self.request(&format!("7\r\n{CGI_REBOOT}"))?;
+        let logout = Some(self.request(&format!("8\r\n{CGI_LOGOUT}"))?);
+        let says_no = Box::new(move |text: &str| cgi_says_no(self.lock.open(text).as_deref().unwrap_or(text)));
+        Ok(Session { restart, logout, says_no })
+    }
+}
+
+/// The number in "$.ret=0;".
+fn ret(text: &str) -> Option<u32> {
+    cap(re!(r"\$\.ret\s*=\s*(\d{1,9})"), text)?.parse().ok()
+}
+
+fn tplink_gdpr(talk: &mut Talk, user: &str, password: &str, padding: Padding) -> Opened {
+    let sealer = Sealer::new(talk, user, password, padding)?;
+    let login = format!("8\r\n[/cgi/login#0,0,0,0,0,0#0,0,0,0,0,0]0,2\r\nusername={user}\r\npassword={password}\r\n");
+    let reply = talk.ask(&sealer.request(&login)?)?;
+    let text = sealer.lock.open(&reply.text).unwrap_or(reply.text.clone());
+    match ret(&text) {
+        Some(0) if reply.status == 200 => {}
+        Some(71233) => return WRONG,
+        // One firmware forgets the header when the password is wrong.
+        None if reply.status == 0 => return WRONG,
+        _ => return Err(ODD),
+    }
+    talk.cookie = reply.cookie(|name| name == "JSESSIONID").unwrap_or_default();
+    let session = sealer.session()?;
+    // Its own page loads itself twice before it asks for anything.
+    let loaded = talk.ask(&get("/")).and_then(|_| talk.ask(&get("/")));
+    talk.or_leave(session.logout.as_ref(), loaded)?;
+    Ok(session)
+}
+
+/// What a router with a SIM card says to a login.
+fn mobile_login(reply: &Reply) -> Result<(), Trouble> {
+    let count = |name: &regex::Regex| cap(name, &reply.text).and_then(|n| n.parse::<u32>().ok());
+    if ret(&reply.text) == Some(0) && reply.status == 200 {
+        return Ok(());
+    }
+    if count(re!(r#"\bcurrForbidTime\s*=\s*"?(\d{1,9})"#)).is_some_and(|time| time > 0) {
+        return Err(Trouble::Locked);
+    }
+    // It counts to 5. The last try stays the owner's.
+    match count(re!(r#"\bcurrAuthTimes\s*=\s*"?(\d{1,9})"#)) {
+        Some(4..) => Err(Trouble::Locked),
+        Some(_) => Err(Trouble::WrongPassword),
+        None => Err(ODD),
+    }
+}
+
+/// The page after the login holds a word that every request has to carry.
+fn mobile_token(talk: &mut Talk, reply: &Reply) -> Result<(), Trouble> {
+    talk.cookie = reply.cookie(|name| name == "JSESSIONID").unwrap_or_default();
+    let page = talk.ask(&get("/"))?.text;
+    talk.token = cap(re!(r#"\bvar\s+token\s*=\s*"([0-9A-Za-z]{1,128})""#), &page).ok_or(ODD)?;
+    Ok(())
+}
+
+fn tplink_mr(talk: &mut Talk, user: &str, password: &str) -> Opened {
+    let sealer = Sealer::new(talk, user, password, Padding::Raw)?;
+    let (data, sign) = sealer.pack(&format!("{user}\n{password}")).ok_or(ODD)?;
+    let data = percent(&data, "-_.~");
+    let login = post(format!("/cgi/login?data={data}&sign={sign}&Action=1&LoginStatus=0&isMobile=0"), PLAIN, "");
+    let reply = talk.ask(&login)?;
+    mobile_login(&reply)?;
+    let session = sealer.session()?;
+    let token = mobile_token(talk, &reply);
+    talk.or_leave(session.logout.as_ref(), token)?;
+    Ok(session)
+}
+
+fn tplink_mr_readable(talk: &mut Talk, user: &str, password: &str) -> Opened {
+    let sealer = Sealer::new(talk, user, password, Padding::Pkcs1)?;
+    let user = sealer.key.seal(user.as_bytes()).ok_or(ODD)?;
+    // A longer password doesn't fit, and how the page would cut it isn't known.
+    let password = sealer.key.seal(BASE64_STANDARD.encode(password).as_bytes()).ok_or(ODD)?;
+    let login = post(format!("/cgi/login?UserName={user}&Passwd={password}&Action=1&LoginStatus=0"), PLAIN, "");
+    let reply = talk.ask(&login)?;
+    mobile_login(&reply)?;
+    let logout = Some(post("/cgi?8", PLAIN, CGI_LOGOUT));
+    let token = mobile_token(talk, &reply);
+    talk.or_leave(logout.as_ref(), token)?;
+    let restart = post("/cgi?7", PLAIN, CGI_REBOOT);
+    Ok(Session { restart, logout, says_no: Box::new(cgi_says_no) })
+}
+
+// ---- TP-Link: Archer C6, C7, AX, and Deco ----
+
+#[derive(Clone, Copy, PartialEq)]
+enum Luci {
+    Classic,
+    /// Newer, for the European rules. Guess: nobody tried this one on a real router.
+    Sg,
+    /// The same as classic, with JSON inside.
+    Deco,
+}
+
+fn luci_post(path: &str, body: impl Into<String>) -> Request {
+    post(path, FORM, body).from("/webpages/index.html")
+}
+
+/// What it says to a login: the word that every later address has to hold.
+fn luci_login(reply: &Value) -> Result<String, Trouble> {
+    let content = luci_content(reply).map(|(_, content)| content).unwrap_or(&Value::Null);
+    if reply["success"] == true || reply["error_code"] == 0 {
+        let stok = content["stok"].as_str().filter(|stok| re!(r"^[0-9A-Za-z]{8,64}$").is_match(stok));
+        return stok.map(String::from).ok_or(ODD);
+    }
+    let refused = reply["success"] == false || reply["error_code"].is_i64();
+    let said = |key: &str| if content[key].is_null() { &reply[key] } else { &content[key] };
+    if !refused || *said("errorcode") == "no such callback" {
+        return Err(ODD);
+    }
+    let count = |key: &str| number(said(key));
+    let left = match (count("attemptsAllowed"), count("failureCount")) {
+        (Some(allowed), Some(failed)) => Some(allowed.saturating_sub(failed)),
+        _ => count("remainAttempts"),
+    };
+    // The last try stays the owner's.
+    let locked = left.is_some_and(|left| left < 2) || count("remainTime").is_some_and(|time| time > 0);
+    Err(if locked { Trouble::Locked } else { Trouble::WrongPassword })
+}
+
+fn luci_says_no(reply: &Value) -> bool {
+    reply["success"] == false || reply["error_code"].as_i64().is_some_and(|code| code != 0)
+}
+
+fn tplink_luci_plain(talk: &mut Talk, password: &str) -> Opened {
+    let keys = talk.ask(&luci_post(LUCI_KEY, ""))?.json();
+    let key = key_in(&keys["data"]["password"]).and_then(|key| Key::new(key, Padding::Pkcs1)).ok_or(ODD)?;
+    let sealed = key.seal(password.as_bytes()).ok_or(ODD)?;
+    let login = luci_post("/cgi-bin/luci/;stok=/login?form=login", format!("operation=login&password={sealed}"));
+    let reply = talk.ask(&login)?;
+    let stok = luci_login(&reply.json())?;
+    talk.cookie = reply.cookie(|name| name == "sysauth").unwrap_or_default();
+    let act =
+        |form: &str| luci_post(&format!("/cgi-bin/luci/;stok={stok}/admin/system?form={form}"), "operation=write");
+    let says_no = Box::new(|text: &str| luci_says_no(&serde_json::from_str(text.trim()).unwrap_or_default()));
+    Ok(Session { restart: act("reboot"), logout: Some(act("logout")), says_no })
+}
+
+/// What each request of a "luci" router is packed with.
+struct LuciSealer {
+    kind: Luci,
+    lock: Lock,
+    key: Key,
+    hash: String,
+    seq: u64,
+}
+
+impl LuciSealer {
+    fn request(&self, stok: &str, form: &str, text: &str) -> Result<Request, Trouble> {
+        let data = self.lock.close(text).ok_or(ODD)?;
+        let Lock { key, iv } = &self.lock;
+        let seq = self.seq + data.len() as u64;
+        let sign = if stok.is_empty() {
+            self.key.sign(&format!("k={key}&i={iv}&h={}&s={seq}", self.hash))
+        } else if self.kind == Luci::Sg {
+            use hmac::{Hmac, Mac};
+            let text = format!("h={}&s={seq}", sha256_hex(&data));
+            let code = Hmac::<sha2::Sha256>::new_from_slice(format!("k={key}&i={iv}").as_bytes()).ok();
+            code.map(|code| {
+                let pieces = text.as_bytes().chunks(53);
+                pieces.map(|piece| hex(&code.clone().chain_update(piece).finalize().into_bytes())).collect()
+            })
+        } else {
+            self.key.sign(&format!("h={}&s={seq}", self.hash))
+        };
+        let body = format!("sign={}&data={}", sign.ok_or(ODD)?, percent(&data, "-_.~"));
+        Ok(luci_post(&format!("/cgi-bin/luci/;stok={stok}/{form}"), body))
+    }
+
+    /// The reply inside the reply. An error can be readable.
+    fn read(&self, text: &str) -> Value {
+        let reply: Value = serde_json::from_str(text.trim()).unwrap_or_default();
+        match reply["data"].as_str() {
+            Some(sealed) => serde_json::from_str(&self.lock.open(sealed).unwrap_or_default()).unwrap_or_default(),
+            None => reply,
+        }
+    }
+}
+
+fn tplink_luci(talk: &mut Talk, password: &str, kind: Luci) -> Opened {
+    let padding = if kind == Luci::Sg { Padding::Oaep } else { Padding::Pkcs1 };
+    let keys = talk.ask(&luci_post(LUCI_KEY, ""))?.json();
+    let auth = talk.ask(&luci_post(LUCI_AUTH, ""))?.json();
+    let expected = if kind == Luci::Deco { "tplink_deco" } else { "tplink_luci" };
+    let content = |answer| luci_content(answer).filter(|(family, _)| *family == expected).map(|(_, content)| content);
+    let (keys, auth) = (content(&keys).ok_or(ODD)?, content(&auth).ok_or(ODD)?);
+    let password_key = key_in(&keys["password"]).and_then(|key| Key::new(key, padding)).ok_or(ODD)?;
+    let owner = format!("admin{password}");
+    let sealer = LuciSealer {
+        kind,
+        lock: Lock::new(),
+        key: key_in(&auth["key"]).and_then(|key| Key::new(key, padding)).ok_or(ODD)?,
+        hash: if kind == Luci::Sg { sha256_hex(&owner) } else { md5_hex(&owner) },
+        seq: number(&auth["seq"]).filter(|seq| *seq < 1 << 60).ok_or(ODD)?,
+    };
+    let sealed = password_key.seal(password.as_bytes()).ok_or(ODD)?;
+    let (login, logout) = match kind {
+        Luci::Deco => {
+            // Guess: that signing out is spoken like that too.
+            let login = json!({"params": {"password": sealed}, "operation": "login"}).to_string();
+            (login, json!({"operation": "write"}).to_string())
+        }
+        _ => (format!("operation=login&password={sealed}&confirm=true"), "operation=write".to_string()),
+    };
+    let reply = talk.ask(&sealer.request("", "login?form=login", &login)?)?;
+    let stok = luci_login(&sealer.read(&reply.text))?;
+    talk.cookie = reply.cookie(|name| name == "sysauth").unwrap_or_default();
+    let logout = Some(sealer.request(&stok, "admin/system?form=logout", &logout)?);
+    let restart = if kind == Luci::Deco {
+        let list = deco_restart(talk, &sealer, &stok);
+        sealer.request(&stok, "admin/device?form=system", &talk.or_leave(logout.as_ref(), list)?)?
+    } else {
+        sealer.request(&stok, "admin/system?form=reboot", "operation=write")?
+    };
+    Ok(Session { restart, logout, says_no: Box::new(move |text: &str| luci_says_no(&sealer.read(text))) })
+}
+
+/// A Deco restarts the boxes that it's told, so all of them.
+fn deco_restart(talk: &mut Talk, sealer: &LuciSealer, stok: &str) -> Result<String, Trouble> {
+    let ask = sealer.request(stok, "admin/device?form=device_list", &json!({"operation": "read"}).to_string())?;
+    let list = sealer.read(&talk.ask(&ask)?.text);
+    let boxes = list["result"]["device_list"].as_array().filter(|_| list["error_code"] == 0).ok_or(ODD)?;
+    let macs = boxes.iter().filter_map(|one| one["mac"].as_str());
+    let macs: Vec<Value> = macs
+        .filter(|mac| re!(r"^[0-9A-Fa-f]{2}(?:[-:]?[0-9A-Fa-f]{2}){5}$").is_match(mac))
+        .take(32)
+        .map(|mac| json!({"mac": mac}))
+        .collect();
+    if macs.is_empty() {
+        return Err(ODD);
+    }
+    Ok(json!({"operation": "reboot", "params": {"mac_list": macs}}).to_string())
+}
+
+// ---- TP-Link: Archer C80, C64, C24 ----
+
+/// The same in the page of every such router, so it's no secret.
+const C80_KEY: &str = "RDpbLfCPsJZ7fiv";
+const C80_LETTERS: &str = concat!(
+    "yLwVl0zKqws7LgKPRQ84Mdt708T1qQ3Ha7xv3H7NyU84p21BriUWBU43odz3iP4rBL3cD02KZciXTysVXiV8",
+    "ngg6vL48rPJyAUw0HurW20xqxv9aYb4M9wK1Ae0wlro510qXeU07kV57fQMc8L6aLgMLwygtc0F10a0Dg70T",
+    "OoouyFhdysuRMO51yY5ZlOZZLEal1h0t9YQW0Ko7oBwmCAHoic4HYbUyVeU3sfQ1xtXcPcf1aT303wAQhv66qzW",
+);
+
+/// How its page mixes two texts into one, letter by letter.
+fn mix(a: &str, b: &str, letters: &str) -> String {
+    let letters = letters.as_bytes();
+    if letters.is_empty() {
+        return String::new();
+    }
+    let at = |text: &str, i: usize| usize::from(text.as_bytes().get(i).copied().unwrap_or(187));
+    (0..a.len().max(b.len())).map(|i| char::from(letters[(at(a, i) ^ at(b, i)) % letters.len()])).collect()
+}
+
+fn tplink_c80(talk: &mut Talk, password: &str) -> Opened {
+    let told = talk.ask(&post(C80_READ, PLAIN, ""))?.text;
+    let lines: Vec<&str> = told.lines().map(str::trim).collect();
+    let line = |i: usize| lines.get(i).copied().filter(|l| re!(r"^[!-~]{1,1024}$").is_match(l)).ok_or(ODD);
+    let token = percent(&mix(&mix(password, C80_KEY, C80_LETTERS), line(3)?, line(4)?), "-_.~!()*");
+
+    let told = talk.ask(&post("/?code=16&asyn=0", PLAIN, "get"))?.text;
+    let lines: Vec<&str> = told.lines().map(str::trim).collect();
+    let ["00000", exponent, modulus, seq, ..] = lines[..] else { return Err(ODD) };
+    let key = json!([modulus, exponent]);
+    let key = key_in(&key).and_then(|key| Key::new(key, Padding::Pkcs1)).ok_or(ODD)?;
+    let seq: u64 = seq.parse().ok().filter(|seq| *seq < 1 << 60).ok_or(ODD)?;
+    let lock = Lock::new();
+    let secret = format!("k={}&i={}", lock.key, lock.iv);
+    let set = format!("set {}", key.sign(&secret).ok_or(ODD)?);
+    if talk.ask(&post(format!("/?code=16&asyn=0&id={token}"), PLAIN, set))?.status != 200 {
+        return Err(ODD);
+    }
+    match talk.ask(&post(format!("/?code=7&asyn=0&id={token}"), PLAIN, ""))?.status {
+        200 => {}
+        401 | 403 => return WRONG,
+        _ => return Err(ODD),
+    }
+
+    let logout = Some(post(format!("/?code=11&asyn=0&id={token}"), PLAIN, ""));
+    let read = format!("{C80_READ}&id={token}");
+    let data = lock.close(C80_NAME).ok_or(ODD)?;
+    let sign = key.sign(&format!("{secret}&s={}", seq + data.len() as u64)).ok_or(ODD)?;
+    let proof = talk.ask(&post(&*read, PLAIN, format!("sign={sign}\r\ndata={data}")));
+    let proof = proof.and_then(|reply| match reply.text.trim() {
+        // This one wants readable text.
+        "00006" => Ok(talk.ask(&post(&*read, PLAIN, C80_NAME))?.text),
+        sealed => Ok(lock.open(sealed).unwrap_or_default()),
+    });
+    let proof = proof.and_then(|text| if text.contains("modelName") { Ok(()) } else { Err(ODD) });
+    talk.or_leave(logout.as_ref(), proof)?;
+    let restart = post(format!("/?code=6&asyn=1&id={token}"), PLAIN, "");
+    Ok(Session { restart, logout, says_no: Box::new(|_| false) })
 }
 
 // ---- Restarting it ----
@@ -532,26 +1695,84 @@ impl Trouble {
     }
 }
 
-/// One login and one restart, never a second try. `router` is `scan["router"]`.
-/// `signed_in` is called after the router let us in and right before the restart is
-/// asked for. If it says no, the app signs out, nothing is restarted, and the result
-/// is `Stopped`. Ok means that the request was written completely, whatever came back
-/// except a clear no (`Refused`).
-///
-/// Not built yet: it sends nothing.
-pub fn restart(
-    _gateway: Ipv4Addr,
-    _router: &Value,
-    _login: &Login,
-    _signed_in: &dyn Fn() -> bool,
+/// One login and one restart, never a second try. `router` is `scan["router"]`, fresh
+/// from `identify`. `signed_in` is called after the router let us in and right before
+/// the restart is asked for. If it says no, the app signs out, nothing is restarted, and
+/// the result is `Stopped`. Ok means that the request was written completely, whatever
+/// came back except a clear no (`Refused`).
+pub fn restart(gateway: Ipv4Addr, router: &Value, login: &Login, signed_in: &dyn Fn() -> bool) -> Result<(), Trouble> {
+    if !gateway.is_private() {
+        return Err(ODD);
+    }
+    restart_at(gateway, 80, router, login, signed_in)
+}
+
+fn restart_at(
+    ip: Ipv4Addr,
+    port: u16,
+    router: &Value,
+    login: &Login,
+    signed_in: &dyn Fn() -> bool,
 ) -> Result<(), Trouble> {
-    Err(Trouble::NotUnderstood)
+    let family = family_of(router).filter(|family| family.ready && router["supported"] == true).ok_or(ODD)?;
+    let kind = KINDS.into_iter().find(|kind| router["kind"] == *kind);
+    let named = family.asks_name && !login.username.trim().is_empty();
+    let user = if named { login.username.as_str() } else { "admin" };
+    let fits = |text: &str| (1..=LONGEST_WORD).contains(&text.len()) && !text.chars().any(char::is_control);
+    if !fits(user) || !fits(&login.password) {
+        // No router has such a one, and it could be taken for a part of the request.
+        return Err(Trouble::WrongPassword);
+    }
+    let client = Client::new(ip, port, Instant::now() + RESTART_TIME, RESTART_PATIENCE);
+    let mut talk = Talk { client, cookie: String::new(), token: String::new() };
+    let session = open(family.name, kind, &mut talk, user, &login.password)?;
+    if !signed_in() {
+        talk.leave(session.logout.as_ref());
+        return Err(Trouble::Stopped);
+    }
+    // `signed_in` may have taken a while.
+    talk.client.until = Instant::now() + RESTART_PATIENCE;
+    let trouble = match talk.send(&session.restart) {
+        // Sent, so it counts as done, also if the router was gone before it could say so.
+        Err(Lost { sent: true }) => return Ok(()),
+        Err(Lost { sent: false }) => Trouble::NoAnswer,
+        Ok(reply) if (400..500).contains(&reply.status) || (session.says_no)(&reply.text) => Trouble::Refused,
+        Ok(_) => return Ok(()),
+    };
+    talk.leave(session.logout.as_ref());
+    Err(trouble)
 }
 
 /// Whether the same router answers again: only the questions of `identify` for this
-/// one family, and 3 seconds. Not built yet: it asks nothing.
-pub fn answers(_gateway: Ipv4Addr, _router: &Value) -> bool {
-    false
+/// one family, and 3 seconds.
+pub fn answers(gateway: Ipv4Addr, router: &Value) -> bool {
+    gateway.is_private() && answers_at(Site { ip: gateway, port: 80, until: Instant::now() + PATIENCE }, router)
+}
+
+fn answers_at(site: Site, router: &Value) -> bool {
+    let Some(family) = family_of(router) else { return false };
+    let says = |path: &str, body: Option<(&str, &str)>, right: &dyn Fn(&Reply) -> bool| {
+        site.ask(path, body).is_some_and(|reply| (200..400).contains(&reply.status) && right(&reply))
+    };
+    let page = |name: &'static str| says("/", None, &|reply| reply.text.contains(name));
+    match family.name {
+        "tenda_ac" => says("/", None, &|reply| {
+            reply.location().is_some_and(|to| site.own_page(to).is_some()) || Brand::Tenda.is_named_in(&reply.text)
+        }),
+        "tenda_n" => says(TOKEN_N, None, &|reply| reply.json()["random"].is_string()),
+        "tenda_n_old" => says(HOME_INFO, None, &|reply| !reply.json()["loginAuth"].is_null()),
+        "tenda_stok" => says(TOKEN_AX, None, &|reply| !reply.json()["stokCfg"].is_null()),
+        "tplink_rpm" => page("/userRpm/LoginRpm.htm"),
+        "tplink_cgi" => page("oid_str.js"),
+        "tplink_gdpr" | "tplink_mr" => {
+            says(PARAMETERS, Some((PLAIN, "")), &|reply| parameters_in(&reply.text).is_some())
+        }
+        "tplink_luci" | "tplink_deco" => says(LUCI_KEY, Some((FORM, "")), &|reply| {
+            luci_content(&reply.json()).is_some_and(|(its, _)| its == family.name)
+        }),
+        "tplink_c80" => says(C80_READ, Some((PLAIN, C80_NAME)), &|reply| reply.text.trim_start().starts_with("00000")),
+        _ => false,
+    }
 }
 
 /// Which router this is, for the saved password and the limits:
@@ -636,44 +1857,60 @@ pub fn for_page(scan: &Value, app: &str, last: Option<Trouble>) -> Value {
 mod tests {
     use super::super::util::broken::Random;
     use super::*;
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// How a pretend router answers one question: everything after the request.
     type Answer = Arc<dyn Fn(&str, &mut TcpStream) + Send + Sync>;
 
+    /// How many questions are open at this moment, and the most so far, for each router.
+    /// Only the side that asks knows it for certain.
+    static OPEN: Mutex<std::collections::BTreeMap<u16, (usize, usize)>> = Mutex::new(std::collections::BTreeMap::new());
+
+    pub(super) struct Asking(u16);
+
+    impl Asking {
+        pub(super) fn new(port: u16) -> Asking {
+            let mut open = OPEN.lock().unwrap();
+            let (now, most) = open.entry(port).or_default();
+            *now += 1;
+            *most = (*now).max(*most);
+            Asking(port)
+        }
+    }
+
+    impl Drop for Asking {
+        fn drop(&mut self) {
+            OPEN.lock().unwrap().get_mut(&self.0).unwrap().0 -= 1;
+        }
+    }
+
     struct Pretend {
         port: u16,
         /// "GET /", or "POST /path body".
         asked: Arc<Mutex<Vec<String>>>,
-        most_at_once: Arc<AtomicUsize>,
     }
 
     impl Pretend {
         fn new(answer: impl Fn(&str, &mut TcpStream) + Send + Sync + 'static) -> Pretend {
             let server = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = server.local_addr().unwrap().port();
-            let (asked, most_at_once) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicUsize::new(0)));
-            let (log, most, answer) = (asked.clone(), most_at_once.clone(), Arc::new(answer) as Answer);
-            let now = Arc::new(AtomicUsize::new(0));
+            let asked = Arc::new(Mutex::new(vec![]));
+            let (log, answer) = (asked.clone(), Arc::new(answer) as Answer);
             std::thread::spawn(move || {
                 for stream in server.incoming() {
-                    let (mut stream, log, most, answer, now) =
-                        (stream.unwrap(), log.clone(), most.clone(), answer.clone(), now.clone());
+                    let (mut stream, log, answer) = (stream.unwrap(), log.clone(), answer.clone());
                     std::thread::spawn(move || {
-                        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                         if let Some((question, whole)) = read_request(&mut stream) {
                             check_request(&question, &whole, port);
                             log.lock().unwrap().push(question.clone());
                             answer(&question, &mut stream);
                         }
-                        now.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
             });
-            Pretend { port, asked, most_at_once }
+            Pretend { port, asked }
         }
 
         /// One that has these pages, and says 404 to everything else.
@@ -689,7 +1926,6 @@ mod tests {
             let site = Site { ip: Ipv4Addr::LOCALHOST, port: self.port, until: Instant::now() + TIME };
             let found = look(site, &upnp);
             self.only_allowed_questions();
-            assert_eq!(found["supported"], false);
             let keys: Vec<&String> = found.as_object().unwrap().keys().collect();
             assert_eq!(
                 keys,
@@ -704,14 +1940,20 @@ mod tests {
 
         fn only_allowed_questions(&self) {
             // Written out here again on purpose: a new question has to be added in both places.
-            const ALLOWED: [&str; 9] = [
+            const ALLOWED: [&str; 15] = [
                 "GET /",
                 "GET /login.html",
                 "GET /index.html",
                 "GET /main.html",
                 "GET /webpages/login.html",
+                "GET /goform/getstok",
+                "GET /goform/stokCfg?rand=0.5",
+                "GET /goform/getHomePageInfo?modules=loginAuth",
+                "GET /js/tpEncrypt.js",
                 "POST /cgi/getParm",
                 "POST /cgi-bin/luci/;stok=/login?form=keys&operation=read",
+                "POST /cgi-bin/luci/;stok=/login?form=auth&operation=read",
+                "POST /cgi-bin/luci/;stok=/device_config?form=config operation=read",
                 "POST /?code=2&asyn=1 0|1,0,0",
                 "GET /login.asp",
             ];
@@ -720,8 +1962,8 @@ mod tests {
                 assert!(ALLOWED.contains(&question.as_str()), "{question}");
             }
             assert!(asked.iter().collect::<BTreeSet<_>>().len() == asked.len(), "asked twice: {asked:?}");
-            assert!(asked.len() <= 6, "{asked:?}");
-            assert!(self.most_at_once.load(Ordering::SeqCst) <= AT_ONCE);
+            assert!(asked.len() <= 7, "{asked:?}");
+            assert!(OPEN.lock().unwrap()[&self.port].1 <= AT_ONCE);
         }
     }
 
@@ -957,7 +2199,7 @@ mod tests {
         });
         assert_eq!(silent.asked(), ["GET /"], "one that says nothing isn't asked more");
         // What comes after the limit isn't read.
-        let long = ok(&format!("{}<title>Tenda</title>", " ".repeat(LONGEST_REPLY as usize)));
+        let long = ok(&format!("{}<title>Tenda</title>", " ".repeat(LONGEST_REPLY)));
         assert_eq!(short(&Pretend::with(&[("GET /", long)]).look(json!([]))).0, None);
     }
 
@@ -991,7 +2233,9 @@ mod tests {
         // Any damage to the answers: no crash, and nothing long or unprintable.
         let page = format!("<title>TP-Link Archer C6 v2</title>Firmware Version: </b>1.0.14 Build 20200820{}", gdpr());
         let test = |text: &str| {
-            let _ = (is_gdpr(text), is_luci(text), is_c80(text), names_another_maker(text));
+            let _ = (parameters_in(text).is_some(), c80_model(text), names_another_maker(text));
+            let json: Value = serde_json::from_str(text).unwrap_or_default();
+            let _ = luci_content(&json).and_then(|(_, content)| key_in(&content["password"])).map(|key| key.0.len());
             for brand in Brand::ALL {
                 assert!(brand.model_in(text).is_none_or(|m| m.len() < 30));
             }
@@ -999,7 +2243,8 @@ mod tests {
             assert!(harmless(text).is_none_or(|t| t.is_ascii()));
         };
         Random(5).texts(500, &[&page, &luci()], test);
-        assert!(!is_luci(&"[".repeat(100_000)), "deep nesting");
+        let deep = Reply { text: "[".repeat(100_000), ..Default::default() };
+        assert!(deep.json().is_null(), "deep nesting");
     }
 
     #[test]
@@ -1080,14 +2325,9 @@ mod tests {
         }
     }
 
-    /// Until a family is ready, no router gets a button.
     #[test]
-    fn nothing_is_restarted_yet() {
-        assert!(!FAMILIES.iter().any(|family| family.ready));
+    fn nothing_shows_what_was_typed() {
         let login = Login { username: "admin".into(), password: "geheim".into() };
-        let router = json!({"family": "tenda_ac", "supported": true});
-        let called = || panic!("nobody signed in");
-        assert_eq!(restart(Ipv4Addr::new(192, 168, 0, 1), &router, &login, &called), Err(Trouble::NotUnderstood));
         assert!(!format!("{login:?}").contains("geheim") && !format!("{login:?}").contains("admin"));
         for trouble in Trouble::ALL {
             assert_eq!(Trouble::from_name(trouble.name()), Some(trouble));
@@ -1183,6 +2423,1302 @@ mod tests {
         // A senseless key from a router is an error and no crash.
         for (n, e) in [(0u32, 3u32), (1, 3), (4, 3), (15, 0)] {
             assert!(PublicKey::new_with_size_limits(BoxedUint::from(n), BoxedUint::from(e), 512..=4096).is_err());
+        }
+    }
+
+    // ---- Pretend routers that can be signed in to ----
+
+    /// The keys of the pretend routers, as their two primes. Nothing real has them.
+    const SHORT: [&str; 2] = [
+        "c30000000000000000000000000000000000000000000000 1234567890abce69",
+        "d50000000000000000000000000000000000000000000000 fedcba09876543f7",
+    ];
+    const MIDDLE: [&str; 2] = [
+        "dcf51c21c557150c6a22a090a124f269193e763ab73f1b2776ca00f376dba7f85823344e5156674f32eda7ff26db5ba088ff7e189c3efae8\
+         9c891c7a1dff4683",
+        "d797b16a2d6ff01bcc396117fa2b94c4af893cae41727b5a105f38a4cdb1e0977748269eaa15693e849510e33025a0da050005bc307e237e\
+         b756167177e33643",
+    ];
+    const LONG: [&str; 2] = [
+        "f5e3f17b4cb8eadd1b9dbe7bbea29bfdb16d618e39b5e956bee206dca39693dab41f94d48ca3bd532da2b1239a64302509b5cd1b400f0ed6\
+         794ec63b5faac025c799a266b6af60c8f272ec20fade7284c4eaea8266d9e1878793ce773a061cc6dce62edbe10fb8d3c1eab67d69db5139\
+         a8e9afa0c275e55b5f20d0db73229239",
+        "f5424983c593fdcd6db811908a4053800c2d79917568b093f92ec57037753b0fb969dbc53065af011cc1a895ad8eb413f69d71460c60a101\
+         cf8e930e199d98ba1665dfdb75e4eda4da58cc905b832a6730df37052267ea261563410538ab31a72ff74975ed82eedb4f41ef18ebf94573\
+         ce1c9c2e8cd80fe01fdc7dd30d7ffc29",
+    ];
+
+    /// The router's side of a key.
+    struct Private(rsa::PrivateKey);
+
+    impl Private {
+        fn new(primes: [&str; 2]) -> Private {
+            let [p, q] = primes.map(|p| BoxedUint::from_str_radix_vartime(&p.replace(' ', ""), 16).unwrap());
+            Private(rsa::PrivateKey::from_p_q(p, q, BoxedUint::from(65537u32)).unwrap())
+        }
+
+        fn modulus(&self) -> String {
+            format!("{:0>1$}", hex(&self.0.n().as_ref().to_be_bytes_trimmed_vartime()), self.0.size() * 2)
+        }
+
+        /// The text behind the pieces, or None if one of them isn't right.
+        fn read(&self, sealed: &str, padding: Padding) -> Option<String> {
+            let size = self.0.size();
+            assert!(!sealed.is_empty() && sealed.len().is_multiple_of(size * 2), "pieces of the key's length");
+            let byte = |i: usize| u8::from_str_radix(&sealed[i..i + 2], 16).unwrap();
+            let bytes: Vec<u8> = (0..sealed.len()).step_by(2).map(byte).collect();
+            let mut text = Vec::new();
+            for piece in bytes.chunks(size) {
+                text.extend(match padding {
+                    Padding::Pkcs1 => self.0.decrypt(Pkcs1v15Encrypt, piece).ok()?,
+                    Padding::Oaep => self.0.decrypt(Oaep::<sha1::Sha1>::new(), piece).ok()?,
+                    Padding::Raw => {
+                        let piece = BoxedUint::from_be_slice(piece, size as u32 * 8).unwrap();
+                        let random: Option<&mut getrandom_04::rand_core::UnwrapErr<getrandom_04::SysRng>> = None;
+                        rsa::hazmat::rsa_decrypt(random, &self.0, &piece)
+                            .unwrap()
+                            .to_be_bytes_trimmed_vartime()
+                            .to_vec()
+                    }
+                });
+            }
+            Some(String::from_utf8(text).ok()?.trim_end_matches('\0').to_string())
+        }
+    }
+
+    struct Asked {
+        what: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl Asked {
+        fn header(&self, name: &str) -> &str {
+            self.headers.iter().find(|(n, _)| n == name).map(|(_, value)| value.as_str()).unwrap_or_default()
+        }
+    }
+
+    /// What goes wrong at one request.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Fault {
+        Silence,
+        Cut,
+        Junk,
+        Huge,
+        /// Sends us to another address.
+        Away,
+        /// One byte after the other, without an end.
+        Drip,
+    }
+
+    #[derive(Clone, Default)]
+    struct Plan {
+        fault: Option<(usize, Fault)>,
+        /// Says no to the restart.
+        refuses: bool,
+        /// The connection breaks right after the restart.
+        dies: bool,
+        /// Whose router it is, if it lets its owner choose the name.
+        user: Option<&'static str>,
+        /// The oldest group: wants the password itself.
+        readable: bool,
+        /// Another answer to one question.
+        instead: Option<(&'static str, &'static str)>,
+        /// Answers every login like this, whatever the password.
+        login_says: Option<&'static str>,
+    }
+
+    /// What happened in a pretend router.
+    #[derive(Default)]
+    struct Seen2 {
+        requests: usize,
+        logins: usize,
+        is_in: bool,
+        restarts: usize,
+        logouts: usize,
+        connections: usize,
+        lines: Vec<String>,
+    }
+
+    /// One of a family. Written from the notes about the routers, not from the driver.
+    struct Fake {
+        family: &'static str,
+        kind: Option<&'static str>,
+        /// As UPnP tells it.
+        model: &'static str,
+        /// The keys: for the sign, and for the password alone.
+        key: Private,
+        password_key: Private,
+        plan: Plan,
+        seen: Seen2,
+        lock: Option<Lock>,
+        /// Loads of the page after the login.
+        loads: usize,
+        elsewhere: u16,
+    }
+
+    const USER: &str = "admin";
+    const PASSWORD: &str = "Pass word&1=%";
+    const SEQ: u64 = 300_123_456;
+    const STOK: &str = "0123456789abcdef0123456789abcdef";
+    const SIGN: &str = "s0123456789abcd~";
+
+    /// All that can be restarted. Every one is also shown to the recognition.
+    const ALL: [(&str, Option<&str>, &str); 15] = [
+        ("tenda_ac", None, "AC10"),
+        ("tenda_n", None, "F6"),
+        ("tenda_n_old", None, "F3"),
+        ("tenda_stok", None, "RX2 Pro"),
+        ("tplink_rpm", None, "TL-WR841N v11"),
+        ("tplink_cgi", None, "Archer C50 v1"),
+        ("tplink_gdpr", Some("raw"), "TL-WR840N"),
+        ("tplink_gdpr", Some("pkcs1"), "Archer C50 v4"),
+        ("tplink_luci", Some("classic"), "Archer C6"),
+        ("tplink_luci", Some("plain"), "Archer C7 v5"),
+        ("tplink_luci", Some("sg"), "Archer AX23 v2"),
+        ("tplink_c80", None, "Archer C80"),
+        ("tplink_mr", Some("raw"), "Archer MR400"),
+        ("tplink_mr", Some("pkcs1"), "Archer MR200 v2"),
+        ("tplink_deco", Some("classic"), "Deco M5"),
+    ];
+
+    fn sealed(lock: &Lock, text: &str) -> String {
+        lock.close(text).unwrap()
+    }
+
+    impl Fake {
+        fn new((family, kind, model): (&'static str, Option<&'static str>, &'static str), plan: Plan) -> Fake {
+            let luci = ["tplink_luci", "tplink_deco"].contains(&family);
+            let key = Private::new(if luci { MIDDLE } else { SHORT });
+            let password_key = Private::new(if kind == Some("plain") { LONG } else { MIDDLE });
+            let (seen, lock) = (Seen2::default(), None);
+            Fake { family, kind, model, key, password_key, plan, seen, lock, loads: 0, elsewhere: 0 }
+        }
+
+        fn upnp(&self) -> Value {
+            let maker = if self.family.starts_with("tenda") { "Tenda" } else { "TP-Link" };
+            let number = if self.family == "tenda_n_old" { "11.01.01.55" } else { "1.0" };
+            json!([{"ip": "127.0.0.1", "manufacturer": maker, "model_name": self.model, "model_number": number,
+                    "device_type": "urn:schemas-upnp-org:device:InternetGatewayDevice:1", "udn_hash": "0123456789abcdef"}])
+        }
+
+        fn user(&self) -> &'static str {
+            self.plan.user.unwrap_or("admin")
+        }
+
+        fn answer(&mut self, q: &Asked) -> String {
+            let none = http("404 Not Found", "", "<html>nothing here</html>");
+            if let Some((_, answer)) = self.plan.instead.filter(|(question, _)| *question == q.what) {
+                return answer.into();
+            }
+            if let Some(answer) = self.before_login(q) {
+                return answer;
+            }
+            match self.family {
+                "tenda_ac" => self.tenda_ac(q),
+                "tenda_n" | "tenda_n_old" => self.tenda_n(q),
+                "tenda_stok" => self.tenda_stok(q),
+                "tplink_rpm" => self.rpm(q),
+                "tplink_cgi" => self.cgi(q),
+                "tplink_gdpr" => self.gdpr(q),
+                "tplink_mr" => self.mr(q),
+                "tplink_luci" | "tplink_deco" => self.luci(q),
+                "tplink_c80" => self.c80(q),
+                _ => None,
+            }
+            .unwrap_or(none)
+        }
+
+        /// The questions of `identify`.
+        fn before_login(&mut self, q: &Asked) -> Option<String> {
+            let old = "<title>TP-LINK</title><script src=\"/js/oid_str.js\"></script>";
+            Some(match (self.family, q.what.as_str()) {
+                ("tenda_ac", "GET /") => to("/main.html"),
+                ("tenda_n" | "tenda_n_old", "GET /") => to("/login.html"),
+                ("tenda_stok", "GET /") => ok("<title>Tenda Wi-Fi</title>"),
+                (f, "GET /login.html") if f.starts_with("tenda") => ok("<title>Tenda</title> url: '/login/Auth'"),
+                ("tenda_ac", "GET /main.html") => ok("<title>Tenda</title>"),
+                ("tenda_n", "GET /goform/getstok") => ok("{\"random\": \"a1b2c3d4\"}"),
+                ("tenda_n_old", "GET /goform/getHomePageInfo?modules=loginAuth") => {
+                    ok("{\"loginAuth\": {\"hasLoginPwd\": \"true\"}}")
+                }
+                ("tenda_stok", "GET /goform/stokCfg?rand=0.5") => ok("{\"stokCfg\": {\"hasStok\": 1}}"),
+                ("tenda_stok", "GET /goform/loginInfo") => ok("{\"loginInfo\": {\"leftTimes\": 5}}"),
+                ("tplink_rpm", "GET /") if self.plan.readable => {
+                    ok("var httpAutErrorArray = new Array(0, 0, 0,0 ); \"/userRpm/LoginRpm.htm\"")
+                }
+                ("tplink_rpm", "GET /") => {
+                    ok("<title>TL-WR841N</title><script>var httpAutErrorArray = new Array(\n0, 1,\n0,0 );\
+                    \nlocation = \"/userRpm/LoginRpm.htm?Save=Save\"</script>")
+                }
+                ("tplink_mr", "GET /") if self.seen.is_in => {
+                    self.loads += 1;
+                    ok("<script>var token=\"tok3n\";</script>")
+                }
+                ("tplink_gdpr" | "tplink_cgi" | "tplink_mr", "GET /") => {
+                    self.loads += usize::from(self.seen.is_in);
+                    ok(old)
+                }
+                ("tplink_gdpr", "GET /js/tpEncrypt.js") => {
+                    ok(if self.kind == Some("raw") { "a(b, 512, 0);" } else { "a(b, 512, 1);" })
+                }
+                ("tplink_gdpr" | "tplink_mr", "POST /cgi/getParm") => ok(&format!(
+                    "[cgi]0\nvar ee=\"010001\";\nvar nn=\"{}\";\nvar seq=\"{SEQ}\";\n$.ret=0;\n[error]0",
+                    self.key.modulus()
+                )),
+                ("tplink_luci", "GET /") => ok("<title>Opening...</title>"),
+                ("tplink_deco", "GET /") => ok("<title>Deco</title>"),
+                ("tplink_c80", "GET /") => ok("<title>tplinkwifi.net</title>"),
+                ("tplink_c80", "POST /?code=2&asyn=1") if q.body == C80_NAME => {
+                    ok("00000\r\nid 0|1,0,0\r\nmodelName Archer C80\r\nfullName x\r\n")
+                }
+                _ => return None,
+            })
+        }
+
+        /// Notes the login, and what to say if it isn't right.
+        fn login(&mut self, right: bool, yes: String, no: String) -> String {
+            self.seen.logins += 1;
+            self.seen.is_in = right && self.plan.login_says.is_none();
+            if self.seen.is_in {
+                return yes;
+            }
+            self.plan.login_says.map_or(no, String::from)
+        }
+
+        fn restart(&mut self, yes: String, no: String) -> Option<String> {
+            assert!(self.seen.is_in, "a restart without a login");
+            if self.plan.refuses {
+                return Some(no);
+            }
+            self.seen.restarts += 1;
+            Some(yes)
+        }
+
+        fn logout(&mut self) -> Option<String> {
+            self.seen.logouts += 1;
+            Some(ok(""))
+        }
+
+        fn tenda_ac(&mut self, q: &Asked) -> Option<String> {
+            let is_in = q.header("Cookie") == "password=abc123xyz";
+            match q.what.as_str() {
+                "POST /login/Auth" => {
+                    assert_eq!(q.header("Content-Type"), "application/x-www-form-urlencoded; charset=UTF-8");
+                    let right = q.body == format!("username=admin&password={}", md5_hex(PASSWORD));
+                    let yes = http(
+                        "302 Found",
+                        "Location: http://127.0.0.1/main.html\r\nSet-Cookie: password=abc123xyz; path=/\r\n",
+                        "",
+                    );
+                    Some(self.login(right, yes, to("/login.html?1")))
+                }
+                "GET /goform/GetRouterStatus" if is_in => {
+                    Some(ok("{\"wanInfo\": [], \"lanMAC\": \"C8:3A:35:00:00:01\"}"))
+                }
+                "GET /goform/GetRouterStatus" => Some(to("/login.html")),
+                "POST /goform/SysToolReboot" if is_in && q.body == "action=0" => {
+                    self.restart(to("/main.html"), http("403 Forbidden", "", ""))
+                }
+                _ => None,
+            }
+        }
+
+        fn tenda_n(&mut self, q: &Asked) -> Option<String> {
+            let old = self.family == "tenda_n_old";
+            let cookie = if old { "ecos_pw=xyz:language=en; bLanguage=en" } else { "ecos_pw=xyz:language=en" };
+            let is_in = q.header("Cookie") == cookie;
+            let referer = |page: &str| assert!(q.header("Referer").ends_with(page), "{}", q.header("Referer"));
+            match q.what.as_str() {
+                "POST /login/Auth" => {
+                    referer("/login.html");
+                    let base = BASE64_STANDARD.encode(PASSWORD);
+                    let packed = if old {
+                        base.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")
+                    } else {
+                        md5_hex(&format!("{base}a1b2c3d4"))
+                    };
+                    let right = q.body == format!("password={packed}");
+                    let yes = http(
+                        "302 Found",
+                        "Location: /index.html\r\nSet-Cookie: ecos_pw=xyz:language=en; path=/\r\n",
+                        "",
+                    );
+                    Some(self.login(right, yes, to("/login.html?error")))
+                }
+                _ if !is_in => Some(to("/login.html")),
+                "GET /goform/getStatus?modules=systemInfo" => {
+                    Some(ok("{\"systemInfo\": {\"softVersion\": \"V12.03\"}}"))
+                }
+                "POST /goform/sysReboot" if q.body == "module1=sysOperate&action=reboot" => {
+                    referer("/index.html");
+                    self.restart(ok("{\"errCode\": \"100\"}"), ok("{\"errCode\": \"1\"}"))
+                }
+                "POST /goform/loginOut" if q.body == "action=loginout" => self.logout(),
+                _ => None,
+            }
+        }
+
+        fn tenda_stok(&mut self, q: &Asked) -> Option<String> {
+            let lock = Lock { key: SIGN.into(), iv: "EU5H62G9ICGRNI43".into() };
+            if q.what == "POST /login/Auth" {
+                assert_eq!(q.header("Content-Type"), "application/json");
+                let right = q.body
+                    == format!("{{\"userName\":\"admin\",\"password\":\"{}\"}}", md5_hex(PASSWORD).to_uppercase());
+                let yes = json!({"errCode": 0, "stok": STOK, "sign": SIGN}).to_string();
+                let yes = http("200 OK", "Set-Cookie: _:USERNAME:_=a1b2; path=/\r\n", &yes);
+                return Some(self.login(right, yes, ok("{\"errCode\": 4}")));
+            }
+            let path = format!("POST /;stok={STOK}/goform/setModules?modules=systemReboot");
+            if q.what != path || q.header("Cookie") != "_:USERNAME:_=a1b2" {
+                return None;
+            }
+            let body: Value = serde_json::from_str(&q.body).unwrap();
+            assert_eq!(lock.open(body["data"].as_str().unwrap()).unwrap(), "{\"systemReboot\":{}}");
+            let say = |code: u32| ok(&json!({"data": sealed(&lock, &format!("{{\"errCode\":{code}}}"))}).to_string());
+            self.restart(say(0), say(9))
+        }
+
+        fn rpm(&mut self, q: &Asked) -> Option<String> {
+            let password = if self.plan.readable { PASSWORD.into() } else { md5_hex(PASSWORD) };
+            let word = BASE64_STANDARD.encode(format!("{}:{password}", self.user()));
+            let right = q.header("Cookie") == format!("Authorization=Basic%20{}", word.replace('=', "%3D"));
+            match q.what.as_str() {
+                "GET /userRpm/LoginRpm.htm?Save=Save" => {
+                    let yes = "<body><script>window.parent.location.href = \"http://127.0.0.1/ABCDEFGHIJKLMNOP/userRpm/Index.htm\";</script>";
+                    Some(self.login(right, ok(yes), ok("<body>The username or password is incorrect")))
+                }
+                "GET /ABCDEFGHIJKLMNOP/userRpm/SysRebootRpm.htm?Reboot=Reboot" => {
+                    assert!(right && q.header("Referer").ends_with("/ABCDEFGHIJKLMNOP/userRpm/SysRebootRpm.htm"));
+                    self.restart(ok("<html>Restarting"), http("403 Forbidden", "", ""))
+                }
+                "GET /ABCDEFGHIJKLMNOP/userRpm/LogoutRpm.htm" => self.logout(),
+                _ => None,
+            }
+        }
+
+        fn cgi(&mut self, q: &Asked) -> Option<String> {
+            if !q.what.starts_with("POST /cgi?") {
+                return None;
+            }
+            assert!(q.header("Referer").ends_with('/') && q.header("Content-Type") == "text/plain");
+            let right = q.header("Cookie")
+                == format!("Authorization=Basic {}", BASE64_STANDARD.encode(format!("{}:{PASSWORD}", self.user())));
+            match (q.what.as_str(), q.body.as_str()) {
+                ("POST /cgi?5", "[LAN_HOST_ENTRY#0,0,0,0,0,0#0,0,0,0,0,0]0,1\r\nhostName\r\n") => {
+                    let no = http("401 Unauthorized", "", "<html>401</html>");
+                    Some(self.login(right, ok("[1,0,0,0,0,0]0\nhostName=TV\n[error]0"), no))
+                }
+                ("POST /cgi?7", CGI_REBOOT) => self.restart(ok("[error]0"), ok("[error]7001")),
+                ("POST /cgi?8", CGI_LOGOUT) => self.logout(),
+                _ => None,
+            }
+        }
+
+        /// Opens the "sign=...&data=..." of the packed logins. None if it's badly made.
+        fn unpack(
+            &mut self,
+            sign: &str,
+            data: &str,
+            padding: Padding,
+            hash: &str,
+            names: [&str; 2],
+        ) -> Option<(String, bool)> {
+            let sign = self.key.read(sign, padding)?;
+            let field = |name: &str| sign.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
+            assert_eq!(field("s").unwrap(), (SEQ + data.len() as u64).to_string());
+            if let (Some(key), Some(iv)) = (field(names[0]), field(names[1])) {
+                assert!(key.len() == 16 && iv.len() == 16 && key.bytes().chain(iv.bytes()).all(|b| b.is_ascii_digit()));
+                self.lock = Some(Lock { key: key.into(), iv: iv.into() });
+            }
+            Some((self.lock.as_ref().unwrap().open(data).unwrap(), field("h") == Some(hash)))
+        }
+
+        fn say(&self, text: &str) -> String {
+            sealed(self.lock.as_ref().unwrap(), text)
+        }
+
+        fn gdpr(&mut self, q: &Asked) -> Option<String> {
+            if q.what != "POST /cgi_gdpr" {
+                return None;
+            }
+            let (sign, data) = q.body.strip_suffix("\r\n")?.split_once("\r\n")?;
+            let (sign, data) = (sign.strip_prefix("sign=")?, data.strip_prefix("data=")?);
+            let padding = if self.kind == Some("pkcs1") { Padding::Pkcs1 } else { Padding::Raw };
+            let hash = md5_hex(&format!("{}{PASSWORD}", self.user()));
+            let (text, same) = self.unpack(sign, data, padding, &hash, ["key", "iv"])?;
+            if let Some(login) = text.strip_prefix("8\r\n[/cgi/login#0,0,0,0,0,0#0,0,0,0,0,0]0,2\r\n") {
+                let right = login == format!("username={}\r\npassword={PASSWORD}\r\n", self.user());
+                assert_eq!(right, same);
+                let yes = self.say("[cgi]0\n$.ret=0;\n[error]0");
+                let yes =
+                    http("200 OK", "Set-Cookie: JSESSIONID=deleted\r\nSet-Cookie: JSESSIONID=9a8b; HttpOnly\r\n", &yes);
+                let no = ok(&self.say("[cgi]0\n$.ret=71233;\n[error]0"));
+                return Some(self.login(right, yes, no));
+            }
+            assert!(same && q.header("Cookie") == "JSESSIONID=9a8b");
+            if text == format!("7\r\n{CGI_REBOOT}") {
+                assert_eq!(self.loads, if self.family == "tplink_mr" { 1 } else { 2 });
+                // Says that it comes in pieces, and sends it as it is.
+                let odd = |text: String| {
+                    format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{text}")
+                };
+                return self.restart(ok(&self.say("[error]0")), odd(self.say("[error]9005")));
+            }
+            assert_eq!(text, format!("8\r\n{CGI_LOGOUT}"));
+            self.logout()
+        }
+
+        fn mr(&mut self, q: &Asked) -> Option<String> {
+            let raw = self.kind == Some("raw");
+            if let Some(query) = q.what.strip_prefix("POST /cgi/login?") {
+                let field = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
+                let right = if raw {
+                    assert!(query.ends_with("&Action=1&LoginStatus=0&isMobile=0"));
+                    let data = field("data")?.replace("%2B", "+").replace("%2F", "/").replace("%3D", "=");
+                    let hash = md5_hex(&format!("{}{PASSWORD}", self.user()));
+                    let (text, same) = self.unpack(field("sign")?, &data, Padding::Raw, &hash, ["key", "iv"])?;
+                    same && text == format!("{}\n{PASSWORD}", self.user())
+                } else {
+                    assert!(query.ends_with("&Action=1&LoginStatus=0"));
+                    let read = |name: &str| self.key.read(field(name).unwrap(), Padding::Pkcs1).unwrap();
+                    read("UserName") == self.user() && read("Passwd") == BASE64_STANDARD.encode(PASSWORD)
+                };
+                let yes = http("200 OK", "Set-Cookie: JSESSIONID=9a8b\r\n", "[cgi]0\n$.ret=0;\n[error]0");
+                return Some(self.login(right, yes, ok("$.ret=1;\nvar currAuthTimes=1;\nvar currForbidTime=0;")));
+            }
+            if q.header("TokenID") != "tok3n" || q.header("Cookie") != "JSESSIONID=9a8b" {
+                return None;
+            }
+            if raw {
+                return self.gdpr(&Asked { what: q.what.clone(), headers: q.headers.clone(), body: q.body.clone() });
+            }
+            match (q.what.as_str(), q.body.as_str()) {
+                ("POST /cgi?7", CGI_REBOOT) => self.restart(ok("[error]0"), ok("[error]7001")),
+                ("POST /cgi?8", CGI_LOGOUT) => self.logout(),
+                _ => None,
+            }
+        }
+
+        fn luci(&mut self, q: &Asked) -> Option<String> {
+            let deco = self.family == "tplink_deco";
+            let wrap = |content: Value| {
+                ok(&if deco {
+                    json!({"error_code": 0, "result": content})
+                } else {
+                    json!({"success": true, "data": content})
+                }
+                .to_string())
+            };
+            let (stok, form) = q.what.strip_prefix("POST /cgi-bin/luci/;stok=")?.split_once('/')?;
+            assert_eq!(q.header("Content-Type"), "application/x-www-form-urlencoded");
+            match form {
+                "login?form=keys&operation=read" => {
+                    return Some(wrap(json!({"password": [self.password_key.modulus(), "010001"], "username": ""})));
+                }
+                "login?form=auth&operation=read" => {
+                    return Some(wrap(json!({"seq": SEQ, "key": [self.key.modulus(), "010001"]})));
+                }
+                "device_config?form=config" => {
+                    let names = if self.kind == Some("sg") { json!(["SG CLS L1 STAGE2"]) } else { json!([]) };
+                    return Some(wrap(json!({"certification": names})));
+                }
+                _ => {}
+            }
+            assert!(q.header("Referer").ends_with("/webpages/index.html"));
+            let sg = self.kind == Some("sg");
+            let padding = if sg { Padding::Oaep } else { Padding::Pkcs1 };
+            let owner = format!("admin{PASSWORD}");
+            let plain = self.kind == Some("plain");
+            let text = if plain {
+                q.body.clone()
+            } else {
+                let (sign, data) = q.body.strip_prefix("sign=")?.split_once("&data=")?;
+                let data = data.replace("%2B", "+").replace("%2F", "/").replace("%3D", "=");
+                if sg && !stok.is_empty() {
+                    // The later signs of the newest kind.
+                    use hmac::Mac;
+                    let lock = self.lock.as_ref().unwrap();
+                    let text = format!("h={}&s={}", sha256_hex(&data), SEQ + data.len() as u64);
+                    let code = |piece: &str| {
+                        let key = format!("k={}&i={}", lock.key, lock.iv);
+                        hex(&hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes())
+                            .unwrap()
+                            .chain_update(piece)
+                            .finalize()
+                            .into_bytes())
+                    };
+                    assert_eq!(sign, code(&text[..53]) + &code(&text[53..]));
+                    lock.open(&data).unwrap()
+                } else {
+                    let hash = if sg { sha256_hex(&owner) } else { md5_hex(&owner) };
+                    self.unpack(sign, &data, padding, &hash, ["k", "i"])?.0
+                }
+            };
+            let lock = self.lock.as_ref().map(|lock| Lock { key: lock.key.clone(), iv: lock.iv.clone() });
+            let pack = |text: Value| match &lock {
+                Some(lock) if !plain => json!({"data": sealed(lock, &text.to_string())}).to_string(),
+                _ => text.to_string(),
+            };
+            let good = |content: Value| {
+                pack(if deco {
+                    json!({"error_code": 0, "result": content})
+                } else {
+                    json!({"success": true, "data": content})
+                })
+            };
+            let bad = |content: Value| {
+                pack(if deco {
+                    json!({"error_code": -5002, "result": content})
+                } else {
+                    json!({"success": false, "errorcode": "login failed", "data": content})
+                })
+            };
+            if form == "login?form=login" {
+                let typed = if deco {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(v["operation"], "login");
+                    v["params"]["password"].as_str().unwrap().to_string()
+                } else {
+                    let rest = text.strip_prefix("operation=login&password=").unwrap();
+                    (if plain { rest } else { rest.strip_suffix("&confirm=true").unwrap() }).to_string()
+                };
+                let right = self.password_key.read(&typed, padding).as_deref() == Some(PASSWORD);
+                let yes = http("200 OK", "Set-Cookie: sysauth=77aa; path=/\r\n", &good(json!({"stok": STOK})));
+                return Some(self.login(right, yes, ok(&bad(json!({"failureCount": 1, "attemptsAllowed": 10})))));
+            }
+            if stok != STOK || q.header("Cookie") != "sysauth=77aa" {
+                return Some(http("403 Forbidden", "", ""));
+            }
+            match (form, text.as_str()) {
+                ("admin/system?form=reboot", "operation=write") => {
+                    self.restart(ok(&good(json!({}))), ok(&bad(json!({}))))
+                }
+                ("admin/system?form=logout", "operation=write" | "{\"operation\":\"write\"}") => self.logout(),
+                ("admin/device?form=device_list", "{\"operation\":\"read\"}") => Some(ok(&good(
+                    json!({"device_list": [{"mac": "AA-BB-CC-00-00-01"}, {"mac": "AA-BB-CC-00-00-02"}]}),
+                ))),
+                (
+                    "admin/device?form=system",
+                    "{\"operation\":\"reboot\",\"params\":{\"mac_list\":[{\"mac\":\"AA-BB-CC-00-00-01\"},{\"mac\":\"AA-BB-CC-00-00-02\"}]}}",
+                ) => self.restart(ok(&good(json!({}))), ok(&bad(json!({})))),
+                _ => None,
+            }
+        }
+
+        fn c80(&mut self, q: &Asked) -> Option<String> {
+            let letters: String = C80_LETTERS.chars().rev().collect();
+            let token = percent(&mix(&mix(PASSWORD, C80_KEY, C80_LETTERS), "Ab3dEf6hIj9lMn2p", &letters), "-_.~!()*");
+            let (what, id) = q.what.split_once("&id=").unwrap_or((&q.what, ""));
+            let right = id == token;
+            match what {
+                "POST /?code=2&asyn=1" if id.is_empty() && q.body.is_empty() => Some(http(
+                    "401 Unauthorized",
+                    "",
+                    &format!("00007\r\n00002\r\n00000\r\nAb3dEf6hIj9lMn2p\r\n{letters}\r\n"),
+                )),
+                "POST /?code=16&asyn=0" if q.body == "get" => {
+                    Some(ok(&format!("00000\r\n010001\r\n{}\r\n{SEQ}\r\n", self.key.modulus())))
+                }
+                "POST /?code=16&asyn=0" => {
+                    let text = self.key.read(q.body.strip_prefix("set ")?, Padding::Pkcs1)?;
+                    let (key, iv) = text.strip_prefix("k=")?.split_once("&i=")?;
+                    self.lock = Some(Lock { key: key.into(), iv: iv.into() });
+                    Some(ok("00000\r\n"))
+                }
+                "POST /?code=7&asyn=0" => {
+                    Some(self.login(right, ok("00000\r\n"), http("401 Unauthorized", "", "00007\r\n")))
+                }
+                _ if !right => Some(http("401 Unauthorized", "", "00007\r\n")),
+                "POST /?code=2&asyn=1" => {
+                    let (sign, data) = q.body.split_once("\r\n")?;
+                    let (text, _) = self.unpack(
+                        sign.strip_prefix("sign=")?,
+                        data.strip_prefix("data=")?,
+                        Padding::Pkcs1,
+                        "",
+                        ["k", "i"],
+                    )?;
+                    assert_eq!(text, "0|1,0,0");
+                    Some(ok(&self.say("00000\r\nmodelName Archer C80\r\n")))
+                }
+                "POST /?code=6&asyn=1" => self.restart(ok("00000\r\n"), http("403 Forbidden", "", "")),
+                "POST /?code=11&asyn=0" => self.logout(),
+                _ => None,
+            }
+        }
+    }
+
+    /// A pretend router that is running. It keeps connections open, as real ones do.
+    struct Running {
+        port: u16,
+        fake: Arc<Mutex<Fake>>,
+    }
+
+    impl Running {
+        fn start(mut fake: Fake) -> Running {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            // Nobody may ever come here.
+            let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+            fake.elsewhere = elsewhere.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                if elsewhere.accept().is_ok() {
+                    std::process::abort();
+                }
+            });
+            let fake = Arc::new(Mutex::new(fake));
+            let shared = fake.clone();
+            std::thread::spawn(move || {
+                for stream in server.incoming() {
+                    let (stream, fake) = (stream.unwrap(), shared.clone());
+                    std::thread::spawn(move || Running::serve(stream, &fake));
+                }
+            });
+            Running { port, fake }
+        }
+
+        fn serve(mut stream: TcpStream, fake: &Mutex<Fake>) {
+            fake.lock().unwrap().seen.connections += 1;
+            while let Some(asked) = read_asked(&mut stream) {
+                let mut router = fake.lock().unwrap();
+                let step = router.seen.requests;
+                router.seen.requests += 1;
+                router.seen.lines.push(format!("{} {}", asked.what, asked.body));
+                let restarts = router.seen.restarts;
+                let answer = router.answer(&asked);
+                let fault = router.plan.fault.filter(|(at, _)| *at == step).map(|(_, fault)| fault);
+                let elsewhere = router.elsewhere;
+                if router.plan.dies && router.seen.restarts > restarts {
+                    return;
+                }
+                drop(router);
+                let junk = Random(step as u64 + 7).bytes(3000);
+                let (answer, hold): (Vec<u8>, bool) = match fault {
+                    None => (answer.into_bytes(), false),
+                    Some(Fault::Silence) => (vec![], true),
+                    Some(Fault::Cut) => return,
+                    Some(Fault::Junk) => (junk, false),
+                    Some(Fault::Huge) => (ok(&"a".repeat(1_000_000)).into_bytes(), false),
+                    Some(Fault::Away) => (to(&format!("http://127.0.0.1:{elsewhere}/index.html")).into_bytes(), false),
+                    Some(Fault::Drip) => {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                        while stream.write_all(b" ").is_ok() {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        return;
+                    }
+                };
+                if stream.write_all(&answer).is_err() {
+                    return;
+                }
+                if hold {
+                    let _ = stream.read(&mut [0; 10]);
+                    return;
+                }
+                if fault == Some(Fault::Junk) {
+                    return;
+                }
+            }
+        }
+
+        fn site(&self) -> Site {
+            Site { ip: Ipv4Addr::LOCALHOST, port: self.port, until: Instant::now() + TIME }
+        }
+
+        /// What `identify` finds, and then the count starts anew.
+        fn identify(&self) -> Value {
+            let upnp = self.fake.lock().unwrap().upnp();
+            let found = look(self.site(), &upnp);
+            let mut fake = self.fake.lock().unwrap();
+            assert_eq!((fake.seen.logins, fake.seen.restarts), (0, 0));
+            fake.seen = Seen2::default();
+            found
+        }
+
+        fn restart(&self, router: &Value, password: &str, signed_in: &dyn Fn() -> bool) -> Result<(), Trouble> {
+            let login = Login { username: USER.into(), password: password.into() };
+            restart_at(Ipv4Addr::LOCALHOST, self.port, router, &login, signed_in)
+        }
+    }
+
+    fn read_asked(stream: &mut TcpStream) -> Option<Asked> {
+        let (_, whole) = read_request(stream)?;
+        let (head, body) = whole.split_once("\r\n\r\n")?;
+        let mut lines = head.split("\r\n");
+        let what = lines.next()?.strip_suffix(" HTTP/1.1")?.to_string();
+        let headers: Vec<(String, String)> =
+            lines.map(|line| line.split_once(": ").map(|(n, v)| (n.into(), v.into())).unwrap()).collect();
+        // Written as browsers write them.
+        for (name, _) in &headers {
+            assert!(
+                ["Host", "User-Agent", "Connection", "Referer", "Cookie", "TokenID", "Content-Type", "Content-Length"]
+                    .contains(&name.as_str())
+            );
+        }
+        Some(Asked { what, headers, body: body.to_string() })
+    }
+
+    fn router_value(story: (&str, Option<&str>, &str)) -> Value {
+        json!({"brand": "x", "family": story.0, "kind": story.1, "model": story.2, "certain": true, "supported": true})
+    }
+
+    /// Runs `test` for each family at the same time.
+    fn for_each_family(test: impl Fn((&'static str, Option<&'static str>, &'static str)) + Sync) {
+        std::thread::scope(|s| {
+            for story in ALL {
+                let test = &test;
+                s.spawn(move || test(story));
+            }
+        });
+    }
+
+    #[test]
+    fn every_family_is_recognised_and_restarted_once() {
+        assert_eq!(ALL.iter().map(|story| story.0).collect::<BTreeSet<_>>().len(), FAMILIES.len());
+        for_each_family(|story| {
+            let router = Running::start(Fake::new(story, Plan::default()));
+            let found = router.identify();
+            assert_eq!((&found["family"], &found["kind"]), (&json!(story.0), &json!(story.1)), "{found}");
+            assert_eq!((&found["model"], &found["supported"]), (&json!(story.2), &json!(true)), "{found}");
+            assert_eq!(found["id"], "0123456789abcdef");
+            assert!(answers_at(router.site(), &found), "{story:?}");
+
+            router.fake.lock().unwrap().seen = Seen2::default();
+            let calls = AtomicUsize::new(0);
+            let signed_in = || {
+                let seen = &router.fake.lock().unwrap().seen;
+                assert!(seen.is_in && seen.logins == 1 && seen.restarts == 0, "{story:?}: {:?}", seen.lines);
+                calls.fetch_add(1, Ordering::SeqCst) == 0
+            };
+            assert_eq!(router.restart(&found, PASSWORD, &signed_in), Ok(()), "{story:?}");
+            let fake = router.fake.lock().unwrap();
+            let seen = &fake.seen;
+            assert_eq!((seen.logins, seen.restarts, seen.logouts), (1, 1, 0), "{story:?}: {:?}", seen.lines);
+            assert_eq!(seen.connections, 1, "{story:?}: some remember a visitor by the connection");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    /// A name of its own only where there can be one, and "admin" everywhere else.
+    #[test]
+    fn the_user_name() {
+        for_each_family(|story| {
+            let router = Running::start(Fake::new(story, Plan { readable: true, ..Default::default() }));
+            let sign_in = |router: &Running, name: &str| {
+                let login = Login { username: name.into(), password: PASSWORD.into() };
+                restart_at(Ipv4Addr::LOCALHOST, router.port, &router_value(story), &login, &|| true)
+            };
+            let named = asks_name(&router_value(story));
+            assert_eq!(sign_in(&router, " "), Ok(()), "{story:?}");
+            let router =
+                Running::start(Fake::new(story, Plan { user: named.then_some("umm ali"), ..Default::default() }));
+            assert_eq!(sign_in(&router, "umm ali"), Ok(()), "{story:?}");
+            if named {
+                assert_eq!(sign_in(&router, "a\nb"), Err(Trouble::WrongPassword), "{story:?}");
+                assert_eq!(router.fake.lock().unwrap().seen.logins, 1);
+            }
+        });
+    }
+
+    /// Whether the family has a known way to sign out.
+    fn signs_out(family: &str) -> bool {
+        !["tenda_ac", "tenda_stok"].contains(&family)
+    }
+
+    #[test]
+    fn no_restart_after_a_wrong_password_a_no_or_a_changed_network() {
+        for_each_family(|story| {
+            let start = |plan: Plan| Running::start(Fake::new(story, plan));
+            let value = router_value(story);
+            let router = start(Plan::default());
+            let nobody = || panic!("nobody signed in");
+            assert_eq!(router.restart(&value, "geheim", &nobody), Err(Trouble::WrongPassword), "{story:?}");
+            let counts = |router: &Running| {
+                let fake = router.fake.lock().unwrap();
+                (fake.seen.logins, fake.seen.restarts, fake.seen.logouts)
+            };
+            assert_eq!(counts(&router), (1, 0, 0), "{story:?}");
+
+            // What can't be a password isn't even sent.
+            for bad in ["", "a\r\nb", "a\u{0}", "\u{7f}", &"x".repeat(65)] {
+                let router = start(Plan::default());
+                assert_eq!(router.restart(&value, bad, &nobody), Err(Trouble::WrongPassword));
+                assert_eq!(router.fake.lock().unwrap().seen.requests, 0);
+            }
+
+            let out = usize::from(signs_out(story.0));
+            let router = start(Plan::default());
+            assert_eq!(router.restart(&value, PASSWORD, &|| false), Err(Trouble::Stopped), "{story:?}");
+            assert_eq!(counts(&router), (1, 0, out), "{story:?}");
+
+            let router = start(Plan { refuses: true, ..Default::default() });
+            assert_eq!(router.restart(&value, PASSWORD, &|| true), Err(Trouble::Refused), "{story:?}");
+            assert_eq!(counts(&router), (1, 0, out), "{story:?}");
+
+            // It went down before it could say so.
+            let router = start(Plan { dies: true, ..Default::default() });
+            assert_eq!(router.restart(&value, PASSWORD, &|| true), Ok(()), "{story:?}");
+            assert_eq!(counts(&router), (1, 1, 0), "{story:?}");
+        });
+    }
+
+    /// Silence, a cut, junk, a megabyte, another address or an endless reply at each
+    /// single request of each family.
+    #[test]
+    fn whatever_goes_wrong_nothing_is_done_twice() {
+        for_each_family(|story| {
+            let value = router_value(story);
+            let whole = Running::start(Fake::new(story, Plan::default()));
+            whole.restart(&value, PASSWORD, &|| true).unwrap();
+            let steps = whole.fake.lock().unwrap().seen.requests;
+            // One kind after the other, so that a slow computer isn't kept busy by all at once.
+            for fault in [Fault::Silence, Fault::Cut, Fault::Junk, Fault::Huge, Fault::Away, Fault::Drip] {
+                std::thread::scope(|s| {
+                    for step in 0..steps {
+                        let value = &value;
+                        s.spawn(move || {
+                            let plan = Plan { fault: Some((step, fault)), ..Default::default() };
+                            let router = Running::start(Fake::new(story, plan));
+                            let start = Instant::now();
+                            let asked = AtomicUsize::new(0);
+                            let signed_in = || {
+                                assert!(router.fake.lock().unwrap().seen.is_in);
+                                asked.fetch_add(1, Ordering::SeqCst) == 0
+                            };
+                            let result = router.restart(value, PASSWORD, &signed_in);
+                            let fake = router.fake.lock().unwrap();
+                            let (seen, asked) = (&fake.seen, asked.load(Ordering::SeqCst));
+                            let what = format!("{story:?} {fault:?} at {step}: {result:?} {:?}", seen.lines);
+                            assert!(seen.logins <= 1 && seen.restarts <= 1 && seen.logouts <= 1, "{what}");
+                            assert_eq!(result.is_ok(), seen.restarts == 1, "{what}");
+                            assert!(seen.restarts == 0 || asked == 1, "{what}");
+                            // Only what can't be told apart from it is a wrong password.
+                            let headless = fault == Fault::Junk && story.0 == "tplink_gdpr";
+                            let any_page = story.0 == "tplink_rpm";
+                            assert!(result != Err(Trouble::WrongPassword) || headless || any_page, "{what}");
+                            // In and seen to be in, but no restart: out again.
+                            if asked == 1 && result.is_err() && signs_out(story.0) {
+                                assert_eq!(seen.logouts, 1, "{what}");
+                            }
+                            assert!(start.elapsed() < RESTART_TIME, "{what}");
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn locked_busy_and_other_answers_to_a_login() {
+        let page = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<html></html>";
+        let say = |story: usize, answer: &'static str| {
+            let router = Running::start(Fake::new(ALL[story], Plan { login_says: Some(answer), ..Default::default() }));
+            let result = router.restart(&router_value(ALL[story]), PASSWORD, &|| panic!("nobody signed in"));
+            assert_eq!(router.fake.lock().unwrap().seen.logins, 1);
+            result.unwrap_err()
+        };
+        let http = |status: &str, body: &str| &*Box::leak(http(status, "", body).into_boxed_str());
+        let json = |v: Value| http("200 OK", &v.to_string());
+        let (ac, n, stok, cgi, gdpr, classic, plain, c80, mr) = (0, 1, 3, 5, 6, 8, 9, 11, 12);
+        for (story, answer, trouble) in [
+            (ac, http("200 OK", "1"), Trouble::WrongPassword),
+            (ac, page, ODD),
+            (ac, http("500 Oops", ""), ODD),
+            (n, page, ODD),
+            (stok, page, Trouble::Locked),
+            (stok, http("200 OK", "{\"errCode\": 0}"), ODD),
+            (stok, http("200 OK", "{\"errCode\": 77}"), ODD),
+            (cgi, http("500 Internal Server Error", ""), Trouble::Busy),
+            (cgi, http("200 OK", "[error]71111"), Trouble::WrongPassword),
+            (cgi, http("403 Forbidden", ""), Trouble::WrongPassword),
+            (cgi, page, ODD),
+            (gdpr, "no header at all, only this", Trouble::WrongPassword),
+            (gdpr, http("200 OK", "$.ret=71233;"), Trouble::WrongPassword),
+            (gdpr, http("200 OK", "$.ret=71234;"), ODD),
+            (gdpr, http("500 Oops", ""), ODD),
+            (
+                gdpr,
+                "HTTP/1.1 406 Not Acceptable\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n<html>406</html>",
+                ODD,
+            ),
+            (
+                plain,
+                json(json!({"success": false, "data": {"failureCount": 9, "attemptsAllowed": 10}})),
+                Trouble::Locked,
+            ),
+            (
+                plain,
+                json(json!({"success": false, "data": {"failureCount": 3, "attemptsAllowed": 10}})),
+                Trouble::WrongPassword,
+            ),
+            (plain, json(json!({"success": false, "data": {"remainTime": "7100"}})), Trouble::Locked),
+            (plain, json(json!({"success": false, "data": {"remainAttempts": 1}})), Trouble::Locked),
+            (plain, json(json!({"success": false})), Trouble::WrongPassword),
+            (plain, json(json!({"success": false, "errorcode": "no such callback"})), ODD),
+            (plain, json(json!({"success": true, "data": {"stok": "../x"}})), ODD),
+            (classic, json(json!({"success": false, "errorcode": "no such callback"})), ODD),
+            (classic, json(json!({"data": "bm9ib2R5"})), ODD),
+            (c80, http("403 Forbidden", ""), Trouble::WrongPassword),
+            (c80, http("503 Busy", ""), ODD),
+            (mr, http("200 OK", "$.ret=1; var currAuthTimes=2;"), Trouble::WrongPassword),
+            (mr, http("200 OK", "$.ret=1; var currAuthTimes=4;"), Trouble::Locked),
+            (mr, http("200 OK", "$.ret=1; var currAuthTimes=5; var currForbidTime=\"900\";"), Trouble::Locked),
+            (mr, page, ODD),
+        ] {
+            assert_eq!(say(story, answer), trouble, "{:?}: {answer}", ALL[story]);
+        }
+
+        // Before the login.
+        let early = |story: usize, question: &'static str, answer: &'static str| {
+            let plan = Plan { instead: Some((question, answer)), ..Default::default() };
+            let router = Running::start(Fake::new(ALL[story], plan));
+            let result = router.restart(&router_value(ALL[story]), PASSWORD, &|| panic!("nobody signed in"));
+            assert_eq!(router.fake.lock().unwrap().seen.logins, 0, "{question}");
+            result.unwrap_err()
+        };
+        let http = |body: &str| &*Box::leak(ok(body).into_boxed_str());
+        let home = "GET /goform/getHomePageInfo?modules=loginAuth";
+        for (story, question, answer, trouble) in [
+            (stok, "GET /goform/loginInfo", http("{\"leftTimes\": \"1\"}"), Trouble::Locked),
+            (2, home, http("{\"loginAuth\": {\"hasLoginPwd\": false}}"), Trouble::NoPassword),
+            (2, home, http("{\"loginAuth\": {\"hasLoginPwd\": \"false\"}}"), Trouble::NoPassword),
+            (2, home, http("{}"), ODD),
+            (n, "GET /goform/getstok", http("{\"random\": \"\"}"), ODD),
+            (4, "GET /", http("<html>something else</html>"), ODD),
+            (gdpr, "POST /cgi/getParm", http("ee=\"3\"; nn=\"1\"; seq=\"1\";"), ODD),
+            (classic, "POST /cgi-bin/luci/;stok=/login?form=auth&operation=read", http("{\"success\": true}"), ODD),
+            (c80, "POST /?code=16&asyn=0", http("00000\r\n010001\r\nxyz\r\n5\r\n"), ODD),
+        ] {
+            assert_eq!(early(story, question, answer), trouble, "{question}: {answer}");
+        }
+    }
+
+    #[test]
+    fn only_a_supported_router_is_restarted() {
+        let router = Running::start(Fake::new(ALL[0], Plan::default()));
+        let good = router_value(ALL[0]);
+        for (key, value) in [
+            ("supported", json!(false)),
+            ("supported", json!("true")),
+            ("family", json!("x")),
+            ("family", Value::Null),
+            ("kind", json!("raw")),
+        ] {
+            let mut other = good.clone();
+            other[key] = value;
+            assert_eq!(router.restart(&other, PASSWORD, &|| true), Err(ODD), "{other}");
+        }
+        assert_eq!(router.restart(&json!({"family": "tplink_luci", "supported": true}), PASSWORD, &|| true), Err(ODD));
+        assert_eq!(router.fake.lock().unwrap().seen.requests, 0);
+        let login = Login { username: USER.into(), password: PASSWORD.into() };
+        for ip in ["8.8.8.8", "127.0.0.1", "169.254.1.1"] {
+            assert_eq!(restart(ip.parse().unwrap(), &good, &login, &|| true), Err(ODD));
+            assert!(!answers(ip.parse().unwrap(), &good));
+        }
+        // Nobody is there.
+        let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        for story in ALL {
+            let result = restart_at(Ipv4Addr::LOCALHOST, gone, &router_value(story), &login, &|| panic!("not in"));
+            assert_eq!(result, Err(Trouble::NoAnswer), "{story:?}");
+            let site = Site { ip: Ipv4Addr::LOCALHOST, port: gone, until: Instant::now() + PATIENCE };
+            assert!(!answers_at(site, &router_value(story)));
+        }
+    }
+
+    /// Another router at the same address doesn't count as "back".
+    #[test]
+    fn another_family_is_not_the_same_router() {
+        let same = |a: &str, b: &str| {
+            // The two share their page or their question: gateway and network number tell more there.
+            let groups = [["tplink_gdpr", "tplink_mr"], ["tplink_cgi", "tplink_gdpr"], ["tplink_cgi", "tplink_mr"]];
+            a == b || groups.contains(&[a, b]) || groups.contains(&[b, a]) || a == "tenda_ac" && b.starts_with("tenda")
+        };
+        for_each_family(|story| {
+            let router = Running::start(Fake::new(story, Plan::default()));
+            for asked in ALL {
+                let answered = answers_at(router.site(), &router_value(asked));
+                assert!(!answered || same(asked.0, story.0), "{asked:?} but it's {story:?}");
+            }
+        });
+        assert!(!answers_at(Site { ip: Ipv4Addr::LOCALHOST, port: 1, until: Instant::now() }, &Value::Null));
+    }
+
+    /// Near misses: what looks almost like a family that the app knows.
+    #[test]
+    fn in_doubt_a_router_is_not_supported() {
+        for (family, kind, model, firmware, expected) in [
+            ("tenda_ac", None, None, None, true),
+            ("tenda_ac", None, Some("RX3"), None, true),
+            ("tenda_ac", None, Some("Wireless Router"), None, true),
+            ("tenda_ac", None, Some("RX12"), None, false),
+            ("tenda_ac", None, Some("Nova MW6"), None, false),
+            ("tenda_n", None, Some("N301"), None, true),
+            ("tenda_n", None, Some("N150"), None, false),
+            ("tenda_n_old", None, Some("F3"), Some("V12.01.01.55"), true),
+            ("tenda_n_old", None, Some("F3"), Some("V12.02.01.55"), false),
+            ("tenda_n_old", None, Some("F3"), None, false),
+            ("tenda_n_old", None, Some("F6"), Some("11.0.0.1"), false),
+            ("tenda_n_old", None, None, Some("11.0.0.1"), false),
+            ("tenda_stok", None, Some("RX27"), None, true),
+            ("tenda_stok", None, Some("AC23"), None, false),
+            ("tplink_rpm", None, Some("TL-WR740N"), None, true),
+            ("tplink_rpm", None, Some("TD-W8960N"), None, false),
+            ("tplink_cgi", None, Some("Archer C20"), None, true),
+            ("tplink_cgi", None, None, None, false),
+            ("tplink_cgi", None, Some("EX220"), None, false),
+            ("tplink_cgi", None, Some("Archer VR600"), None, false),
+            ("tplink_gdpr", Some("raw"), None, None, false),
+            ("tplink_gdpr", Some("raw"), Some("TL-MR3420"), None, false),
+            ("tplink_gdpr", Some("raw"), Some("Archer C20 v4"), None, true),
+            ("tplink_luci", Some("classic"), None, None, false),
+            ("tplink_luci", Some("classic"), Some("Archer C1200"), None, false),
+            ("tplink_luci", Some("classic"), Some("Archer C5400X"), None, false),
+            ("tplink_luci", Some("sg"), Some("Archer AX72"), None, false),
+            ("tplink_luci", Some("classic"), Some("Archer AX73"), None, true),
+            ("tplink_luci", Some("classic"), Some("TL-WR3002X"), None, true),
+            ("tplink_c80", None, Some("Archer MR515"), None, true),
+            ("tplink_mr", Some("raw"), Some("TL-MR105"), None, true),
+            ("tplink_mr", Some("raw"), Some("Archer MR600"), None, false),
+            ("tplink_mr", Some("raw"), Some("Archer MR600 v5"), None, false),
+            ("tplink_mr", Some("raw"), Some("Archer MR600 V2.0"), None, true),
+            ("tplink_mr", Some("raw"), Some("Archer MR200 v2"), None, false),
+            ("tplink_mr", Some("pkcs1"), Some("TL-MR6400 v7"), None, true),
+            ("tplink_mr", Some("pkcs1"), Some("Archer VR400 v2"), None, true),
+            ("tplink_mr", None, Some("Archer MR400"), None, false),
+            ("tplink_deco", Some("classic"), Some("Deco X50"), None, true),
+            ("tplink_deco", Some("classic"), Some("Deco E4R"), None, false),
+            ("tplink_deco", Some("classic"), Some("Deco BE85"), None, false),
+            ("x", None, None, None, false),
+        ] {
+            assert_eq!(fits(family, kind, model, firmware), expected, "{family} {model:?} {firmware:?}");
+        }
+        let certificate = |name: &str| json!({"data": {"certification": [name]}});
+        let auth = |len: usize| json!({"data": {"key": ["b".repeat(len), "010001"]}});
+        for (password, auth, config, kind) in [
+            (256, Some(auth(256)), None, Some("classic")),
+            (512, Some(auth(256)), None, Some("plain")),
+            (512, None, None, Some("plain")),
+            (256, Some(auth(128)), None, None),
+            (512, Some(auth(128)), None, None),
+            (256, None, None, None),
+            (384, Some(auth(256)), None, None),
+            (256, Some(auth(128)), Some(certificate("EU CE RED")), Some("sg")),
+            (256, Some(auth(256)), Some(certificate("other")), Some("classic")),
+        ] {
+            assert_eq!(luci_kind(password, auth.as_ref(), config.as_ref()), kind, "{password} {config:?}");
+        }
+
+        // By what they answer. Always TP-Link with this model, known over UPnP.
+        let middle = || ("GET /", ok("<title>TP-Link</title> oid_str.js"));
+        let short = |script: &str| ok(&format!("ee=\"010001\"; nn=\"{}\"; seq=\"5\"; {script}", "A1".repeat(64)));
+        let way = |text: &str| ("GET /js/tpEncrypt.js", ok(text));
+        for (model, pages, family, kind, supported) in [
+            ("TL-WR840N", vec![middle(), (GDPR, short("")), way("x(512, 1)")], "tplink_gdpr", Some("pkcs1"), true),
+            ("TL-WR840N", vec![middle(), (GDPR, short("")), way("x(512, 1) y(512, 0)")], "tplink_gdpr", None, false),
+            ("TL-WR840N", vec![middle(), (GDPR, short(""))], "tplink_gdpr", None, false),
+            ("TL-WR840N", vec![(GDPR, short("")), way("x(512, 1)")], "tplink_gdpr", None, false),
+            ("Router", vec![middle(), (GDPR, short("")), way("x(512, 1)")], "tplink_gdpr", Some("pkcs1"), false),
+            ("TL-WR840N", vec![middle()], "tplink_cgi", None, true),
+            // A key in another form, or a script that only the later ones have.
+            ("TL-WR840N", vec![middle(), (GDPR, ok("{\"nn\": \"1\"}"))], "tplink_cgi", None, false),
+            ("TL-WR840N", vec![middle(), (GDPR, http("500 x", "", "")), way("x(512, 1)")], "tplink_cgi", None, false),
+            ("Archer MR600 v5", vec![middle(), (GDPR, short(""))], "tplink_mr", None, false),
+            ("Archer VR400 v2", vec![middle(), (GDPR, short("var userSetting=1;"))], "tplink_mr", Some("pkcs1"), true),
+            ("Archer VR600", vec![middle(), (GDPR, short("var userSetting=1;"))], "tplink_mr", None, false),
+        ] {
+            let found = Pretend::with(&pages).look(upnp("TP-Link", model));
+            assert_eq!((&found["family"], &found["kind"]), (&json!(family), &json!(kind)), "{found}");
+            assert_eq!((&found["certain"], &found["supported"]), (&json!(true), &json!(supported)), "{found}");
+        }
+        // Made by the same company, but nothing is known about its models.
+        let found = Pretend::with(&[(LUCI, luci()), ("GET /", ok("x"))]).look(upnp("Mercusys", "MR70X"));
+        assert!(found["supported"] == false && found["brand"].is_null(), "{found}");
+    }
+
+    #[test]
+    fn the_client_reads_what_routers_really_send() {
+        let read = |reply: &'static [u8]| {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let mut stream = server.accept().unwrap().0;
+                let _ = (stream.read(&mut [0; 2000]), stream.write_all(reply));
+                // It stays open: the reply itself has to say where it ends.
+                std::thread::sleep(Duration::from_secs(8));
+            });
+            let mut client = Client::new(Ipv4Addr::LOCALHOST, port, Instant::now() + TIME, PATIENCE);
+            let reply = client.send("/", &[], None);
+            (reply, client.stream.is_some())
+        };
+        for (sent, status, text, whole, kept) in [
+            (&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab"[..], 200, "ab", true, true),
+            (b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nab", 200, "ab", true, false),
+            (b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nab", 200, "ab", true, false),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab", 200, "ab", false, false),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nab", 200, "a", true, false),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nab", 200, "ab", true, false),
+            (b"HTTP/1.1 200 OK\r\n\r\nab", 200, "ab", true, false),
+            (b"HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n", 302, "", true, true),
+            (b"HTTP/1.1 304 Same\r\n\r\n", 304, "", true, true),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1;x=1\r\nc\r\n0\r\n\r\n",
+                200,
+                "abc",
+                true,
+                true,
+            ),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n2\r\nab\r\n0\r\n", 200, "ab", true, false),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab", 200, "ab", false, false),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$.ret=0;\r\n", 200, "$.ret=0;\r\n", true, false),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n<html>", 200, "ab<html>", true, false),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffff\r\nab", 200, "ab", false, false),
+            (b"<html>no header", 0, "<html>no header", true, false),
+            (b"HT", 0, "", false, false),
+        ] {
+            let (reply, stays) = read(sent);
+            let shown = String::from_utf8_lossy(sent);
+            if (status, text, whole) == (0, "", false) {
+                assert!(reply.unwrap_err().sent, "{shown}");
+                continue;
+            }
+            let reply = reply.unwrap();
+            assert_eq!((reply.status, reply.text.as_str(), reply.whole, stays), (status, text, whole, kept), "{shown}");
+        }
+        // Whatever comes: no crash.
+        let good = "2\r\nab\r\n10;a=b\r\n0123456789abcdef\r\n0\r\n\r\n";
+        Random(3).texts(2000, &[good], |text| assert!(unpack(text.as_bytes()).0.len() <= text.len()));
+
+        // Nothing from a router may add a line to a request.
+        let mut client = Client::new(Ipv4Addr::LOCALHOST, 1, Instant::now() + TIME, PATIENCE);
+        for (path, header) in [("/a b", "x"), ("/a\r\nX: y", "x"), ("a", "x"), ("/", "x\r\ny"), ("/", "x\ny")] {
+            assert!(!client.send(path, &[("Cookie", header)], None).unwrap_err().sent, "{path}");
+        }
+        let cookie = |set: &str| {
+            let headers = vec![("set-cookie".into(), "a=1".into()), ("Set-Cookie".into(), set.into())];
+            Reply { headers, ..Default::default() }.cookie(|name| name == "id")
+        };
+        assert_eq!(cookie("id=5a; Path=/; HttpOnly").as_deref(), Some("id=5a"));
+        for bad in ["id=deleted", "id=", "id", "", "idx=1", "id=a\tb", "id=\u{e9}"] {
+            assert_eq!(cookie(bad), None, "{bad}");
+        }
+    }
+
+    /// The numbers were made with Python.
+    #[test]
+    fn passwords_are_packed_as_the_routers_pages_do_it() {
+        let password = "Pass word&1";
+        assert_eq!(md5_hex(password), "69b8794267256ac4d65eb4763d3ab4f6");
+        let base = BASE64_STANDARD.encode(password);
+        assert_eq!((base.as_str(), &*percent(&base, "-_.~")), ("UGFzcyB3b3JkJjE=", "UGFzcyB3b3JkJjE%3D"));
+        assert_eq!(md5_hex(&(base + "a1b2c3d4")), "f6e57a3c572aacdbb62d2fbc38da7cc2");
+        let lock = Lock { key: "0123456789abcdef".into(), iv: "EU5H62G9ICGRNI43".into() };
+        assert_eq!(lock.close("{\"systemReboot\":{}}").unwrap(), "lAZdGwO6BEflKsjAuLtuknmeWrQg/LNCEFA/CzvO+sY=");
+        assert_eq!(json!({"systemReboot": {}}).to_string(), "{\"systemReboot\":{}}");
+
+        assert_eq!((C80_LETTERS.len(), &*md5_hex(C80_LETTERS)), (255, "c2582f2f9a5656e336cf5d3cac0d6ebb"));
+        let mixed = mix(password, C80_KEY, C80_LETTERS);
+        assert_eq!(mixed, "wHVQxQpx7xqfbwK");
+        let backwards: String = C80_LETTERS.chars().rev().collect();
+        assert_eq!(mix(&mixed, "Ab3dEf6hIj9lMn2p", &backwards), "9CyYEtyf1P537fUW");
+        assert_eq!(mix("a", "", ""), "");
+
+        let public = Private::new(SHORT).modulus();
+        let sealer = Sealer {
+            lock: Lock { key: "1234567890123456".into(), iv: "6543210987654321".into() },
+            key: Key::new((&public, "010001"), Padding::Raw).unwrap(),
+            hash: md5_hex("adminPass word&1"),
+            seq: 300_123_456,
+        };
+        let (data, sign) = sealer
+            .pack("8\r\n[/cgi/login#0,0,0,0,0,0#0,0,0,0,0,0]0,2\r\nusername=admin\r\npassword=Pass word&1\r\n")
+            .unwrap();
+        assert!(data.starts_with("Tru8GjiSH2393ZoTxfxporhfuewzCY4f") && data.len() == 128);
+        assert!(
+            sign.starts_with("a0bf4736c9f69816b59b96bde7a3aaa2") && sign.ends_with("f7bf18f709d5") && sign.len() == 256
+        );
+
+        // Digits only, and new ones each time.
+        let (one, two) = (Lock::new(), Lock::new());
+        for part in [&one.key, &one.iv, &two.key, &two.iv] {
+            assert!(part.len() == 16 && part.bytes().all(|b| b.is_ascii_digit()), "{part}");
+        }
+        assert!(one.key != two.key && one.key != one.iv);
+        // A senseless key, or a text that doesn't fit: no request, and no crash.
+        for (n, e) in [("0", "3"), ("4", "3"), (&*"0".repeat(128), "010001"), (&*"f".repeat(128), "0"), ("xyz", "1")] {
+            assert!(Key::new((n, e), Padding::Raw).is_none(), "{n} {e}");
+        }
+        assert!(sealer.key.seal(&[1; 65]).is_none());
+        assert!(Key::new((&public, "010001"), Padding::Pkcs1).unwrap().seal(&[1; 54]).is_none());
+    }
+
+    /// A text of its own for everything that a router says, so nothing of a password or a
+    /// reply can get out. The addresses are written out here again on purpose.
+    #[test]
+    fn only_these_addresses_are_in_this_file() {
+        let file = include_str!("router.rs").replace("\r\n", "\n");
+        let code: String = file
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        let found: BTreeSet<&str> =
+            re!(r#""(/[^" ]*)""#).captures_iter(&code).map(|c| c.get(1).unwrap().as_str()).collect();
+        let expected = BTreeSet::from([
+            "/",
+            "/login.html",
+            "/index.html",
+            "/main.html",
+            "/webpages/index.html",
+            // No addresses, but parts of a check of one.
+            "//",
+            "/{path}",
+            "/([A-Z]{8,32})/userRpm/Index\\.htm",
+            // Before a login.
+            "/goform/getstok",
+            "/goform/stokCfg?rand=0.5",
+            "/goform/getHomePageInfo?modules=loginAuth",
+            "/goform/loginInfo",
+            "/js/tpEncrypt.js",
+            "/cgi/getParm",
+            "/cgi-bin/luci/;stok=/login?form=keys&operation=read",
+            "/cgi-bin/luci/;stok=/login?form=auth&operation=read",
+            "/cgi-bin/luci/;stok=/device_config?form=config",
+            "/?code=2&asyn=1",
+            "/?code=16&asyn=0",
+            // The login.
+            "/login/Auth",
+            "/userRpm/LoginRpm.htm",
+            "/cgi_gdpr",
+            "/cgi/login?data={data}&sign={sign}&Action=1&LoginStatus=0&isMobile=0",
+            "/cgi/login?UserName={user}&Passwd={password}&Action=1&LoginStatus=0",
+            "/cgi-bin/luci/;stok=/login?form=login",
+            "/?code=16&asyn=0&id={token}",
+            "/?code=7&asyn=0&id={token}",
+            // The proof.
+            "/goform/GetRouterStatus",
+            "/goform/getStatus?modules=systemInfo",
+            "/cgi?5",
+            // The restart.
+            "/goform/SysToolReboot",
+            "/goform/sysReboot",
+            "/;stok={stok}/goform/setModules?modules=systemReboot",
+            "/{session}/userRpm/SysRebootRpm.htm",
+            "/cgi?7",
+            "/cgi-bin/luci/;stok={stok}/admin/system?form={form}",
+            "/cgi-bin/luci/;stok={stok}/{form}",
+            "/?code=6&asyn=1&id={token}",
+            // The way out.
+            "/goform/loginOut",
+            "/{session}/userRpm/LogoutRpm.htm",
+            "/cgi?8",
+            "/?code=11&asyn=0&id={token}",
+        ]);
+        assert_eq!(found, expected);
+        for word in ["println", "eprintln", "dbg!", "panic!", "File::", "Command", ".unwrap()", ".expect("] {
+            assert!(!code.contains(word), "{word}");
         }
     }
 }

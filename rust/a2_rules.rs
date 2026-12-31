@@ -19,8 +19,9 @@
 //! VERSION: 0.15.0
 //!
 //! CHANGELOG
-//! 0.15.0 -- In the making: a verdict says whether a restart of the router can help
-//!           (`restart`). No card says so yet.
+//! 0.15.0 -- A verdict says whether a restart of the router can help (`restart`): five
+//!           cards say so, unless the app has just done that. Then that's a sign of its
+//!           own (`told_restarted`). The cards have format 2.
 //! 0.14.0 -- A verdict on a scan of a phone: who is at fault, how sure that is, the
 //!           signs it comes from, and one question if a look can tell more. A new
 //!           rule for mobile data that is switched off. The phone is no longer
@@ -1261,7 +1262,7 @@ const WEAK_WIFI: f64 = -75.0;
 
 /// Every sign that a card can ask for, besides `problem:` and a rule: that problem
 /// was found and is more than a note.
-pub const SIGNS: [&str; 38] = [
+pub const SIGNS: [&str; 39] = [
     "on_wifi",
     "off_wifi",
     "hotspot",
@@ -1280,6 +1281,7 @@ pub const SIGNS: [&str; 38] = [
     "told_red",
     "told_no_red",
     "told_no_light",
+    "told_restarted",
     "sim_absent",
     "sim_locked",
     "data_off",
@@ -1310,9 +1312,13 @@ pub fn allowed_answers(question: &str) -> &'static [&'static str] {
         "at_home" => &["yes", "no", "other"],
         "home_seen" => &["yes", "no"],
         "light" => &["red", "fine", "none"],
+        RESTARTED => &["yes"],
         _ => &[],
     }
 }
+
+/// Not a question for a person: the app writes it down when it has restarted the router.
+pub const RESTARTED: &str = "restarted";
 
 /// The Wi-Fi networks this phone used before, the likeliest home first: the most
 /// frequent, and of those the latest. `scans` are earlier ones, newest first. A
@@ -1402,6 +1408,7 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
     mark(told("light=red"), "told_red");
     mark(told("light=fine"), "told_no_red");
     mark(told("light=none"), "told_no_light");
+    mark(told("restarted=yes"), "told_restarted");
 
     let mobile = &phone["mobile"];
     mark(mobile["sim"] == "absent", "sim_absent");
@@ -1469,6 +1476,9 @@ const COVERED: [&str; 8] = [
     "captive_portal",
 ];
 
+/// The problems that a restart of the router can solve.
+const RESTART_HELPS: [&str; 2] = ["internet_unreachable", "dns_not_resolving"];
+
 /// A text in both languages.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1504,6 +1514,9 @@ pub struct Card {
     /// The signs that a person gets to see.
     show: Vec<String>,
     button: bool,
+    /// Whether the app may restart the router for it.
+    #[serde(default)]
+    restart: bool,
     question: Option<String>,
     /// Whom the ready message is for.
     tell: Option<String>,
@@ -1526,7 +1539,7 @@ impl Library {
     /// Refuses the whole library if anything in it isn't understood: half of one
     /// could blame the wrong one.
     pub fn read(json: &str) -> Result<Library, String> {
-        const FORMAT: u32 = 1;
+        const FORMAT: u32 = 2;
         if json.len() > 256 * 1024 {
             return Err("the library is too large".into());
         }
@@ -1564,15 +1577,20 @@ impl Card {
             && within(&self.place, &PLACES)
             && [CRITICAL, WARNING].contains(&self.severity.as_str())
             && within(&self.tell, &TELL)
-            && self.question.as_deref().is_none_or(|q| !allowed_answers(q).is_empty());
+            && self.question.as_deref().is_none_or(|q| q != RESTARTED && !allowed_answers(q).is_empty());
         if !words || !word(&self.id) || !self.finding.iter().all(|rule| word(rule)) {
             return Some("has an unknown word".into());
         }
         if self.all.is_empty() && self.any.is_empty() {
             return Some("needs no signs at all".into());
         }
-        // The certain blame of nobody, or a button for no problem.
-        if self.who.is_none() && self.sure != "unsure" || self.button && self.finding.is_empty() {
+        // The certain blame of nobody, a button for no problem, or a restart for one that
+        // it can't solve.
+        let restarts = self.finding.iter().any(|rule| RESTART_HELPS.contains(&rule.as_str()));
+        if self.who.is_none() && self.sure != "unsure"
+            || self.button && self.finding.is_empty()
+            || self.restart && !restarts
+        {
             return Some("contradicts itself".into());
         }
         match &self.text {
@@ -1611,6 +1629,10 @@ pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value
     let finding = own(card).map(|f| &f["finding_id"]);
     // Not every problem of a card with a button has a screen in the settings.
     let button = card.button && own(card).is_some_and(|f| f["fix_classification"] != FIX_NONE);
+    // Not a second time for the same check, and never the hotspot of another phone.
+    let restart = card.restart
+        && own(card).is_some_and(|f| RESTART_HELPS.iter().any(|rule| is_rule(f, rule)))
+        && !["hotspot", "told_restarted"].iter().any(|sign| signs.contains(sign));
     // An adapter counts as Wi-Fi above, but a person knows the difference.
     let true_words = |s: &str| s != "on_wifi" || checked(phone) == "wifi";
     let covers = findings.iter().filter(|f| {
@@ -1618,7 +1640,7 @@ pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value
     });
     let both = |b: &Both| json!({"en": b.en, "ar": b.ar});
     let known = |(question, answer): &(&String, &Value)| {
-        answer.as_str().is_some_and(|a| allowed_answers(question.as_str()).contains(&a))
+        *question != RESTARTED && answer.as_str().is_some_and(|a| allowed_answers(question.as_str()).contains(&a))
     };
     let goal = match () {
         _ if signs.contains(&"goal_home") => Some("home"),
@@ -1636,8 +1658,7 @@ pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value
         "signs": card.show.iter().filter(|s| holds(s) && true_words(s)).collect::<Vec<_>>(),
         "finding_id": finding,
         "button": button,
-        // Whether a restart of the router can help. No card says so yet.
-        "restart": false,
+        "restart": restart,
         "question": card.question,
         "answered": answers.as_object().and_then(|a| a.iter().rfind(known)).map(|(question, _)| question),
         "wifi": usual.first().filter(|_| asks_for_a_name),
@@ -1865,8 +1886,8 @@ mod tests {
         };
         assert!(with(&|_| {}).is_ok());
         let title = |l: &mut Value| l["cards"][4]["text"]["title"].as_object_mut().unwrap().clear();
-        let bad: [&dyn Fn(&mut Value); 20] = [
-            &|l| l["format"] = json!(2),
+        let bad: [&dyn Fn(&mut Value); 23] = [
+            &|l| l["format"] = json!(1),
             &|l| l["more"] = json!(1),
             &|l| l["cards"] = json!([]),
             &|l| l["cards"][1]["id"] = json!("airplane"),
@@ -1886,6 +1907,9 @@ mod tests {
             &title,
             &|l| l["cards"][4]["text"] = json!(null),
             &|l| l["cards"][4]["button"] = json!(true),
+            &|l| l["cards"][4]["question"] = json!("restarted"),
+            &|l| l["cards"][0]["restart"] = json!(true),
+            &|l| l["cards"][0]["restart"] = json!("yes"),
         ];
         for (i, change) in bad.iter().enumerate() {
             assert!(with(change).is_err(), "mistake {i} wasn't noticed");
@@ -1895,7 +1919,7 @@ mod tests {
             l["cards"] = json!((0..201).map(|_| card.clone()).collect::<Vec<_>>());
         };
         assert!(with(&many).is_err());
-        for junk in ["", "[]", "{}", "null", &good[..good.len() / 2], &" ".repeat(300_000)] {
+        for junk in ["", "[]", "{}", "null", &good[..good.floor_char_boundary(good.len() / 2)], &" ".repeat(300_000)] {
             assert!(Library::read(junk).is_err());
         }
     }
@@ -1939,6 +1963,18 @@ mod tests {
                 assert!(!sign.starts_with("goal_"), "{}: {sign} has no words", card.id);
             }
         }
+    }
+
+    /// Only where the router answers and its restart can change something.
+    #[test]
+    fn which_cards_restart_the_router() {
+        let restarts: Vec<&str> = LIBRARY.cards.iter().filter(|c| c.restart).map(|c| c.id.as_str()).collect();
+        assert_eq!(restarts, ["company_up", "company_light", "line_or_company", "ask_light", "names"]);
+        for card in LIBRARY.cards.iter().filter(|c| c.restart) {
+            assert!(card.show.iter().any(|s| s == "told_restarted"), "{}", card.id);
+            assert!(card.all.iter().any(|s| s == "router_answers" || s == "on_wifi"), "{}", card.id);
+        }
+        assert_eq!(allowed_answers(RESTARTED), ["yes"]);
     }
 
     #[test]

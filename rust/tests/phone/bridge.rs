@@ -4,11 +4,117 @@
 //!   out: {"event": {...}} for the page, {"call": ["open", "wifi"]} for Android
 //! `facts.found` is what A1's tests find, `facts.stage_ms` how long each part of a check takes. With
 //! `found.gateway_latency.waited_s` the check waits for the router first, for 3 such parts.
+//! `facts.router_plays` is the router that is restarted, see `Plays`. What it's asked comes out as
+//! {"router": "login admin"}, {"router": "restart"}: never the password.
 
 use super::*;
 use std::io::{BufRead, Write};
 
-struct Script(Mutex<Value>);
+/// A router for the script and for the tests in phone.rs. What A1 finds in `facts.found.router` is what
+/// it is. `facts.router_plays`, all of it optional:
+///   login     "ok", or the word of a trouble that the login ends with
+///   password  the right one; any other is wrong
+///   refuses   it lets us in, and then doesn't restart
+///   states    whether it answers, look by look after the restart: ["back", "silent", ...]. The last one stays
+///   then      changes to `facts` once that last one is reached
+#[derive(Default)]
+pub struct Plays {
+    looks: std::sync::atomic::AtomicUsize,
+    /// What it was asked.
+    pub log: Mutex<Vec<String>>,
+}
+
+impl Plays {
+    /// New facts, so the states start over.
+    pub fn start_over(&self) {
+        self.looks.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// One of the calls that `driver` makes.
+    pub fn call(&self, facts: &mut Value, argument: &str) -> Option<String> {
+        let (what, more) = argument.split_once('\n').unwrap_or((argument, ""));
+        let plays = facts["router_plays"].clone();
+        let answer = match what {
+            "identify" => facts["found"]["router"].to_string(),
+            "login" => {
+                let (name, password) = more.split_once('\n').unwrap();
+                locked(&self.log).push(format!("login {name}"));
+                let wrong = plays["password"].as_str().is_some_and(|right| right != password);
+                if wrong { "wrong_password".into() } else { plays["login"].as_str().unwrap_or("ok").to_string() }
+            }
+            "restart" if plays["refuses"] == true => "refused".into(),
+            "restart" => {
+                locked(&self.log).push("restart".into());
+                self.start_over();
+                "ok".into()
+            }
+            "answers" => {
+                let states = plays["states"].as_array().cloned().unwrap_or_default();
+                let look = self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if look + 1 >= states.len()
+                    && let Some(then) =
+                        facts["router_plays"].as_object_mut().and_then(|plays| plays.shift_remove("then"))
+                {
+                    merge(facts, then);
+                }
+                states.get(look).or(states.last())?.as_str()?.to_string()
+            }
+            _ => panic!("{what}"),
+        };
+        Some(answer)
+    }
+}
+
+fn merge(base: &mut Value, changes: Value) {
+    match (base, changes) {
+        (Value::Object(base), Value::Object(changes)) => {
+            changes.into_iter().for_each(|(k, v)| merge(base.entry(k).or_insert(Value::Null), v));
+        }
+        (base, changes) => *base = changes,
+    }
+}
+
+/// `router.rs` as phone.rs uses it, with that router. The rules are the real one's: one login, then
+/// `signed_in`, then one restart.
+pub mod driver {
+    use super::*;
+
+    fn ask(phone: &Phone, what: &str) -> String {
+        phone.call("pretend_router", what).unwrap_or_default()
+    }
+    pub fn identify(phone: &Phone, _: Ipv4Addr) -> Value {
+        serde_json::from_str(&ask(phone, "identify")).unwrap_or_default()
+    }
+    pub fn restart(
+        phone: &Phone,
+        _: Ipv4Addr,
+        its: &Value,
+        login: &Login,
+        signed_in: &dyn Fn() -> bool,
+    ) -> Result<(), Trouble> {
+        assert_eq!(its["supported"], true);
+        let outcome = |word: String| Trouble::from_name(&word).map_or(Ok(()), Err);
+        outcome(ask(phone, &format!("login\n{}\n{}", login.username, login.password)))?;
+        if !signed_in() {
+            return Err(Trouble::Stopped);
+        }
+        outcome(ask(phone, "restart"))
+    }
+    pub fn answers(phone: &Phone, _: Ipv4Addr, its: &Value) -> bool {
+        assert!(its["key"].is_string() && its["evidence"].is_null());
+        ask(phone, "answers") == "back"
+    }
+}
+
+/// Like Android's own place for keys, as far as a test can see.
+pub fn keystore(what: &str, argument: &str) -> Option<String> {
+    let turn = |bytes: Vec<u8>| -> Vec<u8> { bytes.into_iter().map(|b| b ^ 0x5a).collect() };
+    let bytes = BASE64_STANDARD.decode(argument.strip_prefix("sealed:").unwrap_or(argument)).ok()?;
+    let turned = BASE64_STANDARD.encode(turn(bytes));
+    Some(if what == "seal" { format!("sealed:{turned}") } else { turned })
+}
+
+struct Script(Mutex<Value>, Plays);
 
 fn say(line: Value) {
     let mut out = std::io::stdout().lock();
@@ -29,7 +135,19 @@ impl Shell for Script {
                 say(json!({"event": serde_json::from_str::<Value>(argument).unwrap()}));
                 return None;
             }
-            "begin" | "end" => {}
+            "begin" => {
+                let facts = locked(&self.0);
+                if !argument.is_empty() && facts["network"] != argument {
+                    return None;
+                }
+            }
+            "end" => {}
+            "seal" | "unseal" => return keystore(what, argument),
+            "pretend_router" => {
+                let answer = self.1.call(&mut locked(&self.0), argument);
+                locked(&self.1.log).drain(..).for_each(|line| say(json!({"router": line})));
+                return answer;
+            }
             _ => say(json!({"call": [what, argument]})),
         }
         let refused = locked(&self.0)["refuses"] == what;
@@ -42,7 +160,7 @@ pub fn look_around(facts: &Value, skip: Skip, stage: &dyn Fn(&'static str)) -> V
     let Some(found) = facts["found"].as_object() else { return a1_discovery::phone::run(facts, skip, stage) };
     let mut facts = facts.clone();
     let pause = Duration::from_millis(facts["stage_ms"].as_u64().unwrap_or(0));
-    for key in ["found", "stage_ms", "refuses"] {
+    for key in ["found", "stage_ms", "refuses", "router_plays"] {
         facts.as_object_mut().unwrap().shift_remove(key);
     }
     let mut scan = a1_discovery::phone::from_facts(&facts);
@@ -86,13 +204,14 @@ fn bridge() {
     let folder = std::env::var("SEAM_FOLDER").expect("SEAM_FOLDER");
     let mut lines = std::io::stdin().lock().lines().map(|line| line.unwrap());
     let read = |line: &str| serde_json::from_str::<Value>(line).unwrap();
-    let shell = Arc::new(Script(Mutex::new(read(&lines.next().unwrap())["facts"].clone())));
+    let shell = Arc::new(Script(Mutex::new(read(&lines.next().unwrap())["facts"].clone()), Plays::default()));
     let app = Arc::new(App::start(Path::new(&folder), shell.clone()).unwrap());
     say(json!({"ready": true}));
     for line in lines {
         let command = read(&line);
         if command["facts"].is_object() {
             *locked(&shell.0) = command["facts"].clone();
+            shell.1.start_over();
         } else if let Some(what) = command["signal"].as_str() {
             app.signal(what);
         } else {

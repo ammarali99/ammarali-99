@@ -11,7 +11,8 @@
 //! VERSION: 0.5.0
 //!
 //! CHANGELOG
-//! 0.5.0 -- In the making: the words for restarting the router from a phone.
+//! 0.5.0 -- The words for restarting the router from a phone. After a restart that
+//!          didn't help, no step says to do that again.
 //! 0.4.0 -- On a phone: A2's verdict comes first and takes the place of the problems
 //!          it explains. It says who is at fault, how sure that is and why, asks one
 //!          question if a look can tell more, and has a ready message for the
@@ -956,25 +957,84 @@ pub fn describe_restart() -> Restart {
 }
 
 /// How a restart ended, or why there was none. `reason` is a word of `Trouble`, or one
-/// of A3's own. The others still need their words.
-pub fn describe_restart_end(_reason: &str) -> Text {
-    t(
-        "The app doesn't know this router well enough. Restart it by hand.",
-        "لا يعرف التطبيق هذا الراوتر جيداً. أعد تشغيله بنفسك.",
-    )
+/// of `RESTART_ENDS` in A3. Without one it has no end.
+pub fn describe_restart_end(reason: &str) -> Text {
+    match reason {
+        "solved" => t("The router was restarted, and the internet works again.", "أُعيد تشغيل الراوتر وعاد الإنترنت."),
+        "no_internet" => {
+            t("The router was restarted, but there's still no internet.", "أُعيد تشغيل الراوتر، لكن الإنترنت لم يعد.")
+        }
+        "not_back" => t(
+            "The router hasn't come back yet. Wait 2 minutes. If its lights stay off, unplug it for 30 seconds.",
+            "لم يعد الراوتر للعمل بعد. انتظر دقيقتين. إذا بقيت أضواؤه مطفأة، افصله عن الكهرباء 30 ثانية.",
+        ),
+        "other_network" => t(
+            "The phone isn't on your Wi-Fi, so the app can't see whether it helped. Join it and check again.",
+            "الهاتف ليس على شبكتك، لذلك لا يعرف التطبيق إن أفاد ذلك. اتصل بها ثم افحص مرة أخرى.",
+        ),
+        "still_on" => t(
+            "The router didn't restart. Unplug it for 30 seconds instead.",
+            "لم يُعد الراوتر التشغيل. افصله عن الكهرباء 30 ثانية بدلاً من ذلك.",
+        ),
+        "wrong_password" => t(
+            "The router didn't accept the password. Nothing was changed.",
+            "لم يقبل الراوتر كلمة المرور. لم يتغير شيء.",
+        ),
+        "locked" => t(
+            "The router accepts no sign-in right now, after too many tries. Try again in 2 hours.",
+            "لا يقبل الراوتر الدخول الآن بسبب كثرة المحاولات. حاول بعد ساعتين.",
+        ),
+        "busy" => t(
+            "Somebody else is signed in to the router. Close its page and try again.",
+            "شخص آخر داخل صفحة الراوتر الآن. أغلق الصفحة وحاول مرة أخرى.",
+        ),
+        "no_answer" => t("The router didn't answer. Nothing was changed.", "لم يرد الراوتر. لم يتغير شيء."),
+        "no_password" => t(
+            "This router has no password. Set one in its settings page first.",
+            "لا توجد كلمة مرور لهذا الراوتر. ضع كلمة مرور في صفحة إعداداته أولاً.",
+        ),
+        "not_understood" | "refused" => t(
+            "The app doesn't know this router well enough. Restart it by hand.",
+            "لا يعرف التطبيق هذا الراوتر جيداً. أعد تشغيله بنفسك.",
+        ),
+        "stopped" => t(
+            "The phone changed its network, so the app stopped. Nothing was changed.",
+            "غيّر الهاتف شبكته فتوقف التطبيق. لم يتغير شيء.",
+        ),
+        _ => t("It was interrupted. Check again to see how things are.", "انقطعت العملية. افحص مرة أخرى لترى النتيجة."),
+    }
 }
 
-/// Why the app won't restart this router now. `why` is "twice" or "tries".
+/// What is going on during a restart. `step` is A3's name for it. `join`: the phone has
+/// been on another network for too long.
+pub fn describe_restart_step(step: &str, join: bool) -> Text {
+    match step {
+        _ if join => t(
+            "The phone left your Wi-Fi. Open the Wi-Fi settings and choose your network.",
+            "خرج الهاتف من شبكتك. افتح إعدادات الواي فاي واختر شبكتك.",
+        ),
+        "signing_in" => t("Talking to the router...", "جارٍ الاتصال بالراوتر..."),
+        "back" => t("The router is back. Waiting for the internet...", "عاد الراوتر للعمل. بانتظار الإنترنت..."),
+        _ => t(
+            "The router is restarting. This takes about 3 minutes. Keep the app open.",
+            "الراوتر يعيد التشغيل. يستغرق ذلك حوالي 3 دقائق. اترك التطبيق مفتوحاً.",
+        ),
+    }
+}
+
+/// Why the app won't restart this router now. `why` is one of A3's `BLOCKED`.
 pub fn describe_blocked(why: &str) -> Text {
     match why {
         "tries" => t(
             "The password was wrong 3 times. To be safe, the app waits until tomorrow.",
             "كانت كلمة المرور خاطئة 3 مرات. للأمان ينتظر التطبيق حتى الغد.",
         ),
-        _ => t(
+        "twice" => t(
             "The app has restarted this router twice today. More won't help.",
             "أعاد التطبيق تشغيل الراوتر مرتين اليوم. المزيد لن يفيد.",
         ),
+        // These say themselves how long to wait.
+        ended => describe_restart_end(ended),
     }
 }
 
@@ -1122,6 +1182,7 @@ pub fn describe_action(action: &str, what: &str, changes: &Value) -> Text {
         (names.join(", "), names.join("، "))
     };
     match action {
+        "restart_router" => t("Restarted the router", "إعادة تشغيل الراوتر"),
         "retest" => t("Let Android test this network again", "جعل أندرويد يفحص هذه الشبكة من جديد"),
         "visit_wifi_panel" | "visit_wifi" => t("Opened the Wi-Fi settings", "فتح إعدادات الواي فاي"),
         "visit_airplane" => t("Opened airplane mode", "فتح وضع الطيران"),
@@ -1285,7 +1346,9 @@ pub fn describe_status_on_phone(status: &str) -> Text {
 
 /// How this repair ended. What only a phone does is told in a phone's words.
 fn describe_end(fix: &Fix) -> Text {
-    if fix.action == "retest" || fix.action.starts_with("visit_") {
+    if fix.action == "restart_router" {
+        describe_restart_end(field(&fix.details, "reason"))
+    } else if fix.action == "retest" || fix.action.starts_with("visit_") {
         describe_status_on_phone(&fix.status)
     } else {
         describe_status(&fix.status)
@@ -1355,6 +1418,7 @@ pub fn describe_sign(sign: &str) -> Option<Text> {
         ),
         "told_red" => ("The LOS light is red.", "ضوء LOS أحمر."),
         "told_no_red" => ("The LOS light isn't red.", "ضوء LOS ليس أحمر."),
+        "told_restarted" => ("The router was restarted, and it didn't help.", "أُعيد تشغيل الراوتر ولم يفد ذلك."),
         "told_no_light" => ("The LOS light couldn't be found.", "لم يُعثر على ضوء LOS."),
         "android_happy" => ("The phone itself says that the internet works.", "يقول الهاتف نفسه إن الإنترنت يعمل."),
         _ => return None,
@@ -1472,6 +1536,12 @@ fn apply_verdict(report: &mut Value, verdict: &Value) {
     }
     let signs: Vec<Text> = list(&verdict["signs"]).iter().filter_map(|s| describe_sign(s.as_str()?)).collect();
     let ids: Vec<&str> = list(&verdict["signs"]).iter().filter_map(Value::as_str).collect();
+    if ids.contains(&"told_restarted")
+        && let Some(steps) = first["steps"].as_array_mut()
+    {
+        // That was just done.
+        steps.retain(|step| step["picture"] != "plug");
+    }
     let card = format!("card {}, library {}: {}", field(verdict, "card"), verdict["library"], ids.join(", "));
     first["technical"] = json!(match first["technical"].as_str() {
         Some(summary) => format!("{summary} ({card})"),
@@ -2116,9 +2186,64 @@ mod tests {
             assert_ne!(describe_action(&c[1], "x", &json!([])).ar, "x", "{}", &c[1]);
         }
         assert!(n >= 11, "{n}");
+        assert_eq!(describe_action("restart_router", "x", &json!([])).en, "Restarted the router");
         let status = regex::Regex::new(r#"Status::\w+ => "([a-z-]+)""#).unwrap();
         for c in status.captures_iter(source) {
             assert_ne!(describe_status(&c[1]).en, &c[1]);
+        }
+    }
+
+    /// Every word that A3 and the router's driver have for a restart.
+    #[test]
+    fn a_restart_has_words_for_everything() {
+        let (a3, router) = (include_str!("a3_fix.rs"), include_str!("router.rs"));
+        let find = |source: &str, pattern: &str| -> Vec<String> {
+            let found = regex::Regex::new(pattern).unwrap();
+            found.captures_iter(source).map(|c| c[1].to_string()).collect()
+        };
+        let mut ends = find(
+            a3,
+            r#"(?m)^(?:pub )?const (?:SOLVED|NO_INTERNET|NOT_BACK|OTHER_NETWORK|STILL_ON|CUT_OFF): &str = "([a-z_]+)";"#,
+        );
+        let troubles = find(router, r#"Trouble::\w+ => "([a-z_]+)","#);
+        assert_eq!((ends.len(), troubles.len()), (6, 8));
+        ends.extend(troubles);
+        let mut seen = std::collections::HashSet::new();
+        for reason in &ends {
+            let text = describe_restart_end(reason);
+            for_a_phone(&json!(text), reason);
+            assert!(!text.ar.contains("البرنامج"), "{reason}");
+            seen.insert(text.en);
+        }
+        // Not understood and refused are the same to a person.
+        assert_eq!(seen.len(), ends.len() - 1);
+        for step in find(a3, r#"RestartStep::\w+ => "([a-z_]+)","#) {
+            for join in [false, true] {
+                for_a_phone(&json!(describe_restart_step(&step, join)), &step);
+            }
+        }
+        let blocked: Vec<Text> = ["twice", "tries", "locked", "not_back"].map(describe_blocked).into();
+        assert!(a3.contains(r#"BLOCKED: [&str; 4] = ["twice", "tries", "locked", NOT_BACK];"#));
+        blocked.iter().for_each(|text| for_a_phone(&json!(text), "blocked"));
+        assert!(blocked.iter().all(|text| text.en != describe_restart_end("cut_off").en));
+        for text in [describe_restart().button, describe_restart().what, describe_restart().about] {
+            for_a_phone(&json!(text), "question");
+        }
+    }
+
+    /// In the history, and without a way to undo it.
+    #[test]
+    fn a_restart_in_the_history() {
+        let entry = |status: &str, reason: Value| {
+            let details = json!({"what": "Restart the router", "changes": [], "reason": reason});
+            change(&Fix { action: "restart_router".into(), details, ..fix(1, "internet_unreachable", status) })
+        };
+        let solved = entry("fixed", json!("solved"));
+        assert_eq!((&solved["what"]["en"], &solved["can_undo"]), (&json!("Restarted the router"), &json!(false)));
+        assert_eq!(solved["result"]["en"], "The router was restarted, and the internet works again.");
+        assert_eq!(entry("failed", json!("busy"))["result"], json!(describe_restart_end("busy")));
+        for odd in [json!(null), json!(5), json!("x")] {
+            assert_eq!(entry("started", odd)["result"], json!(describe_restart_end("cut_off")));
         }
     }
 
@@ -2411,6 +2536,7 @@ mod tests {
         assert!(field(&describe_question("at_home", &named)["about"], "ar").contains("\u{2068}MyHome\u{2069}"));
         let q = describe_question("at_home", &unnamed);
         assert!(q["about"].is_null() && list(&q["answers"]).len() == 2, "no name to say \"that isn't mine\" about");
+        assert!(describe_question("restarted", &unnamed).is_null(), "only the app answers this");
         assert!(describe_question("", &unnamed).is_null());
     }
 
@@ -2478,6 +2604,12 @@ mod tests {
             );
         }
         assert!(!p["verdict"]["message"].to_string().contains("192.168"));
+
+        // It was just restarted, so nobody is told to do it again.
+        let mut after = verdict(json!("gateway_unreachable"), json!("internet"), &text);
+        after["signs"] = json!(["told_restarted", "internet_down"]);
+        let p = &make(Some(after), vec![])["problems"][0];
+        assert!(p["steps"] == json!([]) && p["verdict"]["message"]["en"].as_str().unwrap().contains("was restarted"));
 
         // One without a finding and without a place.
         let r = make(Some(verdict(json!(null), json!(null), &text)), vec![]);

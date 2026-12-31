@@ -15,3 +15,37 @@ javac -Xlint:all -Werror -d "$out" "$java/Engine.java" "$rust/tests/phone/Harnes
 java -Xcheck:jni -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED -Djava.library.path="$(dirname "$library")" -cp "$out" \
   io.github.ammarali99.networkapp.Harness "$out/data" "$@" 2>&1 | tee "$out/log"
 ! grep -E "^(WARNING|FATAL)" "$out/log"
+[ $# -eq 0 ] || exit 0
+
+# The restart of a router, in a network of its own where there's nothing but that router.
+if ! unshare -rn true 2>/dev/null; then
+  echo "note  not tried: the restart of a router (this computer doesn't let us make a network)"
+  exit 0
+fi
+cat > "$out/facts" <<'END'
+{"api": 36, "lang": "en", "airplane": false, "wifi_on": true, "auto_time": true, "checked": "wifi", "default": "wifi",
+ "network": "7", "vpn": false, "metered": false, "data_saver": false, "blocked": false, "validated": false, "captive": false,
+ "link": {"interface": "lo", "address": "10.99.0.2", "prefix": 24, "gateway": "10.99.0.1", "dns": ["10.99.0.1"],
+          "dhcp_server": "10.99.0.1", "fixed_address": false, "mtu": 1500, "private_dns_name": null, "proxy": null},
+ "wifi": {"ssid": null, "rssi": -50, "frequency": 5180, "open": false}, "networks": [], "location": "ask"}
+END
+# As "ip address add 10.99.0.1/24 dev lo" and so on would do, which not every computer has.
+cat > "$out/network.py" <<'END'
+import fcntl, socket, struct
+ask = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for name, address in ((b"lo:1", "10.99.0.1"), (b"lo:2", "10.99.0.2")):
+    for what, value in ((0x8916, address), (0x891C, "255.255.255.0")):  # SIOCSIFADDR, SIOCSIFNETMASK
+        fcntl.ioctl(ask, what, struct.pack("16sH2x4s8x", name, socket.AF_INET, socket.inet_aton(value)))
+fcntl.ioctl(ask, 0x8914, struct.pack("16sH14x", b"lo", 0x41))  # SIOCSIFFLAGS: up and running
+END
+export out library rust
+unshare -rn bash -euo pipefail -c '
+  python3 "$out/network.py"
+  python3 "$rust/tests/phone/pretend_router.py" --port 80 --password "Zq7!geheim" --away 6 --log "$out/router" > /dev/null &
+  router=$!
+  trap "kill $router" EXIT
+  until [ -s "$out/router" ]; do sleep 0.1; done
+  java -Xcheck:jni -Dstdout.encoding=UTF-8 --enable-native-access=ALL-UNNAMED -Djava.library.path="$(dirname "$library")" -cp "$out" \
+    io.github.ammarali99.networkapp.Harness "$out/restart" "$out/facts" "$out/router" 2>&1
+' | tee "$out/log"
+! grep -E "^(WARNING|FATAL)" "$out/log"

@@ -151,6 +151,19 @@ button:disabled { opacity: .55; }
 .pair { display: flex; flex-wrap: wrap; gap: .75rem; }
 .pair > * { flex: 1 1 9rem; }
 
+/* ---- The router's password ---- */
+.its { display: flex; align-items: center; gap: .75rem; font-weight: 700; overflow-wrap: anywhere; }
+.its bdi { min-width: 0; }
+.its .pic { flex: none; }
+.typed { display: flex; flex-wrap: wrap; gap: .5rem; }
+.typed .second { flex: 0 1 auto; width: auto; min-width: 5.5rem; }
+.field { display: block; flex: 1 1 11rem; width: 100%; min-width: 0; min-height: 52px; padding: .5rem .875rem; border: 2px solid var(--ink); border-radius: 12px; background: var(--paper); color: var(--ink);
+  font: 600 1.125rem/1.4 inherit; font-family: inherit; }
+.field[type=password] { font-size: 1.5rem; letter-spacing: .12em; }
+label { font-weight: 700; }
+.check { display: flex; align-items: center; gap: .75rem; min-height: 48px; }
+.check input { width: 1.625rem; height: 1.625rem; flex: none; margin: 0; accent-color: var(--action); }
+
 /* ---- Lines of things ---- */
 .rows > li { border-top: 2px solid var(--line); }
 .rows > li:first-child { border-top: 0; }
@@ -476,7 +489,7 @@ const WORDS = {
     language: "Language", look: "Light or dark", look_auto: "Like the phone", look_light: "Day", look_dark: "Night",
     auto: "Check by itself", every: { 0: "Off", 1: "Every hour", 6: "Every 6 hours", 24: "Every day" },
     history: "History", history_text: "Everything the app did, and how it ended", history_empty: "Nothing yet. When you solve something with the app, you see it here.", undo: "Undo", undone: "Put back as it was",
-    privacy: "Your privacy", privacy_text: "The results stay on this phone, locked. During a check the app contacts a few public internet services to test your connection. It doesn't send them your results. There is no account and no advertising.",
+    privacy: "Your privacy", privacy_text: "The results stay on this phone, locked. During a check the app contacts a few public internet services to test your connection. It doesn't send them your results. If you save your router's password, it stays on this phone too, locked. There is no account and no advertising.",
     permissions: "What the app may do", p_nearby: "Look for devices in your network", p_wifi: "Show the Wi-Fi's name and the best channel",
     p_wifi_text: "Android calls this \"location\", because a Wi-Fi name can tell where somebody is. The app doesn't use or keep your position. Everything else works without it.",
     p_yes: "Allowed", p_no: "Not allowed", app_settings: "Open the app's settings", version: "Version",
@@ -484,7 +497,7 @@ const WORDS = {
     rc: "Router check", rc_why: "Which router is this?", rc_known: "Your router:", rc_maybe: "Zajil isn't completely sure, because the router says little about itself. That's normal.",
     rc_unknown: "Zajil doesn't know this router yet", rc_unknown_text: "That's no fault of the router. If you send us this check, we can teach him.",
     rc_none: "No router checked yet", rc_first: "Connect to your Wi-Fi and start a check. Then you see here which router you have.", rc_unseen: "The last check didn't get to a router. That's normal on mobile data or with a VPN. Connect to your Wi-Fi and check again.",
-    rc_honest: "The app can't repair the router by itself yet. For now it shows you what to do, step by step.", rc_help: "Sending this helps us build it. Nothing is sent before you choose who gets it.",
+    rc_honest: "The app can't restart this router by itself yet. For now it shows you what to do, step by step.", rc_some: "The app can restart some Tenda and TP-Link routers by itself. After a check you see here whether yours is one of them.", rc_help_can: "If the restart doesn't work with your router, send us this check. Nothing is sent before you choose who gets it.", rc_help: "Sending this helps us build it. Nothing is sent before you choose who gets it.",
     rc_text: "This is what the other person will read. Your Wi-Fi's name, passwords and addresses aren't in it.",
     live_wifi: "Wi-Fi", live_to: "Connected to", live_connected: "Connected to Wi-Fi", live_mobile: "On mobile data", live_cable: "Connected by cable", live_none: "Not connected", live_air: "Airplane mode",
     bars: (n) => `signal ${n} of 4`,
@@ -500,6 +513,10 @@ const WORDS = {
     goal_title: "What do you want to fix?", goal_home: "Home internet", goal_home_text: "The Wi-Fi from your router", goal_mobile: "Mobile data", goal_mobile_text: "The internet from your SIM card", goal_other: "Check something else",
     why_so: "How Zajil knows", change_answer: "Change my answer", look_itself: "Let the app look by itself",
     message: "Message for the company", message_text: "Read it first. It has no address and no password in it.",
+    will_restart: "The app signs in to your router and restarts it once. It asks you first.",
+    rs_what: "The app signs in to your router and restarts it once.", rs_password: "Password of the router's settings page", rs_help: "Look at the sticker under the router. It can be different from the Wi-Fi password.",
+    show: "Show", hide: "Hide", rs_name: "User name (usually admin)", rs_remember: "Remember it on this phone", rs_safe: "It stays on this phone and goes only to your router.", rs_unknown: "I don't know the password",
+    rs_saved: "The router's password is saved on this phone.", rs_forget: "Forget the password", rs_forgotten: "The password was deleted.", rs_can: "The app can restart this router.", rs_retype: "Type it again", so_far: "so far", open_wifi: "Open Wi-Fi settings", rs_check: "Show the router check",
     trouble: "Something went wrong", menu: "Main menu",
   },
   ar: {
@@ -554,7 +571,7 @@ const WORDS = {
     language: "اللغة", look: "فاتح أو داكن", look_auto: "مثل الهاتف", look_light: "نهار", look_dark: "ليل",
     auto: "الفحص التلقائي", every: { 0: "متوقف", 1: "كل ساعة", 6: "كل 6 ساعات", 24: "كل يوم" },
     history: "السجل", history_text: "كل ما قام به التطبيق، وكيف انتهى", history_empty: "لا شيء بعد. عندما تحل مشكلة بمساعدة التطبيق، تراها هنا.", undo: "تراجع", undone: "عاد كما كان",
-    privacy: "خصوصيتك", privacy_text: "تبقى النتائج مقفلة على هذا الهاتف. أثناء الفحص يتصل التطبيق ببعض خدمات الإنترنت العامة لاختبار الاتصال، ولا يرسل إليها نتائجك. لا يوجد حساب ولا إعلانات.",
+    privacy: "خصوصيتك", privacy_text: "تبقى النتائج مقفلة على هذا الهاتف. أثناء الفحص يتصل التطبيق ببعض خدمات الإنترنت العامة لاختبار الاتصال، ولا يرسل إليها نتائجك. وإذا حفظت كلمة مرور الراوتر، تبقى هي أيضاً مقفلة على هذا الهاتف. لا يوجد حساب ولا إعلانات.",
     permissions: "ما يُسمح للتطبيق به", p_nearby: "البحث عن الأجهزة في شبكتك", p_wifi: "إظهار اسم الواي فاي وأفضل قناة",
     p_wifi_text: "يسمي أندرويد هذا \"الموقع\"، لأن اسم الواي فاي قد يدل على المكان. لا يستخدم التطبيق موقعك ولا يحفظه، وكل شيء آخر يعمل بدون ذلك.",
     p_yes: "مسموح", p_no: "غير مسموح", app_settings: "افتح إعدادات التطبيق", version: "الإصدار",
@@ -562,7 +579,7 @@ const WORDS = {
     rc: "فحص الراوتر", rc_why: "ما نوع هذا الراوتر؟", rc_known: "الراوتر عندك:", rc_maybe: "زاجل ليس متأكداً تماماً، لأن الراوتر لا يقول الكثير عن نفسه. هذا طبيعي.",
     rc_unknown: "لا يعرف زاجل هذا الراوتر بعد", rc_unknown_text: "هذا ليس عطلاً في الراوتر. إذا أرسلت لنا هذا الفحص، نستطيع أن نعلّمه.",
     rc_none: "لم يُفحص أي راوتر بعد", rc_first: "اتصل بالواي فاي عندك وابدأ فحصاً، وسترى هنا نوع الراوتر.", rc_unseen: "لم يصل آخر فحص إلى راوتر. هذا طبيعي على بيانات الموبايل أو مع VPN. اتصل بالواي فاي عندك وافحص مرة أخرى.",
-    rc_honest: "لا يستطيع التطبيق إصلاح الراوتر بنفسه بعد. حالياً يريك ما يمكنك فعله خطوة بخطوة.", rc_help: "إرسال هذا الفحص يساعدنا على بناء ذلك. لا يُرسل شيء قبل أن تختار من يستلمه.",
+    rc_honest: "لا يستطيع التطبيق إعادة تشغيل هذا الراوتر بنفسه بعد. حالياً يريك ما يمكنك فعله خطوة بخطوة.", rc_some: "يستطيع التطبيق إعادة تشغيل بعض راوترات Tenda وTP-Link بنفسه. بعد الفحص ترى هنا إن كان الراوتر عندك منها.", rc_help_can: "إذا لم تنجح إعادة التشغيل مع هذا الراوتر، أرسل لنا هذا الفحص. لا يُرسل شيء قبل أن تختار من يستلمه.", rc_help: "إرسال هذا الفحص يساعدنا على بناء ذلك. لا يُرسل شيء قبل أن تختار من يستلمه.",
     rc_text: "هذا ما سيقرؤه الشخص الآخر. ليس فيه اسم الواي فاي ولا كلمات المرور ولا العناوين.",
     live_wifi: "الواي فاي", live_to: "متصل بشبكة", live_connected: "متصل بالواي فاي", live_mobile: "على بيانات الموبايل", live_cable: "متصل بكيبل", live_none: "غير متصل", live_air: "وضع الطيران",
     bars: (n) => `الإشارة ${n} من 4`,
@@ -578,6 +595,10 @@ const WORDS = {
     goal_title: "ماذا تريد أن تصلح؟", goal_home: "إنترنت البيت", goal_home_text: "الواي فاي من الراوتر", goal_mobile: "بيانات الموبايل", goal_mobile_text: "الإنترنت من الشريحة", goal_other: "افحص شيئاً آخر",
     why_so: "كيف عرف زاجل ذلك", change_answer: "تغيير إجابتي", look_itself: "اسمح للتطبيق أن ينظر بنفسه",
     message: "رسالة إلى الشركة", message_text: "اقرأها أولاً. لا يوجد فيها عنوان ولا كلمة مرور.",
+    will_restart: "يدخل التطبيق إلى الراوتر ويعيد تشغيله مرة واحدة. ويسألك أولاً.",
+    rs_what: "يدخل التطبيق إلى الراوتر ويعيد تشغيله مرة واحدة.", rs_password: "كلمة مرور صفحة إعدادات الراوتر", rs_help: "انظر إلى الملصق أسفل الراوتر. قد تختلف عن كلمة مرور الواي فاي.",
+    show: "إظهار", hide: "إخفاء", rs_name: "اسم المستخدم (غالباً admin)", rs_remember: "احفظها في هذا الهاتف", rs_safe: "تبقى في هذا الهاتف ولا تُرسل إلا إلى الراوتر.", rs_unknown: "لا أعرف كلمة المرور",
+    rs_saved: "كلمة مرور الراوتر محفوظة في هذا الهاتف.", rs_forget: "احذف كلمة المرور", rs_forgotten: "حُذفت كلمة المرور.", rs_can: "يستطيع التطبيق إعادة تشغيل هذا الراوتر.", rs_retype: "اكتبها مرة أخرى", so_far: "حتى الآن", open_wifi: "افتح إعدادات الواي فاي", rs_check: "أظهر فحص الراوتر",
     trouble: "حدث خطأ ما", menu: "القائمة الرئيسية",
   },
 };
@@ -609,6 +630,12 @@ let agreed = null, job = null, fixing = null, undoing = null, cheer = false, was
 let unheard = false, unheardTimer = null;
 /** When the last answer was sent, so that a second tap doesn't answer the next question. */
 let told = -Infinity;
+/** How a restart of the router ended, while and after the check that follows it. */
+let news = null;
+/** The fields of the open sheet that asks for the router's password. They are made once, so that drawing again never touches what is typed. */
+let login = null;
+/** When the page heard how long the router has been restarting. */
+let heard = 0, forgot = false;
 let look = "auto";
 try { look = localStorage.getItem("look") || "auto"; } catch { /* no storage: it follows the phone */ }
 
@@ -637,6 +664,10 @@ const EVENTS = {
     if (e.settings && ["auto", "light", "dark"].includes(e.settings.look)) {
       look = e.settings.look;
     }
+    if (forgot && !(e.router_check && e.router_check.saved)) {
+      toast(t("rs_forgotten"));
+      forgot = false;
+    }
     if (e.now && !now) {
       EVENTS[e.now.type](e.now);
     }
@@ -652,6 +683,7 @@ const EVENTS = {
   },
   check(e) {
     begin();
+    fixing = news ? null : fixing; // What the repair did is told already.
     job = "check";
     now = e;
   },
@@ -663,6 +695,7 @@ const EVENTS = {
     waiting = true;
     fixing = fixing || e.finding_id;
     now = e;
+    heard = performance.now();
   },
   visited(e) {
     fixing = e.finding_id;
@@ -672,6 +705,9 @@ const EVENTS = {
       cheer = true;
       fixing = now = null;
       goHome();
+    } else if (e.status !== "not-yet") {
+      news = e.text;
+      now = null;
     }
   },
   question(e) {
@@ -680,9 +716,14 @@ const EVENTS = {
       send({ do: "answer", yes: true });
       return;
     }
+    if (e.text && e.kind === "restart" && login) {
+      return; // The same question, told again.
+    }
     question = e.text ? e : null;
+    wipe();
     if (question) {
       sheet = null;
+      login = e.kind === "restart" ? loginFields(e) : null;
     }
   },
   phone(e) {
@@ -728,10 +769,14 @@ function finish(before) {
   if (state && state.report) {
     wasBroken = state.report.status !== "good";
   }
+  if (!checked || state && state.report && state.report.status === "good") {
+    news = null;
+  }
   now = job = fixing = undoing = null;
   waiting = false;
   agreed = null;
   question = null;
+  wipe();
 }
 
 /** Starts a job and shows at once that something happens. */
@@ -740,7 +785,7 @@ function start(command) {
     return;
   }
   errors = [];
-  outcome = null;
+  outcome = news = null;
   begin();
   fixing = command.do === "fix" ? command.finding_id : null;
   undoing = command.do === "undo" ? command.fix_id : null;
@@ -781,15 +826,25 @@ function check() {
 function tell(question, answer) {
   if (!isBusy() && performance.now() - told > 1500) {
     told = performance.now();
+    news = null;
     send({ do: "tell", scan_id: state.report.scan_id, question, answer });
   }
 }
 const fix = (p) => start({ do: "fix", finding_id: p.finding_id, again: Boolean(p.result && p.result.status === "stopped") });
 function answer(yes) {
   if (question) {
+    const typed = yes && login && !question.saved ? { password: login.password.value, name: login.name.value, remember: login.remember.checked } : {};
     question = null;
-    send({ do: "answer", yes });
+    wipe();
+    send({ do: "answer", yes, ...typed });
     draw();
+  }
+}
+/** Forgets what was typed about the router. */
+function wipe() {
+  if (login) {
+    login.password.value = login.name.value = "";
+    login = null;
   }
 }
 function endWelcome() {
@@ -1082,10 +1137,10 @@ function drawPicture() {
   toggle($("scene"), "near", welcoming() && welcome === 1);
   drawLive();
   drawTiles(checking ? STAGES.indexOf(now.stage === "starting" ? "computer" : now.stage) : -1); // It waits in the first stage.
-  const next = checking ? `check-${now.stage}` : now ? (now.waiting ? "waiting" : "repair") : `rest-${fault}`;
+  const next = checking ? `check-${now.stage}` : now ? (now.waiting ? "waiting" : now.step ? "restart" : "repair") : `rest-${fault}`;
   if (next !== mode) {
     mode = next;
-    tour(checking ? TOURS[now.stage] || ["tank"] : now ? (now.waiting ? ["phone"] : [PERCH[fault] || "router", "phone"]) : [PERCH[fault] || "tank"]);
+    tour(checking ? TOURS[now.stage] || ["tank"] : now ? (now.waiting ? ["phone"] : now.step ? ["router"] : [PERCH[fault] || "router", "phone"]) : [PERCH[fault] || "tank"]);
   }
   if (cheer && (outcome || !isBusy())) {
     cheer = false;
@@ -1198,6 +1253,9 @@ function drawPanel() {
 
 function notes() {
   const all = errors.map((e, i) => el("div", { class: "note bad", role: "alert" }, sign("bad"), el("div", {}, el("p", {}, say(e.text)), technical(e.technical, `error-${i}`))));
+  if (news) {
+    all.unshift(el("div", { class: "note", "data-k": "news" }, sign("weak"), el("div", {}, el("p", {}, say(news)))));
+  }
   if (state && state.notice) {
     all.unshift(el("div", { class: "note" }, sign("weak"), el("div", {}, el("p", {}, say(state.notice)), link(t("close"), () => send({ do: "close_notice" })))));
   }
@@ -1207,10 +1265,14 @@ function notes() {
 const heading = (text) => el("h1", {}, typeof text === "string" ? text.replaceAll("Wi-Fi", "Wi\u2060-\u2060Fi") : text);
 const para = (text, cls = "") => text && el("p", { class: cls }, text);
 
+/** After these ends of a restart the app can't do it, so only the hand is left. */
+const BY_HAND = ["still_on", "not_understood", "refused"];
+/** Why the app won't restart the router now. */
+const blocked = (p) => p.restart && p.restart.blocked && para(say(p.restart.blocked.text), "soft");
 /** The one button of a problem. A repair that didn't help makes way for the steps, except where it's offered `again`. */
 function action(p, again = false) {
   const status = p.result && p.result.status, button = p.button === undefined ? (p.can_fix ? { kind: "repair", label: null } : null) : p.button;
-  const useless = !again && button && button.kind === "repair" && ["no-help", "failed", "rolled-back"].includes(status) && p.steps.length > 0;
+  const useless = button && p.steps.length > 0 && (button.kind === "restart" ? BY_HAND.includes(p.result && p.result.technical) : !again && button.kind === "repair" && ["no-help", "failed", "rolled-back"].includes(status));
   if (button && !p.solved && status !== "manual" && !useless) {
     return { label: status === "stopped" ? t("anyway") : say(button.label) || t("fix"), kind: button.kind, icon: button.kind === "visit" ? "i-out" : null, click: () => fix(p) };
   }
@@ -1232,6 +1294,10 @@ function panel() {
   if (now && now.type === "check") {
     const [title, text] = t("stage")[now.stage] || t("stage").rules;
     return [...notes(), heading(title), para(now.text ? say(now.text) : text), now.stage !== "starting" && para(t("check_time"), "soft"), can("stop", false) && !["rules", "repairs"].includes(now.stage) && second(t("stop"), () => send({ do: "stop" }))];
+  }
+  if (now && now.type === "repair" && now.step) { // The router restarts.
+    return [...notes(), heading(t(now.join === true ? "waiting" : "repairing")), para(say(now.text)), now.join === true && big(t("open_wifi"), () => send({ do: "open", what: "wifi" }), { icon: "i-out", k: "wifi" }), now.step !== "signing_in" && el("div", { class: "clock" },
+      el("b", { id: "since", "aria-hidden": "true" }, sinceText()), el("span", { "aria-hidden": "true" }, t("so_far")))];
   }
   if (now && now.type === "repair") {
     return [...notes(), heading(t(now.waiting ? "waiting" : "repairing")), para(say(now.text))];
@@ -1280,13 +1346,14 @@ const messageButton = (p) => p.verdict && p.verdict.message && second(t("message
 function verdictPanel(p, text) {
   const v = p.verdict, q = v.question, a = action(p), any = v.signs.length > 0, button = a && a.kind !== "guide" && actionButton(p);
   const back = v.answered && v.answered !== "goal" && link(t("change_answer"), () => tell(v.answered, null));
+  const restarts = button && a.kind === "restart", guide = () => go("guide", { id: p.finding_id, i: 0 });
   if (!q) {
-    return [blame(p), para(text), any && signs(p, 3), actionButton(p), messageButton(p), back];
+    return [blame(p), para(text), any && signs(p, 3), blocked(p), actionButton(p), restarts && p.steps.length > 0 && second(t("guide"), guide, { k: "guide" }), messageButton(p), back];
   }
   const allow = q.id === "home_seen" && phone && (phone.permissions || {}).wifi_name === "ask" && link(t("look_itself"), () => send({ do: "ask_permission", what: "wifi_name" }));
-  return [blame(p), para(text), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), button,
+  return [blame(p), para(text), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), !restarts && button,
     el("div", { class: "choice answers", role: "group", "aria-label": say(q.text) }, q.answers.map((o) => el("button", { "data-k": `answer-${q.id}-${o.id}`, click: () => tell(q.id, o.id) }, say(o.text)))),
-    allow, back, a && !button && second(a.label, a.click, { k: "guide" }), any && fold(t("why_so"), "why", signs(p))];
+    blocked(p), restarts && second(a.label, a.click, { k: "restart", disabled: isBusy() }), restarts && p.steps.length > 0 && link(t("guide"), guide), allow, back, a && !button && second(a.label, a.click, { k: "guide" }), any && fold(t("why_so"), "why", signs(p))];
 }
 
 function outcomePanel() {
@@ -1302,11 +1369,27 @@ function outcomePanel() {
     outcome = null;
     return panel();
   }
+  if (p.restart || p.button && p.button.kind === "restart") {
+    return restartOutcome(p, done);
+  }
   const a = action(p, true), title = { "not-yet": "not_yet", manual: "nothing_changed", "needs-admin": "nothing_changed", "not-fixable": "nothing_changed", unconfirmed: "solved_list" }[outcome.status] || "no_luck";
   const guide = () => go("guide", { id: p.finding_id, i: 0 });
   return [...notes(), heading(outcome.status === "unconfirmed" ? say(p.title) : t(title)), para(outcome.status === "not-yet" ? t("not_yet_text") : say(p.result.text)),
     p.steps.length ? big(t("guide"), guide) : big(t("again"), check), a && a.kind !== "guide" && second(outcome.status === "stopped" ? t("anyway") : t("try_again"), a.click),
     link(t("close"), done), technical(p.result.technical, "outcome")];
+}
+
+/** The router wasn't restarted, or nobody knows whether it helped. The steps come first, except where one thing is missing. */
+function restartOutcome(p, done) {
+  const why = p.result.technical, a = action(p, true), can = a && a.kind === "restart" && a, unsure = outcome.status === "unconfirmed";
+  const guide = p.steps.length > 0 && { label: t("guide"), click: () => go("guide", { id: p.finding_id, i: 0 }), k: "guide" }, again = { label: t("again"), click: check, k: "check" };
+  const [first, next] = why === "wrong_password" && can ? [{ label: t("rs_retype"), click: can.click, k: "retype" }, guide]
+    : why === "other_network" ? [{ label: t("open_wifi"), click: () => send({ do: "open", what: "wifi" }), icon: "i-out", k: "wifi" }, again]
+      : unsure ? [again, guide]
+        : BY_HAND.includes(why) ? [guide || again, why !== "still_on" && state.router_check && { label: t("rs_check"), click: () => go("router"), k: "router" }]
+          : [guide || again, can && { label: t("try_again"), click: can.click, k: "retry" }];
+  return [...notes(), heading(unsure ? say(p.title) : t(["still_on", "no_internet"].includes(why) ? "no_luck" : "nothing_changed")), para(say(p.result.text)), blocked(p), big(first.label, first.click, first), next && second(next.label, next.click, next),
+    why === "no_password" && state.map && state.map.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }), link(t("close"), done), technical(why, "outcome")];
 }
 
 function welcomePanel() {
@@ -1347,7 +1430,7 @@ const PAGES = {
     return [topbar(), inner(value && route(stops(path)), heading(say(p.title)), blame(p), result && el("div", { class: "note" }, sign(p.solved ? "good" : "weak"), el("div", {}, el("p", {}, result))),
       el("h2", { class: "group" }, t("means")), para(say(p.meaning)),
       p.verdict && p.verdict.signs.length > 0 && el("h2", { class: "group" }, t("why_so")), p.verdict && p.verdict.signs.length > 0 && signs(p),
-      !p.solved && a && el("h2", { class: "group" }, t("will")), !p.solved && a && para(t({ visit: "will_visit", repair: "will_repair", guide: "will_guide" }[a.kind])),
+      !p.solved && a && el("h2", { class: "group" }, t("will")), !p.solved && a && para(t({ visit: "will_visit", repair: "will_repair", restart: "will_restart", guide: "will_guide" }[a.kind])), !p.solved && blocked(p),
       !p.solved && a && a.kind !== "guide" && el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("promise"))),
       !p.solved && actionButton(p),
       !p.solved && a && a.kind !== "guide" && p.steps.length > 0 && second(t("guide"), () => go("guide", { id, i: 0 })), messageButton(p),
@@ -1384,12 +1467,13 @@ const PAGES = {
   router() {
     const r = state && state.router_check;
     if (!r) {
-      return [topbar(), inner(heading(t("rc_none")), para(t(state && state.report ? "rc_unseen" : "rc_first")), big(t("check"), check, { disabled: isBusy() }), para(t("rc_honest"), "soft"))];
+      return [topbar(), inner(heading(t("rc_none")), para(t(state && state.report ? "rc_unseen" : "rc_first")), big(t("check"), check, { disabled: isBusy() }), para(t("rc_some"), "soft"))];
     }
     const name = tidy([r.brand, r.model].filter(Boolean).join(" ")), copy = () => copyText(r.text);
     // The text is for whoever builds the app, so it's the same in every language.
     return [topbar(), inner(heading(name ? [t("rc_known"), " ", el("bdi", {}, name)] : t("rc_unknown")), name ? !r.certain && para(t("rc_maybe")) : para(t("rc_unknown_text")),
-      el("div", { class: "note" }, sign("unknown"), el("div", {}, el("p", {}, t("rc_honest")))), para(t("rc_help")),
+      el("div", { class: "note" }, sign(r.supported ? "good" : "unknown"), el("div", {}, el("p", {}, t(r.supported ? "rs_can" : "rc_honest")))),
+      r.saved && para(t("rs_saved")), r.saved && second(t("rs_forget"), () => { forgot = true; send({ do: "forget_router" }); }, { k: "forget", disabled: isBusy() }), para(t(r.supported ? "rc_help_can" : "rc_help")),
       can("share", false) ? big(t("share_button"), () => send({ do: "share_router_check" })) : big(t("copy"), copy), can("share", false) && second(t("copy"), copy),
       para(t("rc_text"), "soft"), el("p", { class: "letter", style: "white-space:pre-wrap;border-top:2px solid var(--line);padding-top:1rem", dir: "ltr", lang: "en" }, String(r.text)))];
   },
@@ -1527,8 +1611,22 @@ function tick() {
   }
 }
 
+/* Counts how long the router has been restarting. Only the number changes, so nothing is read aloud every second. */
+function sinceText() {
+  const all = Math.max(0, Math.floor((Number(now.since) || 0) + (performance.now() - heard) / 1000));
+  return `${Math.floor(all / 60)}:${String(all % 60).padStart(2, "0")}`;
+}
+setInterval(() => {
+  if (now && now.step && $("since")) {
+    $("since").textContent = sinceText();
+  }
+}, 1000);
+
 /* ---- Sheets: the engine's question, a place on the way, a device ---- */
 function drawSheet() {
+  if (login && login.drawn === lang && $("sheet").open) {
+    return; // Somebody may be typing. Nothing in this sheet changes by itself.
+  }
   const box = $("sheet"), nodes = question ? questionSheet() : sheet ? SHEETS[sheet.name](sheet) : null;
   if (!nodes) {
     if (box.open) {
@@ -1550,7 +1648,45 @@ function drawSheet() {
     head.focus();
   }
 }
+/** The fields for the router's login. What is typed is in them and nowhere else until it's sent. */
+function loginFields(q) {
+  const plain = { autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false", dir: "ltr", class: "field" };
+  const fields = { password: el("input", { ...plain, type: "password", id: "router-password", "data-k": "router-password", maxlength: 200, enterkeyhint: "go", "aria-describedby": "router-help" }),
+    name: el("input", { ...plain, type: "text", id: "router-name", "data-k": "router-name", maxlength: 200, enterkeyhint: "go" }), remember: el("input", { type: "checkbox", "data-k": "router-remember" }), drawn: null };
+  fields.name.value = tidy(q.name) || "admin";
+  fields.remember.checked = true;
+  fields.password.addEventListener("input", () => { const send = document.querySelector("dialog .big"); send.disabled = !fields.password.value; });
+  for (const field of [fields.password, fields.name]) {
+    field.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing && fields.password.value) { e.preventDefault(); answer(true); } });
+  }
+  return fields;
+}
+/** The dots of the password, or its letters. */
+function peek(on) {
+  if (login && login.peek) {
+    login.password.type = on ? "text" : "password";
+    login.peek.textContent = t(on ? "hide" : "show");
+  }
+}
+document.addEventListener("visibilitychange", () => document.hidden && peek(false)); // The picture of the app in the phone's list of apps.
+function restartSheet(q) {
+  const asks = !q.saved, p = problem(fixing) || problems().find((x) => x.button && x.button.kind === "restart"), its = tidy(q.router, 60);
+  login.drawn = lang;
+  login.peek = second(t("show"), () => { peek(login.password.type === "password"); login.password.focus(); }, { k: "peek" });
+  login.password.type = "password";
+  login.name.setAttribute("aria-label", t("rs_name"));
+  const unknown = () => { answer(false); if (p && p.steps.length) { go("guide", { id: p.finding_id, i: 0 }); } };
+  return [el("p", { class: "count" }, t("ask")), heading(say(q.text)), para(say(q.about)), its && el("p", { class: "its" }, pic("d-router", "pic device"), el("bdi", {}, its)),
+    asks ? el("p", {}, t("rs_what")) : el("p", {}, `${t("rs_what")} ${t("rs_saved")}`),
+    asks && [el("label", { for: "router-password" }, t("rs_password")), el("div", { class: "typed" }, login.password, login.peek), el("p", { class: "soft", id: "router-help" }, t("rs_help")),
+      q.asks_name === true && fold(t("rs_name"), "router-name", login.name),
+      el("label", { class: "check" }, login.remember, t("rs_remember")), el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("rs_safe")))],
+    big(say(q.yes) || t("yes"), () => answer(true), { disabled: asks && !login.password.value }), asks && second(t("rs_unknown"), unknown, { k: "unknown" }), (asks ? link : second)(t("later"), () => answer(false))].flat();
+}
 function questionSheet() {
+  if (question.kind === "restart") {
+    return restartSheet(question);
+  }
   const q = question, kind = q.kind || (q.undo ? "undo" : "change"), p = fixing && problem(fixing);
   return [el("p", { class: "count" }, t({ visit: "ask_visit", undo: "ask_undo" }[kind] || "ask")), heading(say(q.text)), kind !== "undo" && p && para(say(p.meaning)),
     kind === "visit" && q.steps && q.steps.length > 0 && el("h2", { class: "group" }, t("there")),

@@ -226,7 +226,9 @@ const TESTS = {
       await p.key("router");
       assert.equal((await p.title()).trim(), title);
       assert.equal(await p.locator("text=isn't completely sure").count(), unsure);
-      assert.equal(await p.locator("text=can't repair the router by itself yet").count(), 1);
+      assert.equal(await p.locator("text=can't restart this router by itself yet").count(), 1);
+      assert.equal(await p.locator("text=The app can restart this router").count(), 0);
+      assert.equal(await p.locator('[data-k="second-forget"]').count(), 0);
       assert((await p.textContent("#page .letter")).startsWith("Router check\n"));
       await p.key("big-main");
       assert.deepEqual((await p.sent()).slice(-1), [{ do: "share_router_check" }]);
@@ -241,7 +243,7 @@ const TESTS = {
       await p.key("router");
       await p.says("No router checked yet");
       assert.equal(await p.locator(`text=${words}`).count(), 1);
-      assert.equal(await p.locator("text=can't repair the router by itself yet").count(), 1);
+      assert.equal(await p.locator("text=can restart some Tenda and TP-Link routers").count(), 1);
       assert.equal(await p.locator(".letter").count(), 0);
       await p.context().close();
     }
@@ -251,6 +253,192 @@ const TESTS = {
     assert.equal(await p.locator("#page h1 b").count(), 0);
     assert((await p.title()).length < 80);
     return p;
+  },
+  async "a router that the app can restart, and its saved password"() {
+    const p = await open({ checked: true, router: { supported: true, saved: true } });
+    await p.key("nav-more");
+    await p.key("router");
+    await p.waitForSelector("text=The app can restart this router.");
+    assert.equal(await p.locator("text=can't restart").count(), 0);
+    await p.waitForSelector("text=The router's password is saved on this phone.");
+    await p.key("second-forget");
+    await p.waitForSelector("#toast >> text=The password was deleted.");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "forget_router" }]);
+    assert.equal(await p.locator('[data-k="second-forget"]').count(), 0);
+    assert.equal(await p.locator("text=password is saved").count(), 0);
+    return p;
+  },
+  async "restart the router: the password, the waiting, solved"() {
+    const p = await open({ scenario: "restart", checked: true, speed: 5, answers: { light: "fine" }, router: { model: "<b>Archer</b> C6" } });
+    assert.equal(await p.textContent('[data-k="big-main"]'), "Restart the router");
+    assert.equal(await p.locator('#panel [data-k="second-guide"]').count(), 1, "the steps stay");
+    await p.key("big-main");
+    await p.says("Restart the router now?");
+    assert.equal(await p.textContent("dialog .its bdi"), "TP-Link <b>Archer</b> C6");
+    for (const words of ["offline for about 3 minutes", "signs in to your router and restarts it once", "sticker under the router", "goes only to your router"]) {
+      assert.equal(await p.locator(`dialog >> text=${words}`).count(), 1, words);
+    }
+    const field = p.getByLabel("Password of the router's settings page"), go = p.locator("dialog .big");
+    for (const [name, value] of Object.entries({ type: "password", autocomplete: "off", autocapitalize: "off", spellcheck: "false", dir: "ltr" })) {
+      assert.equal(await field.getAttribute(name), value);
+    }
+    assert.equal(await p.locator('[data-k="router-name"]').count(), 0, "only for routers that ask for a name");
+    assert.equal(await go.isDisabled(), true);
+    await field.press("Enter");
+    assert(!(await p.sent()).some((c) => c.do === "answer"), "nothing without a password");
+    await field.pressSequentially("gehe");
+    assert.equal(await go.isDisabled(), false);
+    await p.evaluate(() => { window.receive({ type: "phone", connection: "wifi", wifi: "x", signal: 2, internet: false, airplane: false, vpn: false, sim: true, permissions: {} }); window.receive({ type: "saved", path: "x" }); draw(); });
+    assert.equal(await p.evaluate(() => document.activeElement.id), "router-password", "the keyboard stays");
+    await p.keyboard.type("im");
+    assert.equal(await field.inputValue(), "geheim", "typing survives an event");
+    await p.key("second-peek");
+    assert.deepEqual([await field.getAttribute("type"), await p.textContent('[data-k="second-peek"]')], ["text", "Hide"]);
+    assert.equal(await p.evaluate(() => document.activeElement.id), "router-password");
+    const kept = await field.elementHandle();
+    await field.press("Enter");
+    await p.says("Zajil is on it");
+    assert.equal(await kept.evaluate((n) => n.value), "", "cleared as soon as it's sent");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true, password: "geheim", name: "admin", remember: true }]);
+    const seen = () => p.evaluate(() => document.documentElement.outerHTML + [...document.querySelectorAll("input, textarea")].map((n) => n.value) + JSON.stringify([state, now, phone, news, outcome, errors, queue, sheet, pages]) + JSON.stringify({ ...localStorage }) + JSON.stringify(history.state) + location);
+    assert(!(await seen()).includes("geheim"));
+    assert.equal(await p.locator(".clock").count(), 0, "nothing was sent yet");
+    await p.waitForSelector("text=This takes about 3 minutes");
+    assert.match(await p.textContent("#since"), /^0:0\d$/);
+    assert.equal(await p.locator("#panel button").count(), 0, "what was sent can't be taken back");
+    await p.waitForSelector("text=The router is back");
+    assert.match(await p.textContent("#since"), /^1:5\d$/);
+    await p.says("Solved!");
+    await p.waitForSelector("text=the internet works again");
+    assert(!(await seen()).includes("geheim"));
+    await p.key("big-main");
+    await p.says("The internet works. Something needs a look.");
+    assert.equal((await p.sent()).filter((c) => c.do === "fix").length, 1);
+    return p;
+  },
+  async "restart the router: a saved password, no help, then the question"() {
+    const p = await open({ scenario: "restart", checked: true, speed: 12, after: "no_internet", router: { saved: true } });
+    const order = await p.locator("#panel .answers button, #panel .second").evaluateAll((all) => all.map((n) => n.dataset.k));
+    assert.deepEqual(order.slice(0, 4), ["answer-light-red", "answer-light-fine", "answer-light-none", "second-restart"], "first the question");
+    await p.key("second-restart");
+    await p.says("Restart the router now?");
+    assert.equal(await p.locator("dialog input").count(), 0);
+    await p.click("dialog .big");
+    await p.says("Zajil is on it");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true }]);
+    await p.says("Zajil starts at your phone");
+    await p.waitForSelector("#panel .note >> text=there's still no internet");
+    await p.says("No internet reaches your router");
+    await p.waitForSelector("#panel .note >> text=there's still no internet");
+    assert.equal(await p.locator('[data-k="second-restart"]').count(), 0);
+    await p.key("answer-light-fine");
+    await p.says("probably at your internet company");
+    assert.equal(await p.locator("#panel .note").count(), 0);
+    await p.key("big-main");
+    await p.says("Send the ready message");
+    return p;
+  },
+  async "restart the router: wrong password, then the right one"() {
+    const p = await open({ scenario: "restart", checked: true, speed: 12, answers: { light: "fine" }, router: { asks_name: true } });
+    await p.key("big-main");
+    await p.key("fold-router-name");
+    assert.equal(await p.inputValue('[data-k="router-name"]'), "admin");
+    await p.fill('[data-k="router-name"]', "umm ali");
+    await p.uncheck('[data-k="router-remember"]');
+    await p.fill('[data-k="router-password"]', "wrong one");
+    await p.click("dialog .big");
+    await p.says("The app stopped here");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true, password: "wrong one", name: "umm ali", remember: false }]);
+    await p.waitForSelector("text=didn't accept the password");
+    assert.equal(await p.textContent('[data-k="big-retype"]'), "Type it again");
+    await p.key("big-retype");
+    await p.says("Restart the router now?");
+    assert.deepEqual([await p.inputValue('[data-k="router-password"]'), await p.inputValue('[data-k="router-name"]')], ["", "admin"]);
+    await p.fill('[data-k="router-password"]', "geheim");
+    await p.click("dialog .big");
+    await p.says("Solved!");
+    return p;
+  },
+  async "restart the router: every other end"() {
+    for (const [after, title, words, first, others] of [
+      ["not_back", "Your router works", "hasn't come back yet", null, []], ["other_network", "probably at your internet company", "isn't on your Wi-Fi", "big-wifi", ["second-check"]], ["cut_off", "probably at your internet company", "interrupted", "big-check", ["second-guide"]],
+      ["still_on", "That didn't solve it", "didn't restart", "big-guide", []], ["locked", "The app stopped here", "too many tries", "big-guide", ["second-retry"]], ["busy", "The app stopped here", "Somebody else", "big-guide", ["second-retry"]],
+      ["no_answer", "The app stopped here", "didn't answer", "big-guide", ["second-retry"]], ["no_password", "The app stopped here", "no password", "big-guide", ["second-retry", "second-Open the router's page"]], ["not_understood", "The app stopped here", "well enough", "big-guide", ["second-router"]],
+      ["refused", "The app stopped here", "well enough", "big-guide", ["second-router"]], ["stopped", "The app stopped here", "changed its network", "big-guide", ["second-retry"]]]) {
+      const p = await open({ scenario: "restart", checked: true, speed: 25, answers: { light: "fine" }, after, router: { saved: true } });
+      await p.key("big-main");
+      await p.click("dialog .big");
+      if (after === "not_back") { // The engine looks again by itself.
+        await p.says("Zajil starts at your phone");
+        await p.waitForSelector(`#panel .note >> text=${words}`);
+        await p.says("No internet reaches your router");
+        await p.waitForSelector(`#panel .note >> text=${words}`);
+      } else {
+        await p.says(title);
+        await p.waitForSelector(`#panel >> text=${words}`);
+        assert.deepEqual(await p.locator("#panel .big, #panel .second").evaluateAll((all) => all.map((n) => n.dataset.k)), [first, ...others], after);
+        assert.equal(await p.locator("#panel .note").count(), 0, "said once");
+        await p.key("text-Close");
+        await p.says("probably at your internet company");
+        assert.equal(await p.locator('#panel .big').textContent(), ["still_on", "not_understood", "refused"].includes(after) ? "Show me step by step" : "Restart the router");
+      }
+      assert.deepEqual(p.wrong, []);
+      await p.context().close();
+    }
+  },
+  async "restart the router: no, not now, and I don't know the password"() {
+    const p = await open({ scenario: "restart", checked: true, answers: { light: "fine" } });
+    for (const close of [() => p.key("text-Not now"), () => p.back(), () => p.key("second-unknown")]) {
+      await p.key("big-main");
+      await p.says("Restart the router now?");
+      const field = await p.locator('[data-k="router-password"]').elementHandle();
+      await p.fill('[data-k="router-password"]', "geheim");
+      await close();
+      await p.waitForFunction(() => !document.querySelector("dialog").open);
+      assert.equal(await field.evaluate((n) => n.value), "", "cleared when the sheet closes");
+      assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: false }]);
+      await p.waitForTimeout(200);
+    }
+    await p.says("Unplug the router");
+    return p;
+  },
+  async "restart the router: blocked says why, and the steps stay"() {
+    for (const [answers, words, blocked] of [[{}, "twice today", "twice"], [{ light: "fine" }, "wrong 3 times", "tries"]]) {
+      const p = await open({ scenario: "restart", checked: true, answers, blocked });
+      await p.waitForSelector(`#panel .soft >> text=${words}`);
+      assert.equal(await p.locator("text=Restart the router").count(), 0);
+      await p.click('#panel [data-k="second-guide"], #panel [data-k="big-main"]');
+      await p.says("Unplug the router");
+      assert.deepEqual(p.wrong, []);
+      await p.context().close();
+    }
+  },
+  async "restart the router: the phone left the Wi-Fi, and a page opened in the middle"() {
+    const p = await open({ scenario: "restart", checked: true, speed: 8, join: true, router: { saved: true } });
+    await p.key("second-restart");
+    await p.click("dialog .big");
+    await p.waitForSelector("text=The phone left your Wi-Fi");
+    await p.says("Your turn");
+    await p.key("big-wifi");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "open", what: "wifi" }]);
+    await p.says("Solved!");
+    const q = await open({ scenario: "restart", checked: true });
+    const event = { type: "repair", finding_id: "verdict", text: { en: "The router is restarting.", ar: "x" }, step: "restarting", since: 83, join: false };
+    await q.evaluate((now) => window.receive({ ...state, busy: true, now }), event);
+    await q.says("Zajil is on it");
+    assert.match(await q.textContent("#since"), /^1:2[3-5]$/);
+    await q.waitForFunction(() => document.getElementById("since").textContent === "1:26");
+    // The question may be open too, and a state that tells it again leaves what is typed.
+    const asks = { type: "question", kind: "restart", text: { en: "Restart?", ar: "x" }, yes: null, router: null, saved: false, asks_name: true };
+    const r = await open({ scenario: "restart", checked: true });
+    await r.evaluate((now) => window.receive({ ...state, busy: true, now }), asks);
+    await r.fill('[data-k="router-password"]', "half");
+    await r.evaluate((now) => window.receive({ ...state, busy: true, now }), asks);
+    assert.equal(await r.inputValue('[data-k="router-password"]'), "half");
+    await r.evaluate(() => window.receive({ type: "question", text: null }));
+    await r.waitForFunction(() => !document.querySelector("dialog").open && !document.querySelector("dialog input"));
+    assert.deepEqual([...p.wrong, ...q.wrong], []);
+    return r;
   },
   async "tells the shell its colours and about Back"() {
     for (const dark of [false, true]) {
@@ -429,12 +617,24 @@ const TESTS = {
 
 /** Every screen in both languages, both looks and three sizes: nothing sticks out, nothing too small to touch, enough contrast. */
 const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], devices: ["nav-devices"], more: ["nav-more"], history: ["nav-more", "history"], router: ["nav-more", "router"], "no router": ["nav-more", "router"], share: ["share"], place: ["#at-company"], question: ["big-main"],
+  password: ["big-main"], saved: ["big-main"], restart: ["about"], "restart question": [], "restart blocked": [], "router can": ["nav-more", "router"], waiting: ["big-main", "answer"], join: ["big-main", "answer"], failed: ["big-main", "answer"], "wrong password": ["big-main", "answer"],
   goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [] };
-const PLAYED = { question: { scenario: "nowifi" }, devices: { scenario: "many" }, "no router": { router: null }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
+const CAN = { scenario: "restart", answers: { light: "fine" } };
+const PLAYED = { password: { ...CAN, router: { asks_name: true } }, saved: { ...CAN, router: { saved: true } }, restart: CAN, "restart question": { scenario: "restart" }, "restart blocked": { ...CAN, blocked: "tries" }, "router can": { router: { supported: true, saved: true } },
+  waiting: { ...CAN, router: { saved: true }, speed: 1 }, join: { ...CAN, router: { saved: true } }, failed: { ...CAN, router: { saved: true }, after: "not_understood", speed: 100 }, "wrong password": { ...CAN, after: "wrong_password", router: { saved: true }, speed: 100 },
+  question: { scenario: "nowifi" }, devices: { scenario: "many" }, "no router": { router: null }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
   ...Object.fromEntries(["fibre", "message", "fault"].map((k) => [k, { scenario: "light", answers: { light: "red" } }])) };
 async function look(name, options) {
   const p = await open({ scenario: "provider", checked: name !== "start", calm: true, ...PLAYED[name], ...options });
   for (const k of SCREENS[name]) {
+    if (k === "answer") { // The restart itself, stopped where it is looked at.
+      await p.click("dialog .big");
+      await p.waitForFunction((failed) => (failed ? outcome : now && now.step), ["failed", "wrong password"].includes(name));
+      if (["waiting", "join"].includes(name)) {
+        await p.evaluate((join) => window.receive({ ...now, step: "restarting", since: 65, join }), name === "join");
+      }
+      continue;
+    }
     await (k === "about" ? p.locator("#panel .text").filter({ hasText: /What does this mean|ماذا يعني هذا/ }).click() : k.startsWith("#") ? p.locator(k).click() : p.key(k));
     await p.waitForTimeout(120);
   }
@@ -443,10 +643,10 @@ async function look(name, options) {
     if (wide.scrollWidth > wide.clientWidth || document.documentElement.scrollWidth > innerWidth) { wrong.push("sticks out"); }
     const rgb = (c) => (c.match(/[\d.]+/g) || []).map(Number), light = ([r, g, b]) => [r, g, b].map((v) => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
     const behind = (n) => { for (; n; n = n.parentElement) { const c = rgb(getComputedStyle(n).backgroundColor); if (c.length === 3 || c[3] === 1) { return c; } } return [255, 255, 255]; };
-    for (const n of root.querySelectorAll("button, summary")) {
+    for (const n of root.querySelectorAll("button, summary, .field, .check")) {
       const r = n.getBoundingClientRect();
       if (r.width && (r.height < 47.5 || r.width < 47.5)) { wrong.push(`small: ${n.dataset.k || n.id} ${Math.round(r.width)}x${Math.round(r.height)}`); }
-      if (r.width && !(n.getAttribute("aria-label") || n.textContent).trim()) { wrong.push("no name"); }
+      if (r.width && !(n.getAttribute("aria-label") || n.textContent || n.labels && n.labels.length && n.labels[0].textContent).trim()) { wrong.push("no name"); }
     }
     const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     while (walk.nextNode()) {

@@ -1,8 +1,10 @@
 package io.github.ammarali99.networkapp;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -10,7 +12,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Loads the engines the way the phone does, in an ordinary Java program, and treats them badly. Android's own part is
- * played by `Pretend`. Run by engine.sh. With facts as a second argument it does one real check instead.
+ * played by `Pretend`. Run by engine.sh. With facts as a second argument it does one real check instead, and with the
+ * router's log after them it restarts the pretend router that wrote it.
  */
 final class Harness {
     /** What the phone looks like in airplane mode. The name is full of characters that are hard to pass on. */
@@ -24,6 +27,8 @@ final class Harness {
         final LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
         final AtomicInteger bound = new AtomicInteger();
         final List<String> calls = new ArrayList<>();
+        /** The number of the network that "begin" lets through, if it's asked for one. */
+        volatile String network = "";
         volatile String facts;
         /** The calls that fail with an exception. */
         volatile String throwing = "";
@@ -45,16 +50,34 @@ final class Harness {
                     return facts;
                 case "begin":
                     bound.incrementAndGet();
-                    return "ok";
+                    return argument.isEmpty() || argument.equals(network) ? "ok" : null;
+                case "seal":
+                    note(what);
+                    return Base64.getEncoder().encodeToString(turned(Base64.getDecoder().decode(argument)));
+                case "unseal":
+                    note(what);
+                    return Base64.getEncoder().encodeToString(turned(Base64.getDecoder().decode(argument)));
                 case "end":
                     bound.decrementAndGet();
                     return "ok";
                 default:
-                    synchronized (calls) {
-                        calls.add(what + " " + argument);
-                    }
+                    note(what + " " + argument);
                     return "ok";
             }
+        }
+
+        private void note(String call) {
+            synchronized (calls) {
+                calls.add(call);
+            }
+        }
+
+        /** Stands for a lock: nothing of what went in can be read in what comes out. */
+        private static byte[] turned(byte[] bytes) {
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] ^= 0x5a;
+            }
+            return bytes;
         }
 
         String next(String type) throws InterruptedException {
@@ -79,6 +102,11 @@ final class Harness {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 2) {
+            oneRestart(args[0], Files.readString(Path.of(args[1])), Path.of(args[2]));
+            // The rest of it only waits for an internet that this network doesn't have.
+            System.exit(0);
+        }
         if (args.length > 1) {
             oneCheck(args[0], Files.readString(Path.of(args[1])));
             return;
@@ -164,6 +192,60 @@ final class Harness {
             second.next("state");
         }
         passed("1000 commands from 20 threads get 1000 answers");
+    }
+
+    /** The real library signs in to a router over a real connection, and restarts it once. */
+    static void oneRestart(String folder, String facts, Path log) throws Exception {
+        String password = "Zq7!geheim";
+        Pretend shell = new Pretend(facts);
+        shell.network = "7";
+        check(Engine.start(folder, shell) == null, "start");
+        Engine.handle("{\"do\":\"check\",\"quick\":true}");
+        String state = shell.next("state");
+        check(state.contains("\"kind\":\"restart\""), "no button: " + state);
+        String id = state.replaceFirst("(?s).*?\"problems\":\\[\\{.*?\"finding_id\":\"([^\"]+)\".*", "$1");
+        List<String> said = new ArrayList<>();
+        for (String word : new String[] {"wrong", password}) {
+            Engine.handle("{\"do\":\"fix\",\"finding_id\":\"" + id + "\"}");
+            said.add(shell.next("question"));
+            Engine.handle("{\"do\":\"answer\",\"yes\":true,\"name\":\"admin\",\"remember\":true,\"password\":\"" + word + "\"}");
+            if (word.equals("wrong")) {
+                String end = shell.next("visited");
+                check(end.contains("didn't accept the password"), end);
+                shell.next("state");
+                check(!Files.exists(Path.of(folder, "credentials.vault")), "a wrong password is kept");
+                passed("a wrong password is refused and not kept");
+            }
+        }
+        String event;
+        do {
+            event = shell.next("repair");
+            said.add(event);
+        } while (!event.contains("\"step\":\"back\""));
+        List<String> router = Files.readAllLines(log);
+        check(count(router, "login wrong") == 1 && count(router, "login ok") == 1 && count(router, "restart") == 1
+                && count(router, "away") == 1, "the router says " + router);
+        passed("one login with the right password, one restart, and it's seen coming back");
+        synchronized (shell.calls) {
+            check(shell.calls.contains("awake on") && shell.calls.contains("seal"), "called: " + shell.calls);
+            said.addAll(shell.calls);
+        }
+        check(Files.exists(Path.of(folder, "credentials.vault")), "the password isn't kept");
+        said.addAll(router);
+        try (var files = Files.walk(Path.of(folder))) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                said.add(new String(Files.readAllBytes(file), StandardCharsets.ISO_8859_1));
+            }
+        }
+        for (String text : said) {
+            check(!text.contains(password) && !text.contains(Base64.getEncoder().encodeToString(password.getBytes(StandardCharsets.UTF_8))),
+                    "the password is somewhere");
+        }
+        passed("the password is in no event, call or file");
+    }
+
+    static long count(List<String> lines, String line) {
+        return lines.stream().filter(line::equals).count();
     }
 
     /** What the engines find in the network of this computer, for looking at. */

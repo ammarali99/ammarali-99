@@ -4,7 +4,8 @@
 import { createRequire } from "module";
 import { execFileSync, spawn } from "child_process";
 import { createInterface } from "readline";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { createHash } from "crypto";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { fileURLToPath } from "url";
 import assert from "assert/strict";
@@ -95,7 +96,7 @@ const STORIES = {
 const running = new Set();
 class Engine {
   constructor(facts, folder = mkdtempSync(`${tmpdir()}/seam-`)) {
-    Object.assign(this, { folder, facts, events: [], calls: [], page: null, errors: "" });
+    Object.assign(this, { folder, facts, events: [], calls: [], router: [], page: null, errors: "" });
     this.program = spawn(program, ["bridge::bridge", "--ignored", "--exact", "--nocapture"], { env: { ...process.env, SEAM_FOLDER: folder } });
     running.add(this);
     this.program.stderr.on("data", (d) => { this.errors += d; });
@@ -105,6 +106,7 @@ class Engine {
       const said = at < 0 ? {} : JSON.parse(line.slice(at));
       if (said.ready) { ready(); }
       if (said.call) { this.calls.push(said.call); }
+      if (said.router) { this.router.push(said.router); }
       if (said.event) {
         this.events.push(said.event);
         this.page?.evaluate((e) => window.receive && window.receive(e), said.event).catch(() => {});
@@ -168,8 +170,34 @@ async function checked(facts, options = {}) {
   return p;
 }
 
+/* ---- A router that the app restarts: bridge.rs plays it, and waits a second for each minute ---- */
+const SECRET = "Zq7!geheim", ROUTER = { router: { family: "tenda_ac", supported: true } }, OPEN = "الراوتر يعيد التشغيل", RESTART = "أعد تشغيل الراوتر";
+/** Without internet until the router was restarted, or also after that. */
+const stuck = (plays, solves = true, router = ROUTER) => phone({ validated: false, router_plays: { password: SECRET, states: ["back", "silent", "silent", "back"], ...(solves ? { then: { validated: true, found: merge(GOOD.found, router) } } : {}), ...plays } }, DOWN, router);
+/** The light isn't red, so the restart is the big button. */
+async function readyToRestart(facts, options) {
+  const p = await checked(facts, options);
+  await p.key("answer-light-fine");
+  await p.says(COMPANY);
+  assert((await p.textContent('[data-k="big-main"]')).includes(RESTART));
+  return p;
+}
+async function restart(p, password, more = async () => {}) {
+  await p.says("هل تريد إعادة تشغيل الراوتر الآن؟");
+  if (password) { await p.fill('[data-k="router-password"]', password); }
+  await more();
+  await p.click("dialog .big");
+}
+/** The password is nowhere but in the vault: not in an event, a call, a file or what the page shows. */
+async function unseen(p) {
+  const forms = [SECRET, Buffer.from(SECRET).toString("base64"), createHash("md5").update(SECRET).digest("hex")];
+  const files = readdirSync(p.engine.folder, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => readFileSync(`${f.parentPath}/${f.name}`, "latin1"));
+  const seen = JSON.stringify([p.engine.events, p.engine.calls, p.engine.router]) + files.join() + p.engine.errors + await p.content() + await p.evaluate(() => JSON.stringify([...document.querySelectorAll("input")].map((n) => n.value)));
+  assert(files.length > 2 && !forms.some((form) => seen.includes(form)), "the password is somewhere");
+}
+
 /* ---- Every word on every screen of a situation ---- */
-const LATIN = /\b(LOS|VPN|DNS|DHCP|WPS|WPA2|WPA3|MTU|WAN|PON|Internet|IP|Telnet|SSH|HTTPS|Lease Time|GHz|Mbps|English)\b/g; // As they stand on the devices.
+const LATIN = /\b(Tenda|TP-Link|LOS|VPN|DNS|DHCP|WPS|WPA2|WPA3|MTU|WAN|PON|Internet|IP|Telnet|SSH|HTTPS|Lease Time|GHz|Mbps|English)\b/g; // As they stand on the devices.
 const OTHER = { ar: /كمبيوتر|حاسوب|كيبل|ويندوز|لوحة المفاتيح|البرنامج|undefined|null|NaN/, en: /computer|cable|windows|keyboard|\bFn\b|administrator|\bundo\b|undefined|null|NaN/i };
 async function everyWord(p, lang) {
   const wrong = [];
@@ -569,6 +597,135 @@ const TESTS = {
     await p.key("answer-light-fine");
     await p.says("السلك بين الراوتر وجهاز الفايبر غير موصول جيداً على الأغلب");
     assert.deepEqual(await marks(p), ["good", "good", "unclear", "unknown"]);
+    return p;
+  },
+  async "restart the router: with its password, and the next time without typing"() {
+    const p = await readyToRestart(stuck()), vault = `${p.engine.folder}/credentials.vault`;
+    await p.key("big-main");
+    await restart(p, SECRET);
+    await p.waitForSelector(`text=${OPEN}`);
+    await p.says("تم حل المشكلة");
+    await p.waitForSelector("text=أُعيد تشغيل الراوتر وعاد الإنترنت");
+    assert.deepEqual([p.engine.router, existsSync(vault)], [["login admin", "restart"], true]);
+    assert.deepEqual(p.engine.calls, [["awake", "on"], ["awake", "off"]]);
+    await p.key("big-main");
+    await p.says(FINE);
+    await p.key("nav-more");
+    await p.key("history");
+    assert.match(await p.innerText("#page"), /إعادة تشغيل الراوتر/);
+    await unseen(p);
+
+    await p.evaluate(() => { goHome(); draw(); });
+    p.engine.write({ facts: stuck() });
+    let from = p.engine.events.length;
+    p.engine.write({ do: "check" });
+    await p.engine.done(from);
+    await p.says(LINE);
+    await p.key("second-restart"); // Before any answer about the light.
+    await p.says("هل تريد إعادة تشغيل الراوتر الآن؟");
+    assert.equal(await p.locator("dialog input").count(), 0);
+    from = p.engine.events.length;
+    await restart(p);
+    await p.engine.until((e) => e.type === "visited" && e.status === "fixed", from);
+    assert.deepEqual(p.engine.router, ["login admin", "restart", "login admin", "restart"]);
+    await p.engine.done(from);
+    await unseen(p);
+    p.engine.write({ do: "forget_router" });
+    await p.engine.until((e) => e.type === "state" && e.router_check && !e.router_check.saved, from);
+    assert(!existsSync(vault));
+    return p;
+  },
+  async "restart the router: a wrong password, then the right one, not remembered"() {
+    const p = await readyToRestart(stuck({}, true, { router: { brand: "TP-Link", model: "TL-WR840N", family: "tplink_gdpr", kind: "pkcs1", supported: true } }));
+    await p.key("big-main");
+    await restart(p, "falsch");
+    await p.waitForSelector("text=لم يقبل الراوتر كلمة المرور");
+    assert.deepEqual([p.engine.router, existsSync(`${p.engine.folder}/credentials.vault`)], [["login admin"], false]);
+    await p.locator("#panel button", { hasText: "مرة أخرى" }).first().click();
+    await restart(p, SECRET, async () => {
+      await p.click("dialog summary");
+      await p.fill('[data-k="router-name"]', "boss");
+      await p.uncheck('[data-k="router-remember"]');
+    });
+    await p.says("تم حل المشكلة");
+    assert.deepEqual([p.engine.router, existsSync(`${p.engine.folder}/credentials.vault`)], [["login admin", "login boss", "restart"], false]);
+    await unseen(p);
+    return p;
+  },
+  async "restart the router: no help, then the light, and not a third time today"() {
+    const p = await checked(stuck({}, false));
+    for (const time of [1, 2]) {
+      await p.key("second-restart");
+      const from = p.engine.events.length;
+      await restart(p, time === 1 && SECRET);
+      await p.engine.until((e) => e.type === "visited" && e.status === "no-help", from);
+      await p.engine.done(from);
+      await p.says(LINE);
+      await p.waitForSelector("text=لكن الإنترنت لم يعد");
+      assert.equal(await p.locator('[data-k="second-restart"]').count(), 0, "that was just done");
+      const again = p.engine.events.length;
+      if (time === 1) {
+        await p.key("answer-light-fine");
+        await p.says(COMPANY);
+        assert(!(await p.panel()).includes("افصل"), "nor by hand");
+        p.engine.write({ do: "check" });
+        await p.engine.done(again);
+        await p.waitForSelector('[data-k="second-restart"]:enabled');
+      } else {
+        p.engine.write({ do: "check" });
+        await p.engine.done(again);
+        await p.waitForSelector("text=أعاد التطبيق تشغيل الراوتر مرتين اليوم");
+        assert.equal(await p.locator('[data-k="second-restart"]').count(), 0);
+      }
+    }
+    assert.equal(p.engine.router.filter((x) => x === "restart").length, 2);
+    return p;
+  },
+  async "restart the router: the app is closed while it's off, and opened again"() {
+    const old = await readyToRestart(stuck({ states: ["silent"] }));
+    await old.key("big-main");
+    await restart(old, SECRET);
+    await old.waitForSelector(`text=${OPEN}`);
+    await old.end();
+    assert.deepEqual(old.engine.router, ["login admin", "restart"]);
+    const p = await open(stuck({ states: [...Array(25).fill("silent"), "back"] }), { folder: old.engine.folder });
+    await p.waitForSelector(`text=${OPEN}`);
+    assert.equal(await p.locator('[data-k="big-check"]:enabled').count(), 0);
+    await p.says("تم حل المشكلة");
+    assert.deepEqual([p.engine.router, p.engine.events.filter((e) => e.type === "visited").length], [[], 1], "never a second restart");
+    await unseen(p);
+    return p;
+  },
+  async "restart the router: the phone joins another Wi-Fi, and then its own again"() {
+    const other = { network: "9", link: { gateway: "10.0.0.1", address: "10.0.0.7" } }, p = await readyToRestart(stuck({ states: ["silent"], then: other }));
+    await p.key("big-main");
+    await restart(p, SECRET);
+    await p.waitForSelector("text=خرج الهاتف من شبكتك");
+    await p.key("big-wifi");
+    await sleep(100);
+    assert.deepEqual(p.engine.calls.slice(1), [["open", "wifi_panel"]]);
+    p.engine.away(merge(stuck({ states: ["back"] }), { network: "10" }));
+    await p.says("تم حل المشكلة");
+    assert.deepEqual(p.engine.router, ["login admin", "restart"]);
+    return p;
+  },
+  async "restart the router: the phone stays on another Wi-Fi, so nothing is called solved"() {
+    const p = await readyToRestart(stuck({ states: ["silent"], then: { network: "9", validated: true, link: { gateway: "10.0.0.1" }, found: GOOD.found } }));
+    await p.key("big-main");
+    await restart(p, SECRET);
+    const end = await p.engine.until((e) => e.type === "visited");
+    assert.deepEqual([end.status, end.text.ar.includes("الهاتف ليس على شبكتك")], ["unconfirmed", true]);
+    await p.waitForSelector("text=الهاتف ليس على شبكتك");
+    return p;
+  },
+  async "restart the router: another Wi-Fi before the password is sent"() {
+    const p = await readyToRestart(stuck());
+    await p.key("big-main");
+    await p.says("هل تريد إعادة تشغيل الراوتر الآن؟");
+    p.engine.write({ facts: merge(stuck(), { network: "9" }) });
+    await restart(p, SECRET);
+    await p.waitForSelector("text=غيّر الهاتف شبكته");
+    assert.deepEqual([p.engine.router, existsSync(`${p.engine.folder}/credentials.vault`)], [[], false]);
     return p;
   },
   async "a router that isn't answering yet isn't marked as broken"() {

@@ -124,3 +124,7 @@ inherits = "release"
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
+
+# Without this the pretend routers in the tests need seconds for one login.
+[profile.dev.package.crypto-bigint]
+opt-level = 3

@@ -33,9 +33,13 @@ final class Engine {
      * what            argument          answer
      * emit            an event (JSON)   null; the page gets it
      * facts           "" or "networks"  JSON, see Phone.facts(); "networks" can take 6 seconds
-     * begin           ""                "ok": sockets now use the network that is checked, broadcasts arrive, the screen stays on
+     * begin           "" or a number    "ok": sockets now use the network that is checked, broadcasts arrive, the screen stays on.
+     *                                   With a number (facts: "network") only if that is the one, without a VPN; else null
      * end             ""                "ok": undoes "begin"
      * retest          ""                "ok": Android tests the checked network again
+     * awake           "on" or "off"     "ok": the screen stays on, also between "begin" and "end"
+     * seal            bytes (base64)    a text that only "unseal" on this phone can read
+     * unseal          that text         the bytes (base64), or null when Android has lost its key
      * open            a screen          "ok" if a settings screen opened. The names are in Phone.SCREENS:
      *                                   wifi_panel wifi airplane network mobile vpn date data_usage app
      * router          http://address    "ok" if a browser opened. Only for an address in a private network

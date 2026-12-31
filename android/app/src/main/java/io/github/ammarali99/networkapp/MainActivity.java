@@ -170,6 +170,8 @@ public final class MainActivity extends Activity {
         // The phone's letter size, as the size that the page measures everything by.
         settings.setTextZoom(100);
         settings.setDefaultFontSize(Math.round(16 * getResources().getConfiguration().fontScale));
+        // A password manager would keep the router's password, and offer others for it.
+        web.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         web.setBackgroundColor(getColor(R.color.paper));
         web.setWebViewClient(new Guard());
         web.addJavascriptInterface(new Bridge(), "ipc");

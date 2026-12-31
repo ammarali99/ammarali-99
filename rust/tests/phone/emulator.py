@@ -14,12 +14,14 @@ the letters that a WebView asks for. If Android's log names exactly that as the 
 more, with a note. A crash of our own always counts.
 """
 import base64
+import hashlib
 import json
 import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -33,6 +35,9 @@ PORT = 9322
 FREE = "!isBusy() && !now"
 # Our own rules in the emulator's firewall, all in one place, so that they can be taken out together.
 CUT = "zajil_test"
+# Of the pretend router, whose address in the emulator is 10.0.2.2, and of a Wi-Fi of our own.
+SECRET = "Zq7!geheim"
+CLOSED = "ZajilHome"
 failed = []
 pids = set()
 
@@ -664,6 +669,166 @@ def router_silent():
         after_a_cut()
 
 
+class Router:
+    """pretend_router.py on this computer, which is what the emulator sees at its router's address."""
+
+    def __init__(self, away):
+        self.log = Path(tempfile.mkdtemp()) / "router.txt"
+        self.log.touch()
+        self.program = subprocess.Popen([sys.executable, str(Path(__file__).with_name("pretend_router.py")), "--port", "80",
+                                         "--password", SECRET, "--away", str(away), "--log", str(self.log)],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8")
+
+    def __enter__(self):
+        time.sleep(1)
+        if self.program.poll() is not None:
+            raise RuntimeError(f"no pretend router (android.yml opens port 80 for it): {self.program.stderr.read()[-200:]}")
+        until("the pretend router", 10, lambda: self.count("back"))
+        return self
+
+    def __exit__(self, *_):
+        self.program.terminate()
+        self.program.wait(10)
+
+    def count(self, line):
+        return self.log.read_text(encoding="utf-8").splitlines().count(line)
+
+    def asked(self):
+        """How often it got a wrong password, the right one, and a restart."""
+        return self.count("login wrong"), self.count("login ok"), self.count("restart")
+
+
+def join_closed_wifi():
+    """The app sends no password through a Wi-Fi that is open, as the emulator's own is. Android tells apps so since 12.
+    Newer emulators can make a second one, with a password. Returns whether the phone is on it, or can't tell."""
+    if int(sh("getprop ro.build.version.sdk")) < 31:
+        return True
+    print(f"      note: a Wi-Fi with a password: {adb('emu', 'wifi', 'add', CLOSED, 'zajil-home-1')[:100]}")
+    try:
+        sh(f"cmd wifi connect-network {CLOSED} wpa2 zajil-home-1")
+        until("the closed Wi-Fi", 45, lambda: f'"{CLOSED}"' in sh("cmd wifi status"), every=2)
+        healthy_again()
+        return True
+    except TimeoutError:
+        leave_closed_wifi()
+        healthy_again()
+        return False
+
+
+def leave_closed_wifi():
+    found = re.search(rf"^\s*(\d+)\s+{CLOSED}\b", sh("cmd wifi list-networks"), re.M)
+    if found:
+        sh(f"cmd wifi forget-network {found[1]}; cmd wifi connect-network AndroidWifi open")
+
+
+def cut_off_at_home():
+    """The line is dead, and a check says so. Returns the first problem."""
+    cut()
+    for _ in range(5):
+        report = check()
+        if verdict(report).get("card") != "disagree":
+            break
+        time.sleep(40)  # Android still thinks as before the cut, and isn't asked again at once.
+    judged("the line is down, and the router answers", report, "ask_light")
+    return report["problems"][0]
+
+
+def ask_to_restart(problem, password=None, remember=True):
+    page.js("heard.length = 0")
+    page.send(do="fix", finding_id=problem["finding_id"])
+    question = page.wait("the question about the restart", 90, "heard.find((e) => e.type === 'question' && e.kind === 'restart')")
+    typed = {"password": password, "name": "admin", "remember": remember} if password else {}
+    page.send(do="answer", yes=True, **typed)
+    return question
+
+
+def restarted(name, router, before):
+    """The router is off after exactly one more restart, and the line comes back meanwhile."""
+    until("the router goes off", 150, lambda: router.count("away") > before)
+    mend()
+    say(True, f"{name}: the router restarts", router.asked())
+
+
+def ends(name, status):
+    event = page.wait("the end of the restart", 420, "heard.find((e) => e.type === 'visited')")
+    say(event["status"] == status, f"{name}: {status}", event["text"]["en"])
+    page.wait("the app is free", 240, FREE)
+
+
+def restart_router():
+    """The app signs in to a router and restarts it: a real login over the emulator's network, a real Keystore, and an
+    app that is closed in the middle. The router's own log counts what it was asked."""
+    try:
+        closed = join_closed_wifi()
+        sh("svc data disable")
+        with Router(away=20) as router:
+            problem = cut_off_at_home()
+            if not closed:
+                say(not problem.get("restart") and not problem["button"], "an open Wi-Fi: no password is asked for", problem["button"])
+                say(router.asked() == (0, 0, 0), "and none was sent", router.asked())
+                print("      note: this emulator has no Wi-Fi with a password, so the restart itself isn't tried here")
+                return
+            say((problem["button"] or {}).get("kind") == "restart", "the app offers to restart the router", problem.get("restart"))
+
+            ask_to_restart(problem, "not the password")
+            ends("a wrong password", "failed")
+            say(router.asked() == (1, 0, 0) and not page.js("state.router_check.saved"), "it was tried once, and isn't kept", router.asked())
+            ask_to_restart(page.js("state.report.problems[0]"), SECRET)
+            restarted("with the password", router, 0)
+            ends("with the password", "fixed")
+            healthy("the internet after the restart", page.js("state.report"))
+
+            problem = cut_off_at_home()
+            say(problem["restart"]["saved"] is True, "the password is kept", problem["restart"])
+            question = ask_to_restart(problem)
+            restarted("closed in the middle", router, 1)
+            sh(f"am force-stop {APP}")
+            time.sleep(5)
+            start()
+            say(question["saved"] is True and page.js("Boolean(isBusy() || now) || state.history[0].status === 'fixed'"), "opened again, it goes on")
+            page.wait("the end of the restart", 420, f"{FREE} && state.history[0].status !== 'started'")
+            say(page.js("state.history[0].status") == "fixed", "closed in the middle: fixed", page.js("state.history[0]"))
+            say(router.asked() == (1, 2, 2), "two logins and two restarts, never one more", router.asked())
+            nowhere()
+
+            problem = cut_off_at_home()
+            say(not problem["button"] and problem["restart"]["blocked"]["id"] == "twice", "not a third time today", problem["restart"])
+
+            # As new, and then the phone leaves the Wi-Fi in the middle.
+            mend()
+            sh(f"pm clear {APP}")
+            start()
+            page.send(do="settings", lang="en", welcomed=True)
+            page.wait("the setting", 10, "state.settings.welcomed === true && state.settings.lang === 'en'")
+            healthy_again()
+            problem = cut_off_at_home()
+            say(problem["restart"]["saved"] is False, "a new start of everything forgets the password", problem["restart"])
+            ask_to_restart(problem, SECRET, remember=False)
+            until("the router goes off", 150, lambda: router.count("away") > 2)
+            sh("cmd connectivity airplane-mode enable")
+            time.sleep(30)
+            mend()
+            sh("cmd connectivity airplane-mode disable")
+            ends("airplane mode in the middle", "fixed")
+            say(router.asked() == (1, 3, 3), "still one restart for each yes", router.asked())
+            say(not page.js("state.router_check.saved"), "and the password isn't kept, as wished")
+            nowhere()
+    finally:
+        sh("cmd connectivity airplane-mode disable")
+        leave_closed_wifi()
+        after_a_cut()
+
+
+def nowhere():
+    """The router's password is in none of the app's files, and Android's log doesn't have it."""
+    forms = [SECRET, base64.b64encode(SECRET.encode()).decode(), hashlib.md5(SECRET.encode()).hexdigest()]
+    found = sh(f"run-as {APP} grep -rliF " + " ".join(f"-e '{form}'" for form in forms) + " . 2>/dev/null")
+    works = sh(f"run-as {APP} grep -rlF -e 'SQLite format 3' . 2>/dev/null")
+    say("network_cache.db" in works and not found, "the password is in no file of the app", found or "looked through all")
+    text = adb("logcat", "-d", "-b", "all", timeout=120).lower()
+    say(not any(form.lower() in text for form in forms), "nor in Android's log")
+
+
 def shut_out():
     """The phone itself keeps our app offline, and the network is fine. Then neither the router nor the company is blamed."""
     uid = re.search(r"\buid:(\d+)", sh(f"pm list packages -U {APP}"))[1]
@@ -902,7 +1067,7 @@ def main():
         return
     first_start()
     for test in (checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, mobile_data_off, airplane_mode, wifi_off,
-                 private_dns, wrong_clock, line_down, router_silent, shut_out, mobile_down, wifi_name, other_screens, page_crash):
+                 private_dns, wrong_clock, line_down, router_silent, restart_router, shut_out, mobile_down, wifi_name, other_screens, page_crash):
         run(test)
     log("the whole run")
     release(folder / "emulator-release.apk")

@@ -32,9 +32,12 @@ import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.telephony.SignalStrength;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
+import android.util.Base64;
 import android.util.Log;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -42,7 +45,12 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.Key;
+import java.security.KeyStore;
+import java.security.UnrecoverableKeyException;
 import java.time.LocalDate;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -52,6 +60,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.spec.GCMParameterSpec;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -82,6 +93,8 @@ final class Phone implements Engine.Shell {
     private volatile MainActivity window;
     private volatile boolean started;
     private volatile boolean checking;
+    /** While the router restarts: between its checks too. */
+    private volatile boolean awake;
     private volatile String reportToSave;
     private boolean couldExplain;
     private long askedAt;
@@ -138,7 +151,7 @@ final class Phone implements Engine.Shell {
 
     void opened(MainActivity activity) {
         window = activity;
-        activity.keepScreenOn(checking);
+        activity.keepScreenOn(checking || awake);
     }
 
     void closed(MainActivity activity) {
@@ -201,9 +214,17 @@ final class Phone implements Engine.Shell {
                 case "facts":
                     return facts("networks".equals(argument)).toString();
                 case "begin":
-                    return begin();
+                    return begin(argument);
                 case "end":
                     return end();
+                case "awake":
+                    awake = "on".equals(argument);
+                    showScreen();
+                    return "ok";
+                case "seal":
+                    return seal(argument);
+                case "unseal":
+                    return unseal(argument);
                 case "retest":
                     return retest();
                 case "open":
@@ -247,12 +268,22 @@ final class Phone implements Engine.Shell {
         return task.get(5, TimeUnit.SECONDS) ? "ok" : null;
     }
 
-    private String begin() {
+    /** Keeps the screen on for as long as something needs it. */
+    private void showScreen() {
+        later(w -> w.keepScreenOn(checking || awake));
+    }
+
+    /** `expected` is the number of the only network that will do, or "". The engines call "end" in any case. */
+    private String begin(String expected) {
         checking = true;
         multicast.acquire();
-        later(w -> w.keepScreenOn(true));
+        showScreen();
         // Android quietly moves to mobile data when the Wi-Fi has no internet; the check must not. A VPN is never gone around.
         Seen seen = look();
+        if (!expected.isEmpty()
+                && (seen.vpn || seen.checked == null || !expected.equals(Long.toString(seen.checked.getNetworkHandle())))) {
+            return null;
+        }
         return connectivity.bindProcessToNetwork(seen.vpn ? null : seen.checked) ? "ok" : null;
     }
 
@@ -260,7 +291,7 @@ final class Phone implements Engine.Shell {
         checking = false;
         connectivity.bindProcessToNetwork(null);
         multicast.release();
-        later(w -> w.keepScreenOn(false));
+        showScreen();
         return "ok";
     }
 
@@ -272,6 +303,63 @@ final class Phone implements Engine.Shell {
         // Android tests a network again when an app disagrees with what it thinks.
         connectivity.reportNetworkConnectivity(seen.checked, !seen.can(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
         return "ok";
+    }
+
+    /* ---- Android's own place for keys ---- */
+
+    private static final String KEY = "vault";
+    private static final String LOCK = "AES/GCM/NoPadding";
+    private static final int IV = 12;
+
+    /** Locks a few bytes with a key that never leaves this phone, not even for this app. */
+    private static String seal(String bytes) throws GeneralSecurityException, IOException {
+        Cipher cipher = Cipher.getInstance(LOCK);
+        cipher.init(Cipher.ENCRYPT_MODE, key(true));
+        byte[] sealed = cipher.doFinal(Base64.decode(bytes, Base64.NO_WRAP));
+        // Android chooses it anew each time.
+        byte[] iv = cipher.getIV();
+        if (iv.length != IV) {
+            return null;
+        }
+        byte[] both = Arrays.copyOf(iv, IV + sealed.length);
+        System.arraycopy(sealed, 0, both, IV, sealed.length);
+        return Base64.encodeToString(both, Base64.NO_WRAP);
+    }
+
+    private static String unseal(String sealed) throws GeneralSecurityException, IOException {
+        Key key = key(false);
+        byte[] both = Base64.decode(sealed, Base64.NO_WRAP);
+        if (key == null || both.length <= IV) {
+            return null;
+        }
+        Cipher cipher = Cipher.getInstance(LOCK);
+        cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, both, 0, IV));
+        return Base64.encodeToString(cipher.doFinal(both, IV, both.length - IV), Base64.NO_WRAP);
+    }
+
+    private static synchronized Key key(boolean make) throws GeneralSecurityException, IOException {
+        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        try {
+            Key key = store.getKey(KEY, null);
+            if (key != null || !make) {
+                return key;
+            }
+        } catch (UnrecoverableKeyException e) {
+            // It's damaged. A new one takes its place, and the app asks for the password again.
+            Log.w(TAG, "keystore: " + e.getClass().getSimpleName());
+            if (!make) {
+                return null;
+            }
+        }
+        KeyGenerator maker = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        maker.init(new KeyGenParameterSpec.Builder(KEY, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
+                .build());
+        return maker.generateKey();
     }
 
     /* ---- Facts about the network ---- */

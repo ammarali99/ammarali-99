@@ -16,17 +16,23 @@ iframe { border: 10px solid #0a1230; border-radius: 30px; width: 380px; height: 
   <label>Story<select name="scenario"></select></label>
   <label>Language<select name="lang"><option value="ar">العربية</option><option value="en">English</option></select></label>
   <label>Start with<select name="begin"><option value="welcome">First start</option><option value="home">Home</option><option value="checked">A finished check</option></select></label>
-  <label>A repair ends as<select name="after"><option value="">solved</option><option>not-yet</option><option>no-help</option><option>stopped</option><option>manual</option></select></label>
+  <label>A repair ends as<select name="after"><option value="">solved</option><option>not-yet</option><option>no-help</option><option>stopped</option><option>manual</option><optgroup label="Only a restart of the router (password: geheim)"></optgroup></select></label>
+  <label>The router's password<select name="saved"><option value="">isn't saved</option><option value="saved">is saved</option><option value="name">isn't saved, and it asks for a name</option></select></label>
+  <label>During a restart<select name="during"><option value="">the phone stays</option><option value="join">the phone leaves the Wi-Fi</option></select></label>
+  <label>Another restart<select name="blocked"><option value="">is allowed</option><option value="twice">was tried twice today</option><option value="tries">had 3 wrong passwords</option></select></label>
   <label>Speed<select name="speed"><option>1</option><option selected>2</option><option>10</option></select></label>
 </form>
 <iframe title="The app"></iframe>
 <script>
 const form = document.forms[0];
-const names = { good: "All good", slow: "Slow Wi-Fi", provider: "Internet company down", dns: "Names don't work (DNS)", portal: "Login page", airplane: "Airplane mode", nowifi: "Wi-Fi off", mobile: "Mobile data", light: "Who is at fault: the line or the company", frozen: "Who is at fault: the router", out: "Mobile data, home Wi-Fi not in sight", list: "Not connected, Wi-Fi list not seen", many: "Many devices, hostile names", cutoff: "Repair is cut off", error: "Engine error" };
+const names = { good: "All good", slow: "Slow Wi-Fi", provider: "Internet company down", dns: "Names don't work (DNS)", portal: "Login page", airplane: "Airplane mode", nowifi: "Wi-Fi off", mobile: "Mobile data", light: "Who is at fault: the line or the company", restart: "The app restarts the router", frozen: "Who is at fault: the router", out: "Mobile data, home Wi-Fi not in sight", list: "Not connected, Wi-Fi list not seen", many: "Many devices, hostile names", cutoff: "Repair is cut off", error: "Engine error" };
+for (const end of ["solved", "no_internet", "not_back", "other_network", "cut_off", "still_on", "wrong_password", "locked", "busy", "no_answer", "no_password", "not_understood", "stopped"]) { form.after.querySelector("optgroup").append(new Option(end)); }
 for (const [value, name] of Object.entries(names)) { form.scenario.append(new Option(name, value)); }
 async function play() {
   const page = await (await fetch("../../phone.html")).text(), begin = form.begin.value;
   const demo = { scenario: form.scenario.value, lang: form.lang.value, speed: Number(form.speed.value), welcomed: begin !== "welcome", checked: begin === "checked", after: form.after.value || null, permissions: { nearby: "not_needed", wifi_name: "ask" } };
+  const router = { saved: form.saved.value === "saved", asks_name: form.saved.value === "name" };
+  Object.assign(demo, { router, join: Boolean(form.during.value), blocked: form.blocked.value || null });
   const extra = `<script nonce="NONCE">window.DEMO = ${JSON.stringify(demo)};<\/script><script nonce="NONCE" src="demo.js"><\/script>`;
   document.querySelector("iframe").srcdoc = page.replace("</head>", () => `${extra}</head>`);
 }
