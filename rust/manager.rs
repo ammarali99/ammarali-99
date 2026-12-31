@@ -2776,7 +2776,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
-            drop((m, full)); // Windows removes nothing that is still open.
+            // Windows removes nothing that is still open, and the thread of the restart draws the page after it's free.
+            while Arc::strong_count(&m) > 1 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop((m, full));
             std::fs::remove_dir_all(folder).unwrap();
         }
     }
