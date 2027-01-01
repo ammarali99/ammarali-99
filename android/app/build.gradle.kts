@@ -36,6 +36,8 @@ android {
     packaging {
         // Compressed in the APK: a smaller file to send around.
         jniLibs.useLegacyPackaging = true
+        // Google's library for the model stays as it was published, so that check_apk.sh can compare it.
+        jniLibs.keepDebugSymbols += "**/liblitert-lm.so"
     }
 
     lint {

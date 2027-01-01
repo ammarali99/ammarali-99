@@ -279,7 +279,7 @@ const TESTS = {
     return p;
   },
   async "a model: offered once under a good check, its size, loading, pause, off, on and remove"() {
-    const p = await open({ scenario: "good", checked: true, speed: 4, ai: { ask: true } });
+    const p = await open({ scenario: "good", checked: true, speed: 2, ai: { ask: true } });
     await p.key("ai-offer");
     await p.waitForSelector("text=2.6 GB");
     assert(!(await p.textContent("#page")).includes("Gemma Terms"), "this one has another licence");

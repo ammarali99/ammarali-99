@@ -51,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The model of the plan. Address, size and hash are the same as in the plan and, later, in rust/data/model.json.
+        # The model of the plan. Address, size and hash are the same as in rust/data/models.json.
         # The hash decides, not the address.
         called: [E2B]
         ways: [plain, why, think, examples, each]

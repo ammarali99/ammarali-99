@@ -65,6 +65,14 @@ jobs:
           cargo install cargo-ndk --version 4.1.2 --locked
           export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865 ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865
           cargo ndk -t arm64-v8a -t armeabi-v7a -P 29 -o ../android/app/src/main/jniLibs build --locked --lib --profile phone --no-default-features --features phone
+      # Google's library for the model makes the app 7 MB bigger, so it's only in it once there is a model for everybody.
+      - name: Is there a model for customers?
+        run: |
+          if python3 -c 'import json; exit(not any(m["shown"] == "everybody" for m in json.load(open("rust/data/models.json"))["models"]))'; then
+            rust/tests/phone/litert.sh arm64-v8a android/app/src/main/jniLibs/arm64-v8a
+          else
+            echo "No: the app has no library for one"
+          fi
       - name: Build the app
         working-directory: android
         run: |

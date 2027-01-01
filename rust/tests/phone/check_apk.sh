@@ -16,6 +16,14 @@ found=$("$tools"/aapt2 dump permissions "$apk" | sed -n "s/^uses-permission: nam
 
 exported=$("$tools"/aapt2 dump xmltree --file AndroidManifest.xml "$apk" | grep -c 'exported.*=true' || true)
 [ "$exported" = 1 ] && say ok "one door for other apps: the launcher" || say FAIL "$exported exported parts"
+# The service of the model, in a process of its own and only for the app itself.
+service=$("$tools"/aapt2 dump xmltree --file AndroidManifest.xml "$apk" | grep -A8 'E: service' || true)
+if [ "$(grep -c 'E: service' <<< "$service")" = 1 ] && grep -q 'AiService' <<< "$service" &&
+  grep -q 'process.*":ai"' <<< "$service" && grep -q 'exported.*=false' <<< "$service"; then
+  say ok "one service: the model's, closed to other apps"
+else
+  say FAIL "the services are: $service"
+fi
 
 # The app that people get opens no door for looking inside. Only the test build may.
 debuggable=$("$tools"/aapt2 dump badging "$apk" | grep -c '^application-debuggable' || true)
@@ -25,14 +33,28 @@ case $(basename "$apk") in
 esac
 [ "$debuggable" = "$wanted" ] && say ok "debuggable: $debuggable" || say FAIL "debuggable is $debuggable, not $wanted"
 
-size=$(stat -c %s "$apk")
-[ "$size" -lt 15000000 ] && say ok "size: $((size / 1000)) kB" || say FAIL "size: $((size / 1000)) kB is too much"
-
 "$tools"/zipalign -c -P 16 4 "$apk" && say ok "aligned" || say FAIL "not aligned"
 
 folder=$(mktemp -d)
 trap 'rm -rf "$folder"' EXIT
 unzip -q "$apk" -d "$folder"
+
+# The library for the model is either the very one that was tried (see litert.sh), or not there at all.
+size=$(stat -c %s "$apk")
+most=15000000
+for lib in "$folder"/lib/*/liblitert-lm.so; do
+  [ -e "$lib" ] || continue
+  most=27000000
+  case $(sha256sum "$lib" | cut -d' ' -f1) in
+    80d172456009e3a29515b3100c9f40f0509d9ebbcc3aedcc81229b19313c4791) say ok "LiteRT-LM 0.21.0 for arm64-v8a" ;;
+    ec355d29386ef8c907f9f27e38ded50320a1c116a65eccfbf131a4ac28fe36fe) say ok "LiteRT-LM 0.21.0 for x86_64" ;;
+    *) say FAIL "$lib isn't the library that was tried" ;;
+  esac
+done
+case $(basename "$apk") in
+  *test* | emulator-debug*) [ "$most" = 27000000 ] && say ok "the library for the model is in it" || say FAIL "the library for the model isn't in it" ;;
+esac
+[ "$size" -lt "$most" ] && say ok "size: $((size / 1000)) kB" || say FAIL "size: $((size / 1000)) kB is too much"
 readelf=$(printf '%s\n' "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf | head -1)
 for lib in "$folder"/lib/*/*.so; do
   name=${lib#"$folder"/lib/}
@@ -53,13 +75,22 @@ key=$(python3 "$(dirname "$0")/pretend_server.py" --public)
 marker=no; ! holds test-server-build || marker=yes
 door=no; ! holds test-door-closed-wifi || door=yes
 known=no; ! holds "$key" || known=yes
+pretend=no; ! holds test-models.json || pretend=yes
 case $(basename "$apk") in
   emulator-debug*) wanted=yes ;;
   *) wanted=no ;;
 esac
+[ "$pretend" = "$wanted" ] && say ok "takes a pretend model: $pretend" || say FAIL "takes a pretend model: $pretend, not $wanted"
 [ "$marker" = "$wanted" ] && say ok "test-server-build is in it: $marker" || say FAIL "test-server-build is in it: $marker, not $wanted"
 [ "$door" = "$wanted" ] && say ok "the door for an open Wi-Fi is in it: $door" || say FAIL "the door for an open Wi-Fi is in it: $door, not $wanted"
 [ "$known" = "$wanted" ] && say ok "the public key of the tests is in it: $known" || say FAIL "the public key of the tests is in it: $known, not $wanted"
+# Only testers see a model that hasn't shown yet that it's good enough.
+testers=no; ! holds build-for-testers || testers=yes
+case $(basename "$apk") in
+  *test*) meant=yes ;;
+  *) meant=no ;;
+esac
+[ "$testers" = "$meant" ] && say ok "shows models for testers: $testers" || say FAIL "shows models for testers: $testers, not $meant"
 if [ "$wanted" = no ]; then
   if [ -z "${A7_SERVER:-}" ]; then
     say ok "built without our server: A7 is off"
