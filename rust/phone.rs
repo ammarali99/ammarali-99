@@ -26,7 +26,7 @@
 //! VERSION: 0.6.0
 //!
 //! CHANGELOG
-//! 0.6.0 -- The page "Smart help" for a model that the person can load: what it is, its size, its
+//! 0.6.0 -- The page "Smart helper" for a model that the person can load: what it is, its size, its
 //!          terms, loading, pause, on, off and remove. Without a model for this phone nothing
 //!          of it can be seen.
 //! 0.5.0 -- The auto fix (see manager.rs): the page starts it, shows its steps, stops it, and says
