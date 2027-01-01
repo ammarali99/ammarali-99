@@ -24,9 +24,13 @@
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.7.0
+//! VERSION: 0.8.0
 //!
 //! CHANGELOG
+//! 0.8.0 -- The auto fix run first signs in to the router and looks whether the fault is there or
+//!          after it. What the router says counts as signs until the next check that is for a
+//!          person, and the line is connected again or the DNS changed only if it fits them.
+//!          "Put it back" in the history also works for the router's DNS.
 //! 0.7.0 -- The auto fix run on a phone: one question, then all steps that need nobody, one after
 //!          the other, at most 6 in 15 minutes. It can be stopped at any time, and it goes on
 //!          after Android ended the app in the middle. A3's limits are the same as for the button.
@@ -108,7 +112,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -708,6 +712,7 @@ impl Manager {
             cache.write_answer(scan_id, a2_rules::RESTARTED, Some("yes"))?;
         }
         self.aside(|| self.keep_answers(&cache, scan_id, restarted));
+        self.aside(|| self.keep_look(&cache, scan_id, &scan));
         self.aside(|| self.company_after_check(&cache, scan_id, &scan));
         if !errors.is_empty() {
             self.show(json!({"type": "error", "text": text(
@@ -879,8 +884,8 @@ impl Manager {
                     return Err(Problem::from(format!("{chosen} isn't offered now")));
                 }
             }
-            if offers.first().is_some_and(|offer| offer.button == Button::Restart) {
-                return self.restart_router(&cache, finding, &scan, lock);
+            if let Some(offer) = offers.first().filter(|offer| offer.needs_password) {
+                return self.in_router(&cache, finding, &scan, offer.action, lock);
             }
             if let (Some(why), [], true) =
                 (blocked, &offers[..], a3_fix::can_restart(Os::Android, verdict, &scan.discovery))
@@ -913,17 +918,19 @@ impl Manager {
         Ok(status)
     }
 
-    /// Asks, with the password if there's none saved, and lets A3 restart the router.
-    fn restart_router(
+    /// Asks, with the password if there's none saved, and lets A3 do one thing in the router.
+    fn in_router(
         &self,
         cache: &Cache,
         finding: &Value,
         scan: &Scan,
+        action: &'static str,
         lock: std::fs::File,
     ) -> Result<Status, Problem> {
-        let Some(key) = self.ask_restart(&scan.discovery) else { return Ok(Status::NeedsYes) };
-        let (status, reason) = self.do_restart(cache, finding, scan, &key, &|| false)?;
-        self.after_restart(cache, &finding["finding_id"], &scan.discovery["gateway"], status, reason, lock)?;
+        let Some(key) = self.ask_for_router(&scan.discovery, action) else { return Ok(Status::NeedsYes) };
+        let (status, reason) = self.do_in_router(cache, finding, scan, action, &key, &|| false)?;
+        let (id, gateway) = (&finding["finding_id"], &scan.discovery["gateway"]);
+        self.after_router(cache, id, gateway, action, status, reason, lock)?;
         Ok(status)
     }
 
@@ -949,10 +956,10 @@ impl Manager {
         }
     }
 
-    /// The question before one restart. None: the person said no.
-    fn ask_restart(&self, found: &Value) -> Option<RouterKey> {
+    /// The question before one job in the router. None: the person said no.
+    fn ask_for_router(&self, found: &Value, action: &str) -> Option<RouterKey> {
         let saved = self.router_login(found);
-        let words = a5_report::describe_restart();
+        let words = a5_report::describe_in_router(action);
         let mut question = json!({
             "type": "question", "kind": "restart", "undo": false,
             "text": words.what, "about": words.about, "yes": words.button,
@@ -966,19 +973,22 @@ impl Manager {
         Manager::key_of(answer.typed, saved).filter(|_| answer.yes)
     }
 
-    /// Lets A3 restart the router, after a yes. What the person typed is kept if the router took it
-    /// and they want that.
-    fn do_restart(
+    /// Signs in with this login through A3, for `job`. What the person typed is kept if the router
+    /// took it and they want that. A saved one that it didn't take is removed.
+    #[allow(clippy::type_complexity)]
+    fn with_key<T>(
         &self,
         cache: &Cache,
         finding: &Value,
-        scan: &Scan,
+        found: &Value,
         key: &RouterKey,
         stop: &dyn Fn() -> bool,
-    ) -> Result<(Status, &'static str), String> {
-        let found = &scan.discovery;
+        job: &dyn Fn(&Engine, &dyn Fn()) -> Result<T, String>,
+    ) -> Result<(T, bool), String> {
+        let taken = std::cell::Cell::new(false);
         // Not kept before the router took it, and a phone that can't keep it asks again.
         let accepted = || {
+            taken.set(true);
             if key.typed && can_remember(found) {
                 let _ = self.save_router_login(found, key.remember.then_some(&key.login));
             }
@@ -986,49 +996,84 @@ impl Manager {
         let say = |progress: Progress| self.say(&finding["finding_id"], progress);
         let computer = self.machine.computer();
         let engine = Engine { pc: computer.as_ref(), cache, ask: &|_| false, say: &say, stop };
-        let (status, reason) = engine.restart_router(finding, found, &key.login, &accepted)?;
-        if !key.typed && reason == router::Trouble::WrongPassword.name() {
-            self.save_router_login(found, None)?;
-        }
+        Ok((job(&engine, &accepted)?, taken.get()))
+    }
+
+    /// Lets A3 do one job in the router, after a yes.
+    fn do_in_router(
+        &self,
+        cache: &Cache,
+        finding: &Value,
+        scan: &Scan,
+        action: &str,
+        key: &RouterKey,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(Status, &'static str), String> {
+        let (found, login) = (&scan.discovery, &key.login);
+        let ((status, reason), _) =
+            self.with_key(cache, finding, found, key, stop, &|engine, accepted| match action {
+                a3_fix::RESTART_ROUTER => engine.restart_router(finding, found, login, accepted),
+                a3_fix::RECONNECT_LINE => engine.reconnect_line(finding, found, login, accepted),
+                a3_fix::ROUTER_DNS => engine.router_dns(finding, found, login, accepted),
+                other => Err(format!("nothing in the router is called {other}")),
+            })?;
+        self.forget_wrong(found, key, reason)?;
         Ok((status, reason))
     }
 
-    /// Notes how a restart ended, for the page and for the engines that wait for it. The error is
-    /// that of the report, which may not fit on the disk any more.
-    fn note_restart(&self, cache: &Cache, finding_id: &Value, status: Status, reason: &str) -> (Text, Done) {
+    /// Removes a saved login that the router didn't take.
+    fn forget_wrong(&self, found: &Value, key: &RouterKey, reason: &str) -> Result<(), String> {
+        if !key.typed && reason == router::Trouble::WrongPassword.name() {
+            self.save_router_login(found, None)?;
+        }
+        Ok(())
+    }
+
+    /// Notes how a job in the router ended, for the page and for the engines that wait for it. The
+    /// error is that of the report, which may not fit on the disk any more.
+    fn note_router(
+        &self,
+        cache: &Cache,
+        finding_id: &Value,
+        action: &str,
+        status: Status,
+        reason: &str,
+    ) -> (Text, Done) {
         let gone = status == Status::AlreadyGone;
-        let text = if gone { self.describe(status) } else { a5_report::describe_restart_end(reason) };
+        let text = if gone { self.describe(status) } else { a5_report::describe_router_end(action, reason) };
         let result = json!({"status": status.name(), "text": text, "technical": reason});
         locked(&self.results)[finding_id.as_str().unwrap_or_default()] = result;
         // The person hears how it ended even if nothing can be saved any more.
         let saved = self.report_again(cache);
         if let Some((scan_id, _)) = cache.scan_times(1).ok().and_then(|mut latest| latest.pop()) {
-            self.after_repair(scan_id, a3_fix::RESTART_ROUTER, status);
+            self.after_repair(scan_id, action, status);
         }
         (text, saved)
     }
 
-    /// Tells how a restart ended, and checks again if that can show something new.
-    fn after_restart(
+    /// Tells how a job in the router ended, and checks again if that can show something new.
+    #[allow(clippy::too_many_arguments)]
+    fn after_router(
         &self,
         cache: &Cache,
         finding_id: &Value,
         gateway: &Value,
+        action: &str,
         status: Status,
         reason: &str,
         lock: std::fs::File,
     ) -> Done {
         let gone = status == Status::AlreadyGone;
-        let (text, saved) = self.note_restart(cache, finding_id, status, reason);
+        let (text, saved) = self.note_router(cache, finding_id, action, status, reason);
         // First the news, as after a visit to the settings.
         self.show(self.state()?);
         self.show(json!({"type": "visited", "finding_id": finding_id, "status": status.name(), "text": text}));
         saved?;
-        let works = gone || [a3_fix::SOLVED, a3_fix::WORKS].contains(&reason);
-        if works || [a3_fix::NO_INTERNET, a3_fix::NOT_BACK].contains(&reason) {
+        let works = gone || WORKS_AGAIN.contains(&reason);
+        if works || CHANGED_NOTHING_YET.contains(&reason) {
             drop(lock);
-            let restarted = gateway.as_str().filter(|_| !gone && reason != a3_fix::WORKS);
-            self.check_now(works, false, None, restarted)?;
+            let did = !gone && reason != a3_fix::WORKS && has_restarted(cache, action)?;
+            self.check_now(works, false, None, gateway.as_str().filter(|_| did))?;
         }
         Ok(())
     }
@@ -1061,8 +1106,8 @@ impl Manager {
                 let lock = manager.start_changing()?;
                 let cache = manager.cache()?;
                 let (status, reason) = manager.watch_again(&cache, &fix, &|| false);
-                let id = json!(fix.finding_id);
-                manager.after_restart(&cache, &id, &fix.details["gateway"], status, reason, lock)?;
+                let (id, gateway) = (json!(fix.finding_id), &fix.details["gateway"]);
+                manager.after_router(&cache, &id, gateway, &fix.action, status, reason, lock)?;
                 Ok(true)
             });
         });
@@ -1117,6 +1162,40 @@ impl Manager {
         self.undo_if(fix_id, &|_| true)
     }
 
+    /// Undo on a phone: the only thing there is another DNS that the app left in the router. Asks
+    /// first, with the password if there's none saved.
+    fn undo_in_router(&self, fix_id: i64) -> Done {
+        let _busy = self.start()?;
+        let lock = self.start_changing()?;
+        let cache = self.cache()?;
+        let is_its = |fix: &Fix| fix.id == fix_id && fix.action == a3_fix::ROUTER_DNS && a3_fix::can_undo(fix);
+        let fix = cache.fixes(None, u32::MAX)?.into_iter().find(is_its);
+        let fix = fix.ok_or_else(|| format!("the fix {fix_id} left nothing in a router"))?;
+        let scan = cache.scans(1)?.pop().ok_or("there is no check yet".to_string())?;
+        let found = &scan.discovery;
+        if !a3_fix::can_put_back(&fix, found) {
+            return Err(Problem {
+                plain: text(
+                    "Join the Wi-Fi of that router first, and check again. Then the app can put it back.",
+                    "اتصل أولاً بشبكة ذلك الراوتر وافحص مرة أخرى. بعدها يستطيع التطبيق إعادته كما كان.",
+                ),
+                technical: "the latest check is not about that router".into(),
+            });
+        }
+        // It was restarted twice: this is what puts things right.
+        if let Some(why) = a3_fix::blocked(&cache, found)?.filter(|why| *why != "twice") {
+            return Err(Problem { plain: a5_report::describe_blocked(why), technical: why.into() });
+        }
+        let action = a3_fix::ROUTER_DNS_BACK;
+        let Some(key) = self.ask_for_router(found, action) else { return Ok(()) };
+        let finding = json!({"finding_id": fix.finding_id, "rule_id": fix.rule_id});
+        let job = |engine: &Engine, accepted: &dyn Fn()| engine.put_back_dns(fix_id, found, &key.login, accepted);
+        let ((status, reason), _) = self.with_key(&cache, &finding, found, &key, &|| false, &job)?;
+        self.forget_wrong(found, &key, reason)?;
+        *locked(&self.notice) = None; // It may be about this one.
+        self.after_router(&cache, &finding["finding_id"], &found["gateway"], action, status, reason, lock)
+    }
+
     /// Undo from the window. The question shows the values that would be set, not
     /// what the history says was done.
     fn undo_after_asking(&self, fix_id: i64) -> Done {
@@ -1151,8 +1230,8 @@ impl Manager {
     fn tell(&self, scan_id: i64, question: &str, answer: Option<&str>) -> Done {
         let _busy = self.start()?;
         let allowed = a2_rules::allowed_answers(question);
-        // That the router was restarted only the app itself says.
-        if question == a2_rules::RESTARTED || allowed.is_empty() || answer.is_some_and(|a| !allowed.contains(&a)) {
+        // What was done and seen in the router only the app itself says.
+        if a2_rules::is_own_answer(question) || allowed.is_empty() || answer.is_some_and(|a| !allowed.contains(&a)) {
             return Err(Problem::from(format!("{answer:?} is no answer to {question:?}")));
         }
         let cache = self.cache()?;
@@ -1267,14 +1346,14 @@ impl Manager {
             for p in report["problems"].as_array_mut().into_iter().flatten() {
                 let rule = p["rule_id"].as_str().unwrap_or_default();
                 let offers = a3_fix::offers(os, rule, &p["verdict"], &scan.discovery, blocked);
-                let button = offers.first().map(|offer| offer.button);
+                let button = offers.iter().map(|offer| offer.button).find(|button| *button != Button::Router);
                 // A restart that would be offered, also if it's blocked now.
                 let restarts = a3_fix::can_restart(os, &p["verdict"], &scan.discovery);
                 let restarts = restarts && button.is_none_or(|b| b == Button::Restart);
                 let shown = button.map(|b| match b {
                     Button::Repair => ("repair", text("Fix", "إصلاح")),
                     Button::Visit(_) => ("visit", a5_report::describe_visit(rule).button),
-                    Button::Restart => ("restart", a5_report::describe_restart().button),
+                    Button::Restart | Button::Router => ("restart", a5_report::describe_restart().button),
                 });
                 p["router_page"] = json!(IN_ROUTER.contains(&rule) && router_page(&scan.discovery).is_some());
                 p["can_fix"] = json!(button.is_some());
@@ -1498,7 +1577,7 @@ impl Manager {
         let word = |key: &str| command[key].as_str().unwrap_or_default();
         let number = |key: &str| command[key].as_i64().ok_or_else(|| Problem::from(format!("{key} is missing")));
         match word("do") {
-            "undo" | "restore" | "save_login" | "remove_login" if self.on_phone() => Err(Problem {
+            "restore" | "save_login" | "remove_login" if self.on_phone() => Err(Problem {
                 plain: text("This isn't possible on a phone.", "هذا غير ممكن على الهاتف."),
                 technical: format!("{} on a phone", word("do")),
             }),
@@ -1513,6 +1592,7 @@ impl Manager {
             }
             "fix" if self.on_phone() && !command["action"].is_null() => self.fix_chosen(command),
             "fix" => self.fix(word("finding_id"), command["again"] == true).map(drop),
+            "undo" if self.on_phone() => self.undo_in_router(number("fix_id")?),
             "undo" => self.undo_after_asking(number("fix_id")?),
             "restore" => {
                 let result = self.restore(number("scan_id")?, command["put_back"] == true)?;
@@ -1961,15 +2041,19 @@ impl Manager {
         let tried: Vec<Value> = fixes
             .iter()
             .filter(|fix| a7_sync::cases::TRIED.contains(&&*fix.action))
-            .filter(|fix| a7_sync::cases::ENDS.contains(&&*fix.status))
-            .map(|fix| json!({"what": fix.action, "end": fix.status}))
+            .filter_map(|fix| {
+                // Another DNS that was put back, by the app or later by the person, was tried too.
+                let back = ["rolled-back", "undo-failed", "undone"].contains(&&*fix.status);
+                let end = if back { Status::NoHelp.name() } else { &fix.status };
+                a7_sync::cases::ENDS.contains(&end).then(|| json!({"what": fix.action, "end": end}))
+            })
             .collect();
         let by_hand = fixes.iter().rfind(|fix| fix.action == a3_fix::RESTART_ROUTER).is_some_and(|fix| {
             let reason = &fix.details["reason"];
             *reason == a3_fix::STILL_ON || BY_HAND.iter().any(|trouble| *reason == trouble.name())
         });
         let mut offers = self.offers_for(cache, scan, &first)?;
-        offers.retain(|offer| !(by_hand && offer.action == a3_fix::RESTART_ROUTER));
+        offers.retain(|offer| !(by_hand && offer.needs_password));
         Ok(Some(Facts {
             nearly: a2_rules::nearly(&signs),
             quick: *locked(&self.advising.quick) == Some(scan.id),
@@ -1989,7 +2073,9 @@ impl Manager {
         // The first problem has no verdict if there's no fault, or if a repair has helped.
         let has_fault = |facts: &Facts| !facts.first["verdict"].is_null() && !facts.verdict.is_null();
         let Some(facts) = self.facts_of(cache, scan)?.filter(has_fault) else { return Ok(Value::Null) };
-        let offers: Vec<&str> = facts.offers.iter().map(|offer| offer.action).collect();
+        // The rest in the router only comes in a run, after a look inside.
+        let offers = facts.offers.iter().filter(|offer| offer.button != Button::Router);
+        let offers: Vec<&str> = offers.map(|offer| offer.action).collect();
         let advice = ai1_advisor::advise(&facts.situation(&offers));
         let restarted =
             facts.tried.iter().rev().any(|t| t["what"] == a3_fix::RESTART_ROUTER && (t["end"] == "no-help"));
@@ -2140,7 +2226,7 @@ const RUN_LIMIT: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 const RUN_AGE: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 /// Where the phone can do nothing by itself: a setting or a card in the phone, the distance to the
 /// router, the company's line, a network of somebody else. VPN: then nothing is seen of the router.
-const NOT_ALONE: [&str; 19] = [
+const NOT_ALONE: [&str; 21] = [
     "kept_out",
     "fixed_address",
     "private_dns",
@@ -2160,11 +2246,27 @@ const NOT_ALONE: [&str; 19] = [
     "sign_in",
     "hotspot",
     "fibre_cut",
+    "line_cable_out",
+    "line_refused",
 ];
+/// Those that only the internet company can end.
+const ONLY_COMPANY: [&str; 2] = ["fibre_cut", "line_refused"];
+const LOOK_ROUTER: &str = "look:router";
 const FULL_CHECK: &str = "check:full";
 const WAIT_ROUTER: &str = "wait:router";
 const WAIT_LINE: &str = "wait:line";
-const DO_RESTART: &str = "do:restart_router";
+/// The ends of a job in the router after which the problem was gone.
+const WORKS_AGAIN: [&str; 3] = [a3_fix::SOLVED, a3_fix::WORKS, a3_fix::LINE_BACK];
+/// Those after which it's still there, and a check can show something new.
+const CHANGED_NOTHING_YET: [&str; 7] = [
+    a3_fix::NO_INTERNET,
+    a3_fix::NOT_BACK,
+    a3_fix::LINE_STILL_DOWN,
+    a3_fix::DNS_BACK,
+    a3_fix::DNS_LEFT,
+    a3_fix::DNS_OTHER,
+    a3_fix::DNS_UNKNOWN,
+];
 /// Why a step or a run ended, besides the words of a restart. A5 has the sentences.
 const WITHOUT: &str = "without";
 const NOT_SENT: &str = "not_sent";
@@ -2240,6 +2342,17 @@ fn away_in(home: &Value, scan: &Value) -> Option<&'static str> {
     (phone["checked"] != "wifi" || is_elsewhere(home, scan)).then_some(a3_fix::OTHER_NETWORK)
 }
 
+/// A3's action for a step that changes or restarts something in the router.
+fn router_action(step: &str) -> Option<&'static str> {
+    let action = step.strip_prefix("do:")?;
+    a3_fix::IN_ROUTER.into_iter().find(|its| *its == action)
+}
+
+/// Whether the latest job of this kind made the router restart.
+fn has_restarted(cache: &Cache, action: &str) -> Result<bool, String> {
+    Ok(cache.fixes(None, 20)?.iter().find(|fix| fix.action == action).is_some_and(a3_fix::has_restarted))
+}
+
 /// The steps that the run has done, oldest first. One that was left out wasn't done.
 fn done_in(run: &Value) -> Vec<String> {
     let steps = run["steps"].as_array().into_iter().flatten();
@@ -2306,6 +2419,17 @@ fn close_rows(run: &mut Value, kind: &str) {
     (row["state"], row["reason"]) = (json!(state), json!(if state == "skipped" { reason } else { "" }));
 }
 
+/// The first problem of the report, and A2's finding for it. A verdict can stand for a problem of
+/// which A2 has none: then the missing internet counts.
+fn first_finding(cache: &Cache, scan: &Scan) -> Result<Option<(Value, Value)>, String> {
+    let report = cache.report(scan.id)?.unwrap_or_default();
+    let id = report["problems"][0]["finding_id"].clone();
+    let findings = a3_fix::findings_of(cache, scan.id)?;
+    let its = findings.iter().find(|f| f["finding_id"] == id);
+    let finding = its.or(findings.iter().find(|f| f["rule_id"] == "internet_unreachable")).cloned();
+    Ok(finding.map(|finding| (id, finding)))
+}
+
 impl Manager {
     fn run_stopped(&self) -> bool {
         self.running.stop.load(Ordering::SeqCst)
@@ -2348,10 +2472,10 @@ impl Manager {
         let wants_key = run["steps"].as_array().into_iter().flatten().any(|step| step["kind"] == "ready");
         let saved = if wants_key { self.router_login(found) } else { None };
         let words = a5_report::describe_run_question(wants_key);
-        let restart = wants_key.then(|| self.about_login(found, saved.is_some()));
+        let login = wants_key.then(|| self.about_login(found, saved.is_some()));
         let question = json!({
             "type": "question", "kind": "auto", "undo": false, "finding_id": finding_id, "text": words["text"],
-            "about": words["about"], "yes": words["yes"], "without": words["without"], "restart": restart,
+            "about": words["about"], "yes": words["yes"], "without": words["without"], "restart": login,
         });
         let answer = self.ask_for(question, wants_key, wants_key && saved.is_none());
         if !answer.yes {
@@ -2391,18 +2515,16 @@ impl Manager {
             vec![]
         };
 
-        let offers: Vec<&str> = facts.offers.iter().map(|offer| offer.action).collect();
+        let mut offers: Vec<&str> = facts.offers.iter().map(|offer| offer.action).collect();
+        offers.extend(self.can_look(cache, scan, first)?.then_some(a3_fix::LOOK_ROUTER));
         let steps = ai1_advisor::alone(&ai1_advisor::Situation { picked: &before, ..facts.situation(&offers) });
-        let needs_key = |step: &&String| {
-            step.strip_prefix("do:")
-                .is_some_and(|action| facts.offers.iter().any(|offer| offer.action == action && offer.needs_password))
-        };
+        // With what it sees there AI1 picks the steps in the router that come after it.
         let waiting = |step: &String| json!({"id": step, "kind": "ready", "state": "waiting", "reason": ""});
-        let mut rows: Vec<Value> = steps.iter().filter(needs_key).map(waiting).collect();
+        let mut rows: Vec<Value> = steps.iter().filter(|step| *step == LOOK_ROUTER).map(waiting).collect();
         rows.push(json!({"id": "ai", "kind": "ai", "state": "waiting", "reason": "", "picked": []}));
 
         let card = facts.verdict["card"].as_str().unwrap_or_default();
-        let why = if card == "fibre_cut" {
+        let why = if ONLY_COMPANY.contains(&card) {
             Some("company")
         } else if NOT_ALONE.contains(&card) {
             Some("you")
@@ -2416,7 +2538,14 @@ impl Manager {
             "by": ai1_advisor::PICKER, "steps": rows, "end": null, "before": before, "place": facts.place,
             "home": home_of(&scan.discovery), "scans": [scan.id], "scan_id": scan.id, "answers": facts.answers,
             "started_at": null, "at": null, "seconds": 0, "changed": false, "restarted": null, "last_fix": null,
+            "looked": null, "sent": false,
         }))
+    }
+
+    /// Whether the app may look inside this router for this problem.
+    fn can_look(&self, cache: &Cache, scan: &Scan, first: &Value) -> Result<bool, String> {
+        let blocked = a3_fix::blocked(cache, &scan.discovery)?;
+        Ok(a3_fix::can_look(self.machine.os(), &first["verdict"], &scan.discovery, blocked))
     }
 
     /// Notes how far the run is, then tells the page. What isn't noted isn't done.
@@ -2460,7 +2589,7 @@ impl Manager {
         &self,
         cache: &Cache,
         run: &mut Value,
-        key: Option<RouterKey>,
+        mut key: Option<RouterKey>,
         resumed: Option<(String, Did)>,
         computer: &dyn Computer,
     ) -> Done {
@@ -2475,7 +2604,13 @@ impl Manager {
                 return Ok(());
             }
             let scan = cache.scans(1)?.pop().ok_or("there is no check any more".to_string())?;
-            let Some(step) = self.next_in_run(cache, run, &scan)? else {
+            let Some(step) = self.next_in_run(cache, run, &scan, key.is_some())? else {
+                // Before the last word: after a job in the router its line may say something else.
+                if run["sent"] == true && key.is_some() && self.age_of(run) < RUN_LIMIT {
+                    run["sent"] = json!(false);
+                    self.look_inside(cache, run, &scan, &mut key)?;
+                    continue;
+                }
                 let (kind, word, open) = self.what_is_left(cache, run, &scan)?;
                 self.end_run(cache, run, kind, &word, open);
                 return Ok(());
@@ -2484,7 +2619,7 @@ impl Manager {
             mark(run, &step, "now", "");
             self.save_run(cache, run)?;
             computer.awake(true); // A3 lets the screen go off after a restart.
-            let did = self.take_step(cache, run, &step, &scan, key.as_ref())?;
+            let did = self.take_step(cache, run, &step, &scan, &mut key)?;
             if self.step_over(cache, run, &step, did)? {
                 return Ok(());
             }
@@ -2493,7 +2628,14 @@ impl Manager {
 
     /// What comes next: first what was asked for by name, then what AI1 picks. None: nothing is left,
     /// or it's enough.
-    fn next_in_run(&self, cache: &Cache, run: &mut Value, scan: &Scan) -> Result<Option<String>, String> {
+    /// `has_key`: the person agreed to what the app does in the router, and its password is there.
+    fn next_in_run(
+        &self,
+        cache: &Cache,
+        run: &mut Value,
+        scan: &Scan,
+        has_key: bool,
+    ) -> Result<Option<String>, String> {
         if done_in(run).len() >= RUN_STEPS || self.age_of(run) >= RUN_LIMIT {
             return Ok(None);
         }
@@ -2505,9 +2647,10 @@ impl Manager {
         if NOT_ALONE.iter().any(|card| facts.verdict["card"] == *card) {
             return Ok(None);
         }
-        // What goes to the router was asked for by name, or it isn't done.
-        let offers: Vec<&str> =
-            facts.offers.iter().filter(|offer| !offer.needs_password).map(|offer| offer.action).collect();
+        let may = |offer: &&a3_fix::Offer| has_key || !offer.needs_password;
+        let mut offers: Vec<&str> = facts.offers.iter().filter(may).map(|offer| offer.action).collect();
+        let looks = has_key && self.can_look(cache, scan, &facts.first)?;
+        offers.extend(looks.then_some(a3_fix::LOOK_ROUTER));
         let before = run["before"].as_array().into_iter().flatten().filter_map(|step| step.as_str().map(String::from));
         let picked: Vec<String> = before.chain(done_in(run)).collect();
         let quick = facts.quick || run["changed"] == true;
@@ -2535,28 +2678,25 @@ impl Manager {
         run: &mut Value,
         step: &str,
         scan: &Scan,
-        key: Option<&RouterKey>,
+        key: &mut Option<RouterKey>,
     ) -> Result<Did, Problem> {
         if step == FULL_CHECK {
             return Ok(Did { checked: self.check_in_run(run, false)?, ..Did::default() });
         }
-        let report = cache.report(scan.id)?.unwrap_or_default();
-        let id = &report["problems"][0]["finding_id"];
-        // A verdict can stand for a problem of which A2 has no finding. Then the missing internet counts.
-        let findings = a3_fix::findings_of(cache, scan.id)?;
-        let its = findings.iter().find(|f| f["finding_id"] == *id);
-        let Some(finding) = its.or(findings.iter().find(|f| f["rule_id"] == "internet_unreachable")) else {
-            return Ok(Did::default());
-        };
+        if step == LOOK_ROUTER {
+            return self.look_inside(cache, run, scan, key);
+        }
+        let Some((id, finding)) = first_finding(cache, scan)? else { return Ok(Did::default()) };
+        let (id, finding) = (&id, &finding);
         let stop = || self.run_stopped();
         let limit = |most: Duration| most.min((RUN_LIMIT - self.age_of(run)).to_std().unwrap_or_default());
+        if let Some(action) = router_action(step) {
+            let Some(key) = key else { return Ok(Did::default()) };
+            let _lock = self.start_changing()?;
+            let (status, reason) = self.do_in_router(cache, finding, scan, action, key, &stop)?;
+            return Ok(self.router_in_run(cache, run, id, &scan.discovery["gateway"], action, status, reason));
+        }
         match step {
-            DO_RESTART => {
-                let Some(key) = key else { return Ok(Did::default()) };
-                let _lock = self.start_changing()?;
-                let (status, reason) = self.do_restart(cache, finding, scan, key, &stop)?;
-                Ok(self.restart_in_run(cache, run, id, &scan.discovery["gateway"], status, reason))
-            }
             "do:retest" => {
                 let _lock = self.start_changing()?;
                 let status = self.repair(cache, finding, &|_| false)?;
@@ -2586,6 +2726,82 @@ impl Manager {
         }
     }
 
+    /// Looks inside the router and lets A2 judge anew with what it says. Without an answer, or with a
+    /// password that it didn't take, the run goes on without the router.
+    fn look_inside(
+        &self,
+        cache: &Cache,
+        run: &mut Value,
+        scan: &Scan,
+        key: &mut Option<RouterKey>,
+    ) -> Result<Did, Problem> {
+        run["looked"] = Value::Null;
+        self.write_look(cache, scan.id, &Value::Null)?;
+        let found = &scan.discovery;
+        // After a restart the verdict offers no other, but the router can still be asked.
+        let may = router::can_look(&found["router"])
+            && [None, Some("twice")].contains(&a3_fix::blocked(cache, found)?)
+            && away_in(&run["home"], found).is_none();
+        let (Some(login), Some((_, finding)), true) = (key.as_ref(), first_finding(cache, scan)?, may) else {
+            self.report(scan.id)?;
+            return Ok(Did::default());
+        };
+        let stop = || self.run_stopped();
+        let lock = self.start_changing()?;
+        let job = |engine: &Engine, accepted: &dyn Fn()| engine.look_router(&finding, found, &login.login, accepted);
+        let (told, taken) = self.with_key(cache, &finding, found, login, &stop, &job)?;
+        drop(lock);
+        let told = match told {
+            Ok(told) => told,
+            Err(reason) => {
+                self.forget_wrong(found, login, reason)?;
+                if !taken {
+                    *key = None;
+                }
+                self.report(scan.id)?;
+                let away = (reason == router::Trouble::Stopped.name())
+                    .then(|| {
+                        let computer = self.machine.computer();
+                        let engine =
+                            Engine { pc: computer.as_ref(), cache, ask: &|_| false, say: &|_| {}, stop: &stop };
+                        engine.is_away(found)
+                    })
+                    .flatten();
+                return Ok(Did { reason: reason.into(), away, ..Did::default() });
+            }
+        };
+        let names_down = finding["rule_id"] == "dns_not_resolving" && found["internet"]["reachable"] == true;
+        // The servers that the router uses, except itself: that one is asked already.
+        let its: Vec<String> =
+            told["dns"].as_array().into_iter().flatten().filter_map(|ip| ip.as_str()).map(String::from).collect();
+        let others: Vec<String> = its.into_iter().filter(|ip| found["gateway"] != **ip).collect();
+        let answer =
+            (names_down && !others.is_empty()).then(|| !self.machine.computer().working_dns(&others).is_empty());
+        let seen = a2_rules::seen_inside(&told, names_down, answer);
+        let word = |question: &str| seen.iter().find(|(its, _)| *its == question).map(|(_, word)| *word);
+        let reason = word(a2_rules::NAMES_INSIDE).or(word(a2_rules::LINE_INSIDE)).unwrap_or_default();
+        run["looked"] = json!(seen.iter().copied().collect::<std::collections::BTreeMap<_, _>>());
+        self.write_look(cache, scan.id, &run["looked"])?;
+        self.report(scan.id)?;
+        Ok(Did { reason: reason.into(), ..Did::default() })
+    }
+
+    /// Writes what was seen inside the router to a check, or takes it away.
+    fn write_look(&self, cache: &Cache, scan_id: i64, looked: &Value) -> Result<(), String> {
+        for question in [a2_rules::LINE_INSIDE, a2_rules::NAMES_INSIDE, a2_rules::DHCP_INSIDE] {
+            cache.write_answer(scan_id, question, looked[question].as_str())?;
+        }
+        Ok(())
+    }
+
+    /// What a run has seen inside the router also counts for its next check, as long as it has sent
+    /// nothing there since.
+    fn keep_look(&self, cache: &Cache, scan_id: i64, scan: &Value) -> Result<(), String> {
+        let run = locked(&self.running.run).clone();
+        let here = run["running"] == true && away_in(&run["home"], scan).is_none();
+        if here && run["looked"].is_object() { self.write_look(cache, scan_id, &run["looked"]) } else { Ok(()) }
+    }
+
     /// A whole check, or a quick one that only looks whether it works now. False: it was stopped.
     fn check_in_run(&self, run: &mut Value, quick: bool) -> Result<bool, Problem> {
         let newest = || Ok::<_, String>(self.cache()?.scan_times(1)?.pop().map(|(id, _)| id));
@@ -2600,25 +2816,31 @@ impl Manager {
         Ok(after.is_some())
     }
 
-    /// Notes a restart like the one of the button, and says what it means for the run.
-    fn restart_in_run(
+    /// Notes a job in the router like the one of the button, and says what it means for the run.
+    #[allow(clippy::too_many_arguments)]
+    fn router_in_run(
         &self,
         cache: &Cache,
         run: &mut Value,
         finding_id: &Value,
         gateway: &Value,
+        action: &str,
         status: Status,
         reason: &str,
     ) -> Did {
         // If the disk is full, saving the run fails next, and says so.
-        let _ = self.note_restart(cache, finding_id, status, reason);
+        let _ = self.note_router(cache, finding_id, action, status, reason);
         let by_itself = status == Status::AlreadyGone;
-        let sent = [Status::Fixed, Status::NoHelp, Status::Unconfirmed].contains(&status);
-        if sent && reason != a3_fix::WORKS {
+        let nothing = [Status::Failed, Status::AlreadyGone, Status::NeedsYes];
+        let sent = !nothing.contains(&status);
+        if sent {
+            (run["looked"], run["sent"]) = (Value::Null, json!(true));
+        }
+        if sent && reason != a3_fix::WORKS && has_restarted(cache, action).unwrap_or(false) {
             run["restarted"] = gateway.clone();
         }
         Did {
-            works: by_itself || [a3_fix::SOLVED, a3_fix::WORKS].contains(&reason),
+            works: by_itself || WORKS_AGAIN.contains(&reason),
             by_itself,
             // It may have stopped because the problem had changed.
             changed: sent || reason == router::Trouble::Stopped.name(),
@@ -2638,13 +2860,16 @@ impl Manager {
 
     /// Looks what the step changed, and ends the run if that was the last one. Returns whether it did.
     fn step_over(&self, cache: &Cache, run: &mut Value, step: &str, did: Did) -> Result<bool, Problem> {
+        let in_router = router_action(step).is_some();
         let solved_by = match &did {
             // Nobody did anything.
             Did { by_itself: true, .. } => "",
-            _ if step == DO_RESTART && did.reason != a3_fix::SOLVED => "works",
+            _ if in_router && ![a3_fix::SOLVED, a3_fix::LINE_BACK].contains(&&*did.reason) => "works",
             _ => step,
         };
-        mark(run, step, if did.works { "yes" } else { "no" }, &did.reason);
+        // A look solves nothing, but it can succeed.
+        let seen = step == LOOK_ROUTER && run["looked"].is_object();
+        mark(run, step, if did.works || seen { "yes" } else { "no" }, &did.reason);
         run["changed"] = json!(did.changed || run["changed"] == true && !did.checked);
         run["solved_by"] = if did.works { json!(solved_by) } else { Value::Null };
 
@@ -2669,10 +2894,10 @@ impl Manager {
         }
         if self.run_stopped() {
             // What was sent to the router can't be taken back.
-            let sent = step == DO_RESTART && did.changed && did.reason == a3_fix::CUT_OFF;
+            let sent = in_router && did.changed && did.reason == a3_fix::CUT_OFF;
             if sent {
                 mark(run, step, "no", STILL_RESTARTING);
-            } else if !did.changed && !did.checked && (step != DO_RESTART || did.reason == a3_fix::CUT_OFF) {
+            } else if !did.changed && !did.checked && !seen && (!in_router || did.reason == a3_fix::CUT_OFF) {
                 mark(run, step, "skipped", STOPPED);
             }
             self.end_run(cache, run, STOPPED, if sent { STILL_RESTARTING } else { "" }, Value::Null);
@@ -2772,43 +2997,54 @@ impl Manager {
             scans.push(json!(id));
             run["scan_id"] = json!(id);
         }
-        // A wait or a check starts over, if AI1 still wants it.
-        if let Some(row) = picked_row(&mut run)
-            && let Some(picked) = row["picked"].as_array_mut()
-        {
-            picked.retain(|step| step["state"] != "now");
-        }
-        let cut_off = run["steps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|step| step["state"] == "now" && step["kind"] == "ready");
-        let resumed = if cut_off.is_some_and(|step| step["id"] == DO_RESTART) {
+        // The step that was going on in the router, if any.
+        let steps = run["steps"].as_array().into_iter().flatten();
+        let all = steps.flat_map(|step| std::iter::once(step).chain(step["picked"].as_array().into_iter().flatten()));
+        let cut_off = all.filter(|step| step["state"] == "now").find_map(|step| router_action(step["id"].as_str()?));
+        let resumed = if let Some(action) = cut_off {
             let last = run["last_fix"].as_i64();
-            let its = |fix: &Fix| fix.action == a3_fix::RESTART_ROUTER && last.is_none_or(|last| fix.id > last);
+            let its = |fix: &Fix| fix.action == action && last.is_none_or(|last| fix.id > last);
             match fix {
                 Some(fix) => {
                     let _lock = self.start_changing()?;
                     let (status, reason) = self.watch_again(&cache, &fix, &|| self.run_stopped());
                     let (id, gateway) = (json!(fix.finding_id), fix.details["gateway"].clone());
-                    Some(self.restart_in_run(&cache, &mut run, &id, &gateway, status, reason))
+                    Some(self.router_in_run(&cache, &mut run, &id, &gateway, action, status, reason))
                 }
                 // It was over, and only the run didn't know it yet.
                 None => cache.fixes(None, 20)?.into_iter().find(its).and_then(|fix| {
-                    let status = [Status::Fixed, Status::NoHelp, Status::Unconfirmed, Status::Failed];
-                    let status = status.into_iter().find(|status| status.name() == fix.status)?;
+                    let status = [
+                        Status::Fixed,
+                        Status::NoHelp,
+                        Status::Unconfirmed,
+                        Status::Failed,
+                        Status::RolledBack,
+                        Status::UndoFailed,
+                    ];
+                    // The app put the earlier DNS back, and was closed before it could say so.
+                    let status = if fix.status == "undone" {
+                        Status::NoHelp
+                    } else {
+                        status.into_iter().find(|status| status.name() == fix.status)?
+                    };
                     let reason = fix.details["reason"].as_str()?;
                     let never_sent = status == Status::Failed && reason == a3_fix::CUT_OFF;
                     let (id, gateway) = (json!(fix.finding_id), fix.details["gateway"].clone());
-                    (!never_sent).then(|| self.restart_in_run(&cache, &mut run, &id, &gateway, status, reason))
+                    (!never_sent).then(|| self.router_in_run(&cache, &mut run, &id, &gateway, action, status, reason))
                 }),
             }
         } else {
             None
         };
-        let resumed = resumed.map(|did| (DO_RESTART.to_string(), did));
-        if resumed.is_some() {
-            mark(&mut run, DO_RESTART, "no", "");
+        let resumed = resumed.zip(cut_off).map(|(did, action)| (format!("do:{action}"), did));
+        if let Some((step, _)) = &resumed {
+            mark(&mut run, step, "no", "");
+        }
+        // A wait or a check starts over, if AI1 still wants it. So does nothing in the router.
+        if let Some(row) = picked_row(&mut run)
+            && let Some(picked) = row["picked"].as_array_mut()
+        {
+            picked.retain(|step| step["state"] != "now");
         }
         leave_out_the_rest(&mut run, NOT_SENT);
         self.go_on(&cache, &mut run, None, resumed)
@@ -3730,6 +3966,19 @@ mod tests {
         slow: Mutex<Duration>,
         /// Waiting takes no real time.
         hurry: bool,
+        /// What a look inside the router says, as `router::look_inside` does.
+        told: Mutex<Value>,
+        /// The router's new line brings the internet back.
+        line_helps: bool,
+        /// Each job that it did, in order.
+        jobs: Mutex<Vec<&'static str>>,
+        /// Only names fail, until the router has another DNS or a restart helps.
+        names: bool,
+        /// What another DNS in the router leads to, and whether the earlier one could be put back.
+        dns_helps: bool,
+        goes_back: AtomicBool,
+        /// Those of the DNS servers that answer the phone.
+        dns_answers: Vec<&'static str>,
     }
 
     impl Home {
@@ -3753,7 +4002,18 @@ mod tests {
                 elsewhere: Default::default(),
                 slow: Default::default(),
                 hurry: false,
+                told: Mutex::new(json!({"line": null})),
+                line_helps: false,
+                jobs: Default::default(),
+                names: false,
+                dns_helps: false,
+                goes_back: true.into(),
+                dns_answers: vec!["1.1.1.1", "8.8.8.8"],
             })
+        }
+        fn restarts_now(&self) {
+            *self.restarted.lock().unwrap() = Some(self.time());
+            self.restarts.fetch_add(1, Ordering::SeqCst);
         }
         fn time(&self) -> Instant {
             *self.time.lock().unwrap()
@@ -3786,9 +4046,12 @@ mod tests {
             let router = json!({"brand": "TP-Link", "model": model, "firmware": null,
                                 "family": "tplink_gdpr", "kind": "pkcs1", "certain": true, "evidence": [],
                                 "supported": model.is_some(), "id": *self.0.id.lock().unwrap()});
+            let works = self.0.has_internet();
             json!({"gateway": gateway, "gateway_latency": {"received": received}, "router": router,
                    "dns_servers": ["192.168.1.1"],
-                   "internet": {"reachable": self.0.has_internet()},
+                   "dns_resolution": {"servers_tested": [{"server": "192.168.1.1", "working": works}],
+                                      "any_working": works, "raw_working": works},
+                   "internet": {"reachable": works || self.0.names},
                    "phone": {"api": self.0.api, "checked": "wifi", "wifi_on": true, "network": "7",
                              "wifi": {"open": if self.0.api < 31 { Value::Null } else { json!(false) }}}})
         }
@@ -3832,8 +4095,8 @@ mod tests {
         fn network(&self) -> Value {
             Value::Null
         }
-        fn working_dns(&self, _: &[String]) -> Vec<String> {
-            vec![]
+        fn working_dns(&self, servers: &[String]) -> Vec<String> {
+            servers.iter().filter(|ip| self.0.dns_answers.contains(&ip.as_str())).cloned().collect()
         }
         fn current(&self, _: &Difference) -> Result<Value, String> {
             Err("no".into())
@@ -3872,9 +4135,50 @@ mod tests {
             if !signed_in() {
                 return Err(router::Trouble::Stopped);
             }
-            *self.0.restarted.lock().unwrap() = Some(self.0.time());
-            self.0.restarts.fetch_add(1, Ordering::SeqCst);
+            self.0.jobs.lock().unwrap().push("restart");
+            self.0.restarts_now();
             Ok(())
+        }
+        fn in_router(
+            &self,
+            _: &a3_fix::Known,
+            login: &router::Login,
+            job: &a3_fix::Job,
+            signs_in: &dyn Fn() -> bool,
+            signed_in: &dyn Fn(&Value) -> bool,
+        ) -> Result<a3_fix::Did, router::Trouble> {
+            use a3_fix::Job;
+            if !signs_in() {
+                return Err(router::Trouble::Stopped);
+            }
+            self.0.logins.lock().unwrap().push(format!("{}:{}", login.username, login.password));
+            if login.password != self.0.password {
+                return Err(router::Trouble::WrongPassword);
+            }
+            let (name, kept) = match job {
+                Job::Look => ("look", Value::Null),
+                Job::Reconnect => ("line", Value::Null),
+                Job::Dns(router::Dns::Use(_)) => {
+                    ("dns", json!({"old": {"dns": "10.0.0.1"}, "ours": {"dns": "1.1.1.1"}}))
+                }
+                Job::Dns(_) => ("dns_back", Value::Null),
+            };
+            if !signed_in(&kept) {
+                return Err(router::Trouble::Stopped);
+            }
+            self.0.jobs.lock().unwrap().push(name);
+            Ok(match name {
+                "look" => a3_fix::Did::Told(self.0.told.lock().unwrap().clone()),
+                "line" => {
+                    self.0.internet.fetch_or(self.0.line_helps, Ordering::SeqCst);
+                    a3_fix::Did::Line(router::Again::Line)
+                }
+                "dns_back" if !self.0.goes_back.load(Ordering::SeqCst) => a3_fix::Did::Dns(router::DnsEnd::Unknown),
+                _ => {
+                    self.0.restarts_now();
+                    a3_fix::Did::Dns(router::DnsEnd::Done { restarts: true })
+                }
+            })
         }
         fn router_state(&self, _: &a3_fix::Known) -> a3_fix::RouterState {
             if self.0.elsewhere.load(Ordering::SeqCst) {
@@ -3889,7 +4193,8 @@ mod tests {
                 _ if self.0.dies => a3_fix::RouterState::Silent,
                 50..400 => a3_fix::RouterState::Silent,
                 _ => {
-                    self.0.internet.fetch_or(self.0.helps, Ordering::SeqCst);
+                    let dns = self.0.jobs.lock().unwrap().last().is_some_and(|job| *job == "dns");
+                    self.0.internet.fetch_or(if dns { self.0.dns_helps } else { self.0.helps }, Ordering::SeqCst);
                     a3_fix::RouterState::Back
                 }
             }
@@ -4744,10 +5049,7 @@ mod tests {
         assert_eq!(ai1_advisor::PICKER, a7_sync::cases::RULE);
         assert!(a7_sync::cases::PICKS.contains(&ai1_advisor::NONE));
         let done: Vec<&str> = ai1_advisor::ALONE.iter().filter_map(|step| step.strip_prefix("do:")).collect();
-        // A3 doesn't offer these yet. Once it does, a case has to know them too.
-        let (later, now): (Vec<&str>, Vec<&str>) =
-            done.into_iter().partition(|action| ["reconnect_line", "router_dns"].contains(action));
-        assert!(later.len() == 2 && now.len() == 2 && now.iter().all(|did| a7_sync::cases::TRIED.contains(did)));
+        assert!(done.iter().all(|did| a7_sync::cases::TRIED.contains(did)));
     }
 
     // ---- Helping others (A7) ----
@@ -5667,7 +5969,7 @@ mod tests {
         if end.is_object() {
             let states = rows(run);
             assert!(!states.iter().any(|row| row.ends_with("=now") || row.ends_with("=waiting")), "{states:?}");
-            let yes = states.iter().filter(|row| row.ends_with("=yes")).count();
+            let yes = states.iter().filter(|row| row.ends_with("=yes") && !row.starts_with(LOOK_ROUTER)).count();
             assert!(yes <= usize::from(end["kind"] == "solved"), "{run}");
             assert_eq!(end["open"].is_object(), ["only_you", "company"].iter().any(|kind| end["kind"] == *kind));
         }
@@ -5699,7 +6001,7 @@ mod tests {
         let offer = &state["run"];
         holds_together(offer);
         assert_eq!((&offer["can"], &offer["running"], &offer["id"]), (&json!(true), &json!(false), &Value::Null));
-        assert_eq!((rows(offer), &offer["by"]), (vec!["restart_router=waiting".to_string()], &json!("rules-1")));
+        assert_eq!((rows(offer), &offer["by"]), (vec!["look:router=waiting".to_string()], &json!("rules-1")));
         assert_eq!(offer["finding_id"], first(&state)["finding_id"]);
 
         // No: nothing happens, and it's still offered.
@@ -5728,11 +6030,12 @@ mod tests {
         m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin", "remember": true}));
         let said = until_over(&events);
         let run = end_of(&said);
-        assert_eq!(rows(&run), ["restart_router=yes"]);
+        assert_eq!(rows(&run), ["look:router=yes", "do:reconnect_line=no", "do:restart_router=yes"]);
         assert_eq!((&run["end"]["kind"], &run["end"]["by_step"]), (&json!("solved"), &json!("do:restart_router")));
         assert_eq!(run["end"]["text"]["en"], "The router was restarted, and the internet works again.");
-        assert_eq!(run["steps"][1]["state"], "skipped");
-        assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!(run["steps"][1]["state"], "yes");
+        assert_eq!(*home.jobs.lock().unwrap(), ["look", "line", "restart"]);
+        assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (3, 1));
         assert!(!said.iter().any(|e| e["type"] == "visited"), "the run tells it");
         let state = said.last().unwrap();
         assert_eq!((&state["report"]["status"], &state["checks"].as_array().unwrap().len()), (&json!("good"), &2));
@@ -5754,7 +6057,7 @@ mod tests {
         m.check(true, false).ok().unwrap();
         let (question, said) = run_it(&m, &events, json!({"without": true}));
         assert_eq!(question["restart"]["saved"], true);
-        assert_eq!(rows(&end_of(&said))[0], "restart_router=skipped");
+        assert_eq!(rows(&end_of(&said))[0], "look:router=skipped");
         assert_eq!(home.restarts.load(Ordering::SeqCst), 1);
         close(&folder, m);
     }
@@ -5771,7 +6074,7 @@ mod tests {
         m.handle(json!({"do": "answer", "without": true, "password": SECRET, "name": "admin"}));
         let said = until_over(&events);
         let run = end_of(&said);
-        assert_eq!(rows(&run), ["restart_router=skipped", "wait:line=yes"]);
+        assert_eq!(rows(&run), ["look:router=skipped", "wait:line=yes"]);
         assert_eq!((&run["end"]["kind"], &run["end"]["by_step"]), (&json!("solved"), &json!("wait:line")));
         assert!(run["end"]["text"]["en"].as_str().unwrap().contains("by itself"));
         assert!(home.logins.lock().unwrap().is_empty());
@@ -5782,12 +6085,13 @@ mod tests {
         let (folder, home, m, events) = faulty("gone", quick_home(false), false, None);
         home.internet.store(true, Ordering::SeqCst);
         let run = end_of(&run_it(&m, &events, typed()).1);
-        assert_eq!((rows(&run), &run["end"]["by_step"]), (vec!["restart_router=skipped".into()], &Value::Null));
+        let nothing = vec!["look:router=yes".to_string(), "do:reconnect_line=skipped".into()];
+        assert_eq!((rows(&run), &run["end"]["by_step"]), (nothing, &Value::Null));
         assert_eq!(
             (&run["end"]["kind"], run["end"]["text"]["en"].as_str()),
             (&json!("solved"), Some("The internet works again."))
         );
-        assert!(home.logins.lock().unwrap().is_empty());
+        assert_eq!(*home.jobs.lock().unwrap(), ["look"]);
         close(&folder, m);
     }
 
@@ -5802,8 +6106,10 @@ mod tests {
             let (folder, home, m, events) = faulty(&format!("no-{light:?}"), quick_home(false), false, light);
             let said = run_it(&m, &events, typed()).1;
             let run = end_of(&said);
-            assert_eq!(rows(&run), ["restart_router=no", "check:full=no", "wait:line=no"], "{light:?}");
-            let restart = &run["steps"][0]["said"]["en"];
+            let all =
+                ["look:router=yes", "do:reconnect_line=no", "do:restart_router=no", "check:full=no", "wait:line=no"];
+            assert_eq!(rows(&run), all, "{light:?}");
+            let restart = &run["steps"][1]["picked"][1]["said"]["en"];
             assert_eq!(restart, "The router was restarted, but there's still no internet.");
             let state = said.last().unwrap();
             let id = &first(state)["finding_id"];
@@ -5812,7 +6118,7 @@ mod tests {
             // The page's suggestion is the same one, and it counts as new: nobody has seen one yet.
             let advice = &first(state)["advice"];
             assert_eq!(advice["pick"], pick, "{light:?}");
-            assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+            assert_eq!(*home.jobs.lock().unwrap(), ["look", "line", "restart", "look"], "once more at the end");
 
             // A second run would only repeat it.
             assert_eq!(state["run"]["can"], false);
@@ -5845,13 +6151,206 @@ mod tests {
         close(&folder, m);
     }
 
+    /// What stands inside the router decides what comes next, and whether the fault is in it or above.
+    #[test]
+    fn the_look_decides() {
+        let line = |why: &str| json!({"line": "down", "kind": "pppoe", "why": why, "dns": [], "lan_dhcp": true});
+        for (why, card, who, said, end, view) in [
+            ("cable_out", "line_cable_out", json!("line"), "nothing is plugged", "only_you", "guide"),
+            ("login_refused", "line_refused", json!("company"), "the company refused", "company", "message"),
+        ] {
+            let (folder, home, m, events) = faulty(&format!("look-{why}"), quick_home(true), false, None);
+            *home.told.lock().unwrap() = line(why);
+            let said_all = run_it(&m, &events, typed()).1;
+            let run = end_of(&said_all);
+            assert_eq!(rows(&run), ["look:router=yes"], "{why}: nothing in the router can help");
+            assert!(run["steps"][0]["said"]["en"].as_str().unwrap().contains(said), "{run}");
+            assert_eq!((&run["end"]["kind"], &run["end"]["open"]["view"]), (&json!(end), &json!(view)), "{why}");
+            let state = said_all.last().unwrap();
+            let verdict = &first(state)["verdict"];
+            assert_eq!((&verdict["card"], &verdict["who"]), (&json!(card), &who));
+            assert!(verdict["message"]["en"].as_str().unwrap().contains(said), "the company hears it too");
+            assert_eq!((&state["run"]["can"], *home.jobs.lock().unwrap() == ["look"]), (&json!(false), true));
+            // The person changed something and checks again: what was seen then proves nothing now.
+            m.check(true, false).ok().unwrap();
+            let state = m.state().unwrap();
+            assert_eq!((&first(&state)["verdict"]["card"], &state["run"]["can"]), (&json!("ask_light"), &json!(true)));
+            close(&folder, m);
+        }
+        // Only the router's word, never an answer of a person.
+        let (folder, home, m, events) = faulty("look-line", quick_home(false), false, None);
+        *home.told.lock().unwrap() = line("no_answer");
+        let run = end_of(&run_it(&m, &events, typed()).1);
+        assert_eq!(rows(&run)[..2], ["look:router=yes", "do:reconnect_line=no"]);
+        let state = m.state().unwrap();
+        assert_eq!(
+            (&first(&state)["verdict"]["card"], &first(&state)["verdict"]["who"]),
+            (&json!("line_no_answer"), &Value::Null)
+        );
+        let id = state["report"]["scan_id"].as_i64().unwrap();
+        for question in ["router_line", "router_names", "router_dhcp", "restarted"] {
+            assert!(m.tell(id, question, None).is_err(), "{question}");
+        }
+        close(&folder, m);
+
+        let home = Home { line_helps: true, ..quick_home(false) };
+        let (folder, home, m, events) = faulty("look-again", home, false, None);
+        let run = end_of(&run_it(&m, &events, typed()).1);
+        assert_eq!(rows(&run), ["look:router=yes", "do:reconnect_line=yes"]);
+        assert_eq!(run["end"]["text"]["en"], "The router connected again, and the internet works.");
+        assert_eq!((home.jobs.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (2, 0));
+        close(&folder, m);
+    }
+
+    fn no_names(helps: bool) -> Home {
+        let told =
+            json!({"line": "up", "kind": "pppoe", "address": "private", "dns": ["10.9.9.9"], "dns_by_hand": false});
+        Home { names: true, dns_helps: helps, told: Mutex::new(told), ..quick_home(false) }
+    }
+
+    /// Only names fail: another DNS in the router, which goes back by itself if it doesn't help, and
+    /// with a tap in the history if it does.
+    #[test]
+    fn another_dns_in_a_run_and_back() {
+        let (folder, home, m, events) = faulty("dns", no_names(true), false, None);
+        let run = end_of(&run_it(&m, &events, typed()).1);
+        assert_eq!(rows(&run), ["look:router=yes", "do:router_dns=yes"]);
+        assert!(run["steps"][0]["said"]["en"].as_str().unwrap().contains("the company's DNS doesn't answer"), "{run}");
+        assert!(run["end"]["text"]["en"].as_str().unwrap().contains("another DNS now"));
+        let state = m.state().unwrap();
+        let entry = &state["history"][0];
+        assert_eq!((&entry["what"]["en"], &entry["can_undo"]), (&json!("Gave the router another DNS"), &json!(true)));
+
+        // Put back: a question, no password because it's saved, and a check after it.
+        let undo = json!({"do": "undo", "fix_id": entry["id"]});
+        for yes in [false, true] {
+            drain(&events);
+            m.handle(undo.clone());
+            let question = wait_for(&events, "question");
+            assert_eq!((&question["kind"], &question["saved"]), (&json!("restart"), &json!(true)));
+            assert!(question["text"]["en"].as_str().unwrap().contains("earlier DNS back"));
+            m.handle(json!({"do": "answer", "yes": yes}));
+            until_over(&events);
+        }
+        assert_eq!(*home.jobs.lock().unwrap(), ["look", "dns", "dns_back"]);
+        let state = m.state().unwrap();
+        assert!(state["history"].as_array().unwrap().iter().all(|entry| entry["can_undo"] == false));
+        assert_eq!(state["history"][0]["result"]["en"], "The router has its earlier DNS again.");
+        // There's nothing left to put back, and nothing else can be undone on a phone.
+        for id in [json!(1), entry["id"].clone(), json!(99)] {
+            m.handle(json!({"do": "undo", "fix_id": id}));
+            wait_for(&events, "error");
+        }
+        close(&folder, m);
+
+        // It doesn't help.
+        let (folder, home, m, events) = faulty("dns-no", no_names(false), false, None);
+        let run = end_of(&run_it(&m, &events, typed()).1);
+        assert_eq!(rows(&run)[..2], ["look:router=yes", "do:router_dns=no"]);
+        assert!(home.jobs.lock().unwrap().starts_with(&["look", "dns", "dns_back"]), "{:?}", home.jobs);
+        assert!(run["steps"][1]["picked"][0]["said"]["en"].as_str().unwrap().contains("put the earlier one back"));
+        assert!(home.restarts.load(Ordering::SeqCst) <= 2);
+        close(&folder, m);
+
+        // And it can't be put back at once.
+        let (folder, home, m, events) = faulty("dns-left", no_names(false), false, None);
+        home.goes_back.store(false, Ordering::SeqCst);
+        end_of(&run_it(&m, &events, json!({"password": SECRET, "name": "admin"})).1);
+        let state = m.state().unwrap();
+        let left = state["history"].as_array().unwrap().iter().find(|entry| entry["can_undo"] == true).unwrap();
+        assert!(left["result"]["en"].as_str().unwrap().contains("You can do that in History"), "{left}");
+        // At another router nothing is sent.
+        home.elsewhere.store(true, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        drain(&events);
+        m.handle(json!({"do": "undo", "fix_id": left["id"]}));
+        assert!(wait_for(&events, "error")["text"]["en"].as_str().unwrap().contains("Wi-Fi of that router"));
+        home.elsewhere.store(false, Ordering::SeqCst);
+        home.goes_back.store(true, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        drain(&events);
+        m.handle(json!({"do": "undo", "fix_id": left["id"]}));
+        assert_eq!(wait_for(&events, "question")["saved"], false, "it wasn't to be remembered");
+        m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin"}));
+        until_over(&events);
+        assert_eq!(home.jobs.lock().unwrap().last(), Some(&"dns_back"));
+        let state = m.state().unwrap();
+        assert!(state["history"].as_array().unwrap().iter().all(|entry| entry["can_undo"] == false));
+        close(&folder, m);
+    }
+
+    /// A button of its own for each job in the router, with the same sheet.
+    #[test]
+    fn one_job_in_the_router_by_a_button() {
+        let (folder, home, m, events) =
+            faulty("line-button", Home { line_helps: true, ..quick_home(false) }, false, None);
+        let id = first(&m.state().unwrap())["finding_id"].clone();
+        drain(&events);
+        m.handle(json!({"do": "fix", "finding_id": id, "action": "router_dns"}));
+        assert!(wait_for(&events, "error")["technical"].as_str().unwrap().contains("isn't offered"));
+        m.handle(json!({"do": "fix", "finding_id": id, "action": "reconnect_line"}));
+        let question = wait_for(&events, "question");
+        assert!(question["text"]["en"].as_str().unwrap().contains("connect to the internet again"), "{question}");
+        m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin"}));
+        let said = until_over(&events);
+        assert!(said.iter().any(|event| event["type"] == "visited" && event["status"] == "fixed"));
+        assert_eq!(*home.jobs.lock().unwrap(), ["line"]);
+        close(&folder, m);
+    }
+
+    /// Whatever stands in a router's pages: only fixed words of it go on. Here a look gives back far
+    /// more than `router::look_inside` ever does.
+    #[test]
+    fn nothing_secret_from_inside_the_router_goes_anywhere() {
+        const SECRETS: [&str; 4] = ["hussein@isp-marker", "ppp-pass-marker", "wifi-pass-marker", "SN-MARKER-77"];
+        let [user, pass, wifi, serial] = SECRETS;
+        for names in [false, true] {
+            let (folder, home, m, events) =
+                faulty(&format!("secret-{names}"), if names { no_names(true) } else { quick_home(false) }, false, None);
+            *home.told.lock().unwrap() = json!({
+                "line": if names { "up" } else { "down" }, "kind": "pppoe", "why": "login_refused", "dns": ["10.9.9.9", user],
+                "username": user, "password": pass, "wifi": {"key": wifi}, "serial": serial, "address": serial});
+            let said = run_it(&m, &events, typed()).1;
+            end_of(&said);
+            let clean = |what: &str, text: String| {
+                for secret in SECRETS {
+                    assert!(!text.contains(secret), "{what}: {secret}");
+                }
+            };
+            said.iter().for_each(|event| clean("an event", event.to_string()));
+            clean("the page", m.state().unwrap().to_string());
+            let cache = m.cache().unwrap();
+            clean("the run", cache.kept(RUN).unwrap().unwrap().to_string());
+            for fix in cache.fixes(None, 99).unwrap() {
+                clean("A6", fix.details.to_string());
+            }
+            for scan in cache.scans(9).unwrap() {
+                clean("A6", format!("{} {}", scan.discovery, cache.answers(scan.id).unwrap()));
+                // What a case and a model get are only signs, the card and what was tried.
+                let facts = m.facts_of(&cache, &scan).unwrap();
+                clean(
+                    "the signs",
+                    facts
+                        .map(|facts| format!("{:?} {:?} {}", facts.signs, facts.tried, facts.answers))
+                        .unwrap_or_default(),
+                );
+            }
+            m.handle(json!({"do": "export"}));
+            for lang in [Lang::En, Lang::Ar] {
+                clean("the report", m.export(lang, false).unwrap());
+            }
+            drop(cache);
+            close(&folder, m);
+        }
+    }
+
     /// A wrong password is no reason to give up the rest, and there's no second try.
     #[test]
     fn a_wrong_password_goes_on_without_the_restart() {
         let (folder, home, m, events) = faulty("wrong", quick_home(true), false, None);
         let wrong = json!({"password": "nonsense", "name": "admin", "remember": true});
         let run = end_of(&run_it(&m, &events, wrong.clone()).1);
-        assert_eq!(rows(&run), ["restart_router=no", "check:full=no", "wait:line=no"]);
+        assert_eq!(rows(&run), ["look:router=no", "check:full=no", "wait:line=no"]);
         assert!(run["steps"][0]["said"]["en"].as_str().unwrap().contains("didn't accept the password"));
         assert_eq!(run["end"]["open"]["pick"], "ask:light");
         assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 0));
@@ -5859,9 +6358,9 @@ mod tests {
         // It can be tried again, until A3's own limit: no more than 3 sign-ins a day.
         for left in [true, false] {
             let state = m.state().unwrap();
-            assert!(rows(&json!({"steps": state["run"]["steps"]}))[0].starts_with("restart_router"));
+            assert!(rows(&json!({"steps": state["run"]["steps"]}))[0].starts_with("look:router"));
             let run = end_of(&run_it(&m, &events, wrong.clone()).1);
-            assert_eq!(rows(&run), ["restart_router=no"], "{left}: only the router is left");
+            assert_eq!(rows(&run), ["look:router=no"], "{left}: only the router is left");
         }
         assert_eq!(home.logins.lock().unwrap().len(), 3);
         m.check(true, false).ok().unwrap();
@@ -5957,7 +6456,7 @@ mod tests {
             assert!(when.elapsed() < Duration::from_millis(1000), "{at}: {:?}", when.elapsed());
             // One that was on its way at that very moment may still arrive.
             let now = (home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst));
-            assert!(now.0 <= 1 && now.1 <= 1 && now.0 >= logins && now.1 >= restarts, "{at}");
+            assert!(now.0 <= logins + 1 && now.1 <= 1 && now.0 >= logins && now.1 >= restarts, "{at}");
             ends.insert(format!(
                 "{} {}",
                 run["end"]["kind"],
@@ -5978,19 +6477,31 @@ mod tests {
     /// nothing to the router, and comes to an end.
     #[test]
     fn a_run_goes_on_after_the_app_was_closed() {
-        let copies: Arc<Mutex<Vec<(PathBuf, Value, usize)>>> = Default::default();
-        let (from, home) = (folder("run-killed"), Arc::new(quick_home(false)));
+        closed_at_each_moment("line", "do:restart_router", &|| quick_home(false));
+    }
+
+    /// The same while the router gets another DNS: that one can still be put back later.
+    #[test]
+    fn a_run_goes_on_after_the_app_was_closed_during_the_dns() {
+        closed_at_each_moment("dns", "do:router_dns", &|| no_names(false));
+    }
+
+    fn closed_at_each_moment(name: &str, step: &str, new_home: &dyn Fn() -> Home) {
+        type Copy = (PathBuf, Value, Vec<&'static str>);
+        let copies: Arc<Mutex<Vec<Copy>>> = Default::default();
+        let (from, home) = (folder(&format!("run-killed-{name}")), Arc::new(new_home()));
+        let its_name = name.to_string();
         let (send, events) = channel();
         let (send, kept, its_home, its_folder) = (Mutex::new(send), copies.clone(), home.clone(), from.clone());
         let emit: Emit = Box::new(move |event| {
             if event["type"] == "run" || event["type"] == "repair" && event["step"].is_string() {
                 let mut all = kept.lock().unwrap();
-                let to = folder(&format!("run-killed-{}", all.len()));
+                let to = folder(&format!("run-killed-{its_name}-{}", all.len()));
                 std::fs::create_dir_all(&to).unwrap();
                 for file in std::fs::read_dir(&its_folder).unwrap().flatten() {
                     std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
                 }
-                all.push((to, event.clone(), its_home.restarts.load(Ordering::SeqCst) as usize));
+                all.push((to, event.clone(), its_home.jobs.lock().unwrap().clone()));
             }
             drop(send.lock().unwrap().send(event));
         });
@@ -6002,9 +6513,11 @@ mod tests {
         let copies = std::mem::take(&mut *copies.lock().unwrap());
         assert!(copies.len() >= 7, "{}", copies.len());
         let mut kinds = std::collections::BTreeSet::new();
-        for (n, (folder, event, sent)) in copies.into_iter().enumerate() {
-            let home = Arc::new(quick_home(false));
-            if sent > 0 {
+        for (n, (folder, event, jobs)) in copies.into_iter().enumerate() {
+            let home = Arc::new(new_home());
+            let job = if name == "dns" { "dns" } else { "restart" };
+            let sent = jobs.contains(&job);
+            if sent {
                 *home.restarted.lock().unwrap() = Some(home.time());
             }
             let (m, events) = open(&folder, HomePhone(home.clone()));
@@ -6020,12 +6533,16 @@ mod tests {
             };
             holds_together(&run);
             assert!(home.logins.lock().unwrap().is_empty() && home.restarts.load(Ordering::SeqCst) == 0, "{n}");
-            assert_eq!(run["end"]["kind"], "only_you", "{n}: {run}");
-            // It knows whether the restart was sent.
-            let restart = rows(&run)[0].clone();
-            assert_eq!(restart, if sent > 0 { "restart_router=no" } else { "restart_router=skipped" }, "{n}: {event}");
+            assert!(["only_you", "company"].iter().any(|kind| run["end"]["kind"] == *kind), "{n}: {run}");
+            // It knows whether the restart was sent, and never picks it again.
+            let restart = rows(&run).into_iter().find(|row| row.starts_with(step));
+            assert_eq!(restart.is_some(), sent, "{n}: {event}");
+            assert!(restart.iter().all(|row| row.ends_with("=no")), "{n}: {restart:?}");
             kinds.insert(restart);
-            assert!(m.cache().unwrap().fixes(None, 9).unwrap().iter().all(|fix| fix.status != "started"), "{n}");
+            let fixes = m.cache().unwrap().fixes(None, 9).unwrap();
+            assert!(fixes.iter().all(|fix| fix.status != "started"), "{n}");
+            let left = sent && name == "dns" && !jobs.contains(&"dns_back");
+            assert_eq!(fixes.iter().filter(|fix| a3_fix::can_undo(fix)).count(), usize::from(left), "{n}: {event}");
             assert_eq!(m.state().unwrap()["notice"], Value::Null, "{n}");
             close(&folder, m);
         }
@@ -6048,7 +6565,7 @@ mod tests {
         let state = m.state().unwrap();
         assert_eq!((&state["busy"], &state["run"]["end"]["kind"]), (&json!(false), &json!("cut_off")));
         holds_together(&state["run"]);
-        assert_eq!(home.logins.lock().unwrap().len(), 1);
+        assert_eq!(home.logins.lock().unwrap().len(), 4);
         close(&folder, m);
     }
 
@@ -6062,7 +6579,7 @@ mod tests {
     /// that isn't noted, and the app is free again.
     #[test]
     fn a_full_disk_in_the_middle_of_a_run() {
-        for (at, helps) in (0..7).flat_map(|at| [(at, true), (at, false)]) {
+        for (at, helps) in (0..14).flat_map(|at| [(at, true), (at, false)]) {
             let (folder, home, m, events) = faulty(&format!("full-{at}-{helps}"), quick_home(helps), false, None);
             drain(&events);
             m.handle(auto(&m));
@@ -6099,7 +6616,7 @@ mod tests {
             }
             let state = said.last().unwrap();
             holds_together(&state["run"]);
-            assert!(!m.is_running() && home.logins.lock().unwrap().len() <= 1);
+            assert!(!m.is_running() && home.logins.lock().unwrap().len() <= 4);
             let restarts = home.restarts.load(Ordering::SeqCst);
             assert!(restarts <= 1);
             if let Some(error) = said.iter().find(|event| event["type"] == "error") {
@@ -6129,11 +6646,10 @@ mod tests {
         }
         let state = m.state().unwrap();
         assert_eq!(first(&state)["restart"]["blocked"]["id"], "twice");
-        assert!(rows(&state["run"]).is_empty() && state["run"]["can"] == true);
-        let (question, said) = run_it(&m, &events, typed());
-        assert!(question["restart"].is_null() && question["without"].is_null());
-        assert!(question["about"]["en"].as_str().unwrap().contains("nothing is changed"));
-        assert_eq!(rows(&end_of(&said)), ["check:full=no", "wait:line=no"]);
+        // A look restarts nothing, so it's still possible.
+        assert_eq!((rows(&state["run"]), &state["run"]["can"]), (vec!["look:router=waiting".into()], &json!(true)));
+        let said = run_it(&m, &events, json!({"without": true})).1;
+        assert_eq!(rows(&end_of(&said)), ["look:router=skipped", "check:full=no", "wait:line=no"]);
         assert_eq!(home.restarts.load(Ordering::SeqCst), 2);
         close(&folder, m);
 
@@ -6145,14 +6661,14 @@ mod tests {
         let report = cache.report(scan.id).unwrap().unwrap();
         let mut run = h.m.plan_run(&cache, &scan, &report["problems"][0]).unwrap();
         run["started_at"] = json!(h.m.machine.now().to_rfc3339());
-        assert!(h.m.next_in_run(&cache, &mut run.clone(), &scan).unwrap().is_some());
+        assert!(h.m.next_in_run(&cache, &mut run.clone(), &scan, false).unwrap().is_some());
         *h.clock.lock().unwrap() += chrono::TimeDelta::minutes(15);
-        assert_eq!(h.m.next_in_run(&cache, &mut run.clone(), &scan).unwrap(), None);
+        assert_eq!(h.m.next_in_run(&cache, &mut run.clone(), &scan, false).unwrap(), None);
         *h.clock.lock().unwrap() -= chrono::TimeDelta::hours(5); // A clock that was set back.
-        assert!(h.m.next_in_run(&cache, &mut run.clone(), &scan).unwrap().is_some());
+        assert!(h.m.next_in_run(&cache, &mut run.clone(), &scan, false).unwrap().is_some());
         let done = json!({"id": "x", "state": "no", "reason": ""});
         picked_row(&mut run).unwrap()["picked"] = json!(vec![done; RUN_STEPS]);
-        assert_eq!(h.m.next_in_run(&cache, &mut run, &scan).unwrap(), None);
+        assert_eq!(h.m.next_in_run(&cache, &mut run, &scan, false).unwrap(), None);
         drop(cache);
         h.end();
     }
@@ -6229,7 +6745,7 @@ mod tests {
         while m.busy.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!(*home.jobs.lock().unwrap(), ["look", "line", "restart", "look"]);
         close(&folder, m);
     }
 

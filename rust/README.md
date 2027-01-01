@@ -9,18 +9,18 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.22.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.4.0, which [recognises the router](#recognising-the-router) and can restart it, and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
-| A2 Rule Engine | `a2_rules.rs` v0.17.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
-| A3 Fix Engine | `a3_fix.rs` v0.7.0 | New, no Python version. See below |
+| A1 Discovery | `a1_discovery.rs` v0.22.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.5.0, which [recognises the router](#recognising-the-router), and for A3 [does things in it](#in-the-router), and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
+| A2 Rule Engine | `a2_rules.rs` v0.18.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
+| A3 Fix Engine | `a3_fix.rs` v0.8.0 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A5 Report Generator | `a5_report.rs` v0.7.0 | New. Explains everything in plain English and Arabic |
+| A5 Report Generator | `a5_report.rs` v0.8.0 | New. Explains everything in plain English and Arabic |
 | A6 Encrypted Cache | `a6_cache.rs` v0.10.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers, verdicts, finished faults and newer cards |
-| A7 Sync | `a7_sync.rs` v0.1.1 | New, only on a phone. [Learning from cases](#learning-from-cases). Off until there's a server |
-| AI1 Advisor | `ai1_advisor.rs` v0.3.0 | New, only on a phone. [What to try next](#what-to-try-next). Rules written by hand, no language model |
-| Credential Manager | `credential_manager.rs` v0.3.0 | New. Keeps router logins. Only the phone uses them, to [restart the router](#restarting-the-router) |
-| Manager | `manager.rs` v0.7.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
+| A7 Sync | `a7_sync.rs` v0.1.2 | New, only on a phone. [Learning from cases](#learning-from-cases). Off until there's a server |
+| AI1 Advisor | `ai1_advisor.rs` v0.4.0 | New, only on a phone. [What to try next](#what-to-try-next). Rules written by hand, no language model |
+| Credential Manager | `credential_manager.rs` v0.3.0 | New. Keeps router logins. Only the phone uses them, [in the router](#in-the-router) |
+| Manager | `manager.rs` v0.8.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
-| Phone app | `phone.rs` + `phone.html` v0.5.0 | New. The same on Android |
+| Phone app | `phone.rs` + `phone.html` v0.6.0 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `data/drawings.svg`, a drawing for each step;
@@ -173,18 +173,57 @@ honestly how it ended. Nothing is ever sent twice. If Android ends the app meanw
 - While it's typed and used, the password is in the memory of the page, of Java and of Rust. Nobody can wipe it there reliably.
 - If the phone goes to another Wi-Fi or a VPN starts meanwhile, the app can't see whether the restart helped, and says so.
 
+### In the router
+
+In an [auto fix](#auto-fix) the app signs in to the router with the password that the person typed or saved, and does up to four
+things there. **All of it has only been tried with pretend routers, never with a real one.** There is no lock for that: Ammar
+wants it for every router whose family the app is certain about.
+
+| Family | Look | Connect again | Another DNS | Restart |
+|---|---|---|---|---|
+| `tplink_rpm`, `tplink_cgi`, `tplink_gdpr` | yes | yes | yes | yes |
+| `tplink_luci` | yes | with DHCP; with PPPoE only kind `sg` | yes | yes |
+| `tplink_c80` | yes | yes | no | yes |
+| `tplink_mr` | yes | on a cable with DHCP, without a SIM | no | yes |
+| `tenda_ac`, `tenda_n_old` | yes | no | yes | yes |
+| `tenda_n`, `tplink_deco` | yes | no | no | yes |
+| `tenda_stok` | only its address and DHCP | no | no | yes |
+
+A "no" means that we don't know for sure how that family wants it, and a guess that changes a setting isn't tried.
+
+- **Look** (`look:router`) is always first. It changes nothing, and reads only fixed things: whether the line is up, whether
+  something is plugged in, whether the company refused the login or didn't answer, the kind of the address, the DNS servers,
+  whether the DHCP server is on, and how many devices there are. The cards then say "nothing is plugged in", "the company
+  refuses the router's login", "the company doesn't answer", "the router's DNS" or "the company's DNS". A router that says
+  nothing about this leaves the earlier verdict. What it said counts until the person's next check.
+- **Secrets**: names and passwords of the line, Wi-Fi passwords and serial numbers that stand in a reply are dropped where it's
+  read. They are never kept, shown, logged or sent, also not in an error. Tests look for them everywhere.
+- **Connect again**: the router ends its line and starts it. No setting is changed and no PPPoE password is sent back. A router
+  that wouldn't take this without one is left alone.
+- **Another DNS**, only if names don't work and plain addresses do. It changes what the router's DHCP server hands out to the
+  devices, nothing else. First everything is read; if a field is missing or the DHCP server is off, nothing is sent. The
+  earlier values are noted in A6 before the change. What was read goes back with only the DNS changed, and is read again. The
+  router then restarts, so that all devices get it. If it didn't help, the app puts the earlier one back by itself. If it
+  helped, "Undo" in the history does that later, unless somebody else has changed it since.
+- **If the router answers strangely after a change**, the app tries once to put the earlier DNS back. If it can't tell what is
+  in it now, it says so, and the history offers the way back.
+- **Each of these is a sign-in of its own**, with all rules of the [restart](#restarting-the-router): one try, never a second guess
+  of a password, only the router's private address, a fixed list of paths. They share its limits: 3 sign-ins that didn't get in, and
+  2 restarts a day, also those after another DNS.
+
 ### Auto fix
 
 "Start auto fix" does, after one yes, everything that the app can do by itself for the fault on the screen, one step after
 the other, until the internet works or nothing is left. Then it says what it did, and what the person or the company must do.
 
-- **The steps**, in this order, and only those that fit: restart the router, wait for a router that is starting (4 minutes at
-  most), let Android test the Wi-Fi again, check everything, and watch whether the line comes back (2 minutes). For a router
-  that the app can't restart only the last ones are left, so there it mostly looks and waits.
-- **All limits stay**: the restart is the same one as above, with its password, its counts and its one yes. It can be left out
-  ("Start without the restart"). No step comes twice within 24 hours for one fault. At most 6 picked steps or 15 minutes.
+- **The steps**, and only those that fit: look inside the router, let it connect again, give it another DNS, restart it, wait for a
+  router that is starting (4 minutes at most), let Android test the Wi-Fi again, check everything, and watch whether the line comes
+  back (2 minutes). If the router says that its cable is out or that the company refuses it, nothing more is done in it. For a
+  router that the app can't sign in to only the last ones are left, so there it mostly looks and waits.
+- **All limits stay**, see [In the router](#in-the-router), and it's one yes with one password for all of them. The question says what
+  is read and what may be changed. The router can be left out ("Start without the router"). No step comes twice within 24 hours for one fault. At most 6 picked steps or 15 minutes.
 - **"Solved" only after a check** at home that found internet and no fault any more. If the line came back by itself, it says so.
-- **Stop** works within a second. Only a sign-in on its way is finished first, and then no restart is sent. One that was sent
+- **Stop** works within a second. Only a sign-in on its way is finished first, and then nothing is sent after it. What was sent
   can't be called back, and the app says so.
 - **If Android ends the app**, it goes on at the next start within 10 minutes, and never sends anything to the router again.
   It only works while the app is open.
@@ -198,7 +237,7 @@ It's `auto_fix` in `manager.rs`. Which step is next comes from `ai1_advisor.rs` 
 After a check on a phone, the first thing people read is whose fault it is: the phone, the router, the line to the
 house, the internet company, the signal, the data bundle or the mobile company, and what to do about it. No AI is
 involved. A2 turns the scan and the person's answers into signs ("the router answers", "nothing behind it does", "the
-LOS light is red"), goes down the 39 cards in `data/cards.json`, and takes the first whose signs are all there.
+LOS light is red"), goes down the 44 cards in `data/cards.json`, and takes the first whose signs are all there.
 
 - **Certain, probably, or not clear.** Only a direct sign makes it certain, such as a red LOS light or airplane mode. If
   two causes fit, the app blames nobody and asks one question. The picture then shows a cut wire, and the company as
@@ -249,11 +288,12 @@ of what's possible (`choices`) and picks one (`pick`). It works on every phone, 
   nobody had tuned anything for, the rules picked well in 17, E2B in 15 at best (and once something forbidden), E4B in 12. A model would
   also be a download of 2.6 GB. `tests/ai/try_model.py` compares any other one, and only `pick` would be replaced.
 - **For training a smaller one**, `ai1_advisor --prompt -` turns situations into the very text that a model gets on the phone.
-  `tests/ai/prompts.jsonl` has 22 of them. Nothing in the app uses it yet.
+  `tests/ai/prompts.jsonl` has 26 of them. Nothing in the app uses it yet.
 - **The training** is in `tests/ai/train/`: `simulate.py` invents faults in homes, and `train.py` trains FunctionGemma 270M with
   them and makes the phone's file. The workflow `AI training` does all of it when it is started by hand, or by a change of `run.txt` there, and says whether the model passed. All the
   chances in `simulate.py` are our guesses, so a model learns no more than those. By the 20 held-out situations, even the
-  simulator itself picks well in only 13, where the rule has 17. `e2b_colab.ipynb` does the same for the large model.
+  simulator itself picks well in only 13, where the rule has 17. Since `look:router` and the signs from inside the router, a model that was
+  trained earlier doesn't know everything that it's asked: train it anew before it's used. `e2b_colab.ipynb` does the same for the large model.
 
 ### Learning from cases
 
@@ -304,12 +344,12 @@ ends our app with them, it repeats that one test once and says so. Our own crash
 ## Recognising the router
 
 `router.rs` finds out the brand, model and family of the router without a password. A1 saves it as `router` in the scan; on
-a phone only while it's on Wi-Fi or a cable, without a VPN. `supported` says whether the app could [restart
-it](#restarting-the-router). Only the phone uses that, the app on a computer doesn't.
+a phone only while it's on Wi-Fi or a cable, without a VPN. `supported` says whether the app could [do
+something in it](#in-the-router). Only the phone uses that, the app on a computer doesn't.
 
 It asks the gateway's private address on port 80 and nothing else: `/`, `/login.html`, `/index.html`, one ordinary page that
 the front page leads to on the same router, how a Tenda's login works, and the questions with which a TP-Link shows its public
-key, its certificate and its model before a login. It never logs in. At most two questions run at a time, each reply is cut at
+key, its certificate and its model before a login. For this it never logs in. At most two questions run at a time, each reply is cut at
 256 KB, and everything together takes 10 seconds at most.
 
 In a short check on a phone it's asked too, but never if it's silent.
@@ -449,7 +489,9 @@ it on all three systems. It needs `cargo build --features self-test`, which is n
 - A3's automatic put-back after a lost connection is tested with a pretend computer only, not by really losing one.
 - If Administrator rights come from another person's account, the Windows proxy A3 sees is that person's.
 - A4 can switch firewall rules off on Windows only, and can turn a Mac's proxy off but not on.
-- A4 covers this computer only. No router setting is read or changed; a phone can only restart the router.
+- A4 covers this computer only. In the router only its DNS can be changed, by A3 on a phone, and put back.
+- Nothing that the app does [in a router](#in-the-router) has been tried with a real one.
+- An app from before cards version 5 refuses newer cards, because it doesn't know their signs, and keeps its own.
 - The Wi-Fi radio switch hasn't been tried on a real Windows computer with Wi-Fi yet. Test it carefully.
 - A7 and AI1 are for the phone. The computer's window shows neither them nor the verdict yet.
 - The server has only run on GitHub's test machines, never on a rented one, and no real phone has sent a case.

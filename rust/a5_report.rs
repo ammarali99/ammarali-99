@@ -8,9 +8,12 @@
 //! rollbacks (A4) from A6, and saves the report there. It never talks to the
 //! other engines, and uses no internet: every text is a template in this file.
 //!
-//! VERSION: 0.7.0
+//! VERSION: 0.8.0
 //!
 //! CHANGELOG
+//! 0.8.0 -- The words for looking inside the router, for letting it connect again and for
+//!          another DNS in it: questions, ends, history, and what the router says about its
+//!          line. The question of the auto fix run says what is read there and what may change.
 //! 0.7.0 -- The words of the auto fix run on a phone: its question, its steps, and how each of
 //!          them and the whole run ended.
 //!          Every step of a phone's report has the name of its drawing (`draw`): the card's own,
@@ -54,7 +57,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
 
 /// The same text in both languages.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1029,6 +1032,124 @@ pub fn describe_restart() -> Restart {
     }
 }
 
+/// The question before something else in the router. `action` is A3's name for it. For a restart
+/// it's `describe_restart`.
+pub fn describe_in_router(action: &str) -> Restart {
+    match action {
+        "reconnect_line" => Restart {
+            button: t("Connect the router again", "أعد اتصال الراوتر"),
+            what: t("Let the router connect to the internet again?", "هل تريد أن يتصل الراوتر بالإنترنت من جديد؟"),
+            about: t(
+                "Everyone on this Wi-Fi will be offline for about 1 minute, or 3 if the router has to restart. No setting \
+                 is changed.",
+                "سينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي دقيقة، أو 3 دقائق إذا احتاج الراوتر إلى إعادة التشغيل. \
+                 لن يتغير أي إعداد.",
+            ),
+        },
+        "router_dns" => Restart {
+            button: t("Give the router another DNS", "ضع DNS آخر في الراوتر"),
+            what: t("Change the DNS in the router?", "هل تريد تغيير DNS في الراوتر؟"),
+            about: t(
+                "DNS finds websites by their name. The app keeps the present one in mind and sets another. Then the \
+                 router restarts, so everyone on this Wi-Fi is offline for about 3 minutes. If it doesn't help, the app \
+                 puts the earlier one back. You can also do that later, in History.",
+                "خدمة DNS تجد المواقع بأسمائها. يحفظ التطبيق الإعداد الحالي ويضع غيره. ثم يعيد الراوتر التشغيل، فينقطع \
+                 الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. إذا لم يفد ذلك، يعيد التطبيق الإعداد السابق. ويمكنك أن \
+                 تفعل ذلك لاحقاً من السجل.",
+            ),
+        },
+        "router_dns_back" => Restart {
+            button: t("Put it back", "أعده كما كان"),
+            what: t("Put the router's earlier DNS back?", "هل تريد إعادة DNS السابق في الراوتر؟"),
+            about: t(
+                "The router restarts after that, so everyone on this Wi-Fi is offline for about 3 minutes.",
+                "يعيد الراوتر التشغيل بعد ذلك، فينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق.",
+            ),
+        },
+        _ => describe_restart(),
+    }
+}
+
+/// How something in the router ended, or why nothing was done. `reason` is a word of `Trouble`,
+/// or one of `RESTART_ENDS` or `ROUTER_ENDS` in A3.
+pub fn describe_router_end(action: &str, reason: &str) -> Text {
+    match (action, reason) {
+        ("restart_router", reason) => describe_restart_end(reason),
+        ("router_dns", "solved") => t(
+            "The router has another DNS now, and the internet works again. In History you can put the earlier one back.",
+            "في الراوتر الآن DNS آخر، وعاد الإنترنت للعمل. يمكنك إعادة السابق من السجل.",
+        ),
+        ("router_dns_back", "dns_back") => t("The router has its earlier DNS again.", "عاد DNS السابق إلى الراوتر."),
+        (_, "looked") => {
+            t("The app looked inside the router and changed nothing.", "نظر التطبيق داخل الراوتر ولم يغيّر شيئاً.")
+        }
+        (_, "line_back") => {
+            t("The router connected again, and the internet works.", "اتصل الراوتر من جديد وعاد الإنترنت.")
+        }
+        (_, "line_still_down") => {
+            t("The router connected again, but there's still no internet.", "أعاد الراوتر الاتصال، لكن الإنترنت لم يعد.")
+        }
+        (_, "dns_back") => {
+            t("Another DNS didn't help, so the app put the earlier one back.", "لم يفد DNS الآخر، فأعاد التطبيق السابق.")
+        }
+        (_, "dns_left") => t(
+            "Another DNS didn't help, and the app couldn't put the earlier one back yet. You can do that in History.",
+            "لم يفد DNS الآخر، ولم يتمكن التطبيق من إعادة السابق بعد. يمكنك فعل ذلك من السجل.",
+        ),
+        (_, "dns_unknown") => t(
+            "The router answered strangely, so the app can't tell which DNS it uses now. Look at its settings page.",
+            "كان رد الراوتر غريباً، لذلك لا يعرف التطبيق أي DNS يستخدم الآن. انظر في صفحة إعداداته.",
+        ),
+        (_, "dns_other") => t(
+            "Somebody else has changed the router's DNS since then, so the app left it as it is.",
+            "غيّر شخص آخر DNS في الراوتر بعد ذلك، فتركه التطبيق كما هو.",
+        ),
+        (_, "not_possible") => t(
+            "This doesn't work with this router or its settings. Nothing was changed.",
+            "لا يمكن هذا مع هذا الراوتر أو إعداداته. لم يتغير شيء.",
+        ),
+        (_, "line_off") => t(
+            "The router ended its line and doesn't answer any more. Unplug it for 30 seconds and plug it back in.",
+            "أنهى الراوتر اتصاله ولم يعد يرد. افصله عن الكهرباء 30 ثانية ثم أعد توصيله.",
+        ),
+        (_, "not_understood" | "refused") => t(
+            "The app doesn't know this router well enough for that.",
+            "لا يعرف التطبيق هذا الراوتر جيداً بما يكفي لذلك.",
+        ),
+        (_, "stopped") => t(
+            "The phone changed its network, or the problem changed, so the app stopped. Check again.",
+            "غيّر الهاتف شبكته أو تغيّرت المشكلة، فتوقف التطبيق. افحص مرة أخرى.",
+        ),
+        (_, reason) => describe_restart_end(reason),
+    }
+}
+
+/// What was done in the router, for the history. Only what is certain counts as done.
+fn describe_router_done(action: &str, reason: &str) -> Text {
+    let done = match action {
+        "look_router" => reason == "looked",
+        "reconnect_line" => ["line_back", "line_still_down", "solved", "no_internet", "not_back"].contains(&reason),
+        "router_dns" => ["solved", "dns_back", "dns_left", "dns_other", "not_back"].contains(&reason),
+        "router_dns_back" => reason == "dns_back",
+        _ => return describe_restart_done(reason),
+    };
+    match (action, done) {
+        ("look_router", true) => t("Looked inside the router", "النظر داخل الراوتر"),
+        ("look_router", false) => t("Tried to look inside the router", "محاولة النظر داخل الراوتر"),
+        ("reconnect_line", true) => t("Let the router connect again", "إعادة اتصال الراوتر"),
+        ("reconnect_line", false) => t("Tried to let the router connect again", "محاولة إعادة اتصال الراوتر"),
+        ("router_dns", true) => t("Gave the router another DNS", "وضع DNS آخر في الراوتر"),
+        ("router_dns", false) => t("Tried to give the router another DNS", "محاولة وضع DNS آخر في الراوتر"),
+        (_, true) => t("Put the router's earlier DNS back", "إعادة DNS السابق في الراوتر"),
+        (_, false) => t("Tried to put the router's earlier DNS back", "محاولة إعادة DNS السابق في الراوتر"),
+    }
+}
+
+/// A3's `IN_ROUTER`.
+fn is_in_router(action: &str) -> bool {
+    ["restart_router", "look_router", "reconnect_line", "router_dns", "router_dns_back"].contains(&action)
+}
+
 /// How a restart ended, or why there was none. `reason` is a word of `Trouble`, or one
 /// of `RESTART_ENDS` in A3. Without one it has no end.
 pub fn describe_restart_end(reason: &str) -> Text {
@@ -1273,6 +1394,10 @@ pub fn describe_action(action: &str, what: &str, changes: &Value) -> Text {
     };
     match action {
         "restart_router" => t("Restarted the router", "إعادة تشغيل الراوتر"),
+        "look_router" => describe_router_done(action, "looked"),
+        "reconnect_line" => describe_router_done(action, "line_back"),
+        "router_dns" => describe_router_done(action, "solved"),
+        "router_dns_back" => describe_router_done(action, "dns_back"),
         "retest" => t("Let Android test this network again", "جعل أندرويد يفحص هذه الشبكة من جديد"),
         "visit_wifi_panel" | "visit_wifi" => t("Opened the Wi-Fi settings", "فتح إعدادات الواي فاي"),
         "visit_airplane" => t("Opened airplane mode", "فتح وضع الطيران"),
@@ -1396,6 +1521,7 @@ pub fn describe_status(status: &str) -> Text {
             "جعل ذلك الاتصال أسوأ، فتمت إعادة كل شيء كما كان.",
         ),
         "failed" => t("It didn't work.", "لم ينجح ذلك."),
+        "looked" => t("Looked, and changed nothing.", "تم النظر دون تغيير أي شيء."),
         "undo-failed" => t(
             "Something went wrong, and a setting could not be put back. Try Undo again.",
             "حدث خطأ ولم نتمكن من إعادة أحد الإعدادات. حاول التراجع مرة أخرى.",
@@ -1436,8 +1562,8 @@ pub fn describe_status_on_phone(status: &str) -> Text {
 
 /// How this repair ended. What only a phone does is told in a phone's words.
 fn describe_end(fix: &Fix) -> Text {
-    if fix.action == "restart_router" {
-        describe_restart_end(field(&fix.details, "reason"))
+    if is_in_router(&fix.action) && fix.status != "undone" {
+        describe_router_end(&fix.action, field(&fix.details, "reason"))
     } else if fix.action == "retest" || fix.action.starts_with("visit_") {
         describe_status_on_phone(&fix.status)
     } else {
@@ -1506,6 +1632,28 @@ pub fn describe_sign(sign: &str) -> Option<Text> {
             "The router says it has no connection to the internet company.",
             "يقول الراوتر إنه غير متصل بشركة الإنترنت.",
         ),
+        "line_cable_out" => (
+            "The router says: nothing is plugged into the internet port.",
+            "يقول الراوتر: لا شيء موصول في منفذ الإنترنت.",
+        ),
+        "line_login_refused" => (
+            "The router says: the company refused the line's name or password.",
+            "يقول الراوتر: رفضت الشركة اسم الخط أو كلمة مروره.",
+        ),
+        "line_no_answer" => (
+            "The router says: it asks the company for a connection, and nobody answers.",
+            "يقول الراوتر: يطلب الاتصال من الشركة ولا أحد يرد.",
+        ),
+        "router_dns_bad" => (
+            "The line works, but the router's DNS doesn't find the websites.",
+            "الخط يعمل، لكن خدمة DNS في الراوتر لا تجد المواقع.",
+        ),
+        "company_dns_bad" => {
+            ("The line works, but the company's DNS doesn't answer.", "الخط يعمل، لكن خدمة DNS لدى الشركة لا ترد.")
+        }
+        "router_dhcp_off" => {
+            ("The router gives out no addresses (DHCP is off).", "الراوتر لا يوزع العناوين (خدمة DHCP مطفأة).")
+        }
         "told_red" => ("The LOS light is red.", "ضوء LOS أحمر."),
         "told_no_red" => ("The LOS light isn't red.", "ضوء LOS ليس أحمر."),
         "told_restarted" => ("The router was restarted, and it didn't help.", "أُعيد تشغيل الراوتر ولم يفد ذلك."),
@@ -1883,8 +2031,8 @@ pub fn describe_advice(
             let question = describe_question(id, &verdict["wifi"]);
             json!({"head": next, "title": question["text"], "question": question})
         }
-        "do" if id == "restart_router" => {
-            let restart = describe_restart();
+        "do" if is_in_router(id) => {
+            let restart = describe_in_router(id);
             json!({"head": next, "title": restart.button, "text": restart.about, "button": restart.button})
         }
         "do" => {
@@ -1974,6 +2122,14 @@ pub fn describe_run_step(step: &str, by_model: bool) -> Value {
             ),
             t("Restarting the router...", "جارٍ إعادة تشغيل الراوتر..."),
         ),
+        "look:router" => (
+            t("Look inside the router", "انظر داخل الراوتر"),
+            t(
+                "The app signs in and reads how the line is. It changes nothing.",
+                "يدخل التطبيق إلى الراوتر ويقرأ حالة الخط، ولا يغيّر شيئاً.",
+            ),
+            t("Looking inside the router...", "جارٍ النظر داخل الراوتر..."),
+        ),
         "do:reconnect_line" => (
             t("Connect the router to the internet again", "أعد اتصال الراوتر بالإنترنت"),
             t(
@@ -1985,8 +2141,8 @@ pub fn describe_run_step(step: &str, by_model: bool) -> Value {
         "do:router_dns" => (
             t("Give the router other name servers (DNS)", "ضع في الراوتر خوادم أسماء أخرى (DNS)"),
             t(
-                "This changes one setting in the router. It can be put back.",
-                "يغيّر هذا إعداداً واحداً في الراوتر، ويمكن إرجاعه.",
+                "This changes one setting in the router. If it doesn't help, the app puts it back.",
+                "يغيّر هذا إعداداً واحداً في الراوتر. إذا لم يفد، يعيده التطبيق كما كان.",
             ),
             t("Changing the router's name servers...", "جارٍ تغيير خوادم الأسماء في الراوتر..."),
         ),
@@ -2021,6 +2177,7 @@ pub fn describe_run_step(step: &str, by_model: bool) -> Value {
 /// How a step ended. `state` is "yes", "no" or "skipped", and `reason` a word of the manager, or of
 /// `describe_restart_end` for a restart.
 pub fn describe_run_said(step: &str, state: &str, reason: &str) -> Option<Text> {
+    let action = step.strip_prefix("do:").unwrap_or_default();
     Some(match (state, reason) {
         ("skipped", "without") => t("Left out, as you wanted.", "تُركت كما أردت."),
         ("skipped", "not_sent") => t("The app was closed before this.", "أُغلق التطبيق قبل هذه الخطوة."),
@@ -2031,7 +2188,9 @@ pub fn describe_run_said(step: &str, state: &str, reason: &str) -> Option<Text> 
             "You stopped it. The router may still be restarting.",
             "أوقفتها أنت. قد يكون الراوتر ما زال يعيد التشغيل.",
         ),
-        ("no" | "yes", reason) if step == "do:restart_router" && !reason.is_empty() => describe_restart_end(reason),
+        ("yes", found) if step == "look:router" => describe_look(found),
+        ("no", reason) if step == "look:router" => describe_router_end("look_router", reason),
+        ("no" | "yes", reason) if is_in_router(action) && !reason.is_empty() => describe_router_end(action, reason),
         ("yes", _) => match step {
             "wait:line" => t("The internet came back by itself.", "عاد الإنترنت من نفسه."),
             "wait:router" => t("The router has started, and it works again.", "اكتمل تشغيل الراوتر وعاد كل شيء للعمل."),
@@ -2051,11 +2210,35 @@ pub fn describe_run_said(step: &str, state: &str, reason: &str) -> Option<Text> 
     })
 }
 
+/// What the app saw inside the router: one of the words that A2's `seen_inside` has for it.
+pub fn describe_look(found: &str) -> Text {
+    let sign = match found {
+        "router_bad" => "router_dns_bad",
+        "company_bad" => "company_dns_bad",
+        "cable_out" => "line_cable_out",
+        "login_refused" => "line_login_refused",
+        "no_answer" => "line_no_answer",
+        "up" => "wan_up",
+        "down" => "wan_down",
+        "up_private" => {
+            return t(
+                "The router says: I'm connected to the box before me.",
+                "يقول الراوتر: أنا متصل بالجهاز الذي قبلي.",
+            );
+        }
+        _ => "",
+    };
+    let silent = || t("The router didn't say how its line is.", "لم يقل الراوتر كيف حال الخط.");
+    describe_sign(sign).unwrap_or_else(silent)
+}
+
 /// How a run ended. `kind`: "solved", "only_you", "company", "stopped" or "cut_off". `word`: for
 /// "solved" the step that did it, for "company" whom to tell, otherwise why.
 pub fn describe_run_end(kind: &str, word: &str) -> Text {
     match (kind, word) {
         ("solved", "do:restart_router") => describe_restart_end("solved"),
+        ("solved", "do:reconnect_line") => describe_router_end("reconnect_line", "line_back"),
+        ("solved", "do:router_dns") => describe_router_end("router_dns", "solved"),
         ("solved", "wait:line") => {
             t("The internet came back by itself. The app only watched.", "عاد الإنترنت من نفسه. التطبيق راقب فقط.")
         }
@@ -2102,14 +2285,20 @@ pub fn describe_no_run(why: &str) -> Text {
     }
 }
 
-/// The question before a run. `restarts`: the router is restarted first, and that can be left out.
+/// The question before a run. `restarts`: the app signs in to the router and may restart it, and that can be
+/// left out.
 pub fn describe_run_question(restarts: bool) -> Value {
     let about = if restarts {
         t(
-            "The app restarts your router, then checks everything, and watches whether the internet comes back. Everyone on \
-             this Wi-Fi will be offline for about 3 minutes. No setting is changed. You can stop it at any time.",
-            "يعيد التطبيق تشغيل الراوتر، ثم يفحص كل شيء ويراقب إن كان الإنترنت سيعود. سينقطع الإنترنت عن كل من يستخدم هذه \
-             الشبكة لحوالي 3 دقائق. لن يتغير أي إعداد. يمكنك إيقافه في أي وقت.",
+            "The app signs in to your router and reads how the internet line is, which DNS it uses and how many devices it \
+             has. Names and passwords that stand there aren't kept. So it sees whether the fault is in the router or after \
+             it. Then it may let the router connect again or restart it: everyone on this Wi-Fi is offline for about 3 \
+             minutes. If only the names of websites aren't found, it may change one setting, the router's DNS, and puts it \
+             back if that doesn't help. You can stop it at any time.",
+            "يدخل التطبيق إلى الراوتر ويقرأ حالة خط الإنترنت، وأي DNS يستخدم، وكم جهازاً متصلاً به. لا يحتفظ بالأسماء وكلمات \
+             المرور الموجودة هناك. هكذا يرى إن كان العطل في الراوتر أو بعده. ثم قد يجعل الراوتر يتصل من جديد أو يعيد تشغيله: \
+             ينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. إذا كانت أسماء المواقع وحدها لا تعمل، فقد يغيّر إعداداً \
+             واحداً هو DNS في الراوتر، ويعيده كما كان إذا لم يفد ذلك. يمكنك إيقافه في أي وقت.",
         )
     } else {
         t(
@@ -2118,7 +2307,7 @@ pub fn describe_run_question(restarts: bool) -> Value {
             "يفحص التطبيق كل شيء ويراقب إن كان الإنترنت سيعود. يستغرق ذلك بضع دقائق ولا يتغير أي شيء. يمكنك إيقافه في أي وقت.",
         )
     };
-    let without = restarts.then(|| t("Start without the restart", "ابدأ دون إعادة التشغيل"));
+    let without = restarts.then(|| t("Start without the router", "ابدأ دون الراوتر"));
     json!({"text": t("Start the auto fix?", "هل تريد بدء الإصلاح التلقائي؟"), "about": about,
            "yes": t("Start", "ابدأ"), "without": without})
 }
@@ -2320,7 +2509,7 @@ fn change(fix: &Fix) -> Value {
         _ => describe_end(fix),
     };
     let what = match fix.action.as_str() {
-        "restart_router" => describe_restart_done(field(&fix.details, "reason")),
+        action if is_in_router(action) => describe_router_done(action, field(&fix.details, "reason")),
         action => describe_action(action, field(&fix.details, "what"), &fix.details["changes"]),
     };
     json!({
@@ -2828,7 +3017,9 @@ mod tests {
             a3,
             r#"(?m)^(?:pub )?const (?:SOLVED|WORKS|NO_INTERNET|NOT_BACK|OTHER_NETWORK|VPN_ON|STILL_ON|CUT_OFF): &str = "([a-z_]+)";"#,
         );
-        let troubles = find(router, r#"Trouble::\w+ => "([a-z_]+)","#);
+        let mut troubles = find(router, r#"Trouble::\w+ => "([a-z_]+)","#);
+        // A restart needs nothing that could be impossible, and ends no line.
+        troubles.retain(|word| !["not_possible", "line_off"].contains(&word.as_str()));
         assert_eq!((ends.len(), troubles.len()), (8, 8));
         ends.extend(troubles);
         let mut seen = std::collections::HashSet::new();
@@ -2852,6 +3043,59 @@ mod tests {
         for text in [describe_restart().button, describe_restart().what, describe_restart().about] {
             for_a_phone(&json!(text), "question");
         }
+    }
+
+    /// The same for a look, for the line and for the DNS.
+    #[test]
+    fn everything_in_the_router_has_words() {
+        let (a3, router) = (include_str!("a3_fix.rs"), include_str!("router.rs"));
+        let find = |source: &str, pattern: &str| -> Vec<String> {
+            let found = regex::Regex::new(pattern).unwrap();
+            found.captures_iter(source).map(|c| c[1].to_string()).collect()
+        };
+        let actions = find(
+            a3,
+            r#"(?m)^pub const (?:RESTART_ROUTER|LOOK_ROUTER|RECONNECT_LINE|ROUTER_DNS|ROUTER_DNS_BACK): &str = "([a-z_]+)";"#,
+        );
+        let ends = find(
+            a3,
+            r#"(?m)^pub const (?:LOOKED|LINE_BACK|LINE_STILL_DOWN|DNS_BACK|DNS_LEFT|DNS_UNKNOWN|DNS_OTHER): &str = "([a-z_]+)";"#,
+        );
+        let troubles = find(router, r#"Trouble::\w+ => "([a-z_]+)","#);
+        assert_eq!((actions.len(), ends.len(), troubles.len()), (5, 7, 10));
+        let cut_off = describe_restart_end("cut_off");
+        for action in &actions {
+            assert!(is_in_router(action));
+            for_a_phone(&json!(describe_action(action, "", &json!([]))), action);
+            let question = describe_in_router(action);
+            for text in [question.button, question.what, question.about] {
+                for_a_phone(&json!(text), action);
+            }
+            for reason in ends.iter().chain(&troubles).filter(|_| action != "restart_router") {
+                let text = describe_router_end(action, reason);
+                for_a_phone(&json!(text), reason);
+                assert_ne!(text, cut_off, "{action} {reason}");
+                for_a_phone(&json!(describe_router_done(action, reason)), action);
+            }
+            // Nothing is claimed that wasn't done.
+            assert!(describe_router_done(action, "wrong_password").en.starts_with("Tried to "), "{action}");
+        }
+        for word in a2_words_of_a_look() {
+            let text = describe_look(word);
+            for_a_phone(&json!(text), word);
+            assert_eq!(text == describe_look(""), word == "off", "{word}");
+        }
+        // Only what the person put back themselves isn't told as a repair that failed.
+        let back = Fix { action: "router_dns".into(), details: json!({"reason": "dns_back"}), ..fix(1, "x", "undone") };
+        assert_eq!(describe_end(&back), describe_status("undone"));
+    }
+
+    /// The words of A2's answers from inside the router.
+    fn a2_words_of_a_look() -> Vec<&'static str> {
+        ["LINE_INSIDE => &[", "NAMES_INSIDE => &[", "DHCP_INSIDE => &["]
+            .iter()
+            .flat_map(|one| words(one, "]"))
+            .collect()
     }
 
     /// A router that comes back with another address looks like another network. One that
@@ -3133,7 +3377,7 @@ mod tests {
     #[test]
     fn every_word_of_a_run_has_a_sentence() {
         let steps = ["restart_router", "reconnect_line", "router_dns", "retest"].map(|step| format!("do:{step}"));
-        let others = ["ai", "check:full", "wait:router", "wait:line"].map(String::from);
+        let others = ["ai", "look:router", "check:full", "wait:router", "wait:line"].map(String::from);
         for step in steps.iter().chain(&others) {
             for by_model in [false, true] {
                 let its = describe_run_step(step, by_model);
@@ -3154,8 +3398,17 @@ mod tests {
         }
         assert!(describe_run_step("do:explode", false).is_null());
         for kind in ["solved", "only_you", "company", "stopped", "cut_off"] {
-            for word in ["", "do:restart_router", "wait:line", "mobile", "still_restarting", "other_network", "vpn_on"]
-            {
+            for word in [
+                "",
+                "do:restart_router",
+                "do:reconnect_line",
+                "do:router_dns",
+                "wait:line",
+                "mobile",
+                "still_restarting",
+                "other_network",
+                "vpn_on",
+            ] {
                 for_a_phone(&json!(describe_run_end(kind, word)), kind);
             }
         }

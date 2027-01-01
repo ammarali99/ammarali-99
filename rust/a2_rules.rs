@@ -16,9 +16,12 @@
 //! whose signs are all there. A card is only data. What a sign means, and which
 //! signs exist, is decided here.
 //!
-//! VERSION: 0.17.0
+//! VERSION: 0.18.0
 //!
 //! CHANGELOG
+//! 0.18.0 -- What the router says about its line when the app has signed in to it
+//!           (`seen_inside`): six new signs, which weigh more than what it says over UPnP.
+//!           Five new cards say whether the fault is the router or above it.
 //! 0.17.0 -- Each step of a card names its drawing (`PICTURES`): format 4. Cards of format 3
 //!           still work, and a drawing that this app doesn't know is left out. The router
 //!           without power is three steps, and "Check again" is none: that's the button.
@@ -70,7 +73,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
-pub const VERSION: &str = "0.16.0";
+pub const VERSION: &str = "0.18.0";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";
@@ -1274,7 +1277,7 @@ const WEAK_WIFI: f64 = -75.0;
 /// Every sign that a card can ask for, besides four kinds with a word behind them:
 /// `problem:` and a rule means that this problem was found and is more than a note, `note:`
 /// that it's only a note. `brand:` and `family:` say which router it is.
-pub const SIGNS: [&str; 39] = [
+pub const SIGNS: [&str; 45] = [
     "on_wifi",
     "off_wifi",
     "hotspot",
@@ -1313,6 +1316,12 @@ pub const SIGNS: [&str; 39] = [
     "link_up",
     "wan_up",
     "wan_down",
+    "line_cable_out",
+    "line_login_refused",
+    "line_no_answer",
+    "router_dns_bad",
+    "company_dns_bad",
+    "router_dhcp_off",
     "android_happy",
 ];
 
@@ -1365,12 +1374,57 @@ pub fn allowed_answers(question: &str) -> &'static [&'static str] {
         "home_seen" => &["yes", "no"],
         "light" => &["red", "fine", "none"],
         RESTARTED => &["yes"],
+        LINE_INSIDE => &["up", "up_private", "down", "cable_out", "login_refused", "no_answer"],
+        NAMES_INSIDE => &["router_bad", "company_bad"],
+        DHCP_INSIDE => &["off"],
         _ => &[],
     }
 }
 
 /// Not a question for a person: the app writes it down when it has restarted the router.
 pub const RESTARTED: &str = "restarted";
+/// Nor are these: what the app saw in the router's own pages, as `seen_inside` puts it.
+pub const LINE_INSIDE: &str = "router_line";
+pub const NAMES_INSIDE: &str = "router_names";
+pub const DHCP_INSIDE: &str = "router_dhcp";
+
+/// Whether the app writes this answer down, and no person.
+pub fn is_own_answer(question: &str) -> bool {
+    [RESTARTED, LINE_INSIDE, NAMES_INSIDE, DHCP_INSIDE].contains(&question)
+}
+
+/// What a look inside the router (`router::look_inside`) says, as answers: fixed words without
+/// an address. `names_down`: plain addresses work and names don't. `its_dns`: whether the DNS
+/// servers that the router uses answer this phone, None if that wasn't asked.
+pub fn seen_inside(look: &Value, names_down: bool, its_dns: Option<bool>) -> Vec<(&'static str, &'static str)> {
+    let mut seen = Vec::new();
+    // With an address of its own on a PPPoE line, or a public one, it's the company that answers.
+    let to_company = look["kind"] == "pppoe" || look["address"] == "public";
+    let line = match (look["line"].as_str(), look["why"].as_str()) {
+        (Some("up"), _) => Some(if to_company { "up" } else { "up_private" }),
+        (Some("down" | "trying"), Some("cable_out")) => Some("cable_out"),
+        (Some("down" | "trying"), Some("login_refused")) => Some("login_refused"),
+        (Some("down" | "trying"), Some("no_answer" | "no_address")) => Some("no_answer"),
+        (Some("down" | "trying"), _) => Some("down"),
+        _ => None,
+    };
+    seen.extend(line.map(|line| (LINE_INSIDE, line)));
+    if names_down && look["line"] == "up" {
+        // Servers that answer the phone answer the router too, so then it's the router that
+        // doesn't pass it on. And dead ones that a person typed in aren't the company's.
+        let bad = match its_dns {
+            Some(true) => Some("router_bad"),
+            Some(false) if look["dns_by_hand"] == true => Some("router_bad"),
+            Some(false) => Some("company_bad"),
+            None => None,
+        };
+        seen.extend(bad.map(|bad| (NAMES_INSIDE, bad)));
+    }
+    if look["lan_dhcp"] == false {
+        seen.push((DHCP_INSIDE, "off"));
+    }
+    seen
+}
 
 /// The Wi-Fi networks this phone used before, the likeliest home first: the most
 /// frequent, and of those the latest. `scans` are earlier ones, newest first. A
@@ -1513,9 +1567,18 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
     let (status, address) = (text(&upnp["connection_status"]), text(&upnp["external_ip"]));
     let real = address.is_some_and(|ip| ip.parse().is_ok_and(|ip: IpAddr| !ip.is_unspecified()));
     let connected = status == Some("Connected");
-    let link_down = upnp["link_status"] == "Down" && !connected && !real;
+    // What its own pages say about the line weighs more than that.
+    let inside = text(&answers[LINE_INSIDE]).filter(|_| on_wifi);
+    let link_down = match inside {
+        Some(line) => line == "cable_out",
+        None => upnp["link_status"] == "Down" && !connected && !real,
+    };
     mark(link_down, "link_down");
-    mark(upnp["link_status"] == "Up", "link_up");
+    let link_up = match inside {
+        Some(line) => ["up", "up_private", "login_refused"].contains(&line),
+        None => upnp["link_status"] == "Up",
+    };
+    mark(link_up, "link_up");
     // Behind another router or a fibre box with an address of its own, "Connected" only
     // means the wire to that. Some companies give out private addresses too, but then
     // one look at the light tells more than a wrong guess.
@@ -1523,8 +1586,18 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
         IpAddr::V4(ip) => !ip.is_private() && !ip.is_link_local() && !ip.is_loopback(),
         IpAddr::V6(ip) => !ip.is_unique_local() && !ip.is_unicast_link_local() && !ip.is_loopback(),
     });
-    mark(connected && real && outside, "wan_up");
-    mark(!link_down && (status.is_some() && !connected || address.is_some() && !real), "wan_down");
+    let (wan_up, wan_down) = match inside {
+        Some(line) => (line == "up", ["down", "login_refused", "no_answer"].contains(&line)),
+        None => (connected && real && outside, status.is_some() && !connected || address.is_some() && !real),
+    };
+    mark(wan_up, "wan_up");
+    mark(!link_down && wan_down, "wan_down");
+    mark(inside == Some("cable_out"), "line_cable_out");
+    mark(inside == Some("login_refused"), "line_login_refused");
+    mark(inside == Some("no_answer"), "line_no_answer");
+    mark(on_wifi && told("router_names=router_bad"), "router_dns_bad");
+    mark(on_wifi && told("router_names=company_bad"), "company_dns_bad");
+    mark(on_wifi && told("router_dhcp=off"), "router_dhcp_off");
     mark(phone["validated"] == true && down, "android_happy");
     signs
 }
@@ -1867,6 +1940,10 @@ const ALWAYS_KNOWN: [&str; 16] = [
     "sim_locked",
 ];
 
+/// What only a look inside the router tells. Without one nothing speaks for it.
+const ONLY_INSIDE: [&str; 6] =
+    ["line_cable_out", "line_login_refused", "line_no_answer", "router_dns_bad", "company_dns_bad", "router_dhcp_off"];
+
 /// Whether a sign that isn't there could still be so, because the app just couldn't see it.
 fn could_be_so(sign: &str, signs: &[String]) -> bool {
     let holds = |other: &str| signs.iter().any(|s| s == other);
@@ -1879,6 +1956,7 @@ fn could_be_so(sign: &str, signs: &[String]) -> bool {
     let known_router = signs.iter().any(|s| s.starts_with("brand:") || s.starts_with("family:"));
     // Nobody said it, A2 didn't find it, or it's another router.
     !sign.starts_with("told_")
+        && !ONLY_INSIDE.contains(&sign)
         && !sign.contains(':')
         && !ALWAYS_KNOWN.contains(&sign)
         && !OPPOSITES.iter().any(against)
@@ -1959,7 +2037,7 @@ impl Card {
             && within(&self.place, &PLACES)
             && [CRITICAL, WARNING].contains(&self.severity.as_str())
             && within(&self.tell, &TELL)
-            && self.question.as_deref().is_none_or(|q| q != RESTARTED && !allowed_answers(q).is_empty());
+            && self.question.as_deref().is_none_or(|q| !is_own_answer(q) && !allowed_answers(q).is_empty());
         // As long as a case has room for.
         let its_name = word(&self.id) && self.id.len() <= 40;
         if !words || !its_name || !self.finding.iter().all(|rule| PROBLEMS.contains(&rule.as_str())) {
@@ -2038,7 +2116,7 @@ pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value
         f["rule_id"].as_str().is_some_and(|r| COVERED.contains(&r)) || finding.is_some_and(|id| *id == f["finding_id"])
     });
     let known = |(question, answer): &(&String, &Value)| {
-        *question != RESTARTED && answer.as_str().is_some_and(|a| allowed_answers(question.as_str()).contains(&a))
+        !is_own_answer(question) && answer.as_str().is_some_and(|a| allowed_answers(question.as_str()).contains(&a))
     };
     let goal = match () {
         _ if holds("goal_home") => Some("home"),
@@ -2495,7 +2573,7 @@ mod tests {
         );
         // Every question that a card asks is among them.
         assert!(built_in().cards.iter().filter_map(|c| c.question.as_deref()).all(|q| QUESTIONS.contains(&q)));
-        assert_eq!((check(BUILT_IN.as_bytes()), library_version()), (Ok(4), 4));
+        assert_eq!((check(BUILT_IN.as_bytes()), library_version()), (Ok(5), 5));
         assert_eq!(words["pictures"], json!(PICTURES));
         assert!(check(b"{}").is_err() && check(&[0xFF]).is_err());
     }
@@ -2531,7 +2609,7 @@ mod tests {
     #[test]
     fn a_library_with_a_mistake_is_refused() {
         let good = include_str!("data/cards.json");
-        assert_eq!(Library::read(good).unwrap().cards.len(), 39);
+        assert_eq!(Library::read(good).unwrap().cards.len(), 44);
         let with = |change: &dyn Fn(&mut Value)| {
             let mut library: Value = serde_json::from_str(good).unwrap();
             change(&mut library);
@@ -2728,12 +2806,94 @@ mod tests {
     fn which_cards_restart_the_router() {
         let library = built_in();
         let restarts: Vec<&str> = library.cards.iter().filter(|c| c.restart).map(|c| c.id.as_str()).collect();
-        assert_eq!(restarts, ["company_up", "company_light", "line_or_company", "ask_light", "names"]);
+        assert_eq!(
+            restarts,
+            [
+                "line_no_answer",
+                "company_up",
+                "company_light",
+                "line_or_company",
+                "ask_light",
+                "router_names",
+                "company_names",
+                "names"
+            ]
+        );
         for card in library.cards.iter().filter(|c| c.restart) {
             assert!(card.show.iter().any(|s| s == "told_restarted"), "{}", card.id);
             assert!(card.all.iter().any(|s| s == "router_answers" || s == "on_wifi"), "{}", card.id);
         }
         assert_eq!(allowed_answers(RESTARTED), ["yes"]);
+    }
+
+    /// Fixed words, and nothing else of what the router said.
+    #[test]
+    fn what_the_router_says_inside() {
+        let up = json!({"line": "up", "kind": "pppoe", "address": "private", "dns": ["10.0.0.1"], "lan_dhcp": true});
+        assert_eq!(seen_inside(&up, false, None), [("router_line", "up")]);
+        assert_eq!(seen_inside(&up, true, Some(true)), [("router_line", "up"), ("router_names", "router_bad")]);
+        assert_eq!(seen_inside(&up, true, Some(false)), [("router_line", "up"), ("router_names", "company_bad")]);
+        assert_eq!(seen_inside(&up, true, None), [("router_line", "up")], "its servers weren't asked");
+        let by_hand = json!({"line": "up", "kind": "dhcp", "address": "private", "dns_by_hand": true});
+        let bad = [("router_line", "up_private"), ("router_names", "router_bad")];
+        assert_eq!(seen_inside(&by_hand, true, Some(false)), bad);
+        for (why, line) in [
+            (json!("cable_out"), "cable_out"),
+            (json!("login_refused"), "login_refused"),
+            (json!("no_answer"), "no_answer"),
+            (json!("no_address"), "no_answer"),
+            (json!("x"), "down"),
+            (json!(null), "down"),
+        ] {
+            let look = json!({"line": "down", "why": why, "lan_dhcp": false});
+            assert_eq!(seen_inside(&look, true, Some(false)), [("router_line", line), ("router_dhcp", "off")]);
+        }
+        for odd in [json!(null), json!([]), json!({"line": 7, "why": "cable_out"}), json!({"line": "x"})] {
+            assert_eq!(seen_inside(&odd, true, Some(false)), []);
+        }
+        for question in [LINE_INSIDE, NAMES_INSIDE, DHCP_INSIDE] {
+            assert!(is_own_answer(question) && !allowed_answers(question).is_empty());
+        }
+    }
+
+    /// Its own pages weigh more than UPnP, and only on its Wi-Fi.
+    #[test]
+    fn the_signs_from_inside() {
+        let mut scan = json!({
+            "gateway": "192.168.1.1", "phone": {"checked": "wifi"}, "internet": {"reachable": false},
+            "gateway_latency": {"target": "192.168.1.1", "sent": 4, "received": 4, "loss_percent": 0.0},
+            "upnp_gateway": {"control_url": "http://192.168.1.1/c", "connection_status": "Connected",
+                             "external_ip": "5.62.1.1", "link_status": "Up"},
+        });
+        let of = |scan: &Value, answers: Value| {
+            let mut signs = signs_of(scan, &answers, &[]);
+            signs.retain(|s| ["line_", "link_", "wan_", "router_d", "company_"].iter().any(|a| s.starts_with(a)));
+            signs
+        };
+        let line = |line: &str| json!({"router_line": line});
+        assert_eq!(of(&scan, json!({})), ["link_up", "wan_up"]);
+        assert_eq!(of(&scan, line("up_private")), ["link_up"]);
+        assert_eq!(of(&scan, line("down")), ["wan_down"]);
+        assert_eq!(of(&scan, line("cable_out")), ["line_cable_out", "link_down"]);
+        assert_eq!(of(&scan, line("login_refused")), ["line_login_refused", "link_up", "wan_down"]);
+        assert_eq!(of(&scan, line("no_answer")), ["line_no_answer", "wan_down"]);
+        let card = |answers: Value| diagnose(&scan, &answers, &[]).unwrap();
+        for (said, id, who) in [
+            ("cable_out", "line_cable_out", "line"),
+            ("login_refused", "line_refused", "company"),
+            ("up", "company_up", "company"),
+        ] {
+            let verdict = card(line(said));
+            assert_eq!((&verdict["card"], &verdict["who"]), (&json!(id), &json!(who)));
+            assert_eq!(verdict["answered"], Value::Null, "nobody answered a question");
+        }
+        assert_eq!(card(line("no_answer"))["card"], "line_no_answer");
+        assert_eq!(card(line("no_answer"))["who"], Value::Null);
+        assert_eq!(card(json!({"router_line": "no_answer", "light": "red"}))["card"], "fibre_cut");
+        assert_eq!(card(json!({"router_line": "no_answer", "light": "fine"}))["card"], "company_light");
+        scan["phone"]["checked"] = json!("mobile");
+        let old = json!({"router_line": "cable_out", "router_names": "router_bad"});
+        assert_eq!(of(&scan, old), ["link_up", "wan_up"]);
     }
 
     #[test]
@@ -2795,21 +2955,21 @@ mod tests {
         let shelf = Shelf::new(built_in());
         let version = |n: u32| changed(&|l| l["version"] = json!(n)).into_bytes();
         let before = shelf.now();
-        assert_eq!(shelf.put(&version(4), false), Ok(4));
-        assert_eq!(shelf.put(&version(3), false), Ok(4), "an older one changes nothing");
-        assert_eq!(shelf.put(&version(6), false), Ok(6));
-        assert_eq!(shelf.put(&version(5), false), Ok(6));
-        assert_eq!((before.version, shelf.now().version), (4, 6), "whoever began with the old one keeps it");
-        for junk in [&b"{}"[..], b"", &[0xFF, 0xFE], &version(7)[..5000], &vec![b' '; LARGEST_LIBRARY + 1]] {
+        assert_eq!(shelf.put(&version(5), false), Ok(5));
+        assert_eq!(shelf.put(&version(4), false), Ok(5), "an older one changes nothing");
+        assert_eq!(shelf.put(&version(7), false), Ok(7));
+        assert_eq!(shelf.put(&version(6), false), Ok(7));
+        assert_eq!((before.version, shelf.now().version), (5, 7), "whoever began with the old one keeps it");
+        for junk in [&b"{}"[..], b"", &[0xFF, 0xFE], &version(8)[..5000], &vec![b' '; LARGEST_LIBRARY + 1]] {
             assert!(shelf.put(junk, false).is_err() && shelf.put(junk, true).is_err());
         }
         assert!(shelf.put(changed(&|l| l["cards"][0]["all"] = json!(["new_sign"])).as_bytes(), false).is_err());
-        assert_eq!(shelf.now().version, 6);
+        assert_eq!(shelf.now().version, 7);
         // The spare key signed it: any number, but the app's own can't get older.
         assert_eq!(shelf.put(&version(99_999), false), Ok(99_999));
-        assert_eq!(shelf.put(&version(5), true), Ok(5));
+        assert_eq!(shelf.put(&version(6), true), Ok(6));
         assert_eq!(shelf.put(&version(99_999), false), Ok(99_999));
-        assert_eq!(shelf.put(&version(2), true), Ok(4));
+        assert_eq!(shelf.put(&version(3), true), Ok(5));
     }
 
     /// Every step has its drawing, and every drawing is in the page's file.
@@ -2978,7 +3138,7 @@ mod tests {
         std::fs::write(&situations, include_str!("tests/phone/cases_signs.json")).unwrap();
         let good = check_library(&cards, &situations);
         assert_eq!((&good["ok"], &good["problem"], &good["wrong"]), (&json!(true), &json!(null), &json!([])), "{good}");
-        assert_eq!((&good["version"], &good["cards"]), (&json!(4), &json!(39)));
+        assert_eq!((&good["version"], &good["cards"]), (&json!(5), &json!(44)));
 
         let line = ["router_answers", "internet_down"];
         let two = json!({"situations": [

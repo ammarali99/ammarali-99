@@ -13,7 +13,7 @@
 //!   - Android ends the app while the person is in the settings.
 //!
 //! Nothing is ever changed by itself. The only password is that of the person's own
-//! router, for restarting it. It's kept only if they want that, in a file whose key
+//! router, for looking at its line and repairing it. It's kept only if they want that, in a file whose key
 //! Android locks with one that never leaves the phone. It's sent only to that router,
 //! over the Wi-Fi that was checked, in the way of the router's own page. That isn't safe
 //! from somebody on the same Wi-Fi, see "Limits of the restart" in README.md.
@@ -21,9 +21,12 @@
 //! If the app was built with the address of our server, a person can agree to share finished
 //! faults, and newer advice comes from there (`a7_sync.rs`). Nothing else ever leaves the phone.
 //!
-//! VERSION: 0.5.0
+//! VERSION: 0.6.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- The app can also look inside the router, let it connect again and give it another DNS,
+//!          with the same checks before the password is sent as for a restart. Another DNS can be
+//!          put back from the history, also with a typed password.
 //! 0.5.0 -- The auto fix (see manager.rs): the page starts it, shows its steps, stops it, and says
 //!          how it ended. A look at the network can run beside it, so that "Stop" works at once.
 //!          A drawing for every step (`data/drawings.svg`), for who can't read well, and a clock
@@ -72,7 +75,9 @@ use manager::a3_fix::a4_rollback::a1_discovery::router::{self, Login, Trouble};
 use manager::a3_fix::a4_rollback::a1_discovery::util::Os;
 use manager::a3_fix::a4_rollback::a1_discovery::{self, Skip};
 use manager::a3_fix::a4_rollback::diff::Difference;
-use manager::a3_fix::{Check, Computer, Connection, Known, OneOff, RouterState, Screen, a2_rules, wifi_has_password};
+use manager::a3_fix::{
+    Check, Computer, Connection, Did, Job, Known, OneOff, RouterState, Screen, a2_rules, wifi_has_password,
+};
 use manager::a7_sync;
 use manager::credential_manager::KeyLock;
 use manager::{Emit, Lang, Machine, Manager, Problem, locked, text};
@@ -82,7 +87,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// The drawings for what a person does by hand. They go where the page has its other ones.
@@ -421,7 +426,7 @@ impl KeyLock for Keystore {
 /// The router itself, as `router.rs` speaks with it. The tests have a pretend one.
 #[cfg(not(test))]
 mod driver {
-    use super::{Login, Phone, Trouble, a1_discovery};
+    use super::{Did, Job, Login, Phone, Trouble, a1_discovery};
     use a1_discovery::{lan, router};
     use serde_json::{Value, json};
     use std::net::Ipv4Addr;
@@ -437,6 +442,27 @@ mod driver {
         signed_in: &dyn Fn() -> bool,
     ) -> Result<(), Trouble> {
         router::restart(gateway, its, login, signed_in)
+    }
+    pub fn in_router(
+        _: &Phone,
+        gateway: Ipv4Addr,
+        its: &Value,
+        login: &Login,
+        job: &Job,
+        signed_in: &dyn Fn(&Value) -> bool,
+    ) -> Result<Did, Trouble> {
+        let in_now = || signed_in(&Value::Null);
+        match job {
+            Job::Look => router::look_inside(gateway, its, login, &in_now).map(Did::Told),
+            Job::Reconnect => router::reconnect(gateway, its, login, &in_now).map(Did::Line),
+            Job::Dns(dns) => router::set_dns(gateway, its, login, dns, signed_in).map(Did::Dns),
+        }
+    }
+    /// Those of the servers that answer over the network that is bound.
+    pub fn working_dns(_: &Phone, servers: &[String]) -> Vec<String> {
+        let tested = a1_discovery::probes::dns_resolution(servers);
+        let tested = tested["servers_tested"].as_array().into_iter().flatten();
+        tested.filter(|t| t["working"] == true).filter_map(|t| t["server"].as_str().map(String::from)).collect()
     }
     pub fn answers(_: &Phone, gateway: Ipv4Addr, its: &Value) -> bool {
         router::answers(gateway, its)
@@ -521,6 +547,49 @@ fn undecided(rule: &str, scan: &Value) -> Option<&'static str> {
             Some("nothing says what the right time is, because the internet can't be reached")
         }
         _ => None,
+    }
+}
+
+impl PhoneComputer {
+    /// Everything that has to be right before a password leaves the phone, and then `job`.
+    fn at_the_router<T>(
+        &self,
+        known: &Known,
+        login: &Login,
+        signs_in: &dyn Fn() -> bool,
+        signed_in: &dyn Fn(&Value) -> bool,
+        job: impl FnOnce(&Phone, Ipv4Addr, &Value, &dyn Fn(&Value) -> bool) -> Result<T, Trouble>,
+    ) -> Result<T, Trouble> {
+        let phone = &*self.0;
+        let there = || phone.facts(false).is_some_and(|facts| is_its_wifi(&facts, known));
+        let (Some(network), Ok(gateway)) = (known.network.as_str(), known.gateway.parse::<Ipv4Addr>()) else {
+            return Err(Trouble::Stopped);
+        };
+        if !there() {
+            return Err(Trouble::Stopped);
+        }
+        let _bound = phone.bind_to(network).map_err(|_| Trouble::Stopped)?;
+        // The password goes only to a router that was recognised just now. One of its
+        // signs can get lost on the way, so it's looked at twice.
+        let mut its = driver::identify(phone, gateway);
+        if !is_the_one(&its, known) {
+            its = driver::identify(phone, gateway);
+        }
+        let (now, then) = (key_now(&its, known), known.router["key"].as_str().unwrap_or_default());
+        if !is_the_one(&its, known) {
+            let silent = its["brand"].is_null() && its["family"].is_null();
+            // It only didn't say which one it is. That can work the next time.
+            let quiet = router::is_same(&now, then) && !router::has_id(&now);
+            return Err(if silent || quiet { Trouble::NoAnswer } else { Trouble::NotUnderstood });
+        }
+        // Nobody typed this one now, so nobody but this comparison sees where it goes.
+        if login.saved_for.as_ref().is_some_and(|saved_for| !router::is_surely(saved_for, &now)) {
+            return Err(Trouble::NotUnderstood);
+        }
+        if !signs_in() {
+            return Err(Trouble::Stopped);
+        }
+        job(phone, gateway, &its, &|kept: &Value| there() && signed_in(kept))
     }
 }
 
@@ -612,36 +681,32 @@ impl Computer for PhoneComputer {
         signs_in: &dyn Fn() -> bool,
         signed_in: &dyn Fn() -> bool,
     ) -> Result<(), Trouble> {
-        let phone = &*self.0;
-        let there = || phone.facts(false).is_some_and(|facts| is_its_wifi(&facts, known));
-        let (Some(network), Ok(gateway)) = (known.network.as_str(), known.gateway.parse::<Ipv4Addr>()) else {
-            return Err(Trouble::Stopped);
-        };
-        if !there() {
-            return Err(Trouble::Stopped);
-        }
-        let _bound = phone.bind_to(network).map_err(|_| Trouble::Stopped)?;
-        // The password goes only to a router that was recognised just now. One of its
-        // signs can get lost on the way, so it's looked at twice.
-        let mut its = driver::identify(phone, gateway);
-        if !is_the_one(&its, known) {
-            its = driver::identify(phone, gateway);
-        }
-        let (now, then) = (key_now(&its, known), known.router["key"].as_str().unwrap_or_default());
-        if !is_the_one(&its, known) {
-            let silent = its["brand"].is_null() && its["family"].is_null();
-            // It only didn't say which one it is. That can work the next time.
-            let quiet = router::is_same(&now, then) && !router::has_id(&now);
-            return Err(if silent || quiet { Trouble::NoAnswer } else { Trouble::NotUnderstood });
-        }
-        // Nobody typed this one now, so nobody but this comparison sees where it goes.
-        if login.saved_for.as_ref().is_some_and(|saved_for| !router::is_surely(saved_for, &now)) {
-            return Err(Trouble::NotUnderstood);
-        }
-        if !signs_in() {
-            return Err(Trouble::Stopped);
-        }
-        driver::restart(phone, gateway, &its, login, &|| there() && signed_in())
+        let signed_in = |_: &Value| signed_in();
+        self.at_the_router(known, login, signs_in, &signed_in, |phone, gateway, its, signed_in| {
+            driver::restart(phone, gateway, its, login, &|| signed_in(&Value::Null))
+        })
+    }
+
+    fn in_router(
+        &self,
+        known: &Known,
+        login: &Login,
+        job: &Job,
+        signs_in: &dyn Fn() -> bool,
+        signed_in: &dyn Fn(&Value) -> bool,
+    ) -> Result<Did, Trouble> {
+        self.at_the_router(known, login, signs_in, signed_in, |phone, gateway, its, signed_in| {
+            driver::in_router(phone, gateway, its, login, job, signed_in)
+        })
+    }
+
+    fn working_dns(&self, servers: &[String]) -> Vec<String> {
+        let Ok(_bound) = self.0.bind() else { return vec![] };
+        driver::working_dns(&self.0, servers)
+    }
+
+    fn network_number(&self) -> Value {
+        self.0.facts(false).unwrap_or_default()["network"].take()
     }
 
     fn router_state(&self, known: &Known) -> RouterState {
@@ -690,9 +755,6 @@ impl Computer for PhoneComputer {
     }
     fn network(&self) -> Value {
         Value::Null
-    }
-    fn working_dns(&self, _: &[String]) -> Vec<String> {
-        vec![]
     }
     fn current(&self, _: &Difference) -> Result<Value, String> {
         Err("a phone doesn't let an app read this".into())
@@ -1703,7 +1765,7 @@ mod tests {
         let router = json!({"brand": "TP-Link", "model": "TL-WR840N", "firmware": null, "family": "tplink_gdpr",
                             "kind": "pkcs1", "certain": true, "evidence": ["x"], "supported": true, "id": "x"});
         let not_arabic = regex::Regex::new("[A-Za-z]{2,}").unwrap();
-        let on_devices = ["LOS", "VPN", "DNS", "PIN", "SIM", "IP"];
+        let on_devices = ["LOS", "VPN", "DNS", "PIN", "SIM", "IP", "WAN"];
         let latin = |text: &str| not_arabic.find_iter(text).any(|word| !on_devices.contains(&word.as_str()));
         let (mut seen, mut kinds) = (0, std::collections::BTreeMap::new());
 
@@ -2410,7 +2472,7 @@ mod tests {
         let mut facts = with(at_home(), json!({"validated": false, "retested": false}));
         facts["found"] = with(found, json!({"router": router}));
         facts["router_plays"] = json!({
-            "password": SECRET, "states": ["back", "silent", "silent", "back"],
+            "password": SECRET, "states": ["back", "silent", "silent", "back"], "told": {"line": "down"},
             "then": {"validated": true, "retested": null, "found": all_good()},
         });
         facts
@@ -2639,6 +2701,17 @@ mod tests {
             assert_eq!(signs_in.load(Ordering::SeqCst), usize::from(!log.is_empty()), "{name}");
             assert_eq!(signed_in.load(Ordering::SeqCst), usize::from(end.is_ok()), "{name}");
             assert_eq!(shell.bound.load(Ordering::SeqCst), 0, "{name}");
+
+            // The same for everything else that the app does in there.
+            let dns = || router::Dns::Use([[1, 1, 1, 1].into(), [8, 8, 8, 8].into()]);
+            for (job, its) in [(Job::Look, "look"), (Job::Reconnect, "line"), (Job::Dns(dns()), "dns")] {
+                locked(&shell.router.log).clear();
+                let ended = computer.in_router(&known, &typed(), &job, &|| true, &|_| true).map(|_| ());
+                assert_eq!(ended, end, "{name}: {its}");
+                let log: Vec<&str> = log.iter().map(|line| if *line == "restart" { its } else { line }).collect();
+                assert_eq!(*locked(&shell.router.log), log, "{name}: {its}");
+                assert_eq!(shell.bound.load(Ordering::SeqCst), 0, "{name}: {its}");
+            }
         }
 
         // The phone moves on between the login and the restart.

@@ -18,9 +18,11 @@
 //! and `pick_alone` takes the first. `letter` writes a situation as the text that a small model
 //! gets, and `--prompt` prints it, so that training and the phone use the very same text.
 //!
-//! VERSION: 0.3.0
+//! VERSION: 0.4.0
 //!
 //! CHANGELOG
+//! 0.4.0 -- A new step of `ALONE`, `look:router`: the app signs in to the router and reads how its
+//!          line is. What it finds are signs, so the steps after it can be chosen better.
 //! 0.3.0 -- The auto fix run uses `alone`. Two more steps that it may take once A3 offers them:
 //!          the router connects to the internet company again, and it gets other DNS servers.
 //! 0.2.0 -- Knows the steps that the app can take without a person (`ALONE`, `alone`,
@@ -46,20 +48,30 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.4.0";
 /// Who picks, for A6 and for a case. Another way of picking gets another name.
 pub const PICKER: &str = "rules-1";
 
 /// The pick for "nothing here helps", as a case knows it.
 pub const NONE: &str = "none";
 const FULL_CHECK: &str = "check:full";
+/// A3's action for it is `look_router`. It's no choice for a person, so only `alone` has it.
+const LOOK: &str = "look:router";
 const MOST_CHOICES: usize = 12;
 /// The steps that need nobody, in the order in which the rule takes them. `wait:router` watches
 /// a router that is starting, `wait:line` a line that may come back by itself.
 /// `do:reconnect_line` has the router end and start its internet connection, `do:router_dns` gives it
-/// other servers for names.
-pub const ALONE: [&str; 7] =
-    ["wait:router", "do:reconnect_line", "do:router_dns", "do:restart_router", "do:retest", FULL_CHECK, "wait:line"];
+/// other servers for names. `look:router` only reads how its line is, so it comes before them.
+pub const ALONE: [&str; 8] = [
+    "wait:router",
+    LOOK,
+    "do:reconnect_line",
+    "do:router_dns",
+    "do:restart_router",
+    "do:retest",
+    FULL_CHECK,
+    "wait:line",
+];
 /// The highest one that A2 takes.
 const HIGHEST_VERSION: u32 = 99_999;
 
@@ -253,7 +265,8 @@ pub fn choices(s: &Situation) -> Vec<String> {
             first.push("ask:home_seen".into());
         }
     }
-    let done = |action: &str| s.tried.iter().any(|t| t["what"] == action && t["end"] != "failed");
+    let done =
+        |action: &str| action == "look_router" || s.tried.iter().any(|t| t["what"] == action && t["end"] != "failed");
     let fresh = |id: &String| !s.picked.contains(id);
     first.extend(s.offers.iter().filter(|action| !done(action)).map(|action| format!("do:{action}")).filter(fresh));
 
@@ -339,6 +352,7 @@ pub fn alone(s: &Situation) -> Vec<String> {
         "wait:router" => {
             s.holds("router_silent") || s.card() == "just_started" || s.end_of("restart_router") == Some("unconfirmed")
         }
+        LOOK => s.offers.contains(&"look_router"),
         _ if step.starts_with("do:") => offered(&step[3..]),
         // While the phone keeps the app offline, a whole check sees no more.
         FULL_CHECK => s.quick && !s.any(&PHONE_BLOCKS[..2]),
@@ -829,7 +843,7 @@ mod tests {
             texts.insert(text.to_string());
             seen += 1;
         }
-        assert_eq!((seen, texts.len()), (22, 21), "two differ only in the order of the signs");
+        assert_eq!((seen, texts.len()), (26, 25), "two differ only in the order of the signs");
     }
 
     #[test]
@@ -852,7 +866,7 @@ mod tests {
     }
 
     /// Every situation of the cases, with every end of a restart: what runs alone is always one of
-    /// the seven steps, is never done twice, and comes to an end.
+    /// the eight steps, is never done twice, and comes to an end.
     #[test]
     fn a_run_alone_stays_within_its_steps_and_ends() {
         let file: Value = serde_json::from_str(include_str!("tests/phone/cases_signs.json")).unwrap();
@@ -867,7 +881,14 @@ mod tests {
                     let s = Situation {
                         signs: &signs,
                         verdict: &verdict(&cards, &its["card"]),
-                        offers: &["restart_router", "visit_wifi", "retest", "reconnect_line", "router_dns"],
+                        offers: &[
+                            "restart_router",
+                            "visit_wifi",
+                            "retest",
+                            "reconnect_line",
+                            "router_dns",
+                            "look_router",
+                        ],
                         nearly: &[],
                         tried: &tried,
                         quick: true,

@@ -113,7 +113,7 @@ rule break. No other module gets this exception.
 **Credential Manager** lives locally inside the Core Engine (not the cloud) —
 device/router login credentials, encrypted at rest, never leave the device.
 Feeds A3 so fixes on managed devices still work during an outage. Built
-(`rust/credential_manager.rs`). Only the phone uses one: to restart the router.
+(`rust/credential_manager.rs`). Only the phone uses one: for what it does in the router.
 
 **Safeguards that are non-negotiable:** idempotent fixes, circuit-breaker on
 fix attempts, auto-rollback if a fixed device goes unreachable, versioned
@@ -144,18 +144,18 @@ running anywhere yet. The app is in `rust/`, one file per engine, the server in
 | File | Version | What it is |
 |---|---|---|
 | `a1_discovery.rs` | 0.22.1 | A1 |
-| `router.rs` | 0.4.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Knows the lights of over 120 kinds of routers from their manuals (`data/routers.json`). Also restarts it, with its password, for A3 on a phone. Only tried with pretend routers |
-| `a2_rules.rs` | 0.16.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 39 cards in `data/cards.json` |
-| `a3_fix.rs` | 0.6.1 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and can restart the router |
+| `router.rs` | 0.5.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Knows the lights of over 120 kinds of routers from their manuals (`data/routers.json`). For A3 on a phone, with its password: looks inside, lets it connect again, changes its DNS and puts it back, restarts it. Only tried with pretend routers |
+| `a2_rules.rs` | 0.18.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 44 cards in `data/cards.json` |
+| `a3_fix.rs` | 0.8.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and does four things in the router |
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
-| `a5_report.rs` | 0.6.0 | A5, English and Arabic |
+| `a5_report.rs` | 0.8.0 | A5, English and Arabic |
 | `a6_cache.rs` | 0.10.0 | A6 |
-| `a7_sync.rs` | 0.1.1 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address |
-| `ai1_advisor.rs` | 0.2.0 | AI1, only on a phone: picks the next step to try. Rules, no language model |
-| `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them to restart the router |
-| `manager.rs` | 0.6.0 | Starts each engine in order |
+| `a7_sync.rs` | 0.1.2 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address |
+| `ai1_advisor.rs` | 0.4.0 | AI1, only on a phone: picks the next step to try. Rules, no language model |
+| `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them in the router |
+| `manager.rs` | 0.8.0 | Starts each engine in order, and runs the phone's auto fix |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
-| `phone.rs` + `phone.html` | 0.4.2 | The Android app: the same engines as one library, and the page the customer sees |
+| `phone.rs` + `phone.html` | 0.6.0 | The Android app: the same engines as one library, and the page the customer sees |
 
 **Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
 app is a small Java shell in `android/` around `phone.rs`. Its look is new: a
@@ -163,8 +163,8 @@ pigeon flies along the wire from the phone to the router, the internet company
 and the websites, and the wire is cut where the problem is. Android lets no
 ordinary app change Wi-Fi, DNS, IP or proxy settings, so **a repair on a phone
 means: open the right settings screen, say what to press, check again on return
-and say honestly whether it's solved.** There is nothing to undo. The one thing
-it does itself: restart the router (below). MAC addresses,
+and say honestly whether it's solved.** There is nothing to undo there. What it
+does itself is in the router (below). MAC addresses,
 the firewall and other DHCP servers can't be seen there. `android.yml` builds
 the APK and runs the whole app on emulators with real faults;
 `android-release.yml` makes the signed one, by hand, with a key only Ammar has.
@@ -185,8 +185,19 @@ sign-in, one restart, then it waits and says honestly whether that helped. **Onl
 tried with pretend routers.** The password is kept only on the phone, if the person
 wants that, and is reused only for a router that says which one it is. These routers
 use plain HTTP, so someone on the same Wi-Fi may be able to read it: the limits are
-in `rust/README.md`. No router setting is read or changed. Router settings are not
-to be built before Ammar says so.
+in `rust/README.md`.
+
+**The phone looks inside the router and changes its DNS (2027-01-01, Ammar approved
+it, also for routers nobody has tried it on).** An auto fix signs in and first looks
+whether the fault is in the router or above it: the cable, the company refusing the
+login, the company not answering, the router's DNS or the company's. Then only what
+fits: let the router connect again, give it another DNS, or restart it. The earlier
+DNS is saved first, put back by itself if it didn't help, and with "Undo" in the
+history later. Names, passwords and serial numbers in the router's answers are
+dropped at once. Which of the 11 families can do what is a table in `rust/README.md`
+under "In the router"; where a write would be a guess, it isn't done. **Only tried
+with pretend routers.** No other router setting is changed, and none is to be built
+before Ammar says so.
 
 **A7 and the server (step 3, 2026-12-31: "i want you to build all").** After a yes,
 a finished fault goes to our server as fixed words only, never a name, address,
@@ -1129,8 +1140,9 @@ For A7 and AI1 see above.
 - **Android is a target platform** (Ammar, 2026-12-30), see "Current state".
   iPhone hasn't been asked for. CDP and LLDP stay impossible on a phone. An iPhone version
   would be a project of its own: Apple allows even less than Android.
-- **Web-UI scraping for consumer routers (Tenda/TP-Link) — flagged; only the
-  restart from a phone is built (`rust/router.rs`), nothing is read or set.** UPnP IGD (built, see A1's current state above) covers WAN
+- **Web-UI scraping for consumer routers (Tenda/TP-Link) — partly
+  built, for a phone (`rust/router.rs`): the state of the line, the DNS and the
+  restart, see "Current state". The client list and the DHCP range aren't read.** UPnP IGD (built, see A1's current state above) covers WAN
   IP/connection status/traffic with zero router credentials, but it
   doesn't expose the DHCP client list or the router's actual configured
   DHCP range — the exact gap `calculate_pool_usage()` already flags.
@@ -1144,8 +1156,8 @@ For A7 and AI1 see above.
   is a safe place for the router login this needs.
 - **Router/device-side fix and rollback (A3 and A4 both) needs to cover
   two genuinely different device classes, not just consumer routers —
-  flagged, not built, except that a phone can restart a Tenda or TP-Link
-  router (which changes no setting; only tried with pretend routers).** Ammar's explicit ask: A4 should eventually be
+  flagged. Built only for Tenda and TP-Link from a phone: another DNS with the
+  way back, connecting again, and the restart (only tried with pretend routers).** Ammar's explicit ask: A4 should eventually be
   able to snapshot/rollback issues caused by the router itself, not only
   this machine's own settings, and the same is true for A3's fixes. That
   splits into two different mechanisms, matching the existing
@@ -1258,7 +1270,7 @@ untested.
   architecture section calls for. Still open: a run on Ammar's own PC. Both A3
   and A4 are PC-side only by explicit choice — router/device-side fix and
   rollback is flagged above under "Router/device-side fix and rollback," and
-  the only part of it that exists is the restart from a phone.
+  only the phone's few things in a Tenda or TP-Link router exist.
 - **Extend the firewall fix beyond Windows** — `fix_firewall_rule()` is
   Windows-only for now (matching A2's `check_firewall_blocking()` finding
   shape, which already fires on all three platforms). Linux

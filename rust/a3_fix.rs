@@ -15,19 +15,26 @@
 //!   5. If the connection got worse, everything is put back by itself.
 //!   6. The problem is checked again. If the fix didn't help, it's put back.
 //!
-//! Every fix can be undone later. This computer only: no router setting is changed.
+//! Every fix can be undone later. On a computer no router setting is changed.
 //!
-//! One thing goes beyond this device: restarting the router, which changes no setting.
-//! It has a way of its own (`Engine::restart_router`), because the connection is gone
-//! while it happens.
+//! On a phone, four things go beyond this device, each after a yes and with the router's
+//! password. They have a way of their own (`Engine::in_router`), because the connection can be
+//! gone while they happen: a look at how the router's line is, which changes nothing, a restart
+//! and a reconnect of the line, which change no setting, and another DNS server in the router.
+//! Only the last one changes a setting. What was there is saved in A6 first, and it's put back
+//! by itself if it doesn't help, or later when the person wants that (`put_back_dns`).
 //!
 //! On a phone, Android lets no app change a setting. There A3 opens the settings
 //! screen where the person can do it, waits for them to come back, and checks
 //! again. Nothing is changed by A3 itself, so there's nothing to undo.
 //!
-//! VERSION: 0.7.0
+//! VERSION: 0.8.0
 //!
 //! CHANGELOG
+//! 0.8.0 -- Three more things in the router, on a phone: looking how its line is, ending and
+//!          starting the line, and another DNS server, with the way back. All four share the
+//!          limit for sign-ins and are noted in A6 before they're sent. After the app was
+//!          closed a sent one is watched, never sent again.
 //! 0.7.0 -- For the auto fix run on a phone: it can wait for the line (`watch_line`) or for a
 //!          router that is starting (`watch_router`), and `stop` ends every wait and every
 //!          check at once. A sign-in or a restart that is on its way is still finished, and
@@ -68,7 +75,7 @@ pub mod a2_rules;
 
 use a2_rules::{FIX_AUTO, FIX_NONE, INFO, SEVERITIES};
 use a4_rollback::a1_discovery::a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix, now_utc};
-use a4_rollback::a1_discovery::router::{self, Login, Trouble};
+use a4_rollback::a1_discovery::router::{self, Again, Dns, DnsEnd, Login, Trouble};
 use a4_rollback::a1_discovery::util::Os;
 use a4_rollback::diff::Difference;
 use a4_rollback::{Outcome, actions, same};
@@ -81,7 +88,7 @@ use std::process::ExitCode;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;
@@ -122,6 +129,11 @@ const UNSEEN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 20 });
 const TOO_OLD: Duration = Duration::from_secs(10 * 60);
 /// How long after its restart a router that is seen again was still "just restarted".
 const LATE: Duration = Duration::from_secs(30 * 60);
+/// How long a line gets to come back after a reconnect. A login at the company takes a while.
+const LINE_AGAIN: Duration = seconds(90);
+/// The servers that a router hands out instead of ones that don't answer.
+pub const PUBLIC_DNS: [std::net::Ipv4Addr; 2] =
+    [std::net::Ipv4Addr::new(1, 1, 1, 1), std::net::Ipv4Addr::new(8, 8, 8, 8)];
 /// So often in 24 hours the app restarts one router.
 const MAX_RESTARTS: usize = 2;
 /// So often in 24 hours it signs in without getting in. Some routers lock after 5.
@@ -232,6 +244,22 @@ pub struct Known {
     pub network: Value,
 }
 
+/// What is done in the router after one sign-in.
+pub enum Job<'a> {
+    Look,
+    Reconnect,
+    Dns(router::Dns<'a>),
+}
+
+/// What became of it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Did {
+    /// How the line is, as `router::look_inside` says it.
+    Told(Value),
+    Line(Again),
+    Dns(DnsEnd),
+}
+
 /// Everything A3 reads from or does to the computer. Separate from the engine,
 /// so that the tests can use a pretend computer that breaks on purpose.
 pub trait Computer {
@@ -262,9 +290,25 @@ pub trait Computer {
     ) -> Result<(), Trouble> {
         Err(Trouble::NotUnderstood)
     }
+    /// The same for the other jobs in the router. `signed_in` gets what has to be saved
+    /// before anything is changed, or null.
+    fn in_router(
+        &self,
+        _: &Known,
+        _: &Login,
+        _: &Job,
+        _signs_in: &dyn Fn() -> bool,
+        _signed_in: &dyn Fn(&Value) -> bool,
+    ) -> Result<Did, Trouble> {
+        Err(Trouble::NotUnderstood)
+    }
     /// One look at whether that router is there.
     fn router_state(&self, _: &Known) -> RouterState {
         RouterState::Away
+    }
+    /// The number of the network where this is now, as `Known` has it.
+    fn network_number(&self) -> Value {
+        Value::Null
     }
     /// Whether the screen has to stay on, so that Android doesn't let the app sleep.
     fn awake(&self, _on: bool) {}
@@ -521,11 +565,11 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect()
 }
 
-/// Why the last restart of this router didn't happen, if it didn't. `key` is
-/// `router::key()`. Every restart notes that in its details as `router.key`, and how it
-/// ended as `reason`.
+/// Why the last thing that the app wanted to do in this router didn't happen, if it didn't.
+/// `key` is `router::key()`. Each of them notes that in its details as `router.key`, and how
+/// it ended as `reason`.
 pub fn last_trouble(cache: &Cache, key: &str) -> Result<Option<Trouble>, String> {
-    let restarts = cache.fixes(None, 200)?.into_iter().filter(|f| f.action == RESTART_ROUTER);
+    let restarts = cache.fixes(None, 200)?.into_iter().filter(is_in_router);
     let mut its = restarts.filter(|f| router::is_same(text(&f.details["router"], "key"), key));
     Ok(its.next().and_then(|f| Trouble::from_name(text(&f.details, "reason"))))
 }
@@ -579,12 +623,29 @@ pub enum Button {
     Visit(Screen),
     /// A3 restarts the router. Only on a phone.
     Restart,
+    /// A3 does something else in the router. Only on a phone, and never as the first button.
+    Router,
 }
 
-/// The action's name in A6.
+/// The actions' names in A6.
 pub const RESTART_ROUTER: &str = "restart_router";
+/// Only looks, so it's no repair and no offer. The auto fix run does it first.
+pub const LOOK_ROUTER: &str = "look_router";
+pub const RECONNECT_LINE: &str = "reconnect_line";
+pub const ROUTER_DNS: &str = "router_dns";
+/// Puts the router's earlier DNS back.
+pub const ROUTER_DNS_BACK: &str = "router_dns_back";
+/// All that signs in to the router.
+pub const IN_ROUTER: [&str; 5] = [RESTART_ROUTER, LOOK_ROUTER, RECONNECT_LINE, ROUTER_DNS, ROUTER_DNS_BACK];
+
+fn is_in_router(fix: &Fix) -> bool {
+    IN_ROUTER.contains(&fix.action.as_str())
+}
+
 /// How long a restart takes everybody off the internet, as the person is told.
 const RESTART_SECONDS: u32 = 180;
+/// And a reconnect.
+const LINE_SECONDS: u32 = 60;
 
 /// One thing that A3 may do about a problem now.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -612,7 +673,37 @@ pub fn offers(os: Os, rule: &str, verdict: &Value, scan: &Value, blocked: Option
     let allowed = can_restart(os, verdict, scan);
     let restart =
         Offer { action: RESTART_ROUTER, button: Button::Restart, needs_password: true, offline_s: RESTART_SECONDS };
-    own.into_iter().chain((allowed && blocked.is_none()).then_some(restart)).collect()
+    let others = [
+        (RECONNECT_LINE, LINE_SECONDS, can_reconnect(rule, scan) && blocked.is_none()),
+        (ROUTER_DNS, RESTART_SECONDS, can_set_dns(rule, scan) && blocked.is_none()),
+    ];
+    let others = others.into_iter().filter(|(.., can)| allowed && *can).map(|(action, offline_s, _)| Offer {
+        action,
+        button: Button::Router,
+        needs_password: true,
+        offline_s,
+    });
+    own.into_iter().chain((allowed && blocked.is_none()).then_some(restart)).chain(others).collect()
+}
+
+/// Whether ending and starting the line can help. Not if plain addresses are reached: then
+/// it's up.
+fn can_reconnect(rule: &str, scan: &Value) -> bool {
+    rule == "internet_unreachable" && router::can_reconnect(&scan["router"])
+}
+
+/// Whether another DNS in the router can help: the internet is reached and only names fail,
+/// and the phone asks the router which DNS to use.
+fn can_set_dns(rule: &str, scan: &Value) -> bool {
+    rule == "dns_not_resolving"
+        && scan["internet"]["reachable"] == true
+        && scan["phone"]["link"]["fixed_address"] != true
+        && router::can_set_dns(&scan["router"])
+}
+
+/// Whether the app may sign in to this router to look how its line is. `blocked` as in `offers`.
+pub fn can_look(os: Os, verdict: &Value, scan: &Value, blocked: Option<&str>) -> bool {
+    can_restart(os, verdict, scan) && [None, Some("twice")].contains(&blocked) && router::can_look(&scan["router"])
 }
 
 /// Whether the app may restart this router for this problem: on the person's own Wi-Fi,
@@ -670,7 +761,7 @@ fn phone_step(rule: &str) -> Option<Step> {
             let what = format!("Open the phone's settings ({})", screen.name().replace('_', " "));
             Step { action: screen.action(), what, work: Work::Visit(screen) }
         }
-        Button::Restart => return None,
+        Button::Restart | Button::Router => return None,
     })
 }
 
@@ -934,6 +1025,8 @@ pub enum Status {
     NeedsAdmin,
     /// The person was in the settings, but the problem is still there.
     NotYet,
+    /// A look at the router's line, which changes nothing.
+    Looked,
 }
 
 impl Status {
@@ -953,6 +1046,7 @@ impl Status {
             Status::UndoFailed => "undo-failed",
             Status::NeedsAdmin => "needs-admin",
             Status::NotYet => "not-yet",
+            Status::Looked => "looked",
         }
     }
 
@@ -1014,6 +1108,20 @@ impl RestartStep {
 /// How a restart can end that was sent, in the words that A6 keeps and A5 explains. One
 /// that wasn't sent ends with a word of `Trouble`, or with `CUT_OFF` too.
 pub const RESTART_ENDS: [&str; 8] = [SOLVED, WORKS, NO_INTERNET, NOT_BACK, OTHER_NETWORK, VPN_ON, STILL_ON, CUT_OFF];
+/// The same for the other things in the router, besides those.
+pub const ROUTER_ENDS: [&str; 7] = [LOOKED, LINE_BACK, LINE_STILL_DOWN, DNS_BACK, DNS_LEFT, DNS_UNKNOWN, DNS_OTHER];
+pub const LOOKED: &str = "looked";
+/// The line was ended and started, and the internet is back.
+pub const LINE_BACK: &str = "line_back";
+pub const LINE_STILL_DOWN: &str = "line_still_down";
+/// The new DNS didn't help, and the earlier one is back in the router.
+pub const DNS_BACK: &str = "dns_back";
+/// It didn't help, or nobody knows, and the new one is still in the router.
+pub const DNS_LEFT: &str = "dns_left";
+/// The router didn't say what it has now.
+pub const DNS_UNKNOWN: &str = "dns_unknown";
+/// Somebody changed it again since, so it was left alone.
+pub const DNS_OTHER: &str = "dns_other";
 pub const SOLVED: &str = "solved";
 /// It works again, but nobody knows whether the router was restarted at all.
 pub const WORKS: &str = "works";
@@ -1178,31 +1286,217 @@ impl Engine<'_> {
         login: &Login,
         accepted: &dyn Fn(),
     ) -> Result<(Status, &'static str), String> {
-        (self.say)(Progress::Checking);
-        match self.look_at(finding) {
-            _ if (self.stop)() => return Ok((Status::Failed, CUT_OFF)),
-            Check::Gone => return Ok((Status::AlreadyGone, SOLVED)),
-            Check::Unknown(_) => return Ok((Status::Failed, Trouble::Stopped.name())),
-            Check::Still(_) => {}
+        if let Some(end) = self.not_now(finding) {
+            return Ok(end);
         }
         let known = known(scan);
+        let _awake = Awake::new(self.pc);
+        let mut try_it = self.sign_in(RESTART_ROUTER, "Restart the router", finding, known, login, None, accepted)?;
+        match try_it.did {
+            Err(reason) => Ok((Status::Failed, reason)),
+            Ok(_) => Ok(self.watch_from_now(&mut try_it, finding)),
+        }
+    }
+
+    /// Looks how the router's line is, after a yes. What it says stands in the result, and
+    /// A6 keeps it. Changes nothing.
+    pub fn look_router(
+        &self,
+        finding: &Value,
+        scan: &Value,
+        login: &Login,
+        accepted: &dyn Fn(),
+    ) -> Result<Result<Value, &'static str>, String> {
+        let _awake = Awake::new(self.pc);
+        let job = Some(Job::Look);
+        let mut try_it =
+            self.sign_in(LOOK_ROUTER, "Look how the router's line is", finding, known(scan), login, job, accepted)?;
+        let told = match try_it.did {
+            Ok(Did::Told(ref told)) => told.clone(),
+            Err(reason) => return Ok(Err(reason)),
+            Ok(_) => return Ok(Err(Trouble::NotUnderstood.name())),
+        };
+        // What it said isn't saved here: A2 keeps its words for it.
+        self.end_restart(try_it.id, &mut try_it.details, Status::Looked, LOOKED);
+        Ok(Ok(told))
+    }
+
+    /// Ends the router's line and starts it again, after a yes. Changes no setting.
+    pub fn reconnect_line(
+        &self,
+        finding: &Value,
+        scan: &Value,
+        login: &Login,
+        accepted: &dyn Fn(),
+    ) -> Result<(Status, &'static str), String> {
+        if let Some(end) = self.not_now(finding) {
+            return Ok(end);
+        }
+        let _awake = Awake::new(self.pc);
+        let job = Some(Job::Reconnect);
+        let what = "End the router's line and start it again";
+        let mut try_it = self.sign_in(RECONNECT_LINE, what, finding, known(scan), login, job, accepted)?;
+        match try_it.did {
+            Err(reason) => Ok((Status::Failed, reason)),
+            // Starting the line failed, so the router restarts.
+            Ok(Did::Line(Again::Restart)) => {
+                try_it.details["restarted"] = json!(true);
+                Ok(self.watch_from_now(&mut try_it, finding))
+            }
+            Ok(_) => {
+                let (status, reason) = self.line_again(finding, &try_it.known);
+                self.end_restart(try_it.id, &mut try_it.details, status, reason);
+                Ok((status, reason))
+            }
+        }
+    }
+
+    /// Lets the router hand out DNS servers that answer, after a yes, and puts the earlier
+    /// ones back if that didn't help. What was there is noted in A6 before anything is sent.
+    pub fn router_dns(
+        &self,
+        finding: &Value,
+        scan: &Value,
+        login: &Login,
+        accepted: &dyn Fn(),
+    ) -> Result<(Status, &'static str), String> {
+        if let Some(end) = self.not_now(finding) {
+            return Ok(end);
+        }
+        // No use without one that answers from here. That one comes first.
+        let all = PUBLIC_DNS.map(|ip| ip.to_string());
+        let working = self.unless_stopped(move |pc| pc.working_dns(&all)).unwrap_or_default();
+        let [one, two] = PUBLIC_DNS;
+        let servers = match (working.contains(&one.to_string()), working.contains(&two.to_string())) {
+            (true, _) => [one, two],
+            (false, true) => [two, one],
+            _ => return Ok((Status::Failed, Trouble::NotPossible.name())),
+        };
+        let _awake = Awake::new(self.pc);
+        let job = Some(Job::Dns(Dns::Use(servers)));
+        let what = "Change the DNS servers in the router";
+        let mut try_it = self.sign_in(ROUTER_DNS, what, finding, known(scan), login, job, accepted)?;
+        let end = match &try_it.did {
+            Err(reason) => return Ok((Status::Failed, reason)),
+            Ok(Did::Dns(DnsEnd::Done { restarts })) => *restarts,
+            Ok(Did::Dns(DnsEnd::Back)) => {
+                self.end_restart(try_it.id, &mut try_it.details, Status::RolledBack, DNS_BACK);
+                return Ok((Status::RolledBack, DNS_BACK));
+            }
+            Ok(_) => {
+                self.end_restart(try_it.id, &mut try_it.details, Status::UndoFailed, DNS_UNKNOWN);
+                return Ok((Status::UndoFailed, DNS_UNKNOWN));
+            }
+        };
+        let (status, reason) = if end {
+            try_it.details["restarted"] = json!(true);
+            try_it.details["phase"] = json!("waiting");
+            let _ = self.cache.note_fix(try_it.id, &try_it.details);
+            let start = self.pc.now().0;
+            self.watch_restart(try_it.id, finding, &try_it.known, &mut try_it.details, start, Duration::ZERO, false)
+        } else {
+            // A phone asks for the DNS only when it joins, and only a person can do that.
+            self.rejoined(finding, &try_it.known)
+        };
+        // Not back, or on another network: nobody can tell, and nobody can sign in.
+        let unhelpful = matches!(reason, NO_INTERNET | STILL_ON);
+        if !unhelpful || (self.stop)() {
+            self.end_restart(try_it.id, &mut try_it.details, status, reason);
+            return Ok((status, reason));
+        }
+        // Noted first as "still in the router", so that there's a way back whatever comes.
+        self.end_restart(try_it.id, &mut try_it.details, Status::Unconfirmed, DNS_LEFT);
+        let (back, reason) =
+            self.back_to(try_it.id, finding, &try_it.details, &known_now(&try_it.known, self.pc), login, &|| {})?;
+        Ok(match back {
+            Status::Fixed => (Status::NoHelp, DNS_BACK),
+            _ if reason == DNS_OTHER => (Status::NoHelp, DNS_OTHER),
+            _ => (Status::Unconfirmed, DNS_LEFT),
+        })
+    }
+
+    /// Puts the router's earlier DNS back, which a fix changed. Returns how that went:
+    /// `Fixed` if it's back.
+    pub fn put_back_dns(
+        &self,
+        id: i64,
+        scan: &Value,
+        login: &Login,
+        accepted: &dyn Fn(),
+    ) -> Result<(Status, &'static str), String> {
+        let past = self.cache.fixes(None, u32::MAX)?;
+        let fix = past.iter().find(|f| f.id == id && is_dns_left(f)).ok_or("There is no DNS to put back.")?;
+        if !is_about(fix, scan) {
+            return Ok((Status::Failed, Trouble::NotUnderstood.name()));
+        }
+        let _awake = Awake::new(self.pc);
+        self.back_to(id, &its_finding(fix), &fix.details, &known(scan), login, accepted)
+    }
+
+    /// Signs in and writes what `details` kept. The fix `id` counts as undone then.
+    fn back_to(
+        &self,
+        id: i64,
+        finding: &Value,
+        details: &Value,
+        known: &Known,
+        login: &Login,
+        accepted: &dyn Fn(),
+    ) -> Result<(Status, &'static str), String> {
+        let (old, ours) = (details["dns"]["old"].clone(), details["dns"]["ours"].clone());
+        let job = Some(Job::Dns(Dns::Back { old: &old, ours: &ours }));
+        let what = "Put the earlier DNS servers back in the router";
+        let mut try_it = self.sign_in(ROUTER_DNS_BACK, what, finding, known.clone(), login, job, accepted)?;
+        let (status, reason) = match try_it.did {
+            Err(reason) => return Ok((Status::Failed, reason)),
+            Ok(Did::Dns(DnsEnd::Done { .. })) => (Status::Fixed, DNS_BACK),
+            Ok(Did::Dns(DnsEnd::Other)) => (Status::Failed, DNS_OTHER),
+            Ok(_) => (Status::Failed, DNS_UNKNOWN),
+        };
+        self.end_restart(try_it.id, &mut try_it.details, status, reason);
+        if [DNS_BACK, DNS_OTHER].contains(&reason) {
+            let mut details = details.clone();
+            details["reason"] = json!(reason);
+            self.cache.finish_fix(id, UNDONE, &details)?;
+        }
+        Ok((status, reason))
+    }
+
+    /// Whether there's nothing to do about this problem any more, or nobody can tell.
+    fn not_now(&self, finding: &Value) -> Option<(Status, &'static str)> {
+        (self.say)(Progress::Checking);
+        match self.look_at(finding) {
+            _ if (self.stop)() => Some((Status::Failed, CUT_OFF)),
+            Check::Gone => Some((Status::AlreadyGone, SOLVED)),
+            Check::Unknown(_) => Some((Status::Failed, Trouble::Stopped.name())),
+            Check::Still(_) => None,
+        }
+    }
+
+    /// The one sign-in, and what is done after it. `job` is None for a restart. Everything is
+    /// noted in A6 right before it's sent, and isn't sent if that fails. If it came to
+    /// nothing, the fix is closed already, and `did` is the word for it.
+    #[allow(clippy::too_many_arguments)]
+    fn sign_in(
+        &self,
+        action: &'static str,
+        what: &str,
+        finding: &Value,
+        known: Known,
+        login: &Login,
+        job: Option<Job>,
+        accepted: &dyn Fn(),
+    ) -> Result<Try, String> {
         let details = RefCell::new(json!({
-            "problem": finding["summary"], "target": finding["target"], "what": "Restart the router", "changes": [],
+            "problem": finding["summary"], "target": finding["target"], "what": what, "changes": [],
             "scan_id": self.latest_scan()?, "phase": SIGNING_IN,
             "router": known.router, "gateway": known.gateway, "network": known.network,
         }));
         let unsaved = |e: String| format!("Nothing was changed, because the start couldn't be saved first: {e}");
         let id = self
             .cache
-            .start_fix(
-                text(finding, "finding_id"),
-                text(finding, "rule_id"),
-                RESTART_ROUTER,
-                STARTED,
-                &details.borrow(),
-            )
+            .start_fix(text(finding, "finding_id"), text(finding, "rule_id"), action, STARTED, &details.borrow())
             .map_err(unsaved)?;
-        let _awake = Awake::new(self.pc);
         (self.say)(Progress::Restart { step: RestartStep::SigningIn, since: 0, join: false });
 
         let (let_in, not_noted) = (Cell::new(false), RefCell::new(None));
@@ -1213,38 +1507,98 @@ impl Engine<'_> {
         };
         // Noted first: if nothing comes back, or the app ends, it was a try all the same.
         let signs_in = || !(self.stop)() && note(&[("login_at", json!(now_utc()))]);
-        let signed_in = || {
+        let only_looks = matches!(job, Some(Job::Look));
+        let signed_in = |kept: &Value| {
             let_in.set(true);
             if (self.stop)() {
                 note(&[("let_in", json!(true))]);
                 return false;
             }
-            note(&[("let_in", json!(true)), ("phase", json!("sending")), ("sent_at", json!(now_utc()))])
+            if only_looks {
+                return note(&[("let_in", json!(true))]);
+            }
+            let sends = [("let_in", json!(true)), ("phase", json!("sending")), ("sent_at", json!(now_utc()))];
+            let keeps = (!kept.is_null()).then(|| ("dns", kept.clone()));
+            note(&sends.into_iter().chain(keeps).collect::<Vec<_>>())
         };
-        let sent = self.pc.restart_router(&known, login, &signs_in, &signed_in);
+        let did = match &job {
+            None => self
+                .pc
+                .restart_router(&known, login, &signs_in, &|| signed_in(&Value::Null))
+                .map(|()| Did::Line(Again::Restart)),
+            Some(job) => self.pc.in_router(&known, login, job, &signs_in, &signed_in),
+        };
         let start = self.pc.now().0;
-        if let_in.get() {
+        // Before `signed_in` these jobs already look at the line, and those come only from inside.
+        let inside = [Trouble::NotPossible, Trouble::Refused, Trouble::LineOff];
+        let was_in = job.is_some() && did.as_ref().is_err_and(|trouble| inside.contains(trouble));
+        if let_in.get() || was_in {
+            details.borrow_mut()["let_in"] = json!(true);
             accepted();
         }
         let mut details = details.into_inner();
-        if let Err(trouble) = sent {
-            // The phone's network didn't change: the person had enough.
-            let reason = if trouble == Trouble::Stopped && (self.stop)() { CUT_OFF } else { trouble.name() };
-            self.end_restart(id, &mut details, Status::Failed, reason);
-            return match not_noted.into_inner() {
-                Some(e) => Err(unsaved(e)),
-                None => Ok((Status::Failed, reason)),
-            };
-        }
-        details["phase"] = json!("waiting");
-        // That it was sent is noted already. This only says that it left.
-        let _ = self.cache.note_fix(id, &details);
-        let (status, reason) = self.watch_restart(id, finding, &known, &mut details, start, Duration::ZERO, false);
-        self.end_restart(id, &mut details, status, reason);
-        Ok((status, reason))
+        let did = match did {
+            Ok(did) => {
+                if !only_looks {
+                    details["phase"] = json!("waiting");
+                    // That it was sent is noted already. This only says that it left.
+                    let _ = self.cache.note_fix(id, &details);
+                }
+                Ok(did)
+            }
+            Err(trouble) => {
+                // The phone's network didn't change: the person had enough.
+                let reason = if trouble == Trouble::Stopped && (self.stop)() { CUT_OFF } else { trouble.name() };
+                self.end_restart(id, &mut details, Status::Failed, reason);
+                if let Some(e) = not_noted.into_inner() {
+                    return Err(unsaved(e));
+                }
+                Err(reason)
+            }
+        };
+        Ok(Try { id, details, known, start, did })
     }
 
-    /// Goes on watching a restart after the app was closed in the middle of it. Never
+    /// Watches a router that was told to restart just now.
+    fn watch_from_now(&self, its: &mut Try, finding: &Value) -> (Status, &'static str) {
+        let (known, start) = (its.known.clone(), its.start);
+        let (status, reason) =
+            self.watch_restart(its.id, finding, &known, &mut its.details, start, Duration::ZERO, false);
+        self.end_restart(its.id, &mut its.details, status, reason);
+        (status, reason)
+    }
+
+    /// Waits for the line after a reconnect.
+    fn line_again(&self, finding: &Value, known: &Known) -> (Status, &'static str) {
+        (self.say)(Progress::Restart { step: RestartStep::Back, since: 0, join: false });
+        let check = self.watch_line(finding, LINE_AGAIN);
+        self.how_it_is(check, known, (Status::Fixed, LINE_BACK), (Status::NoHelp, LINE_STILL_DOWN))
+    }
+
+    /// Waits for the phone to join its Wi-Fi anew, which makes it take the new DNS.
+    fn rejoined(&self, finding: &Value, known: &Known) -> (Status, &'static str) {
+        (self.say)(Progress::Restart { step: RestartStep::Restarting, since: 0, join: true });
+        let check = self.watch_line(finding, INTERNET_LIMIT);
+        self.how_it_is(check, known, (Status::Fixed, SOLVED), (Status::NoHelp, STILL_ON))
+    }
+
+    fn how_it_is(
+        &self,
+        check: Check,
+        known: &Known,
+        good: (Status, &'static str),
+        bad: (Status, &'static str),
+    ) -> (Status, &'static str) {
+        let anywhere = Known { network: Value::Null, ..known.clone() };
+        match (unseen(self.state_of(&anywhere)), check) {
+            _ if (self.stop)() => (Status::Unconfirmed, CUT_OFF),
+            (Some(why), _) => (Status::Unconfirmed, why),
+            (None, Check::Gone) => good,
+            _ => bad,
+        }
+    }
+
+    /// Goes on watching something that was sent to the router before the app was closed. Never
     /// sends anything again.
     pub fn resume_restart(&self, fix: &Fix) -> (Status, &'static str) {
         let finding = its_finding(fix);
@@ -1257,7 +1611,15 @@ impl Engine<'_> {
         let since = age(text(&details, "sent_at"), self.pc.now().1).unwrap_or_default();
         let _awake = Awake::new(self.pc);
         let start = self.pc.now().0;
-        let (status, reason) = self.watch_restart(fix.id, &finding, &known, &mut details, start, since, true);
+        let (mut status, mut reason) = if fix.action == RECONNECT_LINE && details["restarted"] != true {
+            self.line_again(&finding, &known)
+        } else {
+            self.watch_restart(fix.id, &finding, &known, &mut details, start, since, true)
+        };
+        // Without a password it can't be put back now.
+        if fix.action == ROUTER_DNS && matches!(reason, NO_INTERNET | STILL_ON) {
+            (status, reason) = (Status::Unconfirmed, DNS_LEFT);
+        }
         self.end_restart(fix.id, &mut details, status, reason);
         (status, reason)
     }
@@ -1642,7 +2004,8 @@ impl Engine<'_> {
             Some(id) => past.iter().find(|f| f.id == id).ok_or_else(|| format!("There is no fix number {id}."))?,
             None => past.iter().find(|f| can_undo(f)).ok_or("There is no fix to undo.")?,
         };
-        if !can_undo(fix) {
+        // What is in the router needs its password: `put_back_dns`.
+        if !can_undo(fix) || is_dns_left(fix) {
             return Err(format!(
                 "Fix {} left no changed settings behind ({}), so there's nothing to undo.",
                 fix.id, fix.status
@@ -1757,7 +2120,7 @@ impl Engine<'_> {
 
 /// Whether an earlier fix left settings behind that can be put back.
 pub fn can_undo(fix: &Fix) -> bool {
-    IN_PLACE.contains(&fix.status.as_str()) && !changes_of(fix).is_empty()
+    is_dns_left(fix) || IN_PLACE.contains(&fix.status.as_str()) && !changes_of(fix).is_empty()
 }
 
 /// The numbers of the fixes that can be undone, newest first.
@@ -1787,6 +2150,27 @@ pub fn close_visits(cache: &Cache) -> Result<bool, String> {
 }
 
 const SIGNING_IN: &str = "signing_in";
+
+/// One sign-in, and what came of it.
+struct Try {
+    id: i64,
+    details: Value,
+    known: Known,
+    /// When the router had been told.
+    start: Instant,
+    did: Result<Did, &'static str>,
+}
+
+/// The same router, on the network where the phone is now: it got a new number after the
+/// restart.
+fn known_now(known: &Known, pc: &dyn Computer) -> Known {
+    Known { network: pc.network_number(), ..known.clone() }
+}
+
+/// Whether the app's DNS may still be in the router, and what was there before is known.
+fn is_dns_left(fix: &Fix) -> bool {
+    fix.action == ROUTER_DNS && IN_PLACE.contains(&fix.status.as_str()) && fix.details["dns"]["old"].is_object()
+}
 
 /// Why nothing can be said about the router from there, if so.
 fn unseen(state: RouterState) -> Option<&'static str> {
@@ -1859,11 +2243,22 @@ fn is_about(restart: &Fix, scan: &Value) -> bool {
     a.len() == 4 && b.len() == 4 && a[..2] == b[..2] && either(2) && either(3)
 }
 
+/// Whether another DNS that this fix left in a router can be put back now: the check `scan` was
+/// about that router.
+pub fn can_put_back(fix: &Fix, scan: &Value) -> bool {
+    is_dns_left(fix) && scan["phone"]["checked"] == "wifi" && is_about(fix, scan)
+}
+
+/// Whether the router was told to restart by it.
+pub fn has_restarted(fix: &Fix) -> bool {
+    fix.action == RESTART_ROUTER || is_in_router(fix) && fix.details["restarted"] == true
+}
+
 /// Whether this check is the first one that sees a router again that the app has just
 /// restarted, and that wasn't back yet when the app stopped waiting for it.
 pub fn came_back_late(cache: &Cache, scan_id: i64, scan: &Value) -> Result<bool, String> {
     let past = cache.fixes(None, 200)?;
-    let Some(last) = past.iter().find(|f| f.action == RESTART_ROUTER && is_about(f, scan)) else { return Ok(false) };
+    let Some(last) = past.iter().find(|f| has_restarted(f) && is_about(f, scan)) else { return Ok(false) };
     let missed = last.details["gone"] == true
         && [NOT_BACK, OTHER_NETWORK, VPN_ON, CUT_OFF].iter().any(|r| last.details["reason"] == *r);
     let young = age(text(&last.details, "sent_at"), SystemTime::now()).is_some_and(|age| age < LATE);
@@ -1882,7 +2277,7 @@ pub fn blocked(cache: &Cache, scan: &Value) -> Result<Option<&'static str>, Stri
         return Ok(None);
     }
     let past = cache.fixes(None, 200)?;
-    let its: Vec<&Fix> = past.iter().filter(|f| f.action == RESTART_ROUTER && is_about(f, scan)).collect();
+    let its: Vec<&Fix> = past.iter().filter(|f| is_in_router(f) && is_about(f, scan)).collect();
     let now = SystemTime::now();
     // A time in the future comes from a clock that was wrong, then or now.
     let within = |f: &&&Fix, hours: i64| {
@@ -1892,7 +2287,7 @@ pub fn blocked(cache: &Cache, scan: &Value) -> Result<Option<&'static str>, Stri
     let ended = |f: &Fix, reason: &str| f.details["reason"] == reason;
     let sent = |f: &&&Fix| {
         let nothing_happened = [Trouble::Refused, Trouble::Stopped].iter().any(|t| ended(f, t.name()));
-        f.details["sent_at"].is_string() && !nothing_happened
+        has_restarted(f) && f.details["sent_at"].is_string() && !nothing_happened
     };
     // Whatever the router said to it, or nothing: it may count each one, and lock.
     let missed = |f: &&&Fix| {
@@ -1930,12 +2325,12 @@ pub enum CutOff {
 pub fn cut_off_restart(cache: &Cache) -> Result<Option<CutOff>, String> {
     let past = cache.fixes(None, 200)?;
     let mut found = None;
-    for f in past.into_iter().filter(|f| f.status == STARTED && f.action == RESTART_ROUTER) {
+    for f in past.into_iter().filter(|f| f.status == STARTED && is_in_router(f)) {
         let mut details = f.details.clone();
         let sent = details["phase"] != SIGNING_IN;
         let young = age(text(&details, "sent_at"), SystemTime::now()).is_some_and(|age| age < TOO_OLD);
         // Newest first, and only one can be going on.
-        if sent && young && found.is_none() {
+        if sent && young && found.is_none() && f.action != ROUTER_DNS_BACK {
             found = Some(CutOff::Watchable(Box::new(f)));
             continue;
         }
@@ -2688,6 +3083,11 @@ mod tests {
         /// What A6 held at the moment the restart left.
         noted: RefCell<Value>,
         dies: Option<&'static str>,
+        /// What comes of the other jobs in the router, one after the other.
+        does: RefCell<Vec<Result<Did, Trouble>>>,
+        /// The DNS servers that answer.
+        dns: &'static [&'static str],
+        number: Cell<&'static str>,
     }
 
     const SECRET: &str = "Zq7!geheim";
@@ -2708,6 +3108,9 @@ mod tests {
                 sent_at: Cell::new(None),
                 noted: RefCell::new(Value::Null),
                 dies: None,
+                does: RefCell::new(vec![]),
+                dns: &["1.1.1.1", "8.8.8.8"],
+                number: Cell::new("7"),
             }
         }
         fn second(&self) -> u64 {
@@ -2743,8 +3146,56 @@ mod tests {
         fn network(&self) -> Value {
             panic!("not asked")
         }
-        fn working_dns(&self, _: &[String]) -> Vec<String> {
-            vec![]
+        fn working_dns(&self, servers: &[String]) -> Vec<String> {
+            servers.iter().filter(|s| self.dns.contains(&s.as_str())).cloned().collect()
+        }
+        fn network_number(&self) -> Value {
+            json!(self.number.get())
+        }
+        fn in_router(
+            &self,
+            known: &Known,
+            login: &Login,
+            job: &Job,
+            signs_in: &dyn Fn() -> bool,
+            signed_in: &dyn Fn(&Value) -> bool,
+        ) -> Result<Did, Trouble> {
+            assert_eq!((known.gateway.as_str(), login.password.as_str()), ("192.168.1.1", SECRET));
+            assert_eq!(known.network, self.number.get(), "the network where the phone is now");
+            if !signs_in() {
+                return Err(Trouble::Stopped);
+            }
+            self.log.borrow_mut().push("login".into());
+            let does = self.does.borrow_mut().remove(0);
+            if let Err(trouble @ (Trouble::WrongPassword | Trouble::NotPossible)) = does {
+                return Err(trouble);
+            }
+            let kept = json!({"old": {"DNSServers": "10.0.0.1"}, "ours": {"DNSServers": "1.1.1.1,8.8.8.8"}});
+            let (name, kept) = match job {
+                Job::Look => ("look", Value::Null),
+                Job::Reconnect => ("line", Value::Null),
+                Job::Dns(Dns::Use(servers)) => {
+                    self.log.borrow_mut().push(format!("first {}", servers[0]));
+                    ("dns", kept)
+                }
+                Job::Dns(Dns::Back { old, ours }) => {
+                    assert_eq!((&kept["old"], &kept["ours"]), (*old, *ours));
+                    ("dns back", kept)
+                }
+            };
+            if !signed_in(&kept) {
+                return Err(Trouble::Stopped);
+            }
+            let noted = self.cache.fixes(None, 1).unwrap().remove(0);
+            assert_eq!(noted.details["dns"], kept, "A6 knows before it's sent");
+            assert_eq!(noted.details["sent_at"].is_string(), name != "look");
+            self.log.borrow_mut().push(name.into());
+            self.die(name);
+            self.sent_at.set(Some(self.passed.get()));
+            if matches!(does, Ok(Did::Dns(DnsEnd::Done { restarts: true }))) {
+                self.number.set("8"); // It joins again after the restart.
+            }
+            does
         }
         fn current(&self, _: &Difference) -> Result<Value, String> {
             Err("not on a phone".into())
@@ -2840,6 +3291,249 @@ mod tests {
     }
 
     use RouterState::{Away, Back, Elsewhere, Silent, Vpn};
+
+    /// Does one job in the pretend router, and returns how it ended and what was done.
+    fn job(pc: &Restarting, cache: &Cache, action: &str) -> ((Status, &'static str), Vec<String>) {
+        let engine = Engine { pc, cache, ask: &|_| panic!("the manager asks"), say: &|_| {}, stop: &|| false };
+        let login = Login { username: "admin".into(), password: SECRET.into(), saved_for: None };
+        let (down, home) = (finding("internet_unreachable", "internet", "not-fixable"), at_home());
+        let accepted = Cell::new(0);
+        let yes = || accepted.set(accepted.get() + 1);
+        let end = match action {
+            RECONNECT_LINE => engine.reconnect_line(&down, &home, &login, &yes),
+            ROUTER_DNS => engine.router_dns(&down, &home, &login, &yes),
+            LOOK_ROUTER => engine.look_router(&down, &home, &login, &yes).map(|told| match told {
+                Ok(told) => {
+                    assert_eq!(told["line"], "up");
+                    (Status::Looked, LOOKED)
+                }
+                Err(why) => (Status::Failed, why),
+            }),
+            id => engine.put_back_dns(id.parse().unwrap(), &home, &login, &yes),
+        };
+        assert_eq!(pc.count("awake"), pc.count("asleep"), "the screen may go off again");
+        let log: Vec<String> =
+            pc.log.borrow().iter().filter(|l| !l.contains("awake") && *l != "asleep").cloned().collect();
+        assert_eq!(accepted.get() > 0, log.len() > 1 || end == Ok((Status::Failed, "not_possible")) && !log.is_empty());
+        for fix in cache.fixes(None, 20).unwrap() {
+            assert!(!fix.details.to_string().contains(SECRET));
+            assert!(fix.finished_at.is_some() && fix.details["reason"].is_string(), "{}", fix.details);
+        }
+        (end.unwrap(), log)
+    }
+
+    #[test]
+    fn a_look_and_a_reconnect() {
+        with_cache("jobs", |cache| {
+            let with = |does: Result<Did, Trouble>, solved_at, state| Restarting {
+                does: RefCell::new(vec![does]),
+                solved_at,
+                ..Restarting::new(cache, move |s| if state == Silent { ordinary(s) } else { state })
+            };
+            let line = |again| Ok(Did::Line(again));
+            let told = Ok(Did::Told(json!({"line": "up"})));
+            for (does, action, solved_at, state, end, log) in [
+                (told, LOOK_ROUTER, 0, Back, (Status::Looked, LOOKED), vec!["login", "look"]),
+                (line(Again::Line), RECONNECT_LINE, 40, Back, (Status::Fixed, LINE_BACK), vec!["login", "line"]),
+                (
+                    line(Again::Line),
+                    RECONNECT_LINE,
+                    999,
+                    Back,
+                    (Status::NoHelp, LINE_STILL_DOWN),
+                    vec!["login", "line"],
+                ),
+                (
+                    line(Again::Line),
+                    RECONNECT_LINE,
+                    40,
+                    Away,
+                    (Status::Unconfirmed, OTHER_NETWORK),
+                    vec!["login", "line"],
+                ),
+                (line(Again::Restart), RECONNECT_LINE, 100, Silent, (Status::Fixed, SOLVED), vec!["login", "line"]),
+                (Err(Trouble::LineOff), RECONNECT_LINE, 0, Back, (Status::Failed, "line_off"), vec!["login", "line"]),
+                (Err(Trouble::NotPossible), RECONNECT_LINE, 0, Back, (Status::Failed, "not_possible"), vec!["login"]),
+                (Err(Trouble::WrongPassword), LOOK_ROUTER, 0, Back, (Status::Failed, "wrong_password"), vec!["login"]),
+            ] {
+                let pc = with(does, solved_at, state);
+                assert_eq!(job(&pc, cache, action), (end, log.iter().map(|l| l.to_string()).collect()), "{end:?}");
+            }
+            let fixes = cache.fixes(None, 20).unwrap();
+            assert_eq!((fixes.len(), &fixes[7].details["told"]), (8, &Value::Null), "only that it was done");
+            assert!(!fixes.iter().any(can_undo));
+            // One wrong password, and one restart: both count for the limits of all four.
+            assert_eq!(blocked(cache, &at_home()).unwrap(), None);
+            for _ in 0..2 {
+                job(&with(Err(Trouble::WrongPassword), 0, Back), cache, LOOK_ROUTER);
+            }
+            assert_eq!(blocked(cache, &at_home()).unwrap(), Some("tries"));
+        });
+    }
+
+    #[test]
+    fn another_dns_in_the_router() {
+        let done = |restarts| Ok(Did::Dns(DnsEnd::Done { restarts }));
+        type Case = (&'static str, Vec<Result<Did, Trouble>>, u64, RouterState, (Status, &'static str), bool);
+        let cases: Vec<Case> = vec![
+            ("it helps", vec![done(true)], 100, Silent, (Status::Fixed, SOLVED), true),
+            ("it doesn't", vec![done(true), done(false)], 9999, Silent, (Status::NoHelp, DNS_BACK), false),
+            (
+                "and can't be put back",
+                vec![done(true), Err(Trouble::NoAnswer)],
+                9999,
+                Silent,
+                (Status::Unconfirmed, DNS_LEFT),
+                true,
+            ),
+            (
+                "and somebody else changed it",
+                vec![done(true), Ok(Did::Dns(DnsEnd::Other))],
+                9999,
+                Silent,
+                (Status::NoHelp, DNS_OTHER),
+                false,
+            ),
+            (
+                "the router answers oddly",
+                vec![Ok(Did::Dns(DnsEnd::Back))],
+                0,
+                Back,
+                (Status::RolledBack, DNS_BACK),
+                false,
+            ),
+            ("and nobody knows", vec![Ok(Did::Dns(DnsEnd::Unknown))], 0, Back, (Status::UndoFailed, DNS_UNKNOWN), true),
+            ("the phone joins again", vec![done(false)], 40, Back, (Status::Fixed, SOLVED), true),
+            ("it doesn't join", vec![done(false), done(false)], 9999, Back, (Status::NoHelp, DNS_BACK), false),
+            ("another Wi-Fi", vec![done(true)], 0, Elsewhere, (Status::Unconfirmed, OTHER_NETWORK), true),
+            ("refused", vec![Err(Trouble::Refused)], 0, Back, (Status::Failed, "refused"), false),
+        ];
+        for (n, (name, does, solved_at, state, end, can_go_back)) in cases.into_iter().enumerate() {
+            with_cache(&format!("dns{n}"), |cache| {
+                let pc = Restarting {
+                    does: RefCell::new(does),
+                    solved_at,
+                    ..Restarting::new(cache, move |s| if state == Silent { ordinary(s) } else { state })
+                };
+                let (ended, log) = job(&pc, cache, ROUTER_DNS);
+                assert_eq!(ended, end, "{name}: {log:?}");
+                assert!(pc.does.borrow().is_empty(), "{name}: {log:?}");
+                let fixes = cache.fixes(None, 9).unwrap();
+                let its = fixes.iter().find(|f| f.action == ROUTER_DNS).unwrap();
+                assert_eq!(
+                    (can_undo(its), undoable(cache).unwrap().len()),
+                    (can_go_back, usize::from(can_go_back)),
+                    "{name}"
+                );
+                if !can_go_back {
+                    return;
+                }
+                // The way for settings of this device isn't the one for this.
+                let engine = Engine { pc: &pc, cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
+                assert!(engine.undo_if(None, &|_| panic!("nothing to show")).is_err());
+                // Later, from the history.
+                let again = Restarting { does: RefCell::new(vec![done(false)]), ..Restarting::new(cache, |_| Back) };
+                let (ended, log) = job(&again, cache, &its.id.to_string());
+                assert_eq!(
+                    (ended, log),
+                    ((Status::Fixed, DNS_BACK), vec!["login".into(), "dns back".into()]),
+                    "{name}"
+                );
+                assert!(undoable(cache).unwrap().is_empty(), "{name}");
+                assert_eq!(cache.fixes(None, 9).unwrap().iter().find(|f| f.id == its.id).unwrap().status, UNDONE);
+            });
+        }
+        with_cache("no_dns", |cache| {
+            let pc = Restarting { dns: &[], ..Restarting::new(cache, |_| Back) };
+            assert_eq!(job(&pc, cache, ROUTER_DNS), ((Status::Failed, "not_possible"), vec![]), "nobody signed in");
+            let does = RefCell::new(vec![done(true)]);
+            let pc = Restarting { dns: &["8.8.8.8"], does, ..Restarting::new(cache, ordinary) };
+            let (end, log) = job(&pc, cache, ROUTER_DNS);
+            assert_eq!((end, &*log[1]), ((Status::Fixed, SOLVED), "first 8.8.8.8"));
+        });
+    }
+
+    /// Android ends the app right after it was sent.
+    #[test]
+    fn a_job_that_was_cut_off_is_never_sent_again() {
+        for (n, (action, dies, solved_at, end)) in [
+            (RECONNECT_LINE, "line", 0, Some((Status::Fixed, LINE_BACK))),
+            (ROUTER_DNS, "dns", 0, Some((Status::Fixed, SOLVED))),
+            (ROUTER_DNS, "dns", 9999, Some((Status::Unconfirmed, DNS_LEFT))),
+            (LOOK_ROUTER, "look", 0, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            with_cache(&format!("cut{n}"), |cache| {
+                let does = vec![Ok(Did::Line(Again::Line))];
+                let pc = Restarting { dies: Some(dies), does: RefCell::new(does), ..Restarting::new(cache, ordinary) };
+                let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&pc, cache, action)));
+                assert!(died.is_err());
+                let found = cut_off_restart(cache).unwrap().unwrap();
+                let Some(end) = end else {
+                    assert!(matches!(found, CutOff::BeforeSending));
+                    return;
+                };
+                let CutOff::Watchable(fix) = found else { panic!("{action}") };
+                let later = Restarting { solved_at, ..Restarting::new(cache, ordinary) };
+                later.sent_at.set(Some(Duration::ZERO));
+                let engine = Engine { pc: &later, cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
+                assert_eq!(engine.resume_restart(&fix), end, "{action}");
+                assert_eq!(later.count("login"), 0);
+                assert_eq!(undoable(cache).unwrap().len(), usize::from(action == ROUTER_DNS));
+                assert!(cut_off_restart(cache).unwrap().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn what_can_be_offered_in_the_router() {
+        let verdict = json!({"restart": true});
+        let names = |rule: &str, scan: &Value, blocked| -> Vec<&str> {
+            offers(Os::Android, rule, &verdict, scan, blocked).iter().map(|o| o.action).collect()
+        };
+        let with = |changes: &[(&str, Value)]| {
+            let mut scan = at_home();
+            scan["internet"] = json!({"reachable": true});
+            scan["router"]["family"] = json!("tplink_gdpr");
+            changes.iter().for_each(|(path, v)| *scan.pointer_mut(path).unwrap() = v.clone());
+            scan
+        };
+        let (line, names_fail) = ("internet_unreachable", "dns_not_resolving");
+        assert_eq!(names(line, &with(&[]), None), [RESTART_ROUTER, RECONNECT_LINE]);
+        assert_eq!(names(names_fail, &with(&[]), None), [RESTART_ROUTER, ROUTER_DNS]);
+        assert_eq!(names(names_fail, &with(&[("/internet/reachable", json!(false))]), None), [RESTART_ROUTER]);
+        assert_eq!(names(names_fail, &with(&[]), Some("twice")), [""; 0]);
+        // Only a guess how these are told.
+        let deco = with(&[("/router/family", json!("tplink_deco"))]);
+        assert_eq!(
+            (names(line, &deco, None), names(names_fail, &deco, None)),
+            (vec![RESTART_ROUTER], vec![RESTART_ROUTER])
+        );
+        let tenda = with(&[("/router/family", json!("tenda_ac"))]);
+        assert_eq!((names(line, &tenda, None), names(names_fail, &tenda, None).len()), (vec![RESTART_ROUTER], 2));
+        for scan in [
+            with(&[("/router/supported", json!(false))]),
+            with(&[("/phone/vpn", json!(true))]),
+            with(&[("/phone/wifi/open", json!(true))]),
+        ] {
+            assert_eq!(names(names_fail, &scan, None), [""; 0]);
+            assert!(!can_look(Os::Android, &verdict, &scan, None));
+        }
+        for (blocked, can) in [
+            (None, true),
+            (Some("twice"), true),
+            (Some("tries"), false),
+            (Some("locked"), false),
+            (Some(NOT_BACK), false),
+        ] {
+            assert_eq!(can_look(Os::Android, &verdict, &with(&[]), blocked), can);
+        }
+        assert!(
+            !can_look(Os::Windows, &verdict, &with(&[]), None) && !can_look(Os::Android, &json!({}), &with(&[]), None)
+        );
+    }
 
     /// A `stop` at every moment of a restart: what's on its way is finished, nothing new is sent,
     /// and the waiting ends at once.

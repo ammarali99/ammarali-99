@@ -1,4 +1,4 @@
-/* The real engine with the real page (rust/phone.html), walked through as a person would: node seam.mjs [folder of the global node modules]
+/* The real engine with the real page (rust/phone.html), walked through as a person would: node seam.mjs [folder of the global node modules] [part of the names of the tests]
    Needs Playwright and cargo. bridge.rs passes everything on between the two; this script plays Android and the network.
    Words are checked in Arabic, because that's what most people will use. */
 import { createRequire } from "module";
@@ -176,7 +176,18 @@ async function checked(facts, options = {}) {
 /* ---- A router that the app restarts: bridge.rs plays it, and waits a second for each minute ---- */
 const SECRET = "Zq7!geheim", ROUTER = { router: { family: "tenda_ac", supported: true, id: "0123456789abcdef" } }, OPEN = "الراوتر يعيد التشغيل", RESTART = "أعد تشغيل الراوتر";
 /** Without internet until the router was restarted, or also after that. */
-const stuck = (plays, solves = true, router = ROUTER) => phone({ validated: false, router_plays: { password: SECRET, states: ["back", "silent", "silent", "back"], ...(solves ? { then: { validated: true, found: merge(GOOD.found, router) } } : {}), ...plays } }, DOWN, router);
+const stuck = (plays, solves = true, router = ROUTER) => phone({ validated: false, router_plays: { password: SECRET, told: { line: "down" }, states: ["back", "silent", "silent", "back"], ...(solves ? { then: { validated: true, found: merge(GOOD.found, router) } } : {}), ...plays } }, DOWN, router);
+/** A run first looks inside the router, and signs in again for each thing that it does there. */
+const IN_RUN = ["login admin", "look", "login admin", "restart"];
+/** Starts a run with the router's password. */
+async function runs_with_password(facts) {
+  const p = await offered(facts);
+  p.from = p.engine.events.length;
+  await p.key("big-auto");
+  await p.says("هل تريد بدء الإصلاح التلقائي؟");
+  await p.fill('[data-k="router-password"]', SECRET);
+  return p;
+}
 /** The light isn't red, so the restart is the big button. */
 async function readyToRestart(facts, options) {
   const p = await checked(facts, options);
@@ -204,8 +215,10 @@ const RUNS = "الإصلاح التلقائي يعمل";
 /** A fault for which the app offers a run. The light isn't red. */
 async function offered(facts) {
   const p = await checked(facts);
-  await p.key("answer-light-fine");
-  await p.says(COMPANY);
+  if (facts.found.internet.reachable === false) { // Where only names don't work, nobody asks about the light.
+    await p.key("answer-light-fine");
+    await p.says(COMPANY);
+  }
   await p.waitForSelector('[data-k="big-auto"]:enabled');
   return p;
 }
@@ -1044,7 +1057,7 @@ const TESTS = {
     const { newest, waiting, ask } = await help(p);
     assert.deepEqual([newest, waiting, ask], [null, [], false], "and the case is gone");
     await worksAgain(p, server, 24);
-    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=4"]]);
+    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=5"]]);
     return p;
   },
   async "helping: each answer, and one case taken out again"() {
@@ -1214,11 +1227,11 @@ const TESTS = {
     await p.fill('[data-k="router-password"]', SECRET);
     await p.click("dialog .big");
     await p.says(RUNS);
-    await p.waitForSelector('[data-step="restart_router"][data-state="now"]');
+    await p.waitForSelector('[data-step="do:restart_router"][data-state="now"]');
     await p.says("تم حل المشكلة");
     await p.engine.done(from);
     await p.waitForSelector("text=أُعيد تشغيل الراوتر وعاد الإنترنت");
-    assert.deepEqual([p.engine.router, runs(p, from).at(-1).end.kind, runs(p, from).at(-1).end.by_step], [["login admin", "restart"], "solved", "do:restart_router"]);
+    assert.deepEqual([p.engine.router, runs(p, from).at(-1).end.kind, runs(p, from).at(-1).end.by_step], [IN_RUN, "solved", "do:restart_router"]);
     assert.deepEqual([p.engine.calls[0], p.engine.calls.at(-1)], [["awake", "on"], ["awake", "off"]]);
     await unseen(p);
     await p.key("big-main");
@@ -1226,7 +1239,7 @@ const TESTS = {
     return p;
   },
   async "auto fix: nothing helps, and then the person looks at the wires before calling"() {
-    const p = await offered(stuck({}, false)), from = p.engine.events.length;
+    const p = await offered(stuck({ told: null }, false)), from = p.engine.events.length;
     await p.key("big-auto");
     await p.says("هل تريد بدء الإصلاح التلقائي؟");
     await p.fill('[data-k="router-password"]', SECRET);
@@ -1234,7 +1247,8 @@ const TESTS = {
     await p.says(RUNS);
     await ends(p, from, "only_you");
     const last = runs(p, from).at(-1);
-    assert.deepEqual(last.steps.map((s) => [s.id, s.state]), [["restart_router", "no"], ["ai", "no"]]);
+    assert.deepEqual(last.steps.map((s) => [s.id, s.state]), [["look:router", "no"], ["ai", "no"]]);
+    assert.equal(last.steps[0].said.en, "The app doesn't know this router well enough for that.");
     assert(last.steps[1].picked.some((s) => s.id === "wait:line" && s.state === "no"), JSON.stringify(last.steps[1].picked));
     assert.equal(p.engine.router.filter((x) => x === "restart").length, 1);
     await p.waitForSelector("text=الخطوة التالية عليك");
@@ -1242,6 +1256,56 @@ const TESTS = {
     await p.waitForSelector("#panel [data-step]");
     assert(!(await p.panel()).includes("تم حل"));
     assert(await p.locator('#panel [data-k$="-message"]').count(), "the message for the company is there");
+    await unseen(p);
+    return p;
+  },
+  async "auto fix: the router says inside that its cable is out, so it's left alone"() {
+    const p = await runs_with_password(stuck({ told: { line: "down", why: "cable_out" } }));
+    await p.waitForSelector("text=أي DNS يستخدم");
+    await p.click("dialog .big");
+    await ends(p, p.from, "only_you");
+    assert.deepEqual([p.engine.router, runs(p, p.from).at(-1).steps.map((s) => [s.id, s.state])], [["login admin", "look"], [["look:router", "yes"], ["ai", "skipped"]]]);
+    await p.key("fold-run");
+    await p.waitForSelector('#panel [data-step="look:router"][data-state="yes"]');
+    await unseen(p);
+    return p;
+  },
+  async "auto fix: the company refuses the router, and the message says so"() {
+    const p = await runs_with_password(stuck({ told: { line: "down", kind: "pppoe", why: "login_refused" } }));
+    await p.click("dialog .big");
+    await ends(p, p.from, "company");
+    assert.deepEqual(p.engine.router, ["login admin", "look"]);
+    assert.deepEqual(await marks(p), ["good", "good", "bad", "unknown"]);
+    await unseen(p);
+    return p;
+  },
+  async "auto fix: the router connects again, and that's enough"() {
+    const its = { router: { ...ROUTER.router, brand: "TP-Link", family: "tplink_rpm" } };
+    const p = await runs_with_password(stuck({ line_then: { validated: true, found: merge(GOOD.found, its) } }, false, its));
+    await p.click("dialog .big");
+    await ends(p, p.from, "solved");
+    await p.says("تم حل المشكلة");
+    assert.deepEqual(p.engine.router, ["login admin", "look", "login admin", "line"]);
+    await unseen(p);
+    return p;
+  },
+  async "auto fix: another DNS in the router, and the earlier one again from the history"() {
+    const facts = phone({ validated: false, router_plays: { password: SECRET, told: { line: "up", dns: ["10.9.9.9"] }, states: ["back", "silent", "silent", "back"], then: { validated: true, found: merge(GOOD.found, ROUTER) } } }, no_names(false), ROUTER);
+    const p = await runs_with_password(facts);
+    await p.click("dialog .big");
+    await ends(p, p.from, "solved");
+    await p.says("تم حل المشكلة");
+    assert.deepEqual(p.engine.router, ["login admin", "look", "login admin", "dns"]);
+    await p.key("big-main");
+    await p.key("nav-more");
+    await p.key("history");
+    const from = p.engine.events.length;
+    await p.click('[data-k^="second-undo"]');
+    await p.says("هل تريد إعادة DNS السابق في الراوتر؟");
+    await p.click("dialog .big");
+    await p.engine.done(from);
+    await p.waitForSelector("text=عاد DNS السابق إلى الراوتر");
+    assert.deepEqual(p.engine.router.slice(4), ["login admin", "dns_back"]);
     await unseen(p);
     return p;
   },
@@ -1300,7 +1364,7 @@ const TESTS = {
     await p.key("second-run-stop");
     await ends(p, from, "stopped");
     await p.waitForSelector("text=قد يكون الراوتر ما زال يعيد التشغيل");
-    assert.deepEqual(p.engine.router, ["login admin", "restart"]);
+    assert.deepEqual(p.engine.router, IN_RUN);
     await unseen(p);
     return p;
   },
@@ -1317,7 +1381,7 @@ const TESTS = {
     await p.says(RUNS);
     await ends(p, 0, "solved");
     await p.says("تم حل المشكلة");
-    assert.deepEqual([old.engine.router, p.engine.router], [["login admin", "restart"], []], "never a second restart");
+    assert.deepEqual([old.engine.router, p.engine.router], [IN_RUN, []], "never a second restart");
     await unseen(p);
     return p;
   },
@@ -1368,7 +1432,7 @@ for (const lang of ["ar", "en"]) {
 }
 
 let failed = 0;
-const waiting = Object.entries(TESTS);
+const waiting = Object.entries(TESTS).filter(([name]) => name.includes(process.argv[3] || ""));
 await Promise.all(Array.from({ length: 8 }, async () => {
   for (let next = waiting.shift(); next; next = waiting.shift()) {
     const [name, run] = next;
