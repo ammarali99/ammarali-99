@@ -613,14 +613,14 @@ fn explain_for_all(finding: &Value) -> Explained {
     Explained { title, meaning, steps: steps.into_iter().map(Step::from).collect() }
 }
 
-/// The same on a phone, where it differs: other places for the settings, no
-/// cables, and nothing the app could change by itself.
 /// The quietest channel, as A2 found it.
 fn best_channel(finding: &Value) -> Text {
     let best = own(&finding["evidence"]["best_channel"]);
     t(format!("Best channel for you: {best}."), format!("أفضل قناة لك: {best}."))
 }
 
+/// The same on a phone, where it differs: other places for the settings, no
+/// cables, and nothing the app could change by itself.
 fn explain_on_phone(finding: &Value) -> Option<Explained> {
     let evidence = &finding["evidence"];
     let closer = || {
@@ -3064,7 +3064,8 @@ mod tests {
             }
         };
         for rule in rules {
-            if !rule.starts_with("phone_") {
+            // Only a phone has these.
+            if !rule.starts_with("phone_") && rule != "wifi_crowded" {
                 explained(&rule, &explain(&finding(&rule, "warning")));
             }
             // What a phone never has: other places for settings, cables, keys.
@@ -3733,13 +3734,17 @@ mod tests {
             ("goal", vec!["home", "mobile"]),
             ("at_home", vec!["yes", "no", "other"]),
             ("home_seen", vec!["yes", "no"]),
-            ("light", vec!["red", "fine", "none"]),
+            ("light", vec!["red", "fine", "none", "dark", "dish"]),
+            ("trouble", vec!["slow", "drops", "some", "phone", "place", "join"]),
+            ("join", vec!["password", "no_ip", "other"]),
+            ("others", vec!["no", "yes", "unknown"]),
+            ("paid", vec!["ended", "yes", "unknown"]),
         ] {
             let arm = format!("\"{question}\" => &[");
             assert_eq!(words(&arm, "],"), answers, "A2 has other answers");
             let q = describe_question(question, &json!("Home <b>\u{202E}"));
             for_a_phone(&q["text"], question);
-            assert!(q["about"].is_null() == (question == "goal"));
+            assert!(q["about"].is_null() == ["goal", "trouble", "join", "paid"].contains(&question), "{question}");
             let ids: Vec<&str> = list(&q["answers"]).iter().map(|a| field(a, "id")).collect();
             assert_eq!(ids, answers);
             list(&q["answers"]).iter().for_each(|a| for_a_phone(&a["text"], question));

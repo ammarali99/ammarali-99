@@ -303,6 +303,8 @@ pub fn choices(s: &Situation) -> Vec<String> {
         }
     }
     // First what can be seen in the house, and then the neighbours.
+    // Whoever didn't ask them until the next check can't or won't.
+    let fresh = |id: &String| !s.picked.contains(id);
     let seen = s.any(&["told_no_red", "told_no_light", "told_dish", "wan_up", "sim_router"]);
     let others = ["told_others_out", "told_only_mine", "told_others_unknown"];
     // These say already where the fault is, or that there's no line to ask about.
@@ -320,7 +322,7 @@ pub fn choices(s: &Situation) -> Vec<String> {
         "portal",
     ];
     if line_is_down && seen && !s.any(&others) && !s.any(&known_cause) && !s.any(&PHONE_BLOCKS) {
-        first.push("ask:others".into());
+        first.extend(Some("ask:others".to_string()).filter(fresh));
     }
     let about_the_bill = line_is_down && s.any(&["told_only_mine", "line_login_refused"])
         || s.holds("on_wifi") && s.holds("portal") && s.holds("known_home");
@@ -336,11 +338,10 @@ pub fn choices(s: &Situation) -> Vec<String> {
         ])
         && !s.any(&PHONE_BLOCKS)
     {
-        first.push("ask:paid".into());
+        first.extend(Some("ask:paid".to_string()).filter(fresh));
     }
     let done =
         |action: &str| action == "look_router" || s.tried.iter().any(|t| t["what"] == action && t["end"] != "failed");
-    let fresh = |id: &String| !s.picked.contains(id);
     first.extend(s.offers.iter().filter(|action| !done(action)).map(|action| format!("do:{action}")).filter(fresh));
 
     let mut last: Vec<String> = Vec::new();

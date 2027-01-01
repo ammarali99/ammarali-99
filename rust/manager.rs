@@ -2254,7 +2254,8 @@ const RUN_LIMIT: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 const RUN_AGE: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 /// Where the phone can do nothing by itself: a setting or a card in the phone, the distance to the
 /// router, the company's line, a network of somebody else. VPN: then nothing is seen of the router.
-const NOT_ALONE: [&str; 21] = [
+/// Or a complaint about something that no step of the app can change.
+const NOT_ALONE: [&str; 49] = [
     "kept_out",
     "fixed_address",
     "private_dns",
@@ -2276,9 +2277,37 @@ const NOT_ALONE: [&str; 21] = [
     "fibre_cut",
     "line_cable_out",
     "line_refused",
+    "roaming_off",
+    "mobile_out",
+    "mobile_slow",
+    "home_page",
+    "sub_ended",
+    "area_out",
+    "box_dark",
+    "lan_clash",
+    "router_reset",
+    "two_routers",
+    "sim_router_empty",
+    "join_password",
+    "join_address",
+    "join_other",
+    "kept_out_inside",
+    "dhcp_off",
+    "wifi_sleeps",
+    "saver_on",
+    "vpn_slow",
+    "sticks_far",
+    "far_fast_wifi",
+    "far",
+    "phone_loads",
+    "take_fast_wifi",
+    "busy_home",
+    "some_apps",
+    "one_place",
+    "this_phone",
 ];
 /// Those that only the internet company can end.
-const ONLY_COMPANY: [&str; 2] = ["fibre_cut", "line_refused"];
+const ONLY_COMPANY: [&str; 4] = ["fibre_cut", "line_refused", "area_out", "router_reset"];
 const LOOK_ROUTER: &str = "look:router";
 const FULL_CHECK: &str = "check:full";
 const WAIT_ROUTER: &str = "wait:router";
