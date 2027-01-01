@@ -975,6 +975,7 @@ impl Manager {
 
     /// Signs in with this login through A3, for `job`. What the person typed is kept if the router
     /// took it and they want that. A saved one that it didn't take is removed.
+    #[allow(clippy::type_complexity)]
     fn with_key<T>(
         &self,
         cache: &Cache,

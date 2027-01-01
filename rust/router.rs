@@ -2558,7 +2558,7 @@ impl Inside {
     /// off or one of them is missing: nothing is ever written with a gap in it.
     fn lan(&mut self, lan: &Lan) -> Result<Fields, Trouble> {
         let words = |told: &Value| {
-            let one = |name: &&'static str| Some((*name, word_of(&told[*name]))).filter(|_| !told[*name].is_null());
+            let one = |name: &&'static str| (!told[*name].is_null()).then(|| (*name, word_of(&told[*name])));
             lan.names.iter().map(one).collect::<Option<Fields>>()
         };
         let fields = match self.family {
