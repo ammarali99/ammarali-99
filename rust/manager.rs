@@ -3186,7 +3186,7 @@ mod tests {
         assert_eq!(verdict["question"]["id"], "light");
         assert_eq!(verdict["answered"], Value::Null, "nothing that a person could take back");
         assert!(verdict["signs"].to_string().contains("was restarted, and it didn't help"));
-        assert!(first(state)["steps"].as_array().unwrap().iter().all(|s| s["picture"] != "plug"));
+        assert!(first(state)["steps"].as_array().unwrap().iter().all(|s| s["picture"] != "plug_out"));
         // Only the app says so.
         let id = state["report"]["scan_id"].clone();
         for answer in [json!("yes"), json!(null)] {
@@ -3461,7 +3461,7 @@ mod tests {
                 let state = m.state().unwrap();
                 let problem = first(&state);
                 assert_eq!(problem["button"].is_null(), look, "{name}: only the first one: {problem}");
-                let unplug = problem["steps"].as_array().unwrap().iter().any(|s| s["picture"] == "plug");
+                let unplug = problem["steps"].as_array().unwrap().iter().any(|s| s["picture"] == "plug_out");
                 assert_eq!(unplug, !look, "{name}");
             }
             drop((m, cache));

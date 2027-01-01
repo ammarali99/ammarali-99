@@ -2495,7 +2495,8 @@ mod tests {
         );
         // Every question that a card asks is among them.
         assert!(built_in().cards.iter().filter_map(|c| c.question.as_deref()).all(|q| QUESTIONS.contains(&q)));
-        assert_eq!((check(BUILT_IN.as_bytes()), library_version()), (Ok(3), 3));
+        assert_eq!((check(BUILT_IN.as_bytes()), library_version()), (Ok(4), 4));
+        assert_eq!(words["pictures"], json!(PICTURES));
         assert!(check(b"{}").is_err() && check(&[0xFF]).is_err());
     }
 
@@ -2547,7 +2548,7 @@ mod tests {
         let bad: [&dyn Fn(&mut Value); 60] = [
             &|l| l["format"] = json!(1),
             &|l| l["format"] = json!(2),
-            &|l| l["format"] = json!(4),
+            &|l| l["format"] = json!(5),
             &|l| l["version"] = json!(0),
             &|l| l["version"] = json!(100_000),
             &|l| l["version"] = json!(-1),
@@ -2794,21 +2795,65 @@ mod tests {
         let shelf = Shelf::new(built_in());
         let version = |n: u32| changed(&|l| l["version"] = json!(n)).into_bytes();
         let before = shelf.now();
-        assert_eq!(shelf.put(&version(3), false), Ok(3));
-        assert_eq!(shelf.put(&version(2), false), Ok(3), "an older one changes nothing");
-        assert_eq!(shelf.put(&version(5), false), Ok(5));
-        assert_eq!(shelf.put(&version(4), false), Ok(5));
-        assert_eq!((before.version, shelf.now().version), (3, 5), "whoever began with the old one keeps it");
-        for junk in [&b"{}"[..], b"", &[0xFF, 0xFE], &version(6)[..5000], &vec![b' '; LARGEST_LIBRARY + 1]] {
+        assert_eq!(shelf.put(&version(4), false), Ok(4));
+        assert_eq!(shelf.put(&version(3), false), Ok(4), "an older one changes nothing");
+        assert_eq!(shelf.put(&version(6), false), Ok(6));
+        assert_eq!(shelf.put(&version(5), false), Ok(6));
+        assert_eq!((before.version, shelf.now().version), (4, 6), "whoever began with the old one keeps it");
+        for junk in [&b"{}"[..], b"", &[0xFF, 0xFE], &version(7)[..5000], &vec![b' '; LARGEST_LIBRARY + 1]] {
             assert!(shelf.put(junk, false).is_err() && shelf.put(junk, true).is_err());
         }
         assert!(shelf.put(changed(&|l| l["cards"][0]["all"] = json!(["new_sign"])).as_bytes(), false).is_err());
-        assert_eq!(shelf.now().version, 5);
+        assert_eq!(shelf.now().version, 6);
         // The spare key signed it: any number, but the app's own can't get older.
         assert_eq!(shelf.put(&version(99_999), false), Ok(99_999));
-        assert_eq!(shelf.put(&version(4), true), Ok(4));
+        assert_eq!(shelf.put(&version(5), true), Ok(5));
         assert_eq!(shelf.put(&version(99_999), false), Ok(99_999));
-        assert_eq!(shelf.put(&version(2), true), Ok(3));
+        assert_eq!(shelf.put(&version(2), true), Ok(4));
+    }
+
+    /// Every step has its drawing, and every drawing is in the page's file.
+    #[test]
+    fn a_step_has_a_drawing() {
+        let file = include_str!("data/drawings.svg");
+        let all: Vec<&str> =
+            file.split("<symbol id=\"do-").skip(1).filter_map(|rest| rest.split_once('"')).map(|(id, _)| id).collect();
+        assert_eq!(all, PICTURES);
+        assert!(!file.contains("<text") && !file.contains("style") && !file.contains("script"));
+        for card in &built_in().cards {
+            for step in card.text.iter().flat_map(|text| &text.steps) {
+                assert!(step.picture.is_some(), "{}: {}", card.id, step.en);
+            }
+        }
+    }
+
+    /// Cards of format 3 have no drawings, and a later app may have some that this one doesn't.
+    #[test]
+    fn older_and_newer_drawings() {
+        let wire = |library: &str| {
+            let library = Library::read(library).unwrap();
+            let card = library.cards.iter().find(|card| card.id == "wire_loose").unwrap();
+            card.text.as_ref().unwrap().to_json(library.format)["steps"].clone()
+        };
+        assert_eq!(wire(BUILT_IN)[0]["picture"], "cable_ends");
+        let old = changed(&|l| {
+            l["format"] = json!(3);
+            for card in l["cards"].as_array_mut().unwrap().iter_mut().filter(|card| card["text"].is_object()) {
+                for step in card["text"]["steps"].as_array_mut().unwrap() {
+                    step.as_object_mut().unwrap().remove("picture");
+                }
+            }
+        });
+        assert!(wire(&old)[0].get("picture").is_none(), "then A5 looks for one");
+        let new = changed(&|l| {
+            for card in l["cards"].as_array_mut().unwrap().iter_mut().filter(|card| card["text"].is_object()) {
+                for step in card["text"]["steps"].as_array_mut().unwrap() {
+                    step["picture"] = json!("hologram");
+                }
+            }
+        });
+        assert_eq!(wire(&new)[0]["picture"], Value::Null);
+        assert!(Library::read(&changed(&|l| l["cards"][6]["text"]["steps"][0]["picture"] = json!(5))).is_err());
     }
 
     /// The owner can teach "this problem on this router".
@@ -2933,7 +2978,7 @@ mod tests {
         std::fs::write(&situations, include_str!("tests/phone/cases_signs.json")).unwrap();
         let good = check_library(&cards, &situations);
         assert_eq!((&good["ok"], &good["problem"], &good["wrong"]), (&json!(true), &json!(null), &json!([])), "{good}");
-        assert_eq!((&good["version"], &good["cards"]), (&json!(3), &json!(39)));
+        assert_eq!((&good["version"], &good["cards"]), (&json!(4), &json!(39)));
 
         let line = ["router_answers", "internet_down"];
         let two = json!({"situations": [

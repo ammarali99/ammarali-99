@@ -1605,6 +1605,7 @@ mod tests {
             let (findings, errors) = a2_rules::evaluate(&scan);
             assert!(errors.is_empty(), "{name}: {errors:?}");
             let report = manager::a5_report::build(manager::a5_report::Input {
+                company: None,
                 scan_id: 1,
                 scanned_at: "2026-12-30T10:00:00+00:00",
                 scan: &scan,
@@ -1723,6 +1724,7 @@ mod tests {
                     let signs = a2_rules::signs_of(&scan, &k.answers, &usual);
                     let holds = |sign: &str| signs.iter().any(|s| s == sign);
                     let report = a5_report::build(a5_report::Input {
+                        company: None,
                         scan_id: 1,
                         scanned_at: "2026-12-30T10:00:00+00:00",
                         scan: &scan,

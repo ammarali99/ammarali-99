@@ -2433,6 +2433,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn finding(rule: &str, severity: &str) -> Value {
         json!({"finding_id": rule, "rule_id": rule, "target": "Wi-Fi", "severity": severity, "summary": "A2's words",
@@ -2485,6 +2486,14 @@ mod tests {
     fn every_rule_is_explained_in_both_languages() {
         let rules = rules();
         assert!(rules.len() >= 37, "{rules:?}");
+        let drawings: BTreeSet<&str> = include_str!("data/drawings.svg")
+            .split("<symbol id=\"do-")
+            .skip(1)
+            .filter_map(|rest| rest.split_once('"'))
+            .map(|(id, _)| id)
+            .collect();
+        // Only the question about the light shows this one.
+        let mut used = BTreeSet::from(["los_light"]);
         let explained = |rule: &str, e: &Explained| {
             assert_ne!(e.title.en, "A2's words", "{rule} has no explanation");
             for text in [&e.title, &e.meaning].into_iter().chain(e.steps.iter().map(|step| &step.text)) {
@@ -2518,6 +2527,10 @@ mod tests {
                 f["evidence"]["connection"] = json!(connection);
                 let e = explain(&f);
                 explained(&rule, &e);
+                for step in &e.steps {
+                    let picture = step.picture.filter(|name| drawings.contains(name));
+                    used.insert(picture.unwrap_or_else(|| panic!("{rule}: no drawing for {:?}", step.text.en)));
+                }
                 for text in [&e.title, &e.meaning].into_iter().chain(e.steps.iter().map(|step| &step.text)) {
                     let odd = |words: &[&str], text: &str| words.iter().any(|w| text.to_lowercase().contains(w));
                     assert!(!odd(&["computer", "cable", "keyboard", "fn "], &text.en), "{rule}: {}", text.en);
@@ -2525,6 +2538,11 @@ mod tests {
                 }
             }
         }
+        let library: Value = serde_json::from_str(include_str!("data/cards.json")).unwrap();
+        for step in list(&library["cards"]).iter().flat_map(|card| list(&card["text"]["steps"])) {
+            used.insert(drawings.get(field(step, "picture")).unwrap());
+        }
+        assert_eq!(used, drawings, "no drawing is for nothing");
     }
 
     #[test]
@@ -2535,12 +2553,48 @@ mod tests {
             problem(&f, &[], &[])["steps"][n]["picture"].clone()
         };
         assert_eq!(step("internet_unreachable", 0), "lights");
-        assert_eq!(step("internet_unreachable", 1), "plug");
-        assert_eq!(step("internet_unreachable", 2), "call");
+        assert_eq!(step("internet_unreachable", 1), "plug_out");
+        assert_eq!(step("internet_unreachable", 2), "plug_in");
+        assert_eq!(step("internet_unreachable", 3), "wait");
+        assert_eq!(step("internet_unreachable", 4), "call");
         assert_eq!(step("wifi_weak_signal", 0), "closer");
-        assert!(step("phone_airplane_mode", 0).is_null());
-        assert_eq!(step("phone_airplane_mode", 1), "wait", "nothing to open for \"come back\"");
+        assert_eq!(step("phone_airplane_mode", 0), "airplane");
         assert!(problem(&finding("internet_unreachable", "critical"), &[], &[])["steps"][0].get("picture").is_none());
+    }
+
+    #[test]
+    fn what_was_just_done_isnt_done_again() {
+        let steps =
+            |names: &[&str]| -> Value { names.iter().map(|name| json!({"en": "x", "picture": name})).collect() };
+        for (before, after) in [
+            (&["wait", "plug_out", "plug_in", "wait"][..], &["wait"][..]),
+            (&["lights", "plug_out", "plug_in", "wait", "wifi_button"], &["lights", "wifi_button"]),
+            (&["browser", "wait"], &["browser", "wait"]),
+        ] {
+            assert_eq!(without_unplugging(&steps(before)), steps(after));
+        }
+        // Cards of format 3 say it in one step.
+        let old = json!([{"en": "Unplug the router for 30 seconds, plug it back in, and wait 2 minutes."}, {"en": "Check again."}]);
+        assert_eq!(with_pictures(&old)[0]["picture"], "plug_out");
+        assert_eq!(without_unplugging(&with_pictures(&old)), json!([]));
+    }
+
+    /// "Hello EarthLink, .." in the message to the company, and never in the one to a mobile company.
+    #[test]
+    fn the_message_has_the_companys_name() {
+        let company = t("EarthLink", "ايرثلنك");
+        let say = |tell, company| message_for(tell, &[], "2026-12-30T10:00:00+00:00", company).unwrap();
+        let named = say("company", Some(&company));
+        assert!(named.en.starts_with("Hello \u{2068}EarthLink\u{2069}, my home internet"), "{}", named.en);
+        assert!(named.ar.starts_with("مرحباً \u{2068}ايرثلنك\u{2069}، الإنترنت"), "{}", named.ar);
+        assert!(say("company", None).en.starts_with("Hello, my home internet"));
+        assert_eq!(say("mobile", Some(&company)), say("mobile", None));
+        let kept = Some(json!({"scan_id": 7, "name": company}));
+        assert_eq!(company_of(kept.clone(), 7), Some(company));
+        assert_eq!(
+            (company_of(kept, 8), company_of(None, 7), company_of(Some(json!({"scan_id": 7, "name": null})), 7)),
+            (None, None, None)
+        );
     }
 
     #[test]
@@ -2973,7 +3027,10 @@ mod tests {
                 assert!(field(&said["head"], "en").contains("Perhaps") && field(&said["head"], "ar").contains("ربما"));
                 assert_eq!(said["text"] == card["text"]["meaning"], known, "{id}: only what was seen");
                 assert!(!list(&said["steps"]).iter().any(|step| step["en"] == "Check again."), "the button says that");
-                assert!(!restarted || !list(&said["steps"]).iter().any(|step| step["picture"] == "plug"), "{id}");
+                assert!(
+                    !restarted || !list(&said["steps"]).iter().any(|step| field(step, "picture").starts_with("plug")),
+                    "{id}"
+                );
                 check(&said, id);
             }
         }
@@ -3072,7 +3129,7 @@ mod tests {
         let r = make(Some(verdict(json!("gateway_unreachable"), json!("internet"), &text)), vec![]);
         assert_eq!(rules(&r), ["gateway_unreachable", "telnet_open", "wps_enabled"]);
         let p = &r["problems"][0];
-        assert_eq!((&p["title"]["en"], &p["steps"][0]["picture"]), (&json!("T"), &json!("plug")));
+        assert_eq!((&p["title"]["en"], &p["steps"][0]["picture"]), (&json!("T"), &json!("plug_out")));
         assert_eq!(p["technical"], "A2's words (card test_card, library 1: told_red, internet_down)");
         assert_eq!(p["verdict"]["blame"]["en"], "Certain: the line or the fibre box");
         assert_eq!(p["verdict"]["signs"][0]["en"], "The LOS light is red.");
