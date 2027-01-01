@@ -54,7 +54,10 @@ const FULL_CHECK: &str = "check:full";
 const MOST_CHOICES: usize = 12;
 /// The steps that need nobody, in the order in which the rule takes them. `wait:router` watches
 /// a router that is starting, `wait:line` a line that may come back by itself.
-pub const ALONE: [&str; 5] = ["wait:router", "do:restart_router", "do:retest", FULL_CHECK, "wait:line"];
+/// `do:reconnect_line` has the router end and start its internet connection, `do:router_dns` gives it
+/// other servers for names.
+pub const ALONE: [&str; 7] =
+    ["wait:router", "do:reconnect_line", "do:router_dns", "do:restart_router", "do:retest", FULL_CHECK, "wait:line"];
 /// The highest one that A2 takes.
 const HIGHEST_VERSION: u32 = 99_999;
 
@@ -334,6 +337,8 @@ pub fn alone(s: &Situation) -> Vec<String> {
         "wait:router" => {
             s.holds("router_silent") || s.card() == "just_started" || s.end_of("restart_router") == Some("unconfirmed")
         }
+        "do:reconnect_line" => offered("reconnect_line"),
+        "do:router_dns" => offered("router_dns"),
         "do:restart_router" => offered("restart_router"),
         "do:retest" => offered("retest"),
         // While the phone keeps the app offline, a whole check sees no more.
@@ -848,7 +853,7 @@ mod tests {
     }
 
     /// Every situation of the cases, with every end of a restart: what runs alone is always one of
-    /// the five steps, is never done twice, and comes to an end.
+    /// the seven steps, is never done twice, and comes to an end.
     #[test]
     fn a_run_alone_stays_within_its_steps_and_ends() {
         let file: Value = serde_json::from_str(include_str!("tests/phone/cases_signs.json")).unwrap();
@@ -863,7 +868,7 @@ mod tests {
                     let s = Situation {
                         signs: &signs,
                         verdict: &verdict(&cards, &its["card"]),
-                        offers: &["restart_router", "visit_wifi", "retest"],
+                        offers: &["restart_router", "visit_wifi", "retest", "router_dns", "reconnect_line"],
                         nearly: &[],
                         tried: &tried,
                         quick: true,
