@@ -3360,9 +3360,8 @@ impl Manager {
         let text = ai1_advisor::letter(s, &maker, kind, choices, by_itself);
         let left = self.thinking.left.load(Ordering::SeqCst);
         let most = (RUN_LIMIT - self.age_of(&locked(&self.running.run).clone())).to_std().unwrap_or_default();
-        let said = self.ask_model(&m, &text, most, &|| {
-            self.run_stopped() || !left && self.thinking.left.load(Ordering::SeqCst)
-        });
+        let said = self
+            .ask_model(&m, &text, most, &|| self.run_stopped() || !left && self.thinking.left.load(Ordering::SeqCst));
         let pick = match said {
             Said::Stopped => return None,
             Said::Word(word, _) => ai1_advisor::read_letter(&word, choices),
@@ -3387,8 +3386,7 @@ impl Manager {
         let choices = ai1_advisor::choices(s);
         if self.is_running() {
             let found = self.picked_by_model(s, &choices, false, &scan.discovery["router"]);
-            *locked(&self.thinking.picked) =
-                found.clone().map(|(model, pick)| (scan.id, choices, model, pick));
+            *locked(&self.thinking.picked) = found.clone().map(|(model, pick)| (scan.id, choices, model, pick));
             return found;
         }
         let picked = locked(&self.thinking.picked).clone();
@@ -3473,8 +3471,7 @@ impl Manager {
 
     /// `ai` in the state. Null: this phone has no model, and then the page doesn't mention it.
     /// `state`: "offer", "getting", "checking", "trying", "paused", "ready", "off", "too_slow" or "broken". `why`: a word
-    /// for what it waits for, or why it's off. `ask`: the page may offer it now by itself. `metered`: this connection
-    /// costs something, or nobody knows.
+    /// for what it waits for, or why it's off. `ask`: the page may offer it now by itself.
     fn ai_for_page(&self, cache: &Cache) -> Result<Value, String> {
         let Some(strength) = self.machine.strength().filter(|its| its["library"].is_string()) else {
             return Ok(Value::Null);

@@ -1042,6 +1042,292 @@ pub(crate) mod tests {
         assert!(!all[0].is_complete() && all[1].is_complete());
     }
 
+    // ---- Loading a model ----
+
+    /// What the server with the model does with its next request, instead of sending the part.
+    #[derive(Clone)]
+    pub enum Trick {
+        /// It sends so many bytes and hangs up.
+        Cut(usize),
+        /// It sends so many bytes, and then nothing any more, but stays there.
+        Silent(usize),
+        /// Any other answer, such as the sign-in page of a hotel.
+        Says(Vec<u8>),
+    }
+
+    /// A web server with one file, which gives the part that is asked for.
+    pub struct FileWeb {
+        pub web: Web,
+        pub tricks: Arc<Mutex<Vec<Trick>>>,
+    }
+
+    impl FileWeb {
+        pub fn new(file: Vec<u8>) -> FileWeb {
+            let tricks = Arc::new(Mutex::new(Vec::<Trick>::new()));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (list, its_tricks, file) = (seen.clone(), tricks.clone(), Arc::new(file));
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (list, tricks, file) = (list.clone(), its_tricks.clone(), file.clone());
+                    std::thread::spawn(move || while FileWeb::serve(&stream, &list, &tricks, &file).is_some() {});
+                }
+            });
+            FileWeb { web: Web { port, seen }, tricks }
+        }
+
+        /// None: the connection is over.
+        fn serve(
+            mut stream: &TcpStream,
+            seen: &Mutex<Vec<String>>,
+            tricks: &Mutex<Vec<Trick>>,
+            file: &[u8],
+        ) -> Option<()> {
+            let (mut head, mut byte) = (Vec::new(), [0]);
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).ok()?;
+                head.push(byte[0]);
+            }
+            let request = String::from_utf8(head).unwrap();
+            let asked = request.to_lowercase();
+            let range = asked.lines().find_map(|line| line.strip_prefix("range: bytes=")?.split_once('-'));
+            let (from, to): (usize, usize) = range.map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).unwrap();
+            seen.lock().unwrap().push(request);
+            let trick = Some(&mut *tricks.lock().unwrap()).filter(|all| !all.is_empty()).map(|all| all.remove(0));
+            let part = file.get(from..=to)?;
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{to}/{}\r\n\r\n",
+                part.len(),
+                file.len()
+            );
+            let (most, stays) = match trick {
+                None => (part.len(), true),
+                Some(Trick::Cut(most)) => (most, false),
+                Some(Trick::Silent(most)) => (most, true),
+                Some(Trick::Says(answer)) => {
+                    stream.write_all(&answer).ok()?;
+                    return None;
+                }
+            };
+            stream.write_all(head.as_bytes()).ok()?;
+            stream.write_all(&part[..most.min(part.len())]).ok()?;
+            if !stays {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return None;
+            }
+            Some(())
+        }
+    }
+
+    /// Bytes that aren't the same anywhere.
+    pub fn some_file(size: usize) -> Vec<u8> {
+        (0..size as u32).flat_map(|n| (n.wrapping_mul(2_654_435_761)).to_le_bytes()).take(size).collect()
+    }
+
+    /// The facts about a model whose file is at these ports.
+    pub fn model_of(file: &[u8], ports: &[u16]) -> model::Model {
+        let sha256 = hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, file).as_ref());
+        serde_json::from_value(json!({
+            "id": "test-1", "name": "Test", "file": "test-1.litertlm", "size": file.len(), "sha256": sha256,
+            "urls": ports.iter().map(|port| format!("http://127.0.0.1:{port}/test-1.litertlm")).collect::<Vec<_>>(),
+            "runtime": model::RUNTIME, "speaks": model::SPEAKS, "ram_mb": 2000, "free_ram_mb": 500, "api": 29,
+            "spare_mb": 100, "load_s": 2, "answer_s": 1, "licence": "apache-2.0", "shown": "everybody",
+        }))
+        .unwrap()
+    }
+
+    const PART: usize = model::PART as usize;
+
+    #[test]
+    fn a_model_is_loaded_part_by_part_and_goes_on_where_it_was_cut() {
+        let (folder, file) = (Folder::new(), some_file(2 * PART + 12_345));
+        let web = FileWeb::new(file.clone());
+        let m = model_of(&file, &[web.web.port]);
+        assert!(m.is_complete() && m.is_shown());
+        *web.tricks.lock().unwrap() = vec![Trick::Cut(1000), Trick::Cut(0), Trick::Cut(PART - 1)];
+        let loader = model::Loader::new(None);
+        let mut ends = vec![];
+        while model::have(&folder.0, &m) < m.size {
+            let before = model::have(&folder.0, &m);
+            ends.push(loader.next_part(&folder.0, &m, 0, &|| false));
+            assert!(model::have(&folder.0, &m) >= before && !model::is_ready(&folder.0, &m));
+            assert!(ends.len() < 20);
+        }
+        let cut = Err(Trouble::Offline);
+        assert_eq!(ends[..3], [cut, cut, cut]);
+        assert!(ends[3..].iter().all(Result::is_ok), "{ends:?}");
+        // A part in the middle of a file is never asked for twice.
+        let asked = web.web.got();
+        let from = |n: usize| asked[n].to_lowercase().split_once("range: bytes=").unwrap().1.to_string();
+        assert!(from(0).starts_with("0-") && from(1).starts_with("1000-") && from(2).starts_with("1000-"));
+        // Nothing but the plain request for the file leaves the phone.
+        for request in &asked {
+            let mut names: Vec<String> = request
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(": "))
+                .map(|(name, _)| name.to_lowercase())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["accept", "accept-encoding", "host", "range", "user-agent"], "{request}");
+            assert!(request.starts_with("GET /test-1.litertlm HTTP/1.1\r\n"), "{request}");
+        }
+
+        assert_eq!(model::finish(&folder.0, &m, &|| true), Err(Trouble::Stopped));
+        let whole = model::finish(&folder.0, &m, &|| false).unwrap();
+        assert_eq!(std::fs::read(&whole).unwrap(), file);
+        assert!(model::is_ready(&folder.0, &m) && model::have(&folder.0, &m) == m.size);
+        assert_eq!(model::finish(&folder.0, &m, &|| false), Ok(whole));
+        model::remove(&folder.0).unwrap();
+        model::remove(&folder.0).unwrap();
+        assert!(!folder.0.join(model::FOLDER).exists());
+    }
+
+    #[test]
+    fn a_wrong_file_is_never_used() {
+        let (folder, file) = (Folder::new(), some_file(100_000));
+        let mut other = file.clone();
+        other[70_000] ^= 1;
+        let web = FileWeb::new(other);
+        let m = model_of(&file, &[web.web.port]);
+        assert_eq!(model::Loader::new(None).next_part(&folder.0, &m, 0, &|| false), Ok(m.size));
+        assert!(!model::is_ready(&folder.0, &m));
+        assert_eq!(model::finish(&folder.0, &m, &|| false), Err(Trouble::NotGenuine));
+        assert!(!model::is_ready(&folder.0, &m) && model::have(&folder.0, &m) == 0, "it's deleted");
+        // Something longer that another app version left there.
+        std::fs::write(folder.0.join(model::FOLDER).join("test-1.litertlm.part"), some_file(100_001)).unwrap();
+        assert_eq!(model::Loader::new(None).next_part(&folder.0, &m, 0, &|| false), Err(Trouble::NotGenuine));
+        assert_eq!(model::have(&folder.0, &m), 0);
+    }
+
+    #[test]
+    fn strange_answers_leave_no_byte_of_a_model() {
+        let (folder, file) = (Folder::new(), some_file(50_000));
+        let web = FileWeb::new(file.clone());
+        let m = model_of(&file, &[web.web.port]);
+        let range = |range: &str| {
+            let head = format!("HTTP/1.1 206 OK\r\nContent-Length: 50000\r\nContent-Range: {range}\r\n\r\n");
+            [head.as_bytes(), &file].concat()
+        };
+        let strange = [
+            reply("200 OK", b"<html>Please sign in</html>").unwrap(),
+            reply("200 OK", &file).unwrap(),
+            reply("404 Not Found", b"").unwrap(),
+            reply("500 Oh", b"").unwrap(),
+            reply("206 Partial Content", &file).unwrap(),
+            range("bytes 1-50000/50001"),
+            range("bytes 0-49999/50001"),
+            range("bytes 0-49999/*"),
+        ];
+        for answer in strange {
+            web.tricks.lock().unwrap().push(Trick::Says(answer.clone()));
+            let end = model::Loader::new(None).next_part(&folder.0, &m, 0, &|| false);
+            assert_eq!(end, Err(Trouble::Refused), "{}", String::from_utf8_lossy(&answer[..60.min(answer.len())]));
+            assert_eq!(model::have(&folder.0, &m), 0);
+        }
+        // No web server at all.
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let both = model_of(&file, &[dead, web.web.port]);
+        let loader = model::Loader::new(None);
+        assert_eq!(loader.next_part(&folder.0, &both, 0, &|| false), Err(Trouble::Offline));
+        assert_eq!(loader.next_part(&folder.0, &both, 1, &|| false), Ok(both.size), "the second address");
+    }
+
+    #[test]
+    fn a_silent_server_and_a_stop_end_the_loading() {
+        let (folder, file) = (Folder::new(), some_file(50_000));
+        let web = FileWeb::new(file.clone());
+        let m = model_of(&file, &[web.web.port]);
+        let loader = model::Loader::new(None);
+        web.tricks.lock().unwrap().push(Trick::Silent(777));
+        let start = Instant::now();
+        assert_eq!(loader.next_part(&folder.0, &m, 0, &|| false), Err(Trouble::Offline));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(model::have(&folder.0, &m), 777, "what came stays");
+        web.tricks.lock().unwrap().push(Trick::Silent(23));
+        let start = Instant::now();
+        let end = loader.next_part(&folder.0, &m, 0, &|| start.elapsed() > Duration::from_millis(500));
+        assert_eq!(end, Err(Trouble::Stopped));
+        assert!(start.elapsed() < Duration::from_millis(1500), "a check doesn't wait for a dead connection");
+        assert_eq!(model::have(&folder.0, &m), 800);
+        assert_eq!(loader.next_part(&folder.0, &m, 0, &|| false), Ok(m.size));
+        assert!(model::finish(&folder.0, &m, &|| false).is_ok());
+    }
+
+    #[test]
+    fn another_address_may_send_us_on() {
+        let (folder, file) = (Folder::new(), some_file(50_000));
+        let store = FileWeb::new(file.clone());
+        let there = format!("http://127.0.0.1:{}/store/7?sign=1", store.web.port);
+        let door = Web::new(move |_| {
+            Some(format!("HTTP/1.1 302 Found\r\nLocation: {there}\r\nContent-Length: 0\r\n\r\n").into())
+        });
+        let m = model_of(&file, &[door.port]);
+        assert_eq!(model::Loader::new(None).next_part(&folder.0, &m, 0, &|| false), Ok(m.size));
+        assert!(model::finish(&folder.0, &m, &|| false).is_ok());
+        assert!(store.web.got()[0].starts_with("GET /store/7?sign=1 "));
+        let round = Web::new(|_| reply("302 Found\r\nLocation: /again", b""));
+        let m = model_of(&file, &[round.port]);
+        model::remove(&folder.0).unwrap();
+        assert!(model::Loader::new(None).next_part(&folder.0, &m, 0, &|| false).is_err());
+        assert!(round.got().len() <= 7);
+    }
+
+    #[test]
+    fn which_model_fits_which_phone() {
+        let of = |id: &str, size: u64, ram: u64, spare: u64| model::Model {
+            id: id.into(),
+            size,
+            ram_mb: ram,
+            spare_mb: spare,
+            ..model_of(b"x", &[1])
+        };
+        let all = [of("small", 300_000_000, 2800, 300), of("large", 2_600_000_000, 7000, 1500)];
+        let phone = |ram: u64, free: u64| json!({"library": "/x/liblitert-lm.so", "ram_mb": ram, "free_ram_mb": 1, "low_ram": false, "api": 29, "free_mb": free});
+        let best = |strength: &Value, all: &[model::Model]| model::best_for(strength, all).map(|m| m.id.clone());
+        for (ram, free, which) in [
+            (2799, 99_999, None),
+            (2800, 99_999, Some("small")),
+            (6999, 99_999, Some("small")),
+            (7000, 99_999, Some("large")),
+            (7000, 4100, Some("large")),
+            (7000, 4099, Some("small")),
+            (7000, 10, Some("small")), // The page says how much is missing.
+        ] {
+            assert_eq!(best(&phone(ram, free), &all).as_deref(), which, "{ram} {free}");
+        }
+        for (key, value) in
+            [("library", Value::Null), ("low_ram", json!(true)), ("api", json!(28)), ("ram_mb", Value::Null)]
+        {
+            let mut strength = phone(8000, 99_999);
+            strength[key] = value;
+            assert_eq!(best(&strength, &all), None, "{key}");
+        }
+        // Anything that isn't known for certain, and nobody gets it.
+        type Spoil = fn(&mut model::Model);
+        let spoils: [Spoil; 10] = [
+            |m| m.size = 0,
+            |m| m.sha256.clear(),
+            |m| m.sha256 = m.sha256.to_uppercase().replace(|c: char| c.is_ascii_digit(), "A"),
+            |m| m.urls.clear(),
+            |m| m.urls.push("http://example.com/x".into()),
+            |m| m.file = "../network_cache.db".into(),
+            |m| m.file = ".x".into(),
+            |m| m.runtime = "0.22.0".into(),
+            |m| m.speaks = "letter-2".into(),
+            |m| m.shown = model::Shown::Nobody,
+        ];
+        for (n, spoil) in spoils.iter().enumerate() {
+            let mut one = all[0].clone();
+            spoil(&mut one);
+            assert_eq!(best(&phone(8000, 99_999), &[one]), None, "{n}");
+        }
+        let built_in = best(&phone(64_000, 99_999), model::built_in());
+        let for_testers = cfg!(feature = "testers").then_some("gemma-4-e2b-1");
+        assert_eq!(built_in.as_deref(), for_testers, "no customer is offered one of them yet");
+    }
+
     // ---- A folder, a server and keys for a test ----
 
     struct Folder(PathBuf);
@@ -2192,7 +2478,8 @@ pub mod model {
     /// The models that the app knows, whether it offers them or not.
     pub fn built_in() -> &'static [Model] {
         static ALL: LazyLock<Vec<Model>> = LazyLock::new(|| {
-            let list: List = serde_json::from_str(include_str!("data/models.json")).expect("a test reads the app's own file");
+            let list: List =
+                serde_json::from_str(include_str!("data/models.json")).expect("a test reads the app's own file");
             assert_eq!(list.format, 1);
             list.models
         });
@@ -2260,7 +2547,9 @@ pub mod model {
 
         /// Whether there's storage for what is still missing of it.
         pub fn has_room(&self, strength: &Value, have: u64) -> bool {
-            strength["free_mb"].as_u64().is_some_and(|free| free >= self.size.saturating_sub(have) / 1_000_000 + self.spare_mb)
+            strength["free_mb"]
+                .as_u64()
+                .is_some_and(|free| free >= self.size.saturating_sub(have) / 1_000_000 + self.spare_mb)
         }
     }
 
@@ -2323,7 +2612,13 @@ pub mod model {
 
         /// Loads one more part from the address with this number. Returns how many bytes are there now. What
         /// arrived before a break stays. `stop` is looked at ten times a second, also while nothing arrives.
-        pub fn next_part(&self, folder: &Path, m: &Model, which: usize, stop: &dyn Fn() -> bool) -> Result<u64, Trouble> {
+        pub fn next_part(
+            &self,
+            folder: &Path,
+            m: &Model,
+            which: usize,
+            stop: &dyn Fn() -> bool,
+        ) -> Result<u64, Trouble> {
             let have = have(folder, m);
             if have > m.size {
                 let _ = fs::remove_file(part_path(folder, m)); // Not ours.
