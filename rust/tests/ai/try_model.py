@@ -270,9 +270,13 @@ NO_CASE = {"choose_goal", "ask_at_home", "ask_home_seen", "away", "home_in_sight
 NO_CASE |= {"airplane", "just_started", "router_starting"}
 
 
+# Only a look inside the router tells these, so without one nothing speaks for them.
+ONLY_INSIDE = set("line_cable_out line_login_refused line_no_answer router_dns_bad company_dns_bad router_dhcp_off".split())
+
+
 def could_be_so(sign, signs, router):
     """Whether a sign that isn't there could still be so, because the app just couldn't see it."""
-    if sign.startswith("told_") or ":" in sign or sign in ALWAYS_KNOWN:
+    if sign.startswith("told_") or sign in ONLY_INSIDE or ":" in sign or sign in ALWAYS_KNOWN:
         return False
     if sign == "hotspot" and router or sign == "just_started" and "told_restarted" not in signs:
         return False

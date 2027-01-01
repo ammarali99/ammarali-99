@@ -120,6 +120,7 @@ SOLVES = {
     "do:retest": {"android_unsure": 0.7, "false_alarm": 0.1},
     "wait:router": {"router_starting": 0.93, "router_frozen": 0.04, "outage_short": 0.2, "weak_wifi": 0.1},
     "wait:line": {"outage_short": 0.25, "router_starting": 0.5, "false_alarm": 0.3, "session_hung": 0.06},
+    "look:router": {},  # It only reads what the router knows. What that is worth, `values` finds out.
     "check:full": {"router_starting": 0.45, "false_alarm": 0.45, "outage_short": 0.12, "weak_wifi": 0.15, "router_frozen": 0.02},
 }  # fmt: skip
 SOLVES["do:visit_wifi"] = SOLVES["wifi_list"]
@@ -133,7 +134,7 @@ COST = {
     "power": 5, "cables": 4, "wait": 3, "look_on": 2, "closer": 2, "wifi_list": 2.5, "vpn": 2.5, "private_dns": 2.5, "app": 2.5,
     "mobile_data": 2, "sim": 3, "airplane": 1.5, "other_phone": 2, "call": 4, "card": 2,
     "do:restart_router": 7, "do:reconnect_line": 3, "do:router_dns": 4, "do:retest": 1, "wait:router": 4, "wait:line": 3,
-    "check:full": 2.5, "do:visit_wifi": 3, "do:visit_vpn": 3, "do:visit_network": 3, "do:visit_app": 3, "do:visit_mobile": 2.5,
+    "check:full": 2.5, "look:router": 1.5, "do:visit_wifi": 3, "do:visit_vpn": 3, "do:visit_network": 3, "do:visit_app": 3, "do:visit_mobile": 2.5,
     "ask:light": 2.5, "ask:at_home": 1, "ask:home_seen": 1.5,
 }  # fmt: skip
 WRONG_BLAME = 8  # A card that names the wrong one costs trust.
@@ -171,6 +172,8 @@ DOES = {
     "router_starting": ["wait", "power"], "just_started": ["wait"], "disagree": ["wait"], "fibre_cut": ["call"],
     "wire_loose": ["cables", "power", "call"], "link_down": ["cables", "power", "call"], "company_up": ["power", "call"],
     "company_light": ["power", "call"], "line_or_company": ["power", "call"], "names": ["power", "call"],
+    "line_cable_out": ["cables", "call"], "line_refused": ["call"], "line_no_answer": ["power", "call"], "router_names": ["power"],
+    "company_names": ["power", "call"],
 }  # fmt: skip
 
 # The makers and how common we think they are. Only for a maker whose routers the app can restart there are families.
@@ -278,6 +281,7 @@ class World:
 
 # A hidden state is (cause, pending). Pending: the restart has worked, and the router just isn't back yet.
 WIRES = {"link_up", "link_down", "wan_up", "wan_down"}
+INSIDE = {"line_cable_out", "line_login_refused", "line_no_answer", "router_dns_bad", "company_dns_bad"}
 LIGHT = {"told_red", "told_no_red", "told_no_light"}
 ROUTER = {
     "on_wifi", "hotspot", "internet_down", "portal", "router_answers", "router_silent", "router_absent", "waited", "just_started",
@@ -383,6 +387,58 @@ def sees_wires(w, state, router, kind):
     return mix((1 - is_on, one()), (is_on * (1 - wrong), says), (is_on * wrong, nonsense))
 
 
+# What the router's own pages say about the line, once the app has signed in. They know more than UPnP: why it's down. What is
+# missing to 1 says nothing: a router whose pages the app can't read, or a line that is set up in another way.
+LINE = {
+    "up": {"wan_up", "link_up"}, "up_private": {"link_up"}, "down": {"wan_down"}, "cable_out": {"line_cable_out", "link_down"},
+    "refused": {"line_login_refused", "link_up", "wan_down"}, "no_answer": {"line_no_answer", "wan_down"},
+}  # fmt: skip
+SAYS_INSIDE = {
+    "router_frozen": {"up": 0.3, "up_private": 0.1, "down": 0.2},
+    "session_hung": {"up": 0.35, "up_private": 0.1, "down": 0.15, "no_answer": 0.3, "refused": 0.03},
+    "router_starting": {"down": 0.6, "no_answer": 0.2},
+    "router_broken": {"down": 0.4, "cable_out": 0.2},
+    "wire_loose": {"cable_out": 0.85, "no_answer": 0.1},
+    "box_no_power": {"cable_out": 0.85, "no_answer": 0.1},
+    "fibre_cut": {"no_answer": 0.75, "down": 0.15, "cable_out": 0.04},
+    "outage_short": {"no_answer": 0.5, "up": 0.2, "up_private": 0.1, "down": 0.1, "refused": 0.02},
+    "outage_long": {"no_answer": 0.6, "up": 0.15, "up_private": 0.05, "down": 0.1, "refused": 0.03},
+    "subscription_over": {"refused": 0.6, "no_answer": 0.15, "up": 0.1, "up_private": 0.05, "down": 0.03},
+    "second_router": {"cable_out": 0.35, "no_answer": 0.3, "up_private": 0.2},
+}
+NAMES_INSIDE = {"company_dns": ("company_dns_bad", 0.85), "router_dns": ("router_dns_bad", 0.85), "names_hung": ("router_dns_bad", 0.9)}
+
+
+def sees_inside(w, state, router):
+    """What a look inside the router gives, in place of `sees_wires`."""
+    cause, pending = state
+    if "router_answers" not in router or "hotspot" in router:
+        return one()
+    says = SAYS_INSIDE["router_starting" if pending else cause] if pending or cause in SAYS_INSIDE else {"up": 0.6, "up_private": 0.3}
+    chances = {line: w.p(f"inside {cause} {pending} {line}", chance) for line, chance in says.items()}
+    total = max(sum(chances.values()), 0.98)
+    lines = {frozenset(LINE[line]): 0.98 * chance / total for line, chance in chances.items()}
+    lines[frozenset()] = 1 - sum(lines.values())
+    if cause not in NAMES_INSIDE or pending:
+        return lines
+    bad, chance = NAMES_INSIDE[cause]
+    chance = w.p(f"inside names {cause}", chance)
+    wrong = (INSIDE & {"router_dns_bad", "company_dns_bad"} - {bad}).pop()
+    names = {frozenset([bad]): chance, frozenset([wrong]): 0.04, frozenset(): max(0.96 - chance, 0)}
+    both = Counter()
+    for line, many in lines.items():
+        for name, share in names.items():
+            # Without a line that is up nobody asks about names.
+            both[line | (name if "link_up" in line else frozenset())] += many * share
+    return dict(both)
+
+
+def has_looked(s):
+    """Whether what the router said inside still counts: not after a job in it and a new check."""
+    sent = {"do:restart_router", "do:reconnect_line", "do:router_dns"} & set(s["picked"])
+    return "look:router" in s["picked"] and not (sent and "check:full" in s["picked"])
+
+
 def light(w, cause, kind):
     """What a person answers about the LOS light. One in ten is wrong."""
     has = w.p(f"has light {kind}", {"router": 0.8, "fibre_box": 0.9, "sim_router": 0.03, "unknown": 0.7}[kind])
@@ -449,7 +505,7 @@ def on_mobile_sees(state):
 PLACES = {"off_wifi", "goal_mobile", "goal_home"}
 
 
-def channels(w, state, seen, quick, kind):
+def channels(w, state, seen, quick, kind, looked=False):
     """What can be seen one after the other: (the signs that it's about, {signs: chance}). Each may depend on what was
     seen before, which is `seen`. The same is used to draw signs and to weigh causes by them."""
     cause, _ = state
@@ -459,7 +515,10 @@ def channels(w, state, seen, quick, kind):
         yield PLACES | ROUTER - {"internet_down"}, one("off_wifi", "goal_home")
     else:
         yield PLACES | ROUTER, sees_router(w, state, quick)
-    yield WIRES, sees_wires(w, state, seen, kind)
+    if looked:
+        yield WIRES | INSIDE, sees_inside(w, state, seen)
+    else:
+        yield WIRES, sees_wires(w, state, seen, kind)
     yield SKY, sees_sky(w, state)
     yield MOBILE_SIGNS, sees_mobile(w, state)
     weak = w.p(f"weak {cause}", {"weak_wifi": 0.95}.get(cause, 0.07))
@@ -560,7 +619,7 @@ def weigh(w, s):
         for state, weight in (((cause, False), here), ((cause, True), pending)):
             if weight <= 0:
                 continue
-            for about, chances in channels(w, state, signs, s["quick"], router["kind"]):
+            for about, chances in channels(w, state, signs, s["quick"], router["kind"], has_looked(s)):
                 weight *= chances.get(frozenset(signs & about), 0) or 0.0005  # Never quite impossible.
             weights[state] = weight
     return weights
@@ -594,7 +653,7 @@ def at_once(w, step, shown, weights, router, known):
     does = doing(follows(shown, suggested), after)
     value = trouble = 0
     for state, weight in weights.items():
-        solved = 0 if suggested or step == "none" or step.startswith("ask:") else solving(w, step, state, router, known)
+        solved = 0 if suggested or step in ("none", "look:router") or step.startswith("ask:") else solving(w, step, state, router, known)
         value += weight * (solved * 100 + (1 - solved) * ends(w, does, state, router, after))
         trouble += weight * (1 - solved)
     value = (value - trouble * trouble_of(w, does)) / total
@@ -607,6 +666,18 @@ def at_once(w, step, shown, weights, router, known):
 
 SHOWN_AFTER = {"told_red": "fibre_cut", "told_no_red": "company_light", "told_no_light": "line_or_company"}
 SHOWN_AFTER |= {"told_home_seen": "home_in_sight", "told_home_unseen": "ask_at_home", "told_away": "away"}
+
+
+def shown_after_look(signs, shown):
+    """A2's card for what the router said."""
+    if "internet_down" in signs and not signs & LIGHT:
+        for sign, card in (("line_cable_out", "line_cable_out"), ("line_login_refused", "line_refused"), ("line_no_answer", "line_no_answer"),
+                           ("wan_up", "company_up")):  # fmt: skip
+            if sign in signs:
+                return card
+    if "problem:dns_not_resolving" in signs:
+        return "router_names" if "router_dns_bad" in signs else "company_names" if "company_dns_bad" in signs else shown
+    return shown
 
 
 def answers_of(w, step, state, kind):
@@ -641,6 +712,19 @@ def values(w, s, choices, card, weights=None):
                     now = "wire_loose"
                 best = max(at_once(w, other, now, then, router, known) for other in later)
                 value += sum(then.values()) * best
+            worth[step] = value / total - cost
+            continue
+        if step == "look:router":
+            value = 0
+            told = {state: sees_inside(w, state, signs) for state in weights}
+            for says in {says for its in told.values() for says in its}:
+                then = {state: weight * told[state].get(says, 0) for state, weight in weights.items()}
+                if not sum(then.values()):
+                    continue
+                now = shown_after_look(signs - WIRES | says, shown)
+                # Where the router can do nothing, the run ends with what is left for the person.
+                can = [other for other in later if other == "none" or now not in ("line_cable_out", "line_refused")]
+                value += sum(then.values()) * max(at_once(w, other, now, then, router, known) for other in can)
             worth[step] = value / total - cost
             continue
         solved = {state: weight * solving(w, step, state, router, known) for state, weight in weights.items()}
@@ -687,6 +771,9 @@ def invent(dice, w, alone, allowed):
         if what == "reconnect_line" and dice.random() < 0.5:
             tried.append({"what": "restart_router", "end": dice.choice(["no-help", "not-yet"])})
         picked += [f"do:{t['what']}" for t in tried if dice.random() < (0.5 if alone else 0.25)]
+    # A run with the router's password begins with a look inside.
+    if alone and may_restart and group is ON_WIFI and dice.random() < 0.6:
+        picked.insert(0, "look:router")
     w0 = {t["what"]: t["end"] for t in tried}
     for step, chance in (("wait:router", 0.12), ("check:full", 0.3), ("wait:line", 0.15)):
         if alone and dice.random() < chance:
@@ -723,7 +810,7 @@ def invent(dice, w, alone, allowed):
     steps = iter(range(20))
     # Each channel may look at what the ones before it drew, so they are made anew each time.
     for at in steps:
-        now = next((c for n, c in enumerate(channels(w, state, seen, quick, kind)) if n == at), None)
+        now = next((c for n, c in enumerate(channels(w, state, seen, quick, kind, has_looked(s))) if n == at), None)
         if not now:
             break
         about, chances = now
@@ -736,6 +823,8 @@ def invent(dice, w, alone, allowed):
     if alone and "on_wifi" not in signs:
         return None
     if "wait:line" in picked and not {"internet_down", "router_answers"} <= signs:
+        return None
+    if "look:router" in picked and ("router_answers" not in signs or signs & {"hotspot", "portal"}):
         return None
     if "wait:router" in picked and not (w0 or signs & {"router_silent", "just_started"}):
         return None
@@ -772,8 +861,8 @@ VISITS = {
 
 
 def add_offers(dice, s, card):
-    """What A3 would offer for this card, as `a3_fix::offers` and section 13 of the plan say. The two new repairs are only
-    in some: a group of routers may not have them."""
+    """What A3 would offer for this card, as `a3_fix::offers` and section 13 of the plan say. The two smaller repairs in the
+    router are only in some: a group of routers may not have them."""
     offers, signs = [], set(s["signs"])
     if card and CARDS[card]["button"] is not False:
         rules = [sign.split(":")[1] for sign in s["signs"] if ":" in sign]
@@ -784,10 +873,13 @@ def add_offers(dice, s, card):
     if s["router"]["family"] and card and CARDS[card].get("restart") and not s["signs"].count("hotspot"):
         if "restart_router" not in done and dice.random() < 0.85:
             offers.append("restart_router")
-        if "reconnect_line" not in done and "internet_down" in signs and dice.random() < 0.55:
+        # The rest in the router only comes in a run.
+        if s["alone"] and "reconnect_line" not in done and "internet_down" in signs and dice.random() < 0.55:
             offers.append("reconnect_line")
-        if "problem:dns_not_resolving" in signs and dice.random() < 0.6:
+        if s["alone"] and "router_dns" not in done and "problem:dns_not_resolving" in signs and dice.random() < 0.6:
             offers.append("router_dns")
+        if s["alone"] and "look:router" not in s["picked"] and dice.random() < 0.95:
+            offers.append("look_router")
     # A visit to the settings that didn't help.
     if not s["alone"] and offers and offers[0].startswith("visit") and dice.random() < 0.3:
         s["tried"] = s["tried"] + [{"what": offers[0], "end": dice.choice(["not-yet", "not-yet", "no-help", "unconfirmed"])}]
@@ -795,7 +887,7 @@ def add_offers(dice, s, card):
 
 
 # `can: false` in section 3 of the plan: no run is started for these.
-NO_RUN = {"airplane", "fibre_cut", "sign_in", "hotspot", "away", "home_wifi_off", *try_model.NO_CASE} - {"just_started", "router_starting"}
+NO_RUN = {"airplane", "fibre_cut", "line_cable_out", "line_refused", "sign_in", "hotspot", "away", "home_wifi_off", *try_model.NO_CASE} - {"just_started", "router_starting"}
 
 
 def is_asked(s, card, choices):
