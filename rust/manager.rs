@@ -19,7 +19,7 @@
 //! A7 (helping others, newer cards), AI1 (what to try next), the auto fix run, the internet
 //! company and a model for AI1 have a block each at the end. The rest calls them when a report
 //! is ready, a repair is over, and the app starts or is left. They only exist on a phone, and
-//! nothing depends on them. The last two are only places so far: nobody sees anything of them.
+//! nothing depends on them. The model is only a place so far: nobody sees anything of it.
 //!
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
@@ -30,6 +30,10 @@
 //! 0.7.0 -- The auto fix run on a phone: one question, then all steps that need nobody, one after
 //!          the other, at most 6 in 15 minutes. It can be stopped at any time, and it goes on
 //!          after Android ended the app in the middle. A3's limits are the same as for the button.
+//!          On a phone: the name of the internet company, from the home's own address on the
+//!          internet (isp.rs, nobody is asked) or from the person, whose word always wins. It's
+//!          kept for the last 10 networks and stands in the ready message. The address isn't
+//!          kept with it, and the name never goes into a case.
 //! 0.6.0 -- On a phone, and only if the app was built with the address of our server: a fault
 //!          is followed from its first check to its end, the page can ask what helped, and
 //!          the person can agree to share it. A thread of its own talks with the server, at
@@ -82,6 +86,7 @@ pub mod credential_manager;
 
 use a3_fix::a4_rollback::Comparison;
 use a3_fix::a4_rollback::a1_discovery::a6_cache::{Cache, Fix, Scan};
+use a3_fix::a4_rollback::a1_discovery::isp;
 use a3_fix::a4_rollback::a1_discovery::router;
 use a3_fix::a4_rollback::a1_discovery::util::Os;
 use a3_fix::a4_rollback::a1_discovery::{self, Skip};
@@ -2111,7 +2116,8 @@ impl Manager {
         };
         let card = (kind == "card").then_some(id).and_then(a2_rules::card_text).unwrap_or_default();
         let rule = first["rule_id"].as_str().unwrap_or_default();
-        let mut said = a5_report::describe_advice(&advice, &card, &verdict, rule, &scan.scanned_at);
+        let company = a5_report::company_of(cache.kept("isp_name")?, scan_id);
+        let mut said = a5_report::describe_advice(&advice, &card, &verdict, rule, &scan.scanned_at, company.as_ref());
         if said.is_object() {
             (said["pick"], said["own"]) = (json!(pick), json!(own));
             said["action"] = json!((kind == "do").then_some(id));
@@ -2863,27 +2869,130 @@ impl Manager {
 
 // ---- The internet company ----
 // Its name, from the home's address on the internet (isp.rs) or from the person, whose word
-// always wins. Not built yet: the page gets no name, and the command isn't known.
+// always wins. It's kept for each network, and never goes into a case: what a person typed
+// could name a street.
 
-/// What this part has to remember while the app runs.
+/// What this part has to remember while the app runs: nothing, all of it is in A6.
 #[derive(Default)]
 struct Company {}
 
+/// Of so many networks the company is kept.
+const COMPANIES_KEPT: usize = 10;
+/// In place of a company's id: the person says that it's another one, and not which.
+const ANOTHER_COMPANY: &str = "another";
+
 impl Manager {
     /// A check was saved. It comes before the report, which can name the company.
-    fn company_after_check(&self, _cache: &Cache, _scan_id: i64, _scan: &Value) -> Result<(), String> {
-        Ok(())
+    fn company_after_check(&self, cache: &Cache, scan_id: i64, scan: &Value) -> Result<(), String> {
+        let phone = &scan["phone"];
+        let hotspot = phone["metered"] == true || scan["gateway"] == "172.20.10.1"; // An iPhone's.
+        let at_home = phone["checked"] == "wifi"
+            && phone["vpn"] == false
+            && !hotspot
+            && scan["internet"]["reachable"] == true
+            && scan["captive_portal"]["portal_detected"] != true;
+        let public = |value: &Value| value.as_str().and_then(|ip| ip.parse().ok()).filter(|ip| isp::is_public(*ip));
+        // The router's own word can be wrong, so it only counts if nobody else says anything.
+        let address = public(&scan["nat_type"]["public_ip"]).or_else(|| public(&scan["upnp_gateway"]["external_ip"]));
+        if let (true, Some(address), Some(place)) = (at_home, address, self.company_place(cache, scan_id)?) {
+            let mut all = cache.kept("isp")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
+            let id = isp::name_of(address).map(|company| company.id.as_str());
+            let said = all[&place]["said"].clone();
+            keep_company(
+                cache,
+                &mut all,
+                place,
+                json!({"id": id, "said": said, "at": self.machine.now().to_rfc3339()}),
+            )?;
+        }
+        self.name_for_report(cache, scan_id)
+    }
+
+    /// The network that a check was about, if it's one at home. None for mobile data.
+    fn company_place(&self, cache: &Cache, scan_id: i64) -> Result<Option<String>, String> {
+        let Some(scan) = cache.scan(scan_id)? else { return Ok(None) };
+        let (answers, usual) = (cache.answers(scan_id)?, usual_wifi(cache, &scan)?);
+        Ok(a2_rules::place(&scan.discovery, &answers, &usual).filter(|place| place != "mobile"))
+    }
+
+    /// What A5 needs for the ready message of this check.
+    fn name_for_report(&self, cache: &Cache, scan_id: i64) -> Result<(), String> {
+        let all = cache.kept("isp")?.unwrap_or_default();
+        let name = self.company_place(cache, scan_id)?.and_then(|place| company_name(&all[&place]));
+        cache.keep("isp_name", &json!({"scan_id": scan_id, "name": name.map(|(name, _)| name)}))
     }
 
     /// The command "isp": the person says which company it is, or takes that back.
+    /// `id`: one of the table, `another`, or null. Or `name`: as they typed it.
     fn company_command(&self, command: &Value) -> Done {
-        Err(Problem::from(format!("unknown command {}", command["do"])))
+        let said = match (&command["id"], &command["name"]) {
+            (Value::Null, Value::Null) => Value::Null,
+            (Value::Null, Value::String(name)) => match isp::clean_name(name) {
+                Some(name) => json!({"name": name}),
+                None => return Err(Problem::from("the name has no letters".to_string())),
+            },
+            (Value::String(id), Value::Null) if id == ANOTHER_COMPANY || isp::company(id).is_some() => {
+                json!({"id": id})
+            }
+            _ => return Err(Problem::from("no such company".to_string())),
+        };
+        let cache = self.cache()?;
+        let Some((scan_id, _)) = cache.scan_times(1)?.pop() else { return Ok(()) };
+        let Some(place) = self.company_place(&cache, scan_id)? else {
+            return Err(Problem::from("the last check wasn't about a network at home".to_string()));
+        };
+        let mut all = cache.kept("isp")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let id = all[&place]["id"].clone();
+        keep_company(&cache, &mut all, place, json!({"id": id, "said": said, "at": self.machine.now().to_rfc3339()}))?;
+        self.name_for_report(&cache, scan_id)?;
+        // A check that's going on writes its own report.
+        if !self.busy.load(Ordering::SeqCst) {
+            self.report_again(&cache)?
+        }
+        Ok(())
     }
 
-    /// `isp` in the state. Null: nothing is known, and nobody is asked.
-    fn company_for_page(&self, _cache: &Cache) -> Result<Value, String> {
-        Ok(Value::Null)
+    /// `isp` in the state: {"name":{}|null,"from":"person"|"address"|null,"choices":[{"id","en","ar"}]}.
+    /// Null: the last check wasn't about a network at home.
+    fn company_for_page(&self, cache: &Cache) -> Result<Value, String> {
+        let Some((scan_id, _)) = cache.scan_times(1)?.pop() else { return Ok(Value::Null) };
+        let Some(place) = self.company_place(cache, scan_id)? else { return Ok(Value::Null) };
+        let entry = cache.kept("isp")?.unwrap_or_default()[&place].clone();
+        let name = company_name(&entry);
+        let from = if entry["said"].is_object() { Some("person") } else { name.as_ref().map(|(_, from)| *from) };
+        let choice = |c: &isp::Company| json!({"id": c.id, "en": c.en, "ar": c.ar});
+        let choices: Vec<Value> = isp::companies().iter().map(choice).collect();
+        Ok(json!({"name": name.map(|(name, _)| name), "from": from, "choices": choices}))
     }
+}
+
+/// The name that goes with an entry of "isp" in A6, and who says so. The person's word wins,
+/// also if it's only "another one".
+fn company_name(entry: &Value) -> Option<(Value, &'static str)> {
+    let known = |id: &Value| {
+        let company = isp::company(id.as_str()?)?;
+        Some(json!({"en": company.en, "ar": company.ar}))
+    };
+    let said = &entry["said"];
+    if said.is_object() {
+        let typed = said["name"].as_str().map(|name| json!({"en": name, "ar": name}));
+        return typed.or_else(|| known(&said["id"])).map(|name| (name, "person"));
+    }
+    known(&entry["id"]).map(|name| (name, "address"))
+}
+
+/// Writes one network's entry into A6, and lets the oldest ones go.
+fn keep_company(cache: &Cache, all: &mut Value, place: String, entry: Value) -> Result<(), String> {
+    all[&place] = entry;
+    let places = all.as_object_mut().ok_or("the companies aren't an object")?;
+    while places.len() > COMPANIES_KEPT {
+        let age = |(name, entry): &(&String, &Value)| (**name != place, entry["at"].as_str().map(String::from));
+        // Never the one that was just written: the clock can have been wrong before.
+        let others = places.iter().filter(|one| age(one).0);
+        let Some(oldest) = others.min_by_key(|one| age(one).1).map(|(name, _)| name.clone()) else { break };
+        places.remove(&oldest);
+    }
+    cache.keep("isp", all)
 }
 
 // ---- The model ----
@@ -3384,7 +3493,7 @@ mod tests {
         let blank = |t: &str| t.chars().all(|c| c.is_whitespace() || ('\u{2066}'..='\u{2069}').contains(&c));
         for f in &findings {
             let e = a5_report::explain(f);
-            for t in [&e.title, &e.meaning].into_iter().chain(&e.steps) {
+            for t in [&e.title, &e.meaning].into_iter().chain(e.steps.iter().map(|step| &step.text)) {
                 assert!(!blank(&t.en) && t.ar.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c)), "{about}: {t:?}");
             }
             // A1 writes the router notes itself, so they are never empty.
@@ -3408,6 +3517,7 @@ mod tests {
             rollbacks: vec![],
             verdict,
             goal: None,
+            company: None,
         };
         let report = a5_report::build(input);
         for lang in [Lang::En, Lang::Ar] {
@@ -3977,7 +4087,7 @@ mod tests {
         assert_eq!(verdict["question"]["id"], "light");
         assert_eq!(verdict["answered"], Value::Null, "nothing that a person could take back");
         assert!(verdict["signs"].to_string().contains("was restarted, and it didn't help"));
-        assert!(first(state)["steps"].as_array().unwrap().iter().all(|s| s["picture"] != "plug"));
+        assert!(first(state)["steps"].as_array().unwrap().iter().all(|s| s["picture"] != "plug_out"));
         // Only the app says so.
         let id = state["report"]["scan_id"].clone();
         for answer in [json!("yes"), json!(null)] {
@@ -4252,7 +4362,7 @@ mod tests {
                 let state = m.state().unwrap();
                 let problem = first(&state);
                 assert_eq!(problem["button"].is_null(), look, "{name}: only the first one: {problem}");
-                let unplug = problem["steps"].as_array().unwrap().iter().any(|s| s["picture"] == "plug");
+                let unplug = problem["steps"].as_array().unwrap().iter().any(|s| s["picture"] == "plug_out");
                 assert_eq!(unplug, !look, "{name}");
             }
             drop((m, cache));
@@ -4812,6 +4922,229 @@ mod tests {
         }
     }
 
+    /// A phone in that home, with more in its scan: `merge` of serde's objects, one level deep.
+    struct Seen(Arc<Home>, Arc<Mutex<Value>>);
+
+    impl Machine for Seen {
+        fn scan(&self, skip: Skip, stage: &dyn Fn(&'static str)) -> Value {
+            let mut scan = HomePhone(self.0.clone()).scan(skip, stage);
+            for (part, fields) in self.1.lock().unwrap().as_object().unwrap() {
+                let Some(fields) = fields.as_object() else {
+                    scan[part] = fields.clone();
+                    continue;
+                };
+                for (name, value) in fields {
+                    scan[part][name] = value.clone();
+                }
+            }
+            scan
+        }
+        fn computer(&self) -> Box<dyn Computer> {
+            Box::new(HomePhone(self.0.clone()))
+        }
+        fn os(&self) -> Os {
+            Os::Android
+        }
+        fn key_lock(&self) -> Box<dyn KeyLock> {
+            HomePhone(self.0.clone()).key_lock()
+        }
+    }
+
+    const EARTHLINK: &str = "37.236.5.6";
+    const ZAIN: &str = "45.153.116.9";
+
+    struct Street {
+        folder: PathBuf,
+        seen: Arc<Mutex<Value>>,
+        m: Arc<Manager>,
+        events: Receiver<Value>,
+    }
+
+    impl Street {
+        fn new(name: &str) -> Street {
+            let (folder, seen) = (folder(name), Arc::new(Mutex::new(json!({}))));
+            let (m, events) = open(&folder, Seen(Home::new(false), seen.clone()));
+            Street { folder, seen, m, events }
+        }
+
+        /// A check at home, with a VPN off and a Wi-Fi that isn't a hotspot, and `more` seen.
+        fn check(&self, address: &str, more: Value) -> Value {
+            let mut seen = json!({"phone": {"vpn": false, "metered": false}, "internet": {"reachable": true},
+                                  "nat_type": {"public_ip": address}});
+            for (part, fields) in more.as_object().unwrap() {
+                match fields.as_object() {
+                    Some(all) => all.iter().for_each(|(name, value)| seen[part][name] = value.clone()),
+                    None => seen[part] = fields.clone(),
+                }
+            }
+            *self.seen.lock().unwrap() = seen;
+            self.m.check(true, false).ok().unwrap();
+            self.isp()
+        }
+
+        fn isp(&self) -> Value {
+            self.m.state().unwrap()["isp"].clone()
+        }
+
+        fn says(&self, command: Value) -> Vec<Value> {
+            drain(&self.events);
+            self.m.handle(command);
+            until_over(&self.events)
+        }
+
+        fn kept(&self) -> Value {
+            self.m.cache().unwrap().kept("isp").unwrap().unwrap_or_default()
+        }
+
+        /// The start of the ready message, once the internet is gone and the light is fine.
+        fn message(&self) -> [String; 2] {
+            self.check("", json!({"internet": {"reachable": false}}));
+            let id = self.m.state().unwrap()["report"]["scan_id"].as_i64().unwrap();
+            assert!(self.m.tell(id, "light", Some("fine")).is_ok());
+            self.greeting()
+        }
+
+        fn greeting(&self) -> [String; 2] {
+            let state = self.m.state().unwrap();
+            ["en", "ar"].map(|lang| {
+                let message = first(&state)["verdict"]["message"][lang].as_str().unwrap().to_string();
+                // Without the signs that keep a name in its own direction.
+                message.split([',', '\u{60c}']).next().unwrap().replace(['\u{2068}', '\u{2069}'], "")
+            })
+        }
+
+        fn end(self) {
+            let folder = self.folder.clone();
+            drop(self);
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+
+    #[test]
+    fn the_company_comes_from_the_address_and_stands_in_the_message() {
+        let h = Street::new("company");
+        assert_eq!(h.isp(), Value::Null, "nothing was checked yet");
+        assert_eq!(h.message(), ["Hello", "مرحباً"]);
+        assert_eq!((&h.isp()["name"], &h.isp()["from"]), (&Value::Null, &Value::Null));
+        let isp = h.check(EARTHLINK, json!({}));
+        assert_eq!((&isp["name"]["en"], &isp["from"]), (&json!("EarthLink"), &json!("address")));
+        assert!(isp["choices"].as_array().unwrap().len() >= 10);
+        // Without internet there's no address, and that's when the name is needed.
+        let hello = h.message();
+        assert_eq!(hello, ["Hello EarthLink", "مرحباً ايرثلنك"]);
+        assert!(!h.kept().to_string().contains("37.23"), "the address isn't kept: {}", h.kept());
+        // They changed the company.
+        assert_eq!(h.check(ZAIN, json!({}))["name"]["en"], "Zain");
+        // The router's own word, if nobody else says anything; and an address of nobody we know.
+        let upnp = json!({"nat_type": null, "upnp_gateway": {"external_ip": EARTHLINK}});
+        assert_eq!(h.check("", upnp)["name"]["en"], "EarthLink");
+        assert_eq!(h.check("8.8.8.8", json!({}))["name"], Value::Null);
+        h.end();
+    }
+
+    /// These say nothing about the company at home, so what was known stays.
+    #[test]
+    fn no_company_from_a_vpn_a_hotspot_or_a_private_address() {
+        let odd = [
+            ("VPN", EARTHLINK, json!({"phone": {"vpn": true}})),
+            ("nobody said whether there's a VPN", EARTHLINK, json!({"phone": {"vpn": null}})),
+            ("metered", EARTHLINK, json!({"phone": {"metered": true}})),
+            ("an iPhone's hotspot", EARTHLINK, json!({"gateway": "172.20.10.1"})),
+            ("mobile data", EARTHLINK, json!({"phone": {"checked": "mobile"}})),
+            ("a cable", EARTHLINK, json!({"phone": {"checked": "cable"}})),
+            ("a sign-in page", EARTHLINK, json!({"captive_portal": {"portal_detected": true}})),
+            ("no internet", EARTHLINK, json!({"internet": {"reachable": false}})),
+            ("shared", "100.70.1.2", json!({})),
+            ("private", "192.168.0.3", json!({})),
+            ("no address", "x", json!({})),
+        ];
+        for (i, (name, address, more)) in odd.into_iter().enumerate() {
+            let h = Street::new(&format!("no-company-{i}"));
+            assert_eq!(h.check(address, more.clone())["name"], Value::Null, "{name}");
+            assert_eq!(h.kept(), Value::Null, "{name}");
+            if !more.to_string().contains("gateway") {
+                h.check(ZAIN, json!({}));
+                h.check(address, more);
+                assert_eq!(h.check("", json!({}))["name"]["en"], "Zain", "{name}");
+            }
+            h.end();
+        }
+    }
+
+    #[test]
+    fn the_persons_word_about_the_company_wins() {
+        let h = Street::new("said");
+        h.check(EARTHLINK, json!({}));
+        h.says(json!({"do": "isp", "id": "korek"}));
+        assert_eq!((&h.isp()["name"]["en"], &h.isp()["from"]), (&json!("Korek Telecom"), &json!("person")));
+        assert_eq!(h.check(ZAIN, json!({}))["name"]["en"], "Korek Telecom", "also after a new check");
+        assert!(h.message()[0].starts_with("Hello Korek"));
+        // While a message stands there: it changes at once.
+        h.says(json!({"do": "isp", "name": "  Shabakat\u{202e} Al-Hayy \n"}));
+        assert_eq!(h.greeting(), ["Hello Shabakat Al-Hayy", "مرحباً Shabakat Al-Hayy"]);
+        h.says(json!({"do": "isp", "id": "another"}));
+        assert_eq!((h.isp()["name"].clone(), &h.isp()["from"]), (Value::Null, &json!("person")));
+        assert_eq!(h.greeting(), ["Hello", "مرحباً"]);
+        h.says(json!({"do": "isp", "id": null}));
+        assert_eq!((&h.isp()["name"]["en"], &h.isp()["from"]), (&json!("Zain"), &json!("address")));
+        // What the page never sends.
+        let before = h.kept();
+        for bad in [
+            json!({"id": "nobody"}),
+            json!({"id": 7}),
+            json!({"name": " \u{200b} "}),
+            json!({"name": ["x"]}),
+            json!({"id": "zain", "name": "Zain"}),
+        ] {
+            let mut command = bad.clone();
+            command["do"] = json!("isp");
+            assert!(h.says(command).iter().any(|e| e["type"] == "error"), "{bad}");
+        }
+        assert_eq!(h.kept(), before);
+        h.end();
+    }
+
+    #[test]
+    fn ten_networks_keep_their_company() {
+        let h = Street::new("places");
+        let wifi = |name: &str| json!({"wifi_connection": {"ssid": name}});
+        h.check(EARTHLINK, wifi("first"));
+        for i in 0..COMPANIES_KEPT - 1 {
+            h.check(ZAIN, wifi(&format!("street {i}")));
+        }
+        assert_eq!(h.check("", wifi("first"))["name"]["en"], "EarthLink");
+        h.check(ZAIN, wifi("one more"));
+        assert_eq!(h.kept().as_object().unwrap().len(), COMPANIES_KEPT);
+        assert_eq!(h.check("", wifi("first"))["name"], Value::Null, "the oldest one went");
+        assert_eq!(h.check("", wifi("one more"))["name"]["en"], "Zain");
+        h.end();
+    }
+
+    /// What a person typed could name their street.
+    #[test]
+    fn the_company_is_in_no_case() {
+        let web = Web::new(|first| if first.starts_with("POST") { reply("202 A", b"") } else { reply("204 N", b"") });
+        let h = Helper::new("company-case", Some(web.server(&[&key(1)])));
+        h.check(false);
+        h.says(json!({"do": "isp", "name": "MarkerCompany"}));
+        let state = h.m.state().unwrap();
+        assert!(h.m.tell(state["report"]["scan_id"].as_i64().unwrap(), "light", Some("fine")).is_ok());
+        assert!(first(&h.m.state().unwrap())["verdict"]["message"]["en"].as_str().unwrap().contains("MarkerCompany"));
+        h.later(21);
+        let question = h.help()["question"].clone();
+        h.says(json!({"do": "case_answer", "case": question["case"], "answer": "company"}));
+        let help = h.help();
+        assert!(help["newest_raw"].is_string() && !help.to_string().contains("Marker"), "{help}");
+        h.says(json!({"do": "share", "yes": true}));
+        h.check(true);
+        h.later(2);
+        h.m.sync().unwrap();
+        let got = web.got();
+        assert!(got.iter().any(|sent| sent.starts_with("POST")), "{got:?}");
+        assert!(got.iter().all(|sent| !sent.contains("Marker")), "{got:?}");
+        h.end();
+    }
+
     /// Held by the tests that need A2's cards to stay, or change them.
     static CARDS: Mutex<()> = Mutex::new(());
 
@@ -5104,7 +5437,7 @@ mod tests {
     fn only_cards_that_a2_understands() {
         type Change = fn(&mut Value);
         let bad: [(&str, Change); 6] = [
-            ("format 4", |c| c["format"] = json!(4)),
+            ("format 5", |c| c["format"] = json!(5)),
             ("an unknown sign", |c| c["cards"][0]["all"] = json!(["on_the_moon"])),
             ("an unknown field", |c| c["cards"][0]["run"] = json!("rm")),
             ("a link", |c| c["cards"][0]["text"]["title"]["en"] = json!("See www.example.org")),

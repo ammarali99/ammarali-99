@@ -26,6 +26,9 @@
 //! CHANGELOG
 //! 0.5.0 -- The auto fix (see manager.rs): the page starts it, shows its steps, stops it, and says
 //!          how it ended. A look at the network can run beside it, so that "Stop" works at once.
+//!          A drawing for every step (`data/drawings.svg`), for who can't read well, and a clock
+//!          for the 30 seconds and the 2 minutes. The page names the internet company and asks
+//!          once whether that's right; another one can be picked or typed.
 //! 0.4.2 -- Only in that app for our tests: the emulator's router can also say which one it is.
 //! 0.4.1 -- Only in the app for our tests on an emulator: the emulator's own Wi-Fi, which has no
 //!          password, can count as one that has. Without that the restart can't be tried there.
@@ -82,6 +85,8 @@ use std::time::{Duration, Instant};
 pub const VERSION: &str = "0.5.0";
 
 const PAGE: &str = include_str!("phone.html");
+/// The drawings for what a person does by hand. They go where the page has its other ones.
+const DRAWINGS: &str = include_str!("data/drawings.svg");
 /// A longer command can't come from our page.
 const LONGEST_COMMAND: usize = 64 * 1024;
 /// How long the person may stay in the settings.
@@ -837,7 +842,7 @@ impl App {
 /// page as code, only the script with this one-time word may run.
 pub fn page(nonce: &str) -> String {
     let safe: String = nonce.chars().filter(|c| c.is_ascii_alphanumeric() || "+/=-_".contains(*c)).collect();
-    PAGE.replace("NONCE", &safe)
+    PAGE.replace("NONCE", &safe).replace("<!-- DRAWINGS -->", DRAWINGS)
 }
 
 /// What Engine.java calls. A crash never gets through to Java, which would end
@@ -1609,6 +1614,7 @@ mod tests {
             let (findings, errors) = a2_rules::evaluate(&scan);
             assert!(errors.is_empty(), "{name}: {errors:?}");
             let report = manager::a5_report::build(manager::a5_report::Input {
+                company: None,
                 scan_id: 1,
                 scanned_at: "2026-12-30T10:00:00+00:00",
                 scan: &scan,
@@ -1727,6 +1733,7 @@ mod tests {
                     let signs = a2_rules::signs_of(&scan, &k.answers, &usual);
                     let holds = |sign: &str| signs.iter().any(|s| s == sign);
                     let report = a5_report::build(a5_report::Input {
+                        company: None,
                         scan_id: 1,
                         scanned_at: "2026-12-30T10:00:00+00:00",
                         scan: &scan,
@@ -1777,8 +1784,14 @@ mod tests {
                         let stored = json!({"pick": pick, "tell": advice.tell, "restarted": restarted,
                                             "known": ai1_advisor::is_true(&pick, &signs)});
                         let text = if kind == "card" { a2_rules::card_text(id).unwrap() } else { Value::Null };
-                        let said =
-                            a5_report::describe_advice(&stored, &text, &verdict, rule, "2026-12-30T10:00:00+00:00");
+                        let said = a5_report::describe_advice(
+                            &stored,
+                            &text,
+                            &verdict,
+                            rule,
+                            "2026-12-30T10:00:00+00:00",
+                            None,
+                        );
                         assert!(said["title"].is_object() && said["steps"].is_array(), "{name}: {said}");
                         let steps = said["steps"].to_string();
                         assert!(!restarted || !steps.contains("Unplug"), "{name}: that was just done");
@@ -2040,7 +2053,8 @@ mod tests {
         app.handle(&json!({"do": "fix", "finding_id": id}).to_string());
         let question = wait_for(&events, "question");
         assert_eq!((&question["kind"], &question["text"]["en"]), (&json!("visit"), &json!("Turn airplane mode off")));
-        assert!(question["steps"].as_array().unwrap().len() == 2 && question["yes"]["ar"].is_string());
+        assert_eq!(question["steps"].as_array().unwrap().len(), 1, "coming back is no step of its own");
+        assert!(question["steps"][0]["picture"] == "airplane" && question["yes"]["ar"].is_string());
         app.handle(r#"{"do":"show"}"#);
         assert_eq!(wait_for(&events, "state")["now"]["type"], "question", "a new page can draw it again");
         app.handle(r#"{"do":"answer","yes":true}"#);
@@ -2969,5 +2983,9 @@ mod tests {
         let page = page("abc123==");
         assert!(page.contains("nonce=\"abc123==\"") && !page.contains("NONCE"));
         assert!(!super::page("\"><script>").contains("\"><script>\""));
+        assert!(!page.contains("DRAWINGS"));
+        for name in a2_rules::PICTURES {
+            assert_eq!(page.matches(&format!("id=\"do-{name}\"")).count(), 1, "{name}");
+        }
     }
 }

@@ -13,6 +13,10 @@
 //! CHANGELOG
 //! 0.7.0 -- The words of the auto fix run on a phone: its question, its steps, and how each of
 //!          them and the whole run ended.
+//!          Every step of a phone's report has the name of its drawing (`draw`): the card's own,
+//!          else one found from the words. The router without power is three steps. "Come back
+//!          to this app" and "Check again" are none any more: the page says and has that. The
+//!          ready message greets the internet company by its name, if that's known.
 //! 0.6.0 -- Words for a finished fault that a person can share (`describe_case`): each field
 //!          in a sentence, so that it can be read before anything is sent. And the question
 //!          what helped. On a phone: the words for what AI1 suggests to try next, and for
@@ -45,7 +49,7 @@ mod a6_cache;
 
 use a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix, Snapshot};
 use clap::{Parser, ValueEnum};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -53,7 +57,7 @@ use std::process::ExitCode;
 pub const VERSION: &str = "0.7.0";
 
 /// The same text in both languages.
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Text {
     pub en: String,
     pub ar: String,
@@ -101,7 +105,36 @@ pub struct Explained {
     /// What it means for the customer.
     pub meaning: Text,
     /// What a person can do, in order.
-    pub steps: Vec<Text>,
+    pub steps: Vec<Step>,
+}
+
+/// One thing to do. On a phone each has a drawing, one of `a2_rules::PICTURES`.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Step {
+    #[serde(flatten)]
+    pub text: Text,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<&'static str>,
+}
+
+impl From<Text> for Step {
+    fn from(text: Text) -> Step {
+        Step { text, picture: None }
+    }
+}
+
+/// A step with its drawing.
+fn draw(picture: &'static str, en: impl Into<String>, ar: impl Into<String>) -> Step {
+    Step { text: t(en, ar), picture: Some(picture) }
+}
+
+/// Without power for a moment, in three steps with a drawing each.
+fn unplug_router() -> [Step; 3] {
+    [
+        draw("plug_out", "Unplug the router and wait 30 seconds.", "افصل الراوتر عن الكهرباء وانتظر 30 ثانية."),
+        draw("plug_in", "Plug it back in.", "أعد توصيله بالكهرباء."),
+        draw("wait", "Wait 2 minutes until it has started.", "انتظر دقيقتين حتى يكتمل تشغيله."),
+    ]
 }
 
 fn restart_router() -> Text {
@@ -111,10 +144,32 @@ fn restart_router() -> Text {
     )
 }
 
+/// One step, and then the router without power for a moment.
+fn with_unplugging(first: Step) -> Vec<Step> {
+    std::iter::once(first).chain(unplug_router()).collect()
+}
+
 /// Explains one of A2's findings in plain words.
 pub fn explain(finding: &Value) -> Explained {
     let on_phone = finding["evidence"]["device"] == "phone";
-    on_phone.then(|| explain_on_phone(finding)).flatten().unwrap_or_else(|| explain_for_all(finding))
+    match on_phone.then(|| explain_on_phone(finding)) {
+        Some(Some(explained)) => explained,
+        Some(None) => with_drawings(explain_for_all(finding)),
+        None => explain_for_all(finding),
+    }
+}
+
+/// The steps for everybody, with a drawing each. What's left without one is done in the
+/// router's page.
+fn with_drawings(mut explained: Explained) -> Explained {
+    let restart = restart_router();
+    explained.steps = (explained.steps.into_iter())
+        .flat_map(|step| match step {
+            step if step.text == restart => unplug_router().to_vec(),
+            step => vec![Step { picture: Some(picture(&step.text.en).unwrap_or("browser")), ..step }],
+        })
+        .collect();
+    explained
 }
 
 fn explain_for_all(finding: &Value) -> Explained {
@@ -552,32 +607,41 @@ fn explain_for_all(finding: &Value) -> Explained {
             vec![],
         ),
     };
-    Explained { title, meaning, steps }
+    Explained { title, meaning, steps: steps.into_iter().map(Step::from).collect() }
 }
 
 /// The same on a phone, where it differs: other places for the settings, no
 /// cables, and nothing the app could change by itself.
 fn explain_on_phone(finding: &Value) -> Option<Explained> {
     let evidence = &finding["evidence"];
-    let back = || t("Come back to this app.", "عُد إلى هذا التطبيق.");
     let closer = || {
-        t(
+        draw(
+            "closer",
             "Move closer to the router, away from microwaves and thick walls.",
             "اقترب من الراوتر وابتعد عن المايكروويف والجدران السميكة.",
         )
     };
     let lights = || {
-        t("Check that the router has power and its lights are on.", "تأكد أن الراوتر موصول بالكهرباء وأن أضواءه تعمل.")
+        draw(
+            "lights",
+            "Check that the router has power and its lights are on.",
+            "تأكد أن الراوتر موصول بالكهرباء وأن أضواءه تعمل.",
+        )
     };
     let details = || {
-        t(
+        draw(
+            "wifi_list",
             "Tap your network, then the gear or pencil. On some phones it's under Advanced.",
             "اضغط على شبكتك، ثم على رمز الترس أو القلم. في بعض الهواتف تجده في «خيارات متقدمة».",
         )
     };
     let on_mobile = evidence["connection"] == "mobile";
     let restart_mobile = || {
-        t("Turn airplane mode on, wait 10 seconds, and turn it off again.", "شغّل وضع الطيران وانتظر 10 ثوانٍ ثم أطفئه.")
+        draw(
+            "airplane",
+            "Turn airplane mode on, wait 10 seconds, and turn it off again.",
+            "شغّل وضع الطيران وانتظر 10 ثوانٍ ثم أطفئه.",
+        )
     };
     let (title, meaning, steps) = match field(finding, "rule_id") {
         "phone_airplane_mode" => (
@@ -586,13 +650,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "Your phone has switched off every connection, so nothing can reach the internet.",
                 "أوقف هاتفك كل الاتصالات، لذلك لا يصل أي شيء إلى الإنترنت.",
             ),
-            vec![
-                t(
-                    "Tap the switch next to Airplane mode, so that it's off.",
-                    "اضغط المفتاح بجانب وضع الطيران حتى ينطفئ.",
-                ),
-                back(),
-            ],
+            vec![draw(
+                "airplane",
+                "Tap the switch next to Airplane mode, so that it's off.",
+                "اضغط المفتاح بجانب وضع الطيران حتى ينطفئ.",
+            )],
         ),
         "wifi_radio_software_off" => (
             t("Wi-Fi is switched off", "الواي فاي مطفأ"),
@@ -608,12 +670,12 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 )
             },
             vec![
-                t("Tap the switch next to Wi-Fi.", "اضغط المفتاح بجانب الواي فاي."),
-                t(
+                draw("switch", "Tap the switch next to Wi-Fi.", "اضغط المفتاح بجانب الواي فاي."),
+                draw(
+                    "wifi_list",
                     "If the phone doesn't join by itself, tap the name of your network.",
                     "إذا لم يتصل الهاتف وحده، اضغط على اسم شبكتك.",
                 ),
-                back(),
             ],
         ),
         "phone_not_connected" => (
@@ -624,15 +686,16 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "الواي فاي يعمل، لكن الهاتف لم يتصل بأي شبكة. ربما الراوتر مطفأ أو بعيد، أو تغيرت كلمة المرور.",
             ),
             vec![
-                t(
+                draw(
+                    "wifi_list",
                     "Tap the name of your network, and type its password if the phone asks.",
                     "اضغط على اسم شبكتك، واكتب كلمة المرور إذا طلبها الهاتف.",
                 ),
-                t(
+                draw(
+                    "closer",
                     "If it isn't in the list: check that the router has power, and move closer to it.",
                     "إذا لم تجدها في القائمة: تأكد أن الراوتر موصول بالكهرباء، واقترب منه.",
                 ),
-                back(),
             ],
         ),
         "phone_on_mobile_data" => (
@@ -641,10 +704,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "It isn't on a Wi-Fi now. That's fine, but your Wi-Fi and router weren't checked.",
                 "الهاتف ليس على شبكة واي فاي الآن. لا بأس بذلك، لكن لم يتم فحص الواي فاي والراوتر.",
             ),
-            vec![
-                t("To check your Wi-Fi, tap the name of your network.", "لفحص الواي فاي، اضغط على اسم شبكتك."),
-                back(),
-            ],
+            vec![draw(
+                "wifi_list",
+                "To check your Wi-Fi, tap the name of your network.",
+                "لفحص الواي فاي، اضغط على اسم شبكتك.",
+            )],
         ),
         "phone_mobile_data_off" => (
             t("Mobile data is off", "بيانات الموبايل مطفأة"),
@@ -652,7 +716,7 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "The phone has no Wi-Fi now and may not use mobile data.",
                 "الهاتف بدون واي فاي الآن، ولا يُسمح له باستخدام بيانات الموبايل.",
             ),
-            vec![t("Tap the switch next to Mobile data.", "اضغط المفتاح بجانب بيانات الموبايل."), back()],
+            vec![draw("switch", "Tap the switch next to Mobile data.", "اضغط المفتاح بجانب بيانات الموبايل.")],
         ),
         "phone_fixed_address" => (
             t("The address of this phone was set by hand", "عنوان هذا الهاتف مضبوط يدوياً"),
@@ -663,8 +727,7 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
             ),
             vec![
                 details(),
-                t("Set \"IP settings\" to DHCP, and save.", "اجعل «إعدادات IP» على DHCP، ثم احفظ."),
-                back(),
+                draw("switch", "Set \"IP settings\" to DHCP, and save.", "اجعل «إعدادات IP» على DHCP، ثم احفظ."),
             ],
         ),
         "phone_private_dns_broken" => (
@@ -675,12 +738,12 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "الإنترنت يعمل، لكن الهاتف يبحث عن المواقع بمساعدة خادم كتبه شخص ما في الإعدادات (DNS الخاص)، وهذا لا يعمل.",
             ),
             vec![
-                t(
+                draw(
+                    "switch",
                     "Tap Private DNS. On Samsung it's under Connections, More connection settings.",
                     "اضغط على «DNS الخاص». في هواتف سامسونج تجده في «الاتصالات» ثم «المزيد من إعدادات الاتصال».",
                 ),
-                t("Choose Automatic, and save.", "اختر «تلقائي» ثم احفظ."),
-                back(),
+                draw("switch", "Choose Automatic, and save.", "اختر «تلقائي» ثم احفظ."),
             ],
         ),
         "phone_vpn_lock" => (
@@ -692,16 +755,17 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                  يتمكن التطبيق من فحصه.",
             ),
             vec![
-                t(
+                draw(
+                    "switch",
                     "Tap the gear next to the VPN. Turn off \"Always-on VPN\" and \"Block connections without VPN\".",
                     "اضغط على رمز الترس بجانب VPN. أطفئ «VPN دائم التشغيل» و«حظر الاتصالات بدون VPN».",
                 ),
-                t("If you need the VPN, turn it on instead.", "إذا كنت تحتاج إلى VPN، فشغّله بدلاً من ذلك."),
-                t(
+                draw("switch", "If you need the VPN, turn it on instead.", "إذا كنت تحتاج إلى VPN، فشغّله بدلاً من ذلك."),
+                draw(
+                    "switch",
                     "If there's no VPN: the phone's settings for this app may forbid it to use Wi-Fi. Allow it there.",
                     "إذا لم تجد أي VPN، فقد تكون إعدادات هذا التطبيق في الهاتف تمنعه من استخدام الواي فاي. اسمح له بذلك.",
                 ),
-                back(),
             ],
         ),
         "phone_app_blocked" => (
@@ -713,15 +777,16 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                  الأغلب.",
             ),
             vec![
-                t(
+                draw(
+                    "switch",
                     "Look for \"Mobile data\" or \"Data usage\", and allow Wi-Fi and mobile data for this app.",
                     "ابحث عن «بيانات الموبايل» أو «استخدام البيانات»، واسمح لهذا التطبيق باستخدام الواي فاي وبيانات الموبايل.",
                 ),
-                t(
+                draw(
+                    "switch",
                     "If you have an app that blocks the internet for others, allow this one there.",
                     "إذا كان عندك تطبيق يمنع الإنترنت عن التطبيقات الأخرى، فاسمح لهذا التطبيق من خلاله.",
                 ),
-                back(),
             ],
         ),
         "phone_data_saver" => (
@@ -730,13 +795,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "Apps get no data while they're closed, so messages may come late. It's a choice, not a fault.",
                 "لا تحصل التطبيقات المغلقة على بيانات، لذلك قد تتأخر الرسائل. هذا اختيار وليس عطلاً.",
             ),
-            vec![
-                t(
-                    "If you don't want it, tap Data Saver and turn it off.",
-                    "إذا كنت لا تريده، اضغط على «توفير البيانات» وأطفئه.",
-                ),
-                back(),
-            ],
+            vec![draw(
+                "switch",
+                "If you don't want it, tap Data Saver and turn it off.",
+                "إذا كنت لا تريده، اضغط على «توفير البيانات» وأطفئه.",
+            )],
         ),
         "phone_wifi_open" => (
             t("This Wi-Fi isn't protected", "شبكة الواي فاي هذه غير محمية"),
@@ -745,11 +808,13 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "لا توجد لها كلمة مرور، أو أن حمايتها قديمة ويسهل كسرها. يمكن لأي شخص قريب استخدامها.",
             ),
             vec![
-                t(
+                draw(
+                    "browser",
                     "If it's your own: in the router's Wi-Fi settings, choose WPA2 or WPA3 and set a password.",
                     "إذا كانت شبكتك: من إعدادات الواي فاي في الراوتر، اختر WPA2 أو WPA3 وضع كلمة مرور.",
                 ),
-                t(
+                draw(
+                    "switch",
                     "If it isn't: do your banking on mobile data instead.",
                     "إذا لم تكن شبكتك: استخدم بيانات الموبايل للأمور البنكية.",
                 ),
@@ -761,7 +826,7 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "This Wi-Fi has internet, but your phone thinks it hasn't. So it may use your mobile data instead.",
                 "الإنترنت يعمل على هذا الواي فاي، لكن هاتفك يظن أنه لا يعمل، لذلك قد يستخدم بيانات الموبايل بدلاً منه.",
             ),
-            vec![t("Turn Wi-Fi off and on again.", "أطفئ الواي فاي ثم شغّله من جديد.")],
+            vec![draw("switch", "Turn Wi-Fi off and on again.", "أطفئ الواي فاي ثم شغّله من جديد.")],
         ),
         "gateway_not_found" => (
             t("The phone got no address from the router", "لم يحصل الهاتف على عنوان من الراوتر"),
@@ -769,14 +834,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "The phone is on the Wi-Fi, but the router didn't let it in completely, so there's no internet.",
                 "الهاتف على شبكة الواي فاي، لكن الراوتر لم يكمل الاتصال، لذلك لا يوجد إنترنت.",
             ),
-            vec![
-                t(
-                    "Turn Wi-Fi off, wait 5 seconds, and turn it on again.",
-                    "أطفئ الواي فاي وانتظر 5 ثوانٍ ثم شغّله من جديد.",
-                ),
-                back(),
-                restart_router(),
-            ],
+            with_unplugging(draw(
+                "switch",
+                "Turn Wi-Fi off, wait 5 seconds, and turn it on again.",
+                "أطفئ الواي فاي وانتظر 5 ثوانٍ ثم شغّله من جديد.",
+            )),
         ),
         "gateway_unreachable" if finding["severity"] != "info" => (
             t("The router doesn't answer", "الراوتر لا يستجيب"),
@@ -785,11 +847,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                  may be frozen.",
                 "الهاتف على شبكة الواي فاي، لكن لم يصل أي رد من الراوتر ولا يوجد إنترنت. قد يكون الراوتر متوقفاً عن العمل.",
             ),
-            vec![restart_router(), lights()],
+            with_unplugging(lights()),
         ),
         "gateway_packet_loss" => (explain_for_all(finding).title, explain_for_all(finding).meaning, vec![closer()]),
         "gateway_high_latency" => {
-            (explain_for_all(finding).title, explain_for_all(finding).meaning, vec![closer(), restart_router()])
+            (explain_for_all(finding).title, explain_for_all(finding).meaning, with_unplugging(closer()))
         }
         "gateway_high_jitter" => (explain_for_all(finding).title, explain_for_all(finding).meaning, vec![closer()]),
         "internet_unreachable" if on_mobile => (
@@ -800,8 +862,9 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
             ),
             vec![
                 restart_mobile(),
-                t("Go near a window or to an open place.", "اقترب من نافذة أو اذهب إلى مكان مفتوح."),
-                t(
+                draw("open_place", "Go near a window or to an open place.", "اقترب من نافذة أو اذهب إلى مكان مفتوح."),
+                draw(
+                    "call",
                     "Ask your mobile company whether you still have data.",
                     "اسأل شركة الاتصالات إن كان لديك رصيد إنترنت متبقٍ.",
                 ),
@@ -817,13 +880,13 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 meaning.en += " Meanwhile your phone uses mobile data.";
                 meaning.ar += " في هذه الأثناء يستخدم هاتفك بيانات الموبايل.";
             }
-            (t("There is no internet", "لا يوجد إنترنت"), meaning, explain_for_all(finding).steps)
+            (t("There is no internet", "لا يوجد إنترنت"), meaning, with_drawings(explain_for_all(finding)).steps)
         }
         "wifi_channel_recommendation" => {
             // A2 writes the band as "2.4ghz".
             let mut finding = finding.clone();
             finding["target"] = json!(field(&finding, "target").replace("ghz", " GHz"));
-            return Some(explain_for_all(&finding));
+            return Some(with_drawings(explain_for_all(&finding)));
         }
         "ip_pool_near_exhaustion" => (
             t("The network is almost full", "الشبكة شبه ممتلئة"),
@@ -831,7 +894,7 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "Nearly every address on this network is in use. Another phone or device may not be able to connect.",
                 "معظم العناوين في هذه الشبكة مستخدمة. قد لا يتمكن هاتف أو جهاز آخر من الاتصال.",
             ),
-            explain_for_all(finding).steps,
+            with_drawings(explain_for_all(finding)).steps,
         ),
         "dns_not_configured" => (
             t("The address book for websites (DNS) is missing", "خدمة أسماء المواقع (DNS) غير مضبوطة"),
@@ -840,9 +903,8 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "هذا الهاتف لا يعرف أين يسأل عن عناوين المواقع، لذلك لن تفتح المواقع بأسمائها.",
             ),
             vec![
-                t("Tap your network and choose Forget.", "اضغط على شبكتك واختر «نسيان الشبكة»."),
-                t("Join it again with its password.", "اتصل بها من جديد بكلمة المرور."),
-                back(),
+                draw("wifi_list", "Tap your network and choose Forget.", "اضغط على شبكتك واختر «نسيان الشبكة»."),
+                draw("wifi_list", "Join it again with its password.", "اتصل بها من جديد بكلمة المرور."),
             ],
         ),
         "dns_not_resolving" if on_mobile => (
@@ -850,7 +912,8 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
             explain_for_all(finding).meaning,
             vec![
                 restart_mobile(),
-                t(
+                draw(
+                    "call",
                     "If it's still broken, tell your mobile company that DNS isn't working.",
                     "إذا استمرت المشكلة، أخبر شركة الاتصالات أن DNS لا يعمل.",
                 ),
@@ -864,11 +927,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
             ),
             vec![
                 details(),
-                t(
+                draw(
+                    "switch",
                     "Set Proxy to None, and save. Leave it as it is if your work or school needs it.",
                     "اجعل «البروكسي» على «بدون» ثم احفظ. اتركه كما هو إذا كان عملك أو مدرستك تحتاجه.",
                 ),
-                back(),
             ],
         ),
         "vpn_active" if finding["severity"] == "critical" => (
@@ -878,11 +941,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                  your router can't be checked.",
                 "يمر كل شيء عبر VPN ولا يوجد إنترنت. ابدأ بإطفاء الـ VPN، فلا يمكن فحص الراوتر وهو يعمل.",
             ),
-            vec![
-                t("Turn the VPN off, here or in the VPN's own app.", "أطفئ الـ VPN من هنا أو من تطبيقه الخاص."),
-                back(),
-                t("If there's still no internet, check again.", "إذا بقي الإنترنت مقطوعاً، افحص مرة أخرى."),
-            ],
+            vec![draw(
+                "switch",
+                "Turn the VPN off, here or in the VPN's own app.",
+                "أطفئ الـ VPN من هنا أو من تطبيقه الخاص.",
+            )],
         ),
         "vpn_active" => (
             t("A VPN is on", "يوجد VPN يعمل"),
@@ -891,25 +954,27 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                  the VPN may be the reason.",
                 "يمر اتصالك عبر VPN، لذلك لم يتم فحص الواي فاي والراوتر. إذا لم تفتح المواقع فقد يكون هو السبب.",
             ),
-            vec![
-                t("Turn the VPN off, here or in the VPN's own app.", "أطفئ الـ VPN من هنا أو من تطبيقه الخاص."),
-                back(),
-            ],
+            vec![draw(
+                "switch",
+                "Turn the VPN off, here or in the VPN's own app.",
+                "أطفئ الـ VPN من هنا أو من تطبيقه الخاص.",
+            )],
         ),
         "captive_portal" => (
             explain_for_all(finding).title,
             explain_for_all(finding).meaning,
             vec![
-                t(
+                draw(
+                    "wifi_list",
                     "Tap the name of your network. The sign-in page opens.",
                     "اضغط على اسم شبكتك، فتفتح صفحة تسجيل الدخول.",
                 ),
-                t(
+                draw(
+                    "browser",
                     "If it doesn't, pull down from the top of the screen and tap \"Sign in to network\".",
                     "إذا لم تفتح، اسحب من أعلى الشاشة واضغط على «تسجيل الدخول إلى الشبكة».",
                 ),
-                t("Fill in the page, or tap Accept.", "املأ الصفحة، أو اضغط موافق."),
-                back(),
+                draw("browser", "Fill in the page, or tap Accept.", "املأ الصفحة، أو اضغط موافق."),
             ],
         ),
         "wifi_weak_signal" => (
@@ -918,7 +983,7 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "You're far from the router, or something is in between. The internet is slow here or stops at times.",
                 "أنت بعيد عن الراوتر أو يوجد حاجز بينكما، لذلك يكون الإنترنت هنا بطيئاً أو ينقطع أحياناً.",
             ),
-            explain_for_all(finding).steps,
+            with_drawings(explain_for_all(finding)).steps,
         ),
         "clock_not_synced" => (
             t("This phone's clock is wrong", "ساعة هذا الهاتف خاطئة"),
@@ -928,15 +993,15 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
             ),
             vec![
                 if evidence["auto_time"] == true {
-                    t(
+                    draw(
+                        "switch",
                         "Turn setting the time automatically off and on again. If that doesn't help, set the time by hand.",
                         "أطفئ ضبط الوقت تلقائياً ثم فعّله من جديد. إذا لم يفد ذلك، اضبط الوقت يدوياً.",
                     )
                 } else {
-                    t("Turn on setting the time automatically.", "فعّل ضبط الوقت تلقائياً.")
+                    draw("switch", "Turn on setting the time automatically.", "فعّل ضبط الوقت تلقائياً.")
                 },
-                t("Check that the time zone is right too.", "تأكد أيضاً من صحة المنطقة الزمنية."),
-                back(),
+                draw("switch", "Check that the time zone is right too.", "تأكد أيضاً من صحة المنطقة الزمنية."),
             ],
         ),
         _ => return None,
@@ -1108,15 +1173,17 @@ pub fn describe_visit(rule: &str) -> Visit {
     Visit { what, button }
 }
 
-/// Which drawing goes with a step.
+/// Which drawing goes with a step that names none: those of an older set of cards (format 3),
+/// and those that are for a computer too.
 fn picture(step: &str) -> Option<&'static str> {
     let has = |any: &[&str]| any.iter().any(|word| step.to_lowercase().contains(word));
     [
-        ("plug", &["unplug"][..]),
+        ("plug_out", &["unplug"][..]),
         ("call", &["provider", "company"]),
         ("lights", &["light", "power"]),
         ("closer", &["closer", "higher", "open place"]),
-        ("wait", &["come back"]),
+        ("wait", &["wait 2 minutes"]),
+        ("switch", &["devices that aren't used", "on all devices"]),
     ]
     .iter()
     .find(|(_, words)| has(words))
@@ -1509,17 +1576,22 @@ pub fn describe_question(question: &str, wifi: &Value) -> Value {
 
 /// A ready message for the internet or mobile company. It holds what was seen, and
 /// nothing about who sends it: no address and no name of a network.
-fn message_for(tell: &str, signs: &[Text], at: &str) -> Option<Text> {
+/// `company` is the name of the internet company, if the app knows it.
+fn message_for(tell: &str, signs: &[Text], at: &str, company: Option<&Text>) -> Option<Text> {
     let at = own(&json!(local_time(at)));
     let lines = |pick: fn(&Text) -> &str| signs.iter().map(|s| format!("- {}\n", pick(s))).collect::<String>();
     let (en, ar) = (lines(|s| &s.en), lines(|s| &s.ar));
     match tell {
         "company" => Some(t(
             format!(
-                "Hello, my home internet isn't working. I checked it with an app at {at}:\n{en}Please check my line and \
-                 tell me when it will work again."
+                "Hello{}, my home internet isn't working. I checked it with an app at {at}:\n{en}Please check my line and \
+                 tell me when it will work again.",
+                company.map(|name| format!(" {}", own(&json!(name.en)))).unwrap_or_default()
             ),
-            format!("مرحباً، الإنترنت في بيتي لا يعمل. فحصته بتطبيق في {at}:\n{ar}أرجو فحص الخط وإخباري متى سيعود."),
+            format!(
+                "مرحباً{}، الإنترنت في بيتي لا يعمل. فحصته بتطبيق في {at}:\n{ar}أرجو فحص الخط وإخباري متى سيعود.",
+                company.map(|name| format!(" {}", own(&json!(name.ar)))).unwrap_or_default()
+            ),
         )),
         "mobile" => Some(t(
             format!(
@@ -1536,7 +1608,7 @@ fn message_for(tell: &str, signs: &[Text], at: &str) -> Option<Text> {
 }
 
 /// Puts A2's verdict in the first place, instead of the problems that it explains.
-fn apply_verdict(report: &mut Value, verdict: &Value) {
+fn apply_verdict(report: &mut Value, verdict: &Value, company: Option<&Text>) {
     let is_own = |p: &Value| p["finding_id"].is_string() && p["finding_id"] == verdict["finding_id"];
     let mut problems = report["problems"].as_array().cloned().unwrap_or_default();
     let own = problems.iter().find(|p| is_own(p)).cloned();
@@ -1555,15 +1627,12 @@ fn apply_verdict(report: &mut Value, verdict: &Value) {
     if text.is_object() {
         first["title"] = text["title"].clone();
         first["meaning"] = text["meaning"].clone();
-        first["steps"] = with_pictures(text["steps"].clone());
+        first["steps"] = with_pictures(&text["steps"]);
     }
     let signs: Vec<Text> = list(&verdict["signs"]).iter().filter_map(|s| describe_sign(s.as_str()?)).collect();
     let ids: Vec<&str> = list(&verdict["signs"]).iter().filter_map(Value::as_str).collect();
-    if ids.contains(&"told_restarted")
-        && let Some(steps) = first["steps"].as_array_mut()
-    {
-        // That was just done.
-        steps.retain(|step| step["picture"] != "plug");
+    if ids.contains(&"told_restarted") {
+        first["steps"] = without_unplugging(&first["steps"]);
     }
     let card = format!("card {}, library {}: {}", field(verdict, "card"), verdict["library"], ids.join(", "));
     first["technical"] = json!(match first["technical"].as_str() {
@@ -1580,7 +1649,7 @@ fn apply_verdict(report: &mut Value, verdict: &Value) {
         "restart": verdict["restart"] == true,
         "answered": verdict["answered"],
         "question": describe_question(field(verdict, "question"), &verdict["wifi"]),
-        "message": message_for(field(verdict, "tell"), &signs, field(report, "scanned_at")),
+        "message": message_for(field(verdict, "tell"), &signs, field(report, "scanned_at"), company),
     });
     problems.insert(0, first);
     report["problems"] = json!(problems);
@@ -1795,9 +1864,17 @@ pub fn describe_case_question(kind: &str, answers: &[&str]) -> Value {
 /// `advice` is as A6 has it, with `restarted` if that was just done, and `known` if what the
 /// card says was really seen. `card` is
 /// `a2_rules::card_text` of the card that it picked, or null. `verdict` is A2's, `rule` the
-/// problem that a repair is for, and `at` the time of the check. The words never say who is
+/// problem that a repair is for, `at` the time of the check, and `company` the internet
+/// company's name, if it's known. The words never say who is
 /// to blame: above a card stands "Perhaps".
-pub fn describe_advice(advice: &Value, card: &Value, verdict: &Value, rule: &str, at: &str) -> Value {
+pub fn describe_advice(
+    advice: &Value,
+    card: &Value,
+    verdict: &Value,
+    rule: &str,
+    at: &str,
+    company: Option<&Text>,
+) -> Value {
     let next = t("What to try next", "الخطوة التالية");
     let (kind, id) = field(advice, "pick").split_once(':').unwrap_or(("end", ""));
     let tell = field(advice, "tell");
@@ -1815,11 +1892,9 @@ pub fn describe_advice(advice: &Value, card: &Value, verdict: &Value, rule: &str
             json!({"head": next, "title": visit.what, "button": visit.button})
         }
         "card" if card.is_object() => {
-            let mut steps = with_pictures(card["steps"].clone());
-            if let Some(steps) = steps.as_array_mut() {
-                // The button below says that, and what was just done isn't done again.
-                let restarted = advice["restarted"] == true;
-                steps.retain(|step| step["en"] != "Check again." && !(restarted && step["picture"] == "plug"));
+            let mut steps = with_pictures(&card["steps"]);
+            if advice["restarted"] == true {
+                steps = without_unplugging(&steps);
             }
             let guess = t("This is only a guess, so it may not be the cause.", "هذا مجرد احتمال، وقد لا يكون هو السبب.");
             json!({"head": t("What to try next. Perhaps:", "الخطوة التالية. ربما:"), "title": card["title"],
@@ -1858,7 +1933,8 @@ pub fn describe_advice(advice: &Value, card: &Value, verdict: &Value, rule: &str
         _ => return Value::Null,
     };
     let signs: Vec<Text> = list(&verdict["signs"]).iter().filter_map(|s| describe_sign(s.as_str()?)).collect();
-    let message = message_for(field(verdict, "tell"), &signs, at).or_else(|| message_for(tell, &signs, at));
+    let message =
+        message_for(field(verdict, "tell"), &signs, at, company).or_else(|| message_for(tell, &signs, at, company));
     (said["kind"], said["message"]) = (json!(kind), json!(message));
     for (key, nothing) in
         [("steps", json!([])), ("text", Value::Null), ("question", Value::Null), ("button", Value::Null)]
@@ -2063,6 +2139,8 @@ pub struct Input<'a> {
     pub verdict: Option<Value>,
     /// What the person wants to fix while the phone isn't on a Wi-Fi: "home" or "mobile".
     pub goal: Option<String>,
+    /// The name of the internet company, if it's known.
+    pub company: Option<Text>,
 }
 
 const SEVERITIES: [&str; 3] = ["critical", "warning", "info"];
@@ -2112,7 +2190,7 @@ pub fn build(mut input: Input) -> Value {
         }
     }
     if let Some(verdict) = &input.verdict {
-        apply_verdict(&mut report, verdict);
+        apply_verdict(&mut report, verdict, input.company.as_ref());
     }
     judge(&mut report);
     report
@@ -2191,21 +2269,31 @@ fn taken_back(fix: &Fix, fixes: &[Fix], rollbacks: &[Snapshot]) -> bool {
     })
 }
 
-fn with_pictures(mut steps: Value) -> Value {
-    for step in steps.as_array_mut().into_iter().flatten() {
-        step["picture"] = json!(picture(field(step, "en")));
-    }
-    steps
+/// The steps of a card, each with its drawing. Cards of format 4 say which one; for older
+/// ones the words decide, and the button below them says "Check again" already.
+fn with_pictures(steps: &Value) -> Value {
+    let drawn = |step: &Value| {
+        let mut step = step.clone();
+        if step.get("picture").is_none() {
+            step["picture"] = json!(picture(field(&step, "en")));
+        }
+        step
+    };
+    list(steps).iter().filter(|step| step["en"] != "Check again.").map(drawn).collect()
+}
+
+/// The steps without those that turn the router off and on: that was just done.
+fn without_unplugging(steps: &Value) -> Value {
+    let all = list(steps);
+    let plugs = |step: &Value| step["picture"] == "plug_out" || step["picture"] == "plug_in";
+    let after = |n: usize| n > 0 && all[n].get("picture") == Some(&json!("wait")) && all[n - 1]["picture"] == "plug_in";
+    all.iter().enumerate().filter(|(n, step)| !plugs(step) && !after(*n)).map(|(_, step)| step.clone()).collect()
 }
 
 fn problem(finding: &Value, fixes: &[Fix], rollbacks: &[Snapshot]) -> Value {
     let Explained { title, meaning, steps } = explain(finding);
     let last = fixes.iter().find(|f| f.finding_id == field(finding, "finding_id") && f.status != "reset");
     let back = last.is_some_and(|f| f.status == "fixed" && taken_back(f, fixes, rollbacks));
-    let mut steps = json!(steps);
-    if finding["evidence"]["device"] == "phone" {
-        steps = with_pictures(steps);
-    }
     json!({
         "finding_id": finding["finding_id"],
         "rule_id": finding["rule_id"],
@@ -2275,6 +2363,13 @@ fn rollback(event: &Snapshot) -> Value {
     })
 }
 
+/// The internet company's name for the message about this check. The manager writes it
+/// down in A6 as "isp_name": from the home's address, or as the person said it.
+pub fn company_of(kept: Option<Value>, scan_id: i64) -> Option<Text> {
+    let kept = kept.filter(|kept| kept["scan_id"] == scan_id)?;
+    serde_json::from_value(kept["name"].clone()).ok()
+}
+
 /// Makes the report on a scan, or on the latest one, and saves it in A6.
 /// Returns it with the scan's number. `gone` are the findings that weren't there
 /// any more when somebody wanted to repair them: nothing in A6 says so.
@@ -2305,6 +2400,7 @@ pub fn make(db: &Path, key: &Path, scan_id: Option<i64>, gone: &[String]) -> Res
         Some(goal) => Some(goal.to_string()),
         None => cache.answers(scan.id)?["goal"].as_str().filter(|_| off_wifi).map(str::to_string),
     };
+    let company = company_of(cache.kept("isp_name")?, scan.id);
     let mut report = build(Input {
         scan_id: scan.id,
         scanned_at: &scan.scanned_at,
@@ -2314,6 +2410,7 @@ pub fn make(db: &Path, key: &Path, scan_id: Option<i64>, gone: &[String]) -> Res
         rollbacks,
         verdict,
         goal,
+        company,
     });
     for p in report["problems"].as_array_mut().into_iter().flatten() {
         if gone.iter().any(|id| p["finding_id"] == **id) {
@@ -2519,6 +2616,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn finding(rule: &str, severity: &str) -> Value {
         json!({"finding_id": rule, "rule_id": rule, "target": "Wi-Fi", "severity": severity, "summary": "A2's words",
@@ -2551,6 +2649,7 @@ mod tests {
             rollbacks: vec![],
             verdict: None,
             goal: None,
+            company: None,
         })
     }
 
@@ -2570,9 +2669,17 @@ mod tests {
     fn every_rule_is_explained_in_both_languages() {
         let rules = rules();
         assert!(rules.len() >= 37, "{rules:?}");
+        let drawings: BTreeSet<&str> = include_str!("data/drawings.svg")
+            .split("<symbol id=\"do-")
+            .skip(1)
+            .filter_map(|rest| rest.split_once('"'))
+            .map(|(id, _)| id)
+            .collect();
+        // Only the question about the light shows this one.
+        let mut used = BTreeSet::from(["los_light"]);
         let explained = |rule: &str, e: &Explained| {
             assert_ne!(e.title.en, "A2's words", "{rule} has no explanation");
-            for text in [&e.title, &e.meaning].into_iter().chain(&e.steps) {
+            for text in [&e.title, &e.meaning].into_iter().chain(e.steps.iter().map(|step| &step.text)) {
                 assert!(!text.en.is_empty(), "{rule}");
                 assert!(text.ar.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c)), "{rule}: {}", text.ar);
             }
@@ -2603,13 +2710,22 @@ mod tests {
                 f["evidence"]["connection"] = json!(connection);
                 let e = explain(&f);
                 explained(&rule, &e);
-                for text in [&e.title, &e.meaning].into_iter().chain(&e.steps) {
+                for step in &e.steps {
+                    let picture = step.picture.filter(|name| drawings.contains(name));
+                    used.insert(picture.unwrap_or_else(|| panic!("{rule}: no drawing for {:?}", step.text.en)));
+                }
+                for text in [&e.title, &e.meaning].into_iter().chain(e.steps.iter().map(|step| &step.text)) {
                     let odd = |words: &[&str], text: &str| words.iter().any(|w| text.to_lowercase().contains(w));
                     assert!(!odd(&["computer", "cable", "keyboard", "fn "], &text.en), "{rule}: {}", text.en);
                     assert!(!odd(&["كمبيوتر", "كيبل", "لوحة المفاتيح"], &text.ar), "{rule}: {}", text.ar);
                 }
             }
         }
+        let library: Value = serde_json::from_str(include_str!("data/cards.json")).unwrap();
+        for step in list(&library["cards"]).iter().flat_map(|card| list(&card["text"]["steps"])) {
+            used.insert(drawings.get(field(step, "picture")).unwrap());
+        }
+        assert_eq!(used, drawings, "no drawing is for nothing");
     }
 
     #[test]
@@ -2620,12 +2736,48 @@ mod tests {
             problem(&f, &[], &[])["steps"][n]["picture"].clone()
         };
         assert_eq!(step("internet_unreachable", 0), "lights");
-        assert_eq!(step("internet_unreachable", 1), "plug");
-        assert_eq!(step("internet_unreachable", 2), "call");
+        assert_eq!(step("internet_unreachable", 1), "plug_out");
+        assert_eq!(step("internet_unreachable", 2), "plug_in");
+        assert_eq!(step("internet_unreachable", 3), "wait");
+        assert_eq!(step("internet_unreachable", 4), "call");
         assert_eq!(step("wifi_weak_signal", 0), "closer");
-        assert!(step("phone_airplane_mode", 0).is_null());
-        assert_eq!(step("phone_airplane_mode", 1), "wait", "nothing to open for \"come back\"");
+        assert_eq!(step("phone_airplane_mode", 0), "airplane");
         assert!(problem(&finding("internet_unreachable", "critical"), &[], &[])["steps"][0].get("picture").is_none());
+    }
+
+    #[test]
+    fn what_was_just_done_isnt_done_again() {
+        let steps =
+            |names: &[&str]| -> Value { names.iter().map(|name| json!({"en": "x", "picture": name})).collect() };
+        for (before, after) in [
+            (&["wait", "plug_out", "plug_in", "wait"][..], &["wait"][..]),
+            (&["lights", "plug_out", "plug_in", "wait", "wifi_button"], &["lights", "wifi_button"]),
+            (&["browser", "wait"], &["browser", "wait"]),
+        ] {
+            assert_eq!(without_unplugging(&steps(before)), steps(after));
+        }
+        // Cards of format 3 say it in one step.
+        let old = json!([{"en": "Unplug the router for 30 seconds, plug it back in, and wait 2 minutes."}, {"en": "Check again."}]);
+        assert_eq!(with_pictures(&old)[0]["picture"], "plug_out");
+        assert_eq!(without_unplugging(&with_pictures(&old)), json!([]));
+    }
+
+    /// "Hello EarthLink, .." in the message to the company, and never in the one to a mobile company.
+    #[test]
+    fn the_message_has_the_companys_name() {
+        let company = t("EarthLink", "ايرثلنك");
+        let say = |tell, company| message_for(tell, &[], "2026-12-30T10:00:00+00:00", company).unwrap();
+        let named = say("company", Some(&company));
+        assert!(named.en.starts_with("Hello \u{2068}EarthLink\u{2069}, my home internet"), "{}", named.en);
+        assert!(named.ar.starts_with("مرحباً \u{2068}ايرثلنك\u{2069}، الإنترنت"), "{}", named.ar);
+        assert!(say("company", None).en.starts_with("Hello, my home internet"));
+        assert_eq!(say("mobile", Some(&company)), say("mobile", None));
+        let kept = Some(json!({"scan_id": 7, "name": company}));
+        assert_eq!(company_of(kept.clone(), 7), Some(company));
+        assert_eq!(
+            (company_of(kept, 8), company_of(None, 7), company_of(Some(json!({"scan_id": 7, "name": null})), 7)),
+            (None, None, None)
+        );
     }
 
     #[test]
@@ -2633,7 +2785,7 @@ mod tests {
         let first = |auto: Value| {
             let mut f = finding("clock_not_synced", "warning");
             f["evidence"] = json!({"device": "phone", "connection": "wifi", "auto_time": auto});
-            explain(&f).steps[0].en.clone()
+            explain(&f).steps[0].text.en.clone()
         };
         assert_eq!(first(json!(false)), "Turn on setting the time automatically.");
         assert_eq!(first(json!(null)), first(json!(false)));
@@ -2898,6 +3050,7 @@ mod tests {
             rollbacks: vec![event],
             verdict: None,
             goal: None,
+            company: None,
         });
         assert_eq!(r["changes"][0]["kind"], "rollback", "the newest comes first");
         assert_eq!(r["problems"][0]["solved"], false, "the adapter is off again");
@@ -3046,7 +3199,7 @@ mod tests {
             }
         }
         for tell in words("const TELL", "];") {
-            let message = message_for(tell, &[t("Sign.", "علامة.")], "2026-12-30T10:00:00+00:00").unwrap();
+            let message = message_for(tell, &[t("Sign.", "علامة.")], "2026-12-30T10:00:00+00:00", None).unwrap();
             for_a_phone(&json!(message), tell);
             assert!(message.en.contains("\n- Sign.\nPlease ") && message.ar.contains("\n- علامة.\nأرجو "));
         }
@@ -3069,7 +3222,7 @@ mod tests {
     fn every_suggestion_has_words() {
         let at = "2026-12-30T10:00:00+00:00";
         let verdict = json!({"card": "router_frozen", "tell": null, "signs": ["router_silent"], "wifi": null});
-        let say = |advice: Value, card: &Value, rule: &str| describe_advice(&advice, card, &verdict, rule, at);
+        let say = |advice: Value, card: &Value, rule: &str| describe_advice(&advice, card, &verdict, rule, at, None);
         let check = |said: &Value, what: &str| {
             for key in ["head", "title", "text", "button"] {
                 if !said[key].is_null() {
@@ -3102,7 +3255,10 @@ mod tests {
                 assert!(field(&said["head"], "en").contains("Perhaps") && field(&said["head"], "ar").contains("ربما"));
                 assert_eq!(said["text"] == card["text"]["meaning"], known, "{id}: only what was seen");
                 assert!(!list(&said["steps"]).iter().any(|step| step["en"] == "Check again."), "the button says that");
-                assert!(!restarted || !list(&said["steps"]).iter().any(|step| step["picture"] == "plug"), "{id}");
+                assert!(
+                    !restarted || !list(&said["steps"]).iter().any(|step| field(step, "picture").starts_with("plug")),
+                    "{id}"
+                );
                 check(&said, id);
             }
         }
@@ -3119,7 +3275,7 @@ mod tests {
             }
         }
         let hotspot = json!({"card": "hotspot", "signs": []});
-        let said = describe_advice(&json!({"pick": "none", "tell": "owner"}), &Value::Null, &hotspot, "", at);
+        let said = describe_advice(&json!({"pick": "none", "tell": "owner"}), &Value::Null, &hotspot, "", at, None);
         assert!(field(&said["text"], "en").contains("other phone"));
         for odd in [Value::Null, json!({"pick": "card:gone"}), json!({"pick": "dance:now"})] {
             let said = say(odd.clone(), &Value::Null, "");
@@ -3180,6 +3336,7 @@ mod tests {
                 rollbacks: vec![],
                 verdict,
                 goal: None,
+                company: None,
             })
         };
         let rules =
@@ -3200,7 +3357,7 @@ mod tests {
         let r = make(Some(verdict(json!("gateway_unreachable"), json!("internet"), &text)), vec![]);
         assert_eq!(rules(&r), ["gateway_unreachable", "telnet_open", "wps_enabled"]);
         let p = &r["problems"][0];
-        assert_eq!((&p["title"]["en"], &p["steps"][0]["picture"]), (&json!("T"), &json!("plug")));
+        assert_eq!((&p["title"]["en"], &p["steps"][0]["picture"]), (&json!("T"), &json!("plug_out")));
         assert_eq!(p["technical"], "A2's words (card test_card, library 1: told_red, internet_down)");
         assert_eq!(p["verdict"]["blame"]["en"], "Certain: the line or the fibre box");
         assert_eq!(p["verdict"]["signs"][0]["en"], "The LOS light is red.");

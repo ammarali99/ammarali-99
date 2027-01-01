@@ -23,7 +23,8 @@ WORDS = {
     "who": ["phone", "router", "line", "company", "signal", "bundle", "mobile"], "sure": ["certain", "probably", "unsure"],
     "places": ["phone", "link", "router", "internet", "websites"],
     "questions": {"goal": ["home", "mobile"], "at_home": ["yes", "no", "other"], "home_seen": ["yes", "no"], "light": ["red", "fine", "none"]},
-    "tell": ["company", "mobile"], "restart_helps": ["internet_unreachable", "dns_not_resolving"]}
+    "tell": ["company", "mobile"], "pictures": ["plug_out", "plug_in", "wait", "lights", "los_light", "fibre_wire", "cable_ends", "box_power", "wifi_button",
+                                            "wifi_list", "switch", "airplane", "sim", "phone_restart", "open_place", "browser", "call", "closer"], "restart_helps": ["internet_unreachable", "dns_not_resolving"]}
 KEYS = {"id", "all", "any", "none", "finding", "who", "sure", "place", "severity", "show", "button", "question", "tell", "text"}
 SIGNS = {*WORDS["signs"], *(f"{k}:{p}" for k in ("problem", "note") for p in WORDS["problems"]),
          *(f"brand:{b}" for b in WORDS["brands"]), *(f"family:{f}" for f in WORDS["families"])}

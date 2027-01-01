@@ -12,7 +12,7 @@ import { fileURLToPath } from "url";
 import assert from "assert/strict";
 const RUST = fileURLToPath(new URL("../..", import.meta.url)), HOME = "https://appassets.androidplatform.net/";
 const { chromium } = createRequire(`${process.argv[2] || "/opt/node22/lib/node_modules"}/`)("playwright");
-const html = readFileSync(`${RUST}phone.html`, "utf8"), sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const html = readFileSync(`${RUST}phone.html`, "utf8").replace("<!-- DRAWINGS -->", readFileSync(`${RUST}data/drawings.svg`, "utf8")), sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const built = execFileSync("cargo", ["test", "--locked", "--lib", "--no-default-features", "--features", "test-server", "--no-run", "--message-format=json"], { cwd: RUST, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1e9 });
 const program = built.toString().split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l)).filter((m) => m.executable && m.target.name === "phone").at(-1).executable;
 const browser = await chromium.launch();
@@ -339,8 +339,9 @@ async function everyWord(p, lang) {
     for (let i = 0; i < steps.length; i += 1) {
       await p.evaluate(([x, n]) => { pages = []; go("guide", { id: x, i: n }); }, [id, i]);
       await look(`${rule_id}, step ${i + 1}`);
-      const drawn = await p.evaluate(([x, n]) => drawingFor(problem(x).steps[n], problem(x)), [id, i]);
-      assert.equal(drawn, steps[i].picture ?? (button?.kind === "visit" ? "settings" : "wait"));
+      assert(steps[i].picture, `no drawing: ${steps[i].en}`);
+      assert.equal(await p.getAttribute(".stage use", "href"), `#do-${steps[i].picture}`);
+      assert(await p.evaluate((x) => document.querySelector(x)?.localName === "symbol", `#do-${steps[i].picture}`), steps[i].picture);
     }
   }
   await p.evaluate(() => { goHome(); draw(); });
@@ -456,8 +457,7 @@ const TESTS = {
     assert.equal(panel.split("لم تُحل").length, 2, panel);
     await p.key("big-main");
     await p.says("اضغط المفتاح");
-    await p.key("big-main"); // The step "come back" has nothing to open.
-    assert.equal(await p.locator('[data-k="second-there"]').count(), 0);
+    assert.equal(await p.locator('[data-k="second-there"]').count(), 1);
     // The next time from the front it asks as usual.
     await p.evaluate(() => { goHome(); draw(); });
     await p.key("text-إغلاق");
@@ -490,7 +490,7 @@ const TESTS = {
     await p.click("dialog .big");
     await p.says("لم يحل ذلك المشكلة");
     await p.key("big-main");
-    await p.waitForSelector("text=الخطوة 1 من 3");
+    await p.waitForSelector("text=الخطوة 1 من 2");
     return p;
   },
   async "stopped in the middle, then again"() {
@@ -675,6 +675,36 @@ const TESTS = {
     await p.waitForSelector("text=المشكلة التالية");
     await p.key("big-main");
     await p.says("الراوتر متوقف عن الاستجابة على الأغلب");
+    return p;
+  },
+  async "the internet company: from the address, asked once, and in the message"() {
+    const home = phone({}, { nat_type: { public_ip: "37.236.5.6" } }), p = await checked(home);
+    assert.equal(await p.innerText('#panel [data-k="company"]').then((x) => x.replace(/\s+/g, " ")), "ايرثلنك هل هذه شركتك؟");
+    await p.key("company");
+    await p.says("هل هذه شركتك؟");
+    let from = p.engine.events.length;
+    await p.key("big-company-yes");
+    await p.engine.until((e) => e.type === "state" && e.isp.from === "person", from);
+    await p.waitForFunction(() => !document.querySelector('#panel [data-k="company"]'));
+    // The internet goes, and with it the address.
+    from = p.engine.events.length;
+    p.engine.away(phone({ validated: false }, DOWN));
+    await sleep(300);
+    await p.key("big-check");
+    await p.engine.until((e) => e.type === "check", from);
+    await p.engine.done(from);
+    await p.key("answer-light-fine");
+    await p.says(COMPANY);
+    const greeting = () => p.textContent(".letter").then((x) => x.replace(/[\u2068\u2069]/g, "").split("،")[0]);
+    await p.key("second-message");
+    assert.equal(await greeting(), "مرحباً ايرثلنك");
+    // Another one, typed, while the message is open.
+    await p.key("company");
+    await p.fill('[data-k="company-name"]', "شبكة الحي");
+    await p.key("company-save");
+    await p.waitForFunction(() => document.querySelector(".letter").textContent.includes("شبكة الحي"));
+    assert.equal(await greeting(), "مرحباً شبكة الحي");
+    assert.equal(p.engine.events.filter((e) => e.type === "error").length, 0);
     return p;
   },
   async "the light on the fibre box: every answer, the picture, and the message"() {
@@ -1014,7 +1044,7 @@ const TESTS = {
     const { newest, waiting, ask } = await help(p);
     assert.deepEqual([newest, waiting, ask], [null, [], false], "and the case is gone");
     await worksAgain(p, server, 24);
-    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=3"]]);
+    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=4"]]);
     return p;
   },
   async "helping: each answer, and one case taken out again"() {

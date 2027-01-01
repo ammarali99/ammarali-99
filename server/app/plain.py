@@ -48,6 +48,10 @@ PLACES = {"phone": "At the phone", "link": "Between phone and router", "router":
           "internet": "Between router and company", "websites": "At the websites", None: "Not shown"}
 QUESTIONS = {"goal": "What do you want to fix?", "at_home": "Are you at home?", "home_seen": "Do you see your Wi-Fi?",
              "light": "What colour is the LOS light?", None: "No question"}
+PICTURES = {"plug_out": "Plug out of the wall, 30 seconds", "plug_in": "Plug into the wall", "wait": "Wait, 2 minutes", "lights": "The router's lights", "los_light": "The LOS light",
+            "fibre_wire": "The thin fibre wire", "cable_ends": "Both ends of the wire", "box_power": "Power of the fibre box", "wifi_button": "The router's Wi-Fi button",
+            "wifi_list": "The phone's list of networks", "switch": "A switch in the settings", "airplane": "Airplane mode", "sim": "The SIM card", "phone_restart": "Restart the phone",
+            "open_place": "A window or an open place", "browser": "Open a website", "call": "Call or write", "closer": "Closer to the router", None: "No drawing"}
 TELL = {"company": "The internet company", "mobile": "The mobile company", None: "Nobody"}
 SEVERITY = {"critical": "Serious (red)", "warning": "A warning (yellow)"}
 STATES = {"new": "New", "later": "Later", "done": "Done", "ignored": "Ignored"}

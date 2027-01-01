@@ -7,7 +7,7 @@ import { fileURLToPath } from "url";
 import assert from "assert/strict";
 const here = fileURLToPath(new URL(".", import.meta.url));
 const { chromium } = createRequire(`${process.argv[2] || "/opt/node22/lib/node_modules"}/`)("playwright");
-const browser = await chromium.launch(), demo = readFileSync(`${here}demo.js`, "utf8"), html = readFileSync(`${here}../../phone.html`, "utf8");
+const browser = await chromium.launch(), demo = readFileSync(`${here}demo.js`, "utf8"), html = readFileSync(`${here}../../phone.html`, "utf8").replace("<!-- DRAWINGS -->", readFileSync(`${here}../../data/drawings.svg`, "utf8"));
 const HOME = "https://appassets.androidplatform.net/";
 
 async function open({ size = [360, 800], dark = false, font = 100, calm = false, ...story } = {}) {
@@ -226,7 +226,7 @@ const TESTS = {
     assert.equal(await p.title(), "Wi-Fi is switched off");
     await p.key("big-main");
     await p.says("Turn Wi-Fi on");
-    assert.equal(await p.locator("dialog li").count(), 3);
+    assert.deepEqual(await drawn(p, "dialog li svg"), ["do-switch", "do-wifi_list"]);
     await p.click("dialog .big");
     await p.says("Your turn");
     await p.says("Solved!");
@@ -371,13 +371,113 @@ const TESTS = {
     const p = await open({ scenario: "provider", checked: true });
     await p.key("big-main");
     await p.says("Look at the router");
+    assert.deepEqual(await drawn(p, ".stage svg"), ["do-los_light"]);
     await p.key("big-main");
-    await p.key("second-Count the seconds for me");
+    await p.says("Unplug");
+    await p.key("second-count");
     await p.waitForFunction(() => document.getElementById("left").textContent === "0:28");
+    await p.evaluate(() => { clock.left = 1; });
+    await p.waitForSelector(".clock >> text=You can go on");
+    await p.key("big-main");
+    await p.says("Plug it back in");
+    assert.equal(await p.locator('.clock, [data-k="second-count"]').count(), 0, "nothing to wait for");
+    await p.key("big-main");
+    await p.says("Wait 2 minutes");
+    await p.key("second-count");
+    await p.waitForFunction(() => document.getElementById("left").textContent === "1:58");
     await p.key("big-main");
     await p.says("call your internet provider");
     await p.key("text-Step before");
-    await p.says("Unplug");
+    await p.says("Wait 2 minutes");
+    return p;
+  },
+  async "every step has its drawing, in both languages"() {
+    const steps = { provider: ["los_light", "plug_out", "plug_in", "wait", "call"], slow: ["closer"], nowifi: ["switch", "wifi_list"], airplane: ["airplane"], portal: ["browser"] };
+    for (const lang of ["en", "ar"]) {
+      for (const [scenario, names] of Object.entries(steps)) {
+        const p = await open({ scenario, checked: true, lang });
+        await p.evaluate(() => { const top = state.report.problems.find((x) => !x.solved); go("guide", { id: top.finding_id, i: 0 }); });
+        for (const name of names) {
+          const box = await p.locator(".stage svg").boundingBox();
+          assert(box.width >= 140 && Math.abs(box.width / box.height - 4 / 3) < 0.02, JSON.stringify(box));
+          assert.deepEqual(await drawn(p, ".stage svg"), [`do-${name}`]);
+          assert.equal(await p.locator('[data-k="there"]').count() + await p.locator('[data-k="second-there"]').count(), ["nowifi", "airplane"].includes(scenario) ? 1 : 0, "the button that leads to the settings");
+          await p.key("big-main");
+        }
+        assert.deepEqual(p.wrong, []);
+        await p.context().close();
+      }
+    }
+  },
+  async "an unknown drawing, or none, leaves the steps readable"() {
+    const p = await open({ scenario: "provider", checked: true });
+    for (const picture of ["dragon", null, undefined, "x\" onload=\"", "__proto__"]) {
+      await p.evaluate((x) => { const e = structuredClone(state); e.report.problems[0].steps[0].picture = x; window.receive(e); pages.length = 0; go("guide", { id: e.report.problems[0].finding_id, i: 0 }); }, picture);
+      assert.deepEqual(await drawn(p, ".stage svg"), ["do-wait"]);
+      await p.says("Look at the router");
+    }
+    return p;
+  },
+  async "the internet company: asked once, and the person's word stays"() {
+    const p = await open({ checked: true, isp: { address: "earthlink" } });
+    const last = async () => (await p.sent()).slice(-1)[0];
+    assert.equal(await p.innerText('[data-k="company"] small'), "Is this your company?");
+    await p.key("company");
+    await p.says("Is this your company?");
+    await p.key("big-company-yes");
+    await p.waitForFunction(() => state.isp.from === "person");
+    assert.deepEqual(await last(), { do: "isp", id: "earthlink" });
+    assert.equal(await p.locator('#panel [data-k="company"]').count(), 0, "not asked again");
+    await p.click("#at-company");
+    assert.equal(await p.innerText('dialog [data-k="company"] b'), "EarthLink");
+    await p.key("company");
+    await p.says("Who is your internet company?");
+    assert.deepEqual(await p.locator('.companies [aria-pressed="true"]').allInnerTexts(), ["EarthLink"]);
+    assert(await p.isDisabled('[data-k="company-save"]'));
+    await p.fill('[data-k="company-name"]', "  Shabakat Al-Hayy\u202e ");
+    await p.evaluate(() => window.receive({ type: "phone", ...phone })); // An event in the middle of typing.
+    assert.equal(await p.inputValue('[data-k="company-name"]'), "  Shabakat Al-Hayy\u202e ");
+    await p.key("company-save");
+    await p.waitForFunction(() => state.isp.name && state.isp.name.en === "Shabakat Al-Hayy");
+    assert.deepEqual(await last(), { do: "isp", name: "Shabakat Al-Hayy" });
+    for (const [key, said, name] of [["company-zain", "zain", "Zain"], ["second-company-unknown", "another", null], ["text-Forget what I said", null, "EarthLink"]]) {
+      await p.click("#at-company");
+      await p.key("company");
+      await p.key(key);
+      await p.waitForFunction((x) => (state.isp.name ? state.isp.name.en : null) === x, name);
+      assert.deepEqual(await last(), { do: "isp", id: said });
+    }
+    assert.equal(await p.locator('#panel [data-k="company"]').count(), 1, "after forgetting it asks once more");
+    await p.key("company");
+    await p.key("second-company-other");
+    await p.says("Who is your internet company?");
+    await p.back();
+    await p.waitForFunction(() => !document.querySelector("dialog").open);
+    return p;
+  },
+  async "the internet company: in the message, in Arabic, and where there's nothing to ask"() {
+    const p = await open({ scenario: "light", checked: true, lang: "ar", answers: { light: "red" }, isp: { address: "earthlink", said: { id: "zain" } } });
+    await p.key("second-message");
+    assert((await p.textContent(".letter")).startsWith("مرحباً زين، "));
+    await p.key("company");
+    await p.fill('[data-k="company-name"]', "شبكة الحي");
+    await p.press('[data-k="company-name"]', "Enter");
+    await p.waitForFunction(() => document.querySelector(".letter").textContent.startsWith("مرحباً شبكة الحي، "));
+    await p.evaluate(() => { const e = structuredClone(state); e.isp.name = { en: "<img src=x onerror=window.hacked=1>\u202e", ar: "<b>" + "ا".repeat(300) }; window.receive(e); });
+    assert(await p.evaluate(() => !window.hacked && [...document.querySelector('[data-k="company"] b').textContent].length <= 40));
+    for (const isp of [null, {}]) {
+      const q = await open({ scenario: "light", checked: true, answers: { light: "red" }, isp });
+      await q.click("#at-company");
+      assert.equal(await q.locator('dialog [data-k="company"]').count(), isp ? 1 : 0);
+      if (isp) {
+        assert.equal(await q.innerText('dialog [data-k="company"] b'), "Internet company");
+      }
+      await q.key("text-Close");
+      await q.key("second-message");
+      assert((await q.textContent(".letter")).startsWith("Hello, "));
+      assert.deepEqual(q.wrong, []);
+      await q.context().close();
+    }
     return p;
   },
   async "undo from the history"() {
@@ -788,9 +888,12 @@ const TESTS = {
     const company = () => p.getAttribute("#at-company", "data-value");
     assert.equal(await company(), "unclear", "the way stops there, but nobody is blamed");
     assert.equal(await p.locator('[data-k="second-message"]').count(), 0, "first the question");
+    assert.deepEqual(await drawn(p, "#panel .drawing"), ["do-los_light"], "the light to look for");
     await p.click('[data-k="second-guide"]');
-    await p.key("big-main");
-    await p.says("Send the ready message");
+    for (const step of ["Plug it back in", "Wait 2 minutes", "Send the ready message"]) {
+      await p.key("big-main");
+      await p.says(step);
+    }
     await p.key("second-message");
     assert(!(await p.textContent(".letter")).includes("LOS"));
     await p.back();
@@ -819,8 +922,11 @@ const TESTS = {
     assert.equal(await company(), "bad");
     await p.key("big-main");
     await p.says("Unplug");
-    await p.key("big-main");
-    await p.says("Send the ready message");
+    for (const step of ["Plug it back in", "Wait 2 minutes", "Send the ready message"]) {
+      await p.key("big-main");
+      await p.says(step);
+    }
+    assert.deepEqual(await drawn(p, ".stage svg"), ["do-call"]);
     await p.key("second-message");
     await p.says("Message for the company");
     return p;
@@ -929,11 +1035,14 @@ const TESTS = {
   },
 };
 
+/** The names of the drawings that are on the screen. */
+const drawn = (p, where) => p.locator(`${where} use`).evaluateAll((all) => all.map((n) => n.getAttribute("href").slice(1)));
 /** Every screen in both languages, both looks and three sizes: nothing sticks out, nothing too small to touch, enough contrast. */
 const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], devices: ["nav-devices"], more: ["nav-more"], history: ["nav-more", "history"], router: ["nav-more", "router"], "no router": ["nav-more", "router"], share: ["share"], place: ["#at-company"], question: ["big-main"],
   password: ["big-main"], saved: ["big-main"], restart: ["about"], "restart question": [], "restart blocked": [], "router can": ["nav-more", "router"], waiting: ["big-main", "answer"], join: ["big-main", "answer"], failed: ["big-main", "answer"], "wrong password": ["big-main", "answer"],
   "next, own": [], "next, a card": [], "next, a repair": [], "next, the end": [],
   "auto fix": [OFFERED], "auto fix, its question": [OFFERED, ASKS], "auto fix, the password": [OFFERED, ASKS_KEY], "auto fix, running": [IN_RUN], "auto fix, over": [over("company"), "fold-run"], "auto fix, solved": [IN_RUN, over("solved")],
+  company: ["company"], companies: ["company", "second-company-other"], "my company": ["#at-company", "company"], "next, own": [], "next, a card": [], "next, a repair": [], "next, the end": [],
   goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [], helped: [], "helped, a sheet": ["helped"], "share a case": ["share-case", "fold-raw-newest"], helping: ["nav-more", "help", "fold-sent"], "not helping": ["nav-more", "help"] };
 const CAN = { scenario: "restart", answers: { light: "fine" } };
 const PLAYED = { password: { ...CAN, router: { asks_name: true, wifi_unknown: true } }, saved: { ...CAN, router: { saved: true } }, restart: CAN, "restart question": { scenario: "restart" }, "restart blocked": { ...CAN, blocked: "tries" }, "router can": { router: { supported: true, saved: true } },
@@ -941,6 +1050,7 @@ const PLAYED = { password: { ...CAN, router: { asks_name: true, wifi_unknown: tr
   helped: { scenario: "light", help: { question: "is_it_back" } }, "helped, a sheet": { scenario: "light", help: { question: "is_it_back", under: true } }, "share a case": { help: { newest: true } }, helping: { help: { share: true, waiting: 1, sent: 1, library: 5, is_new: true } }, "not helping": { help: { newest: true } },
   "next, own": { scenario: "light", next: "own" }, "next, a card": { ...CAN, next: "card" }, "next, a repair": { ...CAN, next: "do" }, "next, the end": { ...CAN, next: "end" },
   ...Object.fromEntries(["", ", its question", ", the password", ", running", ", over", ", solved"].map((k) => [`auto fix${k}`, CAN])),
+  company: { scenario: "good", isp: { address: "jazeera" } }, companies: { scenario: "good", isp: { address: "jazeera" } }, "my company": { isp: { said: { name: "Shabakat-Al-Hayy-Al-Jadeed-Al-Kabeer-123" } } },
   question: { scenario: "nowifi" }, devices: { scenario: "many" }, "no router": { router: null }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
   ...Object.fromEntries(["fibre", "message", "fault"].map((k) => [k, { scenario: "light", answers: { light: "red" } }])) };
 async function look(name, options) {
@@ -997,7 +1107,7 @@ for (const name of Object.keys(SCREENS)) {
 }
 
 let failed = 0;
-const waiting = Object.entries(TESTS); // A few at a time: the pretend engine doesn't wait for a computer that is too busy to look.
+const waiting = Object.entries(TESTS).filter(([name]) => !process.env.ONLY || name.includes(process.env.ONLY)); // A few at a time: the pretend engine doesn't wait for a computer that is too busy to look.
 await Promise.all(Array.from({ length: 6 }, async () => {
   for (let next = waiting.shift(); next; next = waiting.shift()) {
     const [name, run] = next;

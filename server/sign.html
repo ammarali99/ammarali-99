@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <!-- Nothing may be loaded or sent: this page works with your key. Only the one script below runs, by its fingerprint.
      After a change of the script the test says what the new fingerprint is. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-y6d2PpTq/vpH2ERF0OWT2qWxzJeiXxHalTJ/ZXE/XLM='; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ZSDBdCKK/blVSc6A+hVfOOEbI3EbrnzY6v1Bxe7vriE='; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign Zajil's cards</title>
 <style>
@@ -191,7 +191,7 @@ const same = (a, b) => sorted(a) === sorted(b);
 const sorted = (value) => JSON.stringify(value, (_, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v);
 /** All words of a card, one after the other: [["Title", "en", "..."], ...] */
 const wordsOf = (text) => !text ? [["Words", "en", "the app's own words"]] : [["Title", text.title], ["Meaning", text.meaning], ...text.steps.map((s, i) => [`Step ${i + 1}`, s])]
-  .flatMap(([name, both]) => ["en", "ar"].map((lang) => [name, lang, String(both[lang])]));
+  .flatMap(([name, both]) => [...["en", "ar"].map((lang) => [name, lang, String(both[lang])]), ...name.startsWith("Step") && both.picture ? [[name, "drawing", String(both.picture)]] : []]);
 /** The fields besides id and words, also one that this page has never heard of. */
 const fieldsOf = (...cards) => [...new Set([...Object.keys(NAMES), ...cards.flatMap(Object.keys)])].filter((key) => key !== "id" && key !== "text");
 
@@ -206,12 +206,13 @@ function describe(card) {
   const item = document.createElement("li"), words = card.text;
   if (!words) { item.append(seen(`${card.id}: the app's own words`)); }
   for (const [name, lang, text] of words ? wordsOf(words) : []) {
+    if (lang === "drawing") { item.append(line(`Drawing of step ${name.slice(5)}`, seen(text))); continue; }
     item.append(node(name === "Title" ? "b" : "p", name.startsWith("Step") ? `${name.slice(5)}. ${text}` : text, { lang, dir: lang === "ar" ? "rtl" : "ltr" }));
   }
   item.append(line("Short name", seen(card.id)), ...fieldsOf(card).map((key) => line(seen(NAMES[key] ?? key), seen(plain(card[key])))));
   // More in its words than this page shows.
   const more = !words ? [] : [...Object.keys(words).filter((key) => !["title", "meaning", "steps"].includes(key)),
-    ...[words.title, words.meaning, ...words.steps].flatMap((both) => Object.keys(both).filter((lang) => lang !== "en" && lang !== "ar"))];
+    ...[words.title, words.meaning, ...words.steps].flatMap((both, i) => Object.keys(both).filter((key) => !["en", "ar", ...i > 1 && typeof both[key] === "string" ? ["picture"] : []].includes(key)))];
   if (more.length) { item.append(line("ALSO IN THE WORDS", seen(more.join(", ")))); }
   return item;
 }

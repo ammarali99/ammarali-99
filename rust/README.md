@@ -9,8 +9,8 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.22.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.3.0, which [recognises the router](#recognising-the-router) and can restart it |
-| A2 Rule Engine | `a2_rules.rs` v0.16.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
+| A1 Discovery | `a1_discovery.rs` v0.22.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.3.0, which [recognises the router](#recognising-the-router) and can restart it, and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
+| A2 Rule Engine | `a2_rules.rs` v0.17.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
 | A3 Fix Engine | `a3_fix.rs` v0.7.0 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
 | A5 Report Generator | `a5_report.rs` v0.7.0 | New. Explains everything in plain English and Arabic |
@@ -23,7 +23,7 @@ is also a complete program of its own, for testing:
 | Phone app | `phone.rs` + `phone.html` v0.5.0 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
-`data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `Cargo.toml`, which lists the libraries; and the tests. Engines that
+`data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `data/drawings.svg`, a drawing for each step; `data/isp.json`, the internet companies; `Cargo.toml`, which lists the libraries; and the tests. Engines that
 need another one load its file instead of copying it, so keep all the files together.
 
 The server that A7 talks to is in `../server`, with a guide of its own. It isn't running anywhere yet.
@@ -212,6 +212,27 @@ LOS light is red"), goes down the 39 cards in `data/cards.json`, and takes the f
   to send the app's packets to the router, as a maker's own firewall does.
 - To add a verdict: a card with its signs and its words in both languages, and a situation for it in
   `tests/phone/cases.json`. Order matters. A test refuses unknown signs, missing words, and blaming nobody for certain.
+
+### A drawing for every step
+
+Not everybody reads well, so each step of a guide has a line drawing: 18 of them in `data/drawings.svg`, in the order of
+`PICTURES` in `a2_rules.rs`. A step in `data/cards.json` names its own (format 4). For all other steps A5 finds one from the
+English words. A new one: draw it at 160 x 120 in the same lines, add its name to `PICTURES`, and look at all of them with
+`node tests/phone/drawings.mjs PICTURE.png`.
+
+### The internet company's name
+
+The ready message greets the company by its name. `isp.rs` finds it in `data/isp.json` from the home's address on the
+internet, which the check has found anyway. Nobody is asked, and it's only done on a Wi-Fi with internet, without a VPN and
+not on a hotspot. The name is kept on the phone for the last 10 networks, without the address, and is never in a case.
+
+- **The page asks "Is this your company?"** until there's an answer. What the person picks or types always wins. Many pay a shop or an agent who gets
+  the internet from a larger company; the table only knows the larger one.
+- **14 companies**, each with the page that proves its name in `tests/isp/names.json`. An address counts only if the
+  company holds the range and its own network announces it. A wrong name is worse than none, so the rest has none.
+- `isp-table.yml`, started by hand, makes a new table; a person looks at it and commits it.
+- **Known gaps:** Fastlink and Iraqcell are missing. Without the permission for the Wi-Fi's name, two homes whose routers have the same
+  address count as one network. Not yet tried on a real line in Iraq.
 
 ### What to try next
 
