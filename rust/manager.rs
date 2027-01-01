@@ -24,9 +24,13 @@
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.7.0
+//! VERSION: 0.8.0
 //!
 //! CHANGELOG
+//! 0.8.0 -- The auto fix run first signs in to the router and looks whether the fault is there or
+//!          after it. What the router says counts as signs until the next check that is for a
+//!          person, and the line is connected again or the DNS changed only if it fits them.
+//!          "Put it back" in the history also works for the router's DNS.
 //! 0.7.0 -- The auto fix run on a phone: one question, then all steps that need nobody, one after
 //!          the other, at most 6 in 15 minutes. It can be stopped at any time, and it goes on
 //!          after Android ended the app in the middle. A3's limits are the same as for the button.
@@ -108,7 +112,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
