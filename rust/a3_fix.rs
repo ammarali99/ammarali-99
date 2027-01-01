@@ -2844,6 +2844,101 @@ mod tests {
 
     use RouterState::{Away, Back, Elsewhere, Silent, Vpn};
 
+    /// A `stop` at every moment of a restart: what's on its way is finished, nothing new is sent,
+    /// and the waiting ends at once.
+    #[test]
+    fn a_stop_sends_nothing_more() {
+        let login = Login { username: "admin".into(), password: SECRET.into(), saved_for: None };
+        let down = finding("internet_unreachable", "internet", "not-fixable");
+        // How often `stop` is asked before it says yes, until the restart ends by itself.
+        for asked in 0..400_u32 {
+            let mut over = false;
+            with_cache(&format!("stop{asked}"), |cache| {
+                let pc = Restarting::new(cache, ordinary);
+                let (left, stopped_at) = (Cell::new(asked), Cell::new(None));
+                let stop = || {
+                    let now = left.get() == 0;
+                    left.set(left.get().saturating_sub(1));
+                    if now && stopped_at.get().is_none() {
+                        stopped_at.set(Some((pc.passed.get(), pc.count("login"), pc.count("restart"))));
+                    }
+                    now
+                };
+                let engine = Engine { pc: &pc, cache, ask: &|_| false, say: &|_| {}, stop: &stop };
+                let (status, reason) = engine.restart_router(&down, &at_home(), &login, &|| {}).unwrap();
+                let (logins, sent) = (pc.count("login"), pc.count("restart"));
+                let fixes = cache.fixes(None, 9).unwrap();
+                let Some((at, logins_then, sent_then)) = stopped_at.get() else {
+                    assert_eq!((status, reason), (Status::Fixed, SOLVED));
+                    over = true;
+                    return;
+                };
+                assert_eq!((logins, sent), (logins_then, sent_then), "{asked}: nothing was sent after it");
+                assert!(pc.passed.get() - at <= STOP_EVERY, "{asked}: it didn't wait");
+                if sent == 1 {
+                    // It may have been over at that very moment.
+                    assert!([(Status::Unconfirmed, CUT_OFF), (Status::Fixed, SOLVED)].contains(&(status, reason)));
+                } else {
+                    assert_eq!((status, reason), (Status::Failed, CUT_OFF), "{asked}");
+                }
+                assert!(fixes.len() <= 1 && fixes.iter().all(|f| f.status == status.name()), "{asked}");
+                // Who was let in has missed nothing, and a login that wasn't sent is none.
+                assert_eq!(blocked(cache, &at_home()).unwrap(), None);
+                assert!(fixes.iter().all(|f| f.details["login_at"].is_string() == (logins == 1)), "{asked}");
+                assert!(!fixes.iter().any(|f| f.details.to_string().contains(SECRET)));
+            });
+            if over {
+                assert!(asked > 20, "{asked}");
+                return;
+            }
+        }
+        panic!("it never ends");
+    }
+
+    #[test]
+    fn waits_for_the_line_and_for_the_router() {
+        with_cache("waits", |cache| {
+            let down = finding("internet_unreachable", "internet", "not-fixable");
+            let never = || false;
+            let waits = |pc: &Restarting, stop: &dyn Fn() -> bool, router: bool| {
+                pc.sent_at.set(Some(Duration::ZERO)); // So that its "seconds" count from now.
+                let engine = Engine { pc, cache, ask: &|_| false, say: &|_| {}, stop };
+                let helped = if router {
+                    engine.watch_router(&down, &at_home(), ROUTER_LIMIT)
+                } else {
+                    matches!(engine.watch_line(&down, LINE_LIMIT), Check::Gone)
+                };
+                assert_eq!((pc.count("awake"), pc.count("asleep")), (1, 1), "the screen stays on meanwhile");
+                (helped, pc.second())
+            };
+            assert_eq!(waits(&Restarting::new(cache, |_| Back), &never, false), (true, 100));
+            let out = Restarting { solved_at: 999, ..Restarting::new(cache, |_| Back) };
+            assert_eq!(waits(&out, &never, false), (false, 120));
+            // Two looks in a row, so one answer in between isn't enough.
+            let starting = |second| if second == 30 || second >= 60 { Back } else { Silent };
+            let out = Restarting { solved_at: 999, ..Restarting::new(cache, starting) };
+            assert_eq!(waits(&out, &never, true), (true, 63));
+            let out = Restarting { solved_at: 999, ..Restarting::new(cache, |_| Silent) };
+            assert_eq!(waits(&out, &never, true), (false, 240));
+            // A router that can't be asked: then the problem itself tells.
+            assert_eq!(waits(&Restarting::new(cache, |_| Silent), &never, true), (true, 102));
+            for router in [false, true] {
+                let out = Restarting { solved_at: 999, ..Restarting::new(cache, |_| Silent) };
+                let (helped, second) = waits(&out, &|| out.second() >= 41, router);
+                assert!(!helped && (41..=51).contains(&second), "{second}");
+            }
+            assert!(cache.fixes(None, 9).unwrap().is_empty(), "waiting is no repair");
+            for (state, why) in [(Away, Some(OTHER_NETWORK)), (Elsewhere, Some(OTHER_NETWORK)), (Vpn, Some(VPN_ON))]
+                .into_iter()
+                .chain([(Silent, None), (Back, None)])
+            {
+                let pc = Restarting::new(cache, move |_| state);
+                let engine = Engine { pc: &pc, cache, ask: &|_| false, say: &|_| {}, stop: &never };
+                assert_eq!(engine.is_away(&at_home()), why);
+            }
+        });
+    }
+
     fn ordinary(second: u64) -> RouterState {
         if (3..78).contains(&second) { Silent } else { Back }
     }

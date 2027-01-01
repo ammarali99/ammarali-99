@@ -18,9 +18,11 @@
 //! and `pick_alone` takes the first. `letter` writes a situation as the text that a small model
 //! gets, and `--prompt` prints it, so that training and the phone use the very same text.
 //!
-//! VERSION: 0.2.0
+//! VERSION: 0.3.0
 //!
 //! CHANGELOG
+//! 0.3.0 -- The auto fix run uses `alone`. Two more steps that it may take once A3 offers them:
+//!          the router connects to the internet company again, and it gets other DNS servers.
 //! 0.2.0 -- Knows the steps that the app can take without a person (`ALONE`, `alone`,
 //!          `pick_alone`). `--prompt` prints the choices, the rule's pick and the text for a
 //!          model, called "letter-1". What the app suggests is the same as before.
@@ -44,7 +46,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 /// Who picks, for A6 and for a case. Another way of picking gets another name.
 pub const PICKER: &str = "rules-1";
 
@@ -54,7 +56,15 @@ const FULL_CHECK: &str = "check:full";
 const MOST_CHOICES: usize = 12;
 /// The steps that need nobody, in the order in which the rule takes them. `wait:router` watches
 /// a router that is starting, `wait:line` a line that may come back by itself.
-pub const ALONE: [&str; 5] = ["wait:router", "do:restart_router", "do:retest", FULL_CHECK, "wait:line"];
+pub const ALONE: [&str; 7] = [
+    "wait:router",
+    "do:reconnect_line",
+    "do:router_dns",
+    "do:restart_router",
+    "do:retest",
+    FULL_CHECK,
+    "wait:line",
+];
 /// The highest one that A2 takes.
 const HIGHEST_VERSION: u32 = 99_999;
 
@@ -325,7 +335,7 @@ pub fn pick(s: &Situation, choices: &[String]) -> Option<(String, Sure)> {
 /// order, and always `NONE` at the end.
 ///
 /// Whether a run makes sense at all is for the manager to say: on another network, or with a cut
-/// fibre, it starts none. `offers` must only hold the restart if the router's password is there.
+/// fibre, it starts none. `offers` must only hold what goes to the router if its password is there.
 pub fn alone(s: &Situation) -> Vec<String> {
     // As in `choices`, one that failed wasn't done. A step of this run is in `picked` too.
     let done = |action: &str| s.tried.iter().any(|t| t["what"] == action && t["end"] != "failed");
@@ -334,8 +344,7 @@ pub fn alone(s: &Situation) -> Vec<String> {
         "wait:router" => {
             s.holds("router_silent") || s.card() == "just_started" || s.end_of("restart_router") == Some("unconfirmed")
         }
-        "do:restart_router" => offered("restart_router"),
-        "do:retest" => offered("retest"),
+        _ if step.starts_with("do:") => offered(&step[3..]),
         // While the phone keeps the app offline, a whole check sees no more.
         FULL_CHECK => s.quick && !s.any(&PHONE_BLOCKS[..2]),
         // Without light nothing comes back in two minutes, and a VPN, a hotspot or somebody's
@@ -825,7 +834,7 @@ mod tests {
             texts.insert(text.to_string());
             seen += 1;
         }
-        assert_eq!((seen, texts.len()), (20, 19), "two differ only in the order of the signs");
+        assert_eq!((seen, texts.len()), (22, 21), "two differ only in the order of the signs");
     }
 
     #[test]
@@ -848,7 +857,7 @@ mod tests {
     }
 
     /// Every situation of the cases, with every end of a restart: what runs alone is always one of
-    /// the five steps, is never done twice, and comes to an end.
+    /// the seven steps, is never done twice, and comes to an end.
     #[test]
     fn a_run_alone_stays_within_its_steps_and_ends() {
         let file: Value = serde_json::from_str(include_str!("tests/phone/cases_signs.json")).unwrap();
@@ -863,7 +872,7 @@ mod tests {
                     let s = Situation {
                         signs: &signs,
                         verdict: &verdict(&cards, &its["card"]),
-                        offers: &["restart_router", "visit_wifi", "retest"],
+                        offers: &["restart_router", "visit_wifi", "retest", "reconnect_line", "router_dns"],
                         nearly: &[],
                         tried: &tried,
                         quick: true,
