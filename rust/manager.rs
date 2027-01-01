@@ -722,6 +722,7 @@ impl Manager {
             // So that nobody is told to do it again.
             cache.write_answer(scan_id, a2_rules::RESTARTED, Some("yes"))?;
         }
+        self.aside(|| self.write_history(&cache, scan_id, &scan));
         self.aside(|| self.keep_answers(&cache, scan_id, restarted));
         self.aside(|| self.keep_look(&cache, scan_id, &scan));
         self.aside(|| self.company_after_check(&cache, scan_id, &scan));
@@ -2156,6 +2157,32 @@ impl Manager {
         Ok(past)
     }
 
+    /// What the earlier checks say about this one, as answers that only the app itself gives. Only on a
+    /// Wi-Fi: nothing else is known again.
+    fn write_history(&self, cache: &Cache, scan_id: i64, scan: &Value) -> Result<(), String> {
+        if !self.on_phone() || !history::is_on_wifi(scan) {
+            return Ok(());
+        }
+        // The automatic checks alone can be more than 30 in a day.
+        let times = cache.scan_times(KEEP_SCANS)?;
+        let Some((_, now)) = times.iter().find(|(id, _)| *id == scan_id) else { return Ok(()) };
+        let day = times.iter().filter(|(_, at)| within(at, now, SAME_FAULT)).count();
+        let checks = cache.scans(USUAL_SCANS.max(day as u32))?;
+        let checks: Vec<Scan> = checks.into_iter().skip_while(|scan| scan.id != scan_id).collect();
+        let Some((now, earlier)) = checks.split_first() else { return Ok(()) };
+        cache.write_answer(scan_id, ROUTER_HISTORY, history::of_router(now, earlier))?;
+
+        let place = |scan: &Scan| a2_rules::place(&scan.discovery, &Value::Null, &[]);
+        let Some(here) = place(now) else { return Ok(()) };
+        let today = |scan: &&Scan| within(&scan.scanned_at, &now.scanned_at, SAME_FAULT);
+        let checks: Vec<&Scan> = checks.iter().filter(today).filter(|scan| place(scan).as_ref() == Some(&here)).collect();
+        let run = self.latest_run(cache)?;
+        let in_run: Vec<i64> = run["scans"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+        let sent = cache.fixes(None, 200)?.into_iter().filter(|fix| a3_fix::IN_ROUTER.contains(&&*fix.action));
+        let sent: Vec<String> = sent.filter_map(|fix| fix.details["sent_at"].as_str().map(String::from)).collect();
+        cache.write_answer(scan_id, LINE_HISTORY, history::drops(&checks, &in_run, &sent).then_some("drops"))
+    }
+
     /// Answers to questions that would only be asked again: what the person said a moment ago
     /// about the same fault still counts. `restarted`: the app has just restarted the router.
     fn keep_answers(&self, cache: &Cache, scan_id: i64, restarted: bool) -> Result<(), String> {
@@ -2237,6 +2264,112 @@ impl Manager {
             said["action"] = json!((kind == "do").then_some(id));
         }
         Ok(said)
+    }
+}
+
+// ---- What earlier checks say ----
+
+/// Answers that the app gives itself. The router, by the earlier checks: "home", "moved" or "reset".
+const ROUTER_HISTORY: &str = "router_history";
+/// The line in the last 24 hours: "drops".
+const LINE_HISTORY: &str = "line_history";
+/// What else a look inside the router showed, one word: see `more_inside`.
+const ROUTER_MORE: &str = "router_more";
+
+/// What a look inside the router says besides its line. What stands in the way most comes first.
+fn more_inside(told: &Value) -> Option<&'static str> {
+    let words = [
+        (told["why"] == "no_sim", "no_sim"),
+        (told["why"] == "same_addresses", "clash"),
+        (told["wifi_timer"] == true, "timer"),
+        (told["filter_on"] == true, "filter"),
+    ];
+    words.into_iter().find(|(is, _)| *is).map(|(_, word)| word)
+}
+
+/// Signs that no single check can have. All lists are newest first.
+mod history {
+    use super::a1_discovery::util::re;
+    use super::{Scan, a2_rules, within};
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+
+    /// A check on the phone's Wi-Fi where the router can be seen.
+    pub fn is_on_wifi(scan: &Value) -> bool {
+        scan["phone"]["checked"] == "wifi" && scan["phone"]["vpn"] != true && scan["gateway"].is_string()
+    }
+
+    fn name(scan: &Scan) -> Option<&str> {
+        scan.discovery["wifi_connection"]["ssid"].as_str().filter(|name| !name.is_empty())
+    }
+
+    fn works(scan: &Scan) -> bool {
+        scan.discovery["internet"]["reachable"] == true && scan.discovery["captive_portal"]["portal_detected"] != true
+    }
+
+    /// Another phone's hotspot gets a new address each time, and an open Wi-Fi is nobody's home.
+    fn is_private(scan: &Scan) -> bool {
+        let phone = &scan.discovery["phone"];
+        phone["metered"] != true && phone["wifi"]["open"] != true
+    }
+
+    /// What is known of this Wi-Fi's router: "reset" if it has the factory's name again, "moved" if it has
+    /// another address than usual, "home" if this Wi-Fi had internet on at least two days.
+    pub fn of_router(now: &Scan, earlier: &[Scan]) -> Option<&'static str> {
+        let here = name(now).filter(|_| is_private(now))?;
+        let earlier: Vec<&Scan> = earlier.iter().filter(|scan| is_on_wifi(&scan.discovery)).collect();
+        if is_reset(now, here, &earlier) {
+            return Some("reset");
+        }
+        let good: Vec<&&Scan> = earlier.iter().filter(|scan| name(scan) == Some(here) && works(scan)).collect();
+        let usual: Vec<&Value> = good.iter().take(3).map(|scan| &scan.discovery["gateway"]).collect();
+        // One check alone is no habit.
+        if usual.len() >= 2 && usual.iter().all(|at| *at == usual[0]) && now.discovery["gateway"] != *usual[0] {
+            return Some("moved");
+        }
+        let days: BTreeSet<&str> = good.iter().filter_map(|scan| scan.scanned_at.get(..10)).collect();
+        (days.len() >= 2).then_some("home")
+    }
+
+    /// The same router had a name of its own before, and has had no internet since it has the factory's.
+    fn is_reset(now: &Scan, here: &str, earlier: &[&Scan]) -> bool {
+        let id = &now.discovery["router"]["id"];
+        let from_factory = re!(r"^(?:TP-Link|Tenda|Mercusys)_[0-9A-Fa-f]{4,6}(?:_5G)?$");
+        if !id.is_string() || !from_factory.is_match(here) {
+            return false;
+        }
+        let same_name = |scan: &&Scan| name(scan).is_some_and(|name| a2_rules::family(name) == a2_rules::family(here));
+        let its = earlier.iter().filter(|scan| scan.discovery["router"]["id"] == *id && name(scan).is_some());
+        let its: Vec<&Scan> = its.copied().collect();
+        let (since, before) = its.split_at(its.iter().take_while(|scan| same_name(scan)).count());
+        // A name that comes and goes is that of its other band.
+        !before.is_empty() && !before.iter().any(|scan| same_name(&scan)) && !since.iter().any(|scan| works(scan))
+    }
+
+    /// Whether the internet came and went at least 3 times, and the router answered each time. `checks` are
+    /// those of this place. Those of one auto fix run (`in_run`) count as one, the last of them, and so do
+    /// those within 10 minutes after the app `sent` something to the router.
+    pub fn drops(checks: &[&Scan], in_run: &[i64], sent: &[String]) -> bool {
+        let answers = |scan: &Scan| {
+            let latency = &scan.discovery["gateway_latency"];
+            latency["received"].as_f64().is_some_and(|n| n > 0.0) || latency["answers_tcp"] == true
+        };
+        let group = |scan: &Scan| {
+            let after = |at: &String| within(at, &scan.scanned_at, chrono::TimeDelta::minutes(10));
+            in_run.contains(&scan.id).then_some(0).or(sent.iter().position(after).map(|at| at + 1))
+        };
+        let mut states: Vec<(Option<usize>, bool)> = Vec::new();
+        for scan in checks.iter().filter(|scan| scan.discovery["captive_portal"]["portal_detected"] != true) {
+            let Some(up) = scan.discovery["internet"]["reachable"].as_bool() else { continue };
+            if !answers(scan) {
+                return false;
+            }
+            let its = group(scan);
+            if its.is_none() || states.last().is_none_or(|(last, _)| *last != its) {
+                states.push((its, up));
+            }
+        }
+        states.windows(2).filter(|pair| pair[0].1 != pair[1].1).count() >= 3
     }
 }
 
@@ -2808,7 +2941,8 @@ impl Manager {
         let others: Vec<String> = its.into_iter().filter(|ip| found["gateway"] != **ip).collect();
         let answer =
             (names_down && !others.is_empty()).then(|| !self.machine.computer().working_dns(&others).is_empty());
-        let seen = a2_rules::seen_inside(&told, names_down, answer);
+        let mut seen = a2_rules::seen_inside(&told, names_down, answer);
+        seen.extend(more_inside(&told).map(|word| (ROUTER_MORE, word)));
         let word = |question: &str| seen.iter().find(|(its, _)| *its == question).map(|(_, word)| *word);
         let reason = word(a2_rules::NAMES_INSIDE).or(word(a2_rules::LINE_INSIDE)).unwrap_or_default();
         run["looked"] = json!(seen.iter().copied().collect::<std::collections::BTreeMap<_, _>>());
@@ -2819,7 +2953,7 @@ impl Manager {
 
     /// Writes what was seen inside the router to a check, or takes it away.
     fn write_look(&self, cache: &Cache, scan_id: i64, looked: &Value) -> Result<(), String> {
-        for question in [a2_rules::LINE_INSIDE, a2_rules::NAMES_INSIDE, a2_rules::DHCP_INSIDE] {
+        for question in [a2_rules::LINE_INSIDE, a2_rules::NAMES_INSIDE, a2_rules::DHCP_INSIDE, ROUTER_MORE] {
             cache.write_answer(scan_id, question, looked[question].as_str())?;
         }
         Ok(())
@@ -8046,6 +8180,97 @@ mod tests {
         drop(cache); // Windows doesn't move a file that's open.
         let again = Manager::new(&m.folder, Arc::new(Pretend::default()), Box::new(|_| {})).unwrap();
         assert!(again.notice.lock().unwrap().is_some() || again.state().is_ok(), "{:?}", again.state().err());
+    }
+
+    /// Checks at home, newest first: how many hours ago, and what's different in each.
+    fn checks(each: &[(i64, Value)]) -> Vec<Scan> {
+        let now = DateTime::parse_from_rfc3339("2027-01-10T12:00:00Z").unwrap();
+        let one = |(i, (hours, its)): (usize, &(i64, Value))| {
+            let mut discovery = json!({
+                "gateway": "192.168.0.1", "gateway_latency": {"received": 10}, "router": {"id": "aa11"},
+                "internet": {"reachable": true}, "captive_portal": {"portal_detected": false},
+                "wifi_connection": {"ssid": "Our home"}, "phone": {"checked": "wifi", "vpn": false},
+            });
+            for (path, value) in its.as_object().unwrap() {
+                *discovery.pointer_mut(path).unwrap() = value.clone();
+            }
+            let at = (now - chrono::TimeDelta::minutes(hours * 60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            Scan { id: 100 - i as i64, scanned_at: at, source_version: None, discovery }
+        };
+        each.iter().enumerate().map(one).collect()
+    }
+
+    #[test]
+    fn what_earlier_checks_say_about_the_router() {
+        let of = |each: &[(i64, Value)]| {
+            let all = checks(each);
+            history::of_router(&all[0], &all[1..])
+        };
+        const NET: &str = "/internet/reachable";
+        const NAME: &str = "/wifi_connection/ssid";
+        let (good, down) = (json!({}), json!({NET: false}));
+        let moved = json!({NET: false, "/gateway": "192.168.1.1"});
+        assert_eq!(of(&[(0, good.clone())]), None, "the first check ever");
+        assert_eq!(of(&[(0, down.clone()), (1, good.clone()), (2, good.clone())]), None, "only one day");
+        assert_eq!(of(&[(0, down.clone()), (1, good.clone()), (40, good.clone())]), Some("home"));
+        let portal = json!({"/captive_portal/portal_detected": true});
+        assert_eq!(of(&[(0, portal.clone()), (20, portal.clone()), (40, portal.clone())]), None, "a hotel");
+        assert_eq!(of(&[(0, portal), (20, good.clone()), (40, good.clone())]), Some("home"), "a page at home");
+
+        assert_eq!(of(&[(0, moved.clone()), (20, good.clone()), (40, good.clone())]), Some("moved"));
+        assert_eq!(of(&[(0, moved.clone()), (20, good.clone())]), None, "one check is no habit");
+        assert_eq!(of(&[(0, moved.clone()), (20, good.clone()), (21, json!({"/gateway": "10.0.0.1"}))]), None);
+        let other = json!({NAME: "Next door"});
+        assert_eq!(of(&[(0, moved.clone()), (20, other.clone()), (40, other)]), None, "two homes");
+        for hidden in [json!({NAME: null}), json!({"/phone": {"checked": "wifi", "metered": true}})] {
+            let mut now = moved.clone();
+            now.as_object_mut().unwrap().extend(hidden.as_object().unwrap().clone());
+            assert_eq!(of(&[(0, now), (20, good.clone()), (40, good.clone())]), None, "{hidden}");
+        }
+
+        let factory = |up: bool| json!({NAME: "TP-Link_A1B2_5G", NET: up});
+        assert_eq!(of(&[(0, factory(false)), (20, good.clone())]), Some("reset"));
+        let twice = [(0, factory(false)), (1, json!({NAME: "TP-Link_A1B2", NET: false})), (20, good.clone())];
+        assert_eq!(of(&twice), Some("reset"));
+        assert_ne!(of(&[(0, factory(false)), (1, factory(true)), (20, good.clone())]), Some("reset"), "set up again");
+        let band = [(0, factory(false)), (1, good.clone()), (2, factory(true)), (3, good.clone())];
+        assert_ne!(of(&band), Some("reset"), "the name of its other band");
+        let another = json!({NAME: "TP-Link_A1B2", NET: false, "/router/id": "bb22"});
+        assert_eq!(of(&[(0, another), (20, good.clone())]), None, "another router");
+        let own = json!({NAME: "TP-Link_of_Ali", NET: false});
+        assert_eq!(of(&[(0, own), (20, good)]), None, "a name of their own");
+    }
+
+    #[test]
+    fn a_line_that_comes_and_goes() {
+        let states = |all: &[bool]| -> Vec<(i64, Value)> {
+            all.iter().enumerate().map(|(i, up)| (i as i64, json!({"/internet/reachable": up}))).collect()
+        };
+        let drops = |each: &[(i64, Value)], in_run: &[i64], sent: &[&str]| {
+            let all = checks(each);
+            let sent: Vec<String> = sent.iter().map(|at| at.to_string()).collect();
+            history::drops(&all.iter().collect::<Vec<_>>(), in_run, &sent)
+        };
+        let three = states(&[false, true, false, true]);
+        assert!(drops(&three, &[], &[]));
+        assert!(!drops(&states(&[false, true, false]), &[], &[]), "two changes");
+        assert!(!drops(&states(&[false, false, false, false, true]), &[], &[]));
+        assert!(!drops(&three, &[100, 99], &[]), "one run is one check");
+        // Two checks, 2 and 8 minutes after the app's own restart.
+        let mut ours = checks(&states(&[true, false, true, false]));
+        ours[0].scanned_at = "2027-01-10T12:08:00Z".into();
+        ours[1].scanned_at = "2027-01-10T12:02:00Z".into();
+        let sent = ["2027-01-10T12:00:00Z".to_string()];
+        let all: Vec<&Scan> = ours.iter().collect();
+        assert!(!history::drops(&all, &[], &sent) && history::drops(&all, &[], &[]));
+        for silent in [json!({"/gateway_latency": {"received": 0, "answers_tcp": false}}), json!({"/gateway_latency": null})] {
+            let mut each = three.clone();
+            each[2].1.as_object_mut().unwrap().extend(silent.as_object().unwrap().clone());
+            assert!(!drops(&each, &[], &[]), "then it isn't the line: {silent}");
+        }
+        let mut page = three.clone();
+        page[1].1["/captive_portal/portal_detected"] = json!(true);
+        assert!(!drops(&page, &[], &[]), "a sign-in page that comes back");
     }
 
     #[test]
