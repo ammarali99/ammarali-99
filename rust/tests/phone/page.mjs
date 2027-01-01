@@ -57,12 +57,14 @@ async function open({ size = [360, 800], dark = false, font = 100, calm = false,
 /* ---- The auto fix run, in the words of A5. The pretend engine has none, so the tests say what the engine would. ---- */
 const both = (en, ar) => ({ en, ar });
 const ROWS = {
-  restart_router: [both("Restart the router", "أعد تشغيل الراوتر"), both("Everyone on this Wi-Fi is offline for about 3 minutes.", "ينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق."), both("Restarting the router...", "جارٍ إعادة تشغيل الراوتر...")],
+  "look:router": [both("Look inside the router", "انظر داخل الراوتر"), both("The app signs in and reads how the line is. It changes nothing.", "يدخل التطبيق إلى الراوتر ويقرأ حالة الخط، ولا يغيّر شيئاً."), both("Looking inside the router...", "جارٍ النظر داخل الراوتر...")],
+  "do:restart_router": [both("Restart the router", "أعد تشغيل الراوتر"), both("Everyone on this Wi-Fi is offline for about 3 minutes.", "ينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق."), both("Restarting the router...", "جارٍ إعادة تشغيل الراوتر...")],
   ai: [both("Smart fix", "إصلاح ذكي"), both("The app picks what it can still do by itself, one step after the other.", "يختار التطبيق ما يستطيع فعله بنفسه، خطوة بعد خطوة."), both("Choosing the next step...", "جارٍ اختيار الخطوة التالية...")],
   "check:full": [both("Check everything", "افحص كل شيء"), both("The app looks at the whole way to the internet.", "ينظر التطبيق إلى الطريق كله حتى الإنترنت."), both("Checking everything...", "جارٍ فحص كل شيء...")],
   "wait:line": [both("Watch whether the internet comes back", "راقب إن كان الإنترنت سيعود"), both("The app looks every 10 seconds, for 2 minutes.", "ينظر التطبيق كل 10 ثوانٍ، لمدة دقيقتين."), both("Waiting for the internet...", "بانتظار الإنترنت...")],
 };
 const SAID = { no: both("It didn't help.", "لم يفد ذلك."), yes: both("That solved it.", "هذا حل المشكلة."), skipped: both("You stopped it.", "أوقفتها أنت.") };
+const TOLD = both("The router says it has no connection to the internet company.", "يقول الراوتر إنه غير متصل بشركة الإنترنت.");
 const ENDS = {
   solved: both("The internet came back by itself. The app only watched.", "عاد الإنترنت من نفسه. التطبيق راقب فقط."), only_you: both("The app did everything it can by itself. The next step is yours.", "فعل التطبيق كل ما يستطيع فعله بنفسه. الخطوة التالية عليك."),
   company: both("The app did everything it can by itself. Now only the internet company can help.", "فعل التطبيق كل ما يستطيع فعله بنفسه. الآن لا يساعدك إلا شركة الإنترنت."), stopped: both("You stopped the auto fix.", "أوقفت الإصلاح التلقائي."),
@@ -70,14 +72,14 @@ const ENDS = {
 };
 const aStep = (id, state, more = {}) => ({ id, state, kind: id === "ai" ? "ai" : "ready", text: ROWS[id][0], about: ROWS[id][1], now: ROWS[id][2], said: SAID[state] || null, ...more });
 const aRun = (steps, end = null, more = {}) => ({ id: "1-1", finding_id: "verdict", can: !end, why: null, running: !end, since_s: 41, by: "rules-1", steps, end: end && { kind: end, text: ENDS[end], by_step: null, open: null }, ...more });
-const OFFERED = aRun([aStep("restart_router", "waiting"), aStep("ai", "waiting", { picked: [] })], null, { id: null, running: false });
-const IN_RUN = aRun([aStep("restart_router", "no"), aStep("ai", "now", { picked: [aStep("check:full", "no"), aStep("wait:line", "now")] })]);
-const over = (end) => aRun([aStep("restart_router", "no"), aStep("ai", end === "solved" ? "yes" : "no", { picked: [aStep("check:full", "no"), aStep("wait:line", end === "solved" ? "yes" : end === "stopped" ? "skipped" : "no")] })], end);
+const OFFERED = aRun([aStep("look:router", "waiting"), aStep("ai", "waiting", { picked: [] })], null, { id: null, running: false });
+const IN_RUN = aRun([aStep("look:router", "yes", { said: TOLD }), aStep("ai", "now", { picked: [aStep("do:restart_router", "no"), aStep("check:full", "no"), aStep("wait:line", "now")] })]);
+const over = (end) => aRun([aStep("look:router", "yes", { said: TOLD }), aStep("ai", end === "solved" ? "yes" : "no", { picked: [aStep("do:restart_router", "no"), aStep("check:full", "no"), aStep("wait:line", end === "solved" ? "yes" : end === "stopped" ? "skipped" : "no")] })], end);
 const LOGIN = { router: "TP-Link Archer C6", saved: false, asks_name: true, name: "admin", can_remember: true, wifi_unknown: false };
 const ASKS = { type: "question", kind: "auto", undo: false, finding_id: "verdict", text: both("Start the auto fix?", "هل تريد بدء الإصلاح التلقائي؟"), yes: both("Start", "ابدأ"), without: null, restart: null,
   about: both("The app checks everything and watches whether the internet comes back. This takes a few minutes, and nothing is changed. You can stop it at any time.", "يفحص التطبيق كل شيء ويراقب إن كان الإنترنت سيعود. يستغرق ذلك بضع دقائق ولا يتغير أي شيء. يمكنك إيقافه في أي وقت.") };
-const ASKS_KEY = { ...ASKS, without: both("Start without the restart", "ابدأ دون إعادة التشغيل"), restart: LOGIN,
-  about: both("The app restarts your router, then checks everything, and watches whether the internet comes back. Everyone on this Wi-Fi will be offline for about 3 minutes. No setting is changed. You can stop it at any time.", "يعيد التطبيق تشغيل الراوتر، ثم يفحص كل شيء ويراقب إن كان الإنترنت سيعود. سينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. لن يتغير أي إعداد. يمكنك إيقافه في أي وقت.") };
+const ASKS_KEY = { ...ASKS, without: both("Start without the router", "ابدأ دون الراوتر"), restart: LOGIN,
+  about: both("The app signs in to your router and reads how the internet line is, which DNS it uses and how many devices it has. Names and passwords that stand there aren't kept. So it sees whether the fault is in the router or after it. Then it may let the router connect again or restart it: everyone on this Wi-Fi is offline for about 3 minutes. If only the names of websites aren't found, it may change one setting, the router's DNS, and puts it back if that doesn't help. You can stop it at any time.", "يدخل التطبيق إلى الراوتر ويقرأ حالة خط الإنترنت، وأي DNS يستخدم، وكم جهازاً متصلاً به. لا يحتفظ بالأسماء وكلمات المرور الموجودة هناك. هكذا يرى إن كان العطل في الراوتر أو بعده. ثم قد يجعل الراوتر يتصل من جديد أو يعيد تشغيله: ينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. إذا كانت أسماء المواقع وحدها لا تعمل، فقد يغيّر إعداداً واحداً هو DNS في الراوتر، ويعيده كما كان إذا لم يفد ذلك. يمكنك إيقافه في أي وقت.") };
 /** The engine says this about a run. */
 const tells = (p, run, more = {}) => p.evaluate(([r, m]) => window.receive({ ...state, type: "state", busy: Boolean(r && r.running), run: r, ...m }), [run, more]);
 
@@ -98,7 +100,7 @@ const TESTS = {
     assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true }]);
     await p.evaluate((run) => window.receive({ type: "run", run }), IN_RUN);
     await p.says("The auto fix is running");
-    assert.deepEqual(await p.$$eval("[data-step]", (all) => all.map((n) => `${n.dataset.step} ${n.dataset.state}`)), ["restart_router no", "ai now", "check:full no", "wait:line now"]);
+    assert.deepEqual(await p.$$eval("[data-step]", (all) => all.map((n) => `${n.dataset.step} ${n.dataset.state}`)), ["look:router yes", "ai now", "do:restart_router no", "check:full no", "wait:line now"]);
     assert.match(await p.textContent("#aloud"), /Waiting for the internet/);
     // What the checks and waits in it say by themselves doesn't take its place, or count as its end.
     for (const e of [{ type: "check", stage: "internet" }, { type: "repair", finding_id: id, text: both("x", "x") }, { type: "repair", finding_id: id, step: "restarting", since: 5, text: both("x", "x") }]) {
