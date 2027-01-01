@@ -25,12 +25,26 @@
 //! is ever tried twice, also not another family. What a router answers never gets into
 //! an error or a message: only a word of `Trouble` comes out.
 //!
+//! Three more things are done after such a login, each signing out again:
+//!
+//!   look_inside  reads how the line is, as fixed words. Never asks for a page or a line
+//!                with a password in it if there's another way, and drops the rest
+//!   reconnect    ends the line and starts it. Only the start is tried twice, and then the
+//!                restart, because a line may not be left off. Changes no setting
+//!   set_dns      changes the DNS that the router hands out, and nothing else: reads all of
+//!                the DHCP server's settings, sends them back with the new DNS, reads again
+//!
+//! Left out, because how they're told is only a guess: reconnecting a Tenda or a Deco, and
+//! the DNS of tenda_n, tenda_stok, tplink_c80, tplink_mr and tplink_deco.
+//!
 //! How these routers are spoken to comes from notes, not from real routers. What's a
 //! guess is marked with "Guess".
 //!
-//! VERSION: 0.4.0
+//! VERSION: 0.5.0
 //!
 //! CHANGELOG
+//! 0.5.0 -- Signs in to look how the line is, to reconnect it, and to change the DNS that the
+//!          router hands out and put it back. Only tried with pretend routers.
 //! 0.4.0 -- `facts` says what the makers' manuals say about a model: what it is, its lights
 //!          and how long it takes to start (`data/routers.json`). Knows the makers VSOL,
 //!          C-Data, Linksys and Cudy, how 17 makers write their models, and a model that
@@ -60,7 +74,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 
 /// For recognising it. A frozen router must not hold up a check.
 const TIME: Duration = Duration::from_secs(10);
@@ -6395,6 +6409,40 @@ mod tests {
             // To change the DNS that it hands out.
             "/goform/AdvSetLanip",
             "/goform/setSysTools",
+        ]);
+        assert_eq!(found, expected);
+        // What's behind "{form}" and "{base}", and the blocks of the "cgi" families.
+        let found: BTreeSet<&str> = re!(r#""(admin/[^" ]*|\w+\.htm|[A-Z]+(?:_[A-Z]+)+)""#)
+            .captures_iter(&code)
+            .map(|c| c.get(1).unwrap().as_str())
+            .filter(|found| !found.starts_with("ERROR_"))
+            .collect();
+        let expected = BTreeSet::from([
+            "admin/system?form=logout",
+            "admin/system?form=reboot",
+            "admin/device?form=device_list",
+            "admin/device?form=system",
+            "admin/network?form=status_ipv4",
+            "admin/network?form=wan_ipv4_dynamic",
+            // Only to end and to start the line. Reading it would bring its password.
+            "admin/network?form=wan_ipv4_pppoe",
+            "admin/status?form=internet",
+            "admin/dhcps?form=setting",
+            "admin/network?form=internet",
+            "admin/network?form=wan_ipv4",
+            "StatusRpm.htm",
+            "LanDhcpServerRpm.htm",
+            "WanDynamicIpCfgRpm.htm",
+            "SystemLogRpm.htm",
+            "ACT_DHCP_RELEASE",
+            "ACT_DHCP_RENEW",
+            "ACT_PPP_DISCONN",
+            "ACT_PPP_CONN",
+            "WAN_IP_CONN",
+            "WAN_PPP_CONN",
+            "WAN_ETH_INTF",
+            "WAN_LTE_LINK_CFG",
+            "LAN_HOST_CFG",
         ]);
         assert_eq!(found, expected);
         for word in ["println", "eprintln", "dbg!", "panic!", "File::", "Command", ".unwrap()", ".expect("] {
