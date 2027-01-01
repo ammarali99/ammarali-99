@@ -1529,9 +1529,9 @@ impl Engine<'_> {
             Some(job) => self.pc.in_router(&known, login, job, &signs_in, &signed_in),
         };
         let start = self.pc.now().0;
-        // Those come only from inside.
+        // Before `signed_in` these jobs already look at the line, and those come only from inside.
         let inside = [Trouble::NotPossible, Trouble::Refused, Trouble::LineOff];
-        let was_in = did.as_ref().is_err_and(|trouble| inside.contains(trouble));
+        let was_in = job.is_some() && did.as_ref().is_err_and(|trouble| inside.contains(trouble));
         if let_in.get() || was_in {
             details.borrow_mut()["let_in"] = json!(true);
             accepted();
@@ -3077,6 +3077,11 @@ mod tests {
         /// What A6 held at the moment the restart left.
         noted: RefCell<Value>,
         dies: Option<&'static str>,
+        /// What comes of the other jobs in the router, one after the other.
+        does: RefCell<Vec<Result<Did, Trouble>>>,
+        /// The DNS servers that answer.
+        dns: &'static [&'static str],
+        number: Cell<&'static str>,
     }
 
     const SECRET: &str = "Zq7!geheim";
@@ -3097,6 +3102,9 @@ mod tests {
                 sent_at: Cell::new(None),
                 noted: RefCell::new(Value::Null),
                 dies: None,
+                does: RefCell::new(vec![]),
+                dns: &["1.1.1.1", "8.8.8.8"],
+                number: Cell::new("7"),
             }
         }
         fn second(&self) -> u64 {
@@ -3132,8 +3140,56 @@ mod tests {
         fn network(&self) -> Value {
             panic!("not asked")
         }
-        fn working_dns(&self, _: &[String]) -> Vec<String> {
-            vec![]
+        fn working_dns(&self, servers: &[String]) -> Vec<String> {
+            servers.iter().filter(|s| self.dns.contains(&s.as_str())).cloned().collect()
+        }
+        fn network_number(&self) -> Value {
+            json!(self.number.get())
+        }
+        fn in_router(
+            &self,
+            known: &Known,
+            login: &Login,
+            job: &Job,
+            signs_in: &dyn Fn() -> bool,
+            signed_in: &dyn Fn(&Value) -> bool,
+        ) -> Result<Did, Trouble> {
+            assert_eq!((known.gateway.as_str(), login.password.as_str()), ("192.168.1.1", SECRET));
+            assert_eq!(known.network, self.number.get(), "the network where the phone is now");
+            if !signs_in() {
+                return Err(Trouble::Stopped);
+            }
+            self.log.borrow_mut().push("login".into());
+            let does = self.does.borrow_mut().remove(0);
+            if let Err(trouble @ (Trouble::WrongPassword | Trouble::NotPossible)) = does {
+                return Err(trouble);
+            }
+            let kept = json!({"old": {"DNSServers": "10.0.0.1"}, "ours": {"DNSServers": "1.1.1.1,8.8.8.8"}});
+            let (name, kept) = match job {
+                Job::Look => ("look", Value::Null),
+                Job::Reconnect => ("line", Value::Null),
+                Job::Dns(Dns::Use(servers)) => {
+                    self.log.borrow_mut().push(format!("first {}", servers[0]));
+                    ("dns", kept)
+                }
+                Job::Dns(Dns::Back { old, ours }) => {
+                    assert_eq!((&kept["old"], &kept["ours"]), (*old, *ours));
+                    ("dns back", kept)
+                }
+            };
+            if !signed_in(&kept) {
+                return Err(Trouble::Stopped);
+            }
+            let noted = self.cache.fixes(None, 1).unwrap().remove(0);
+            assert_eq!(noted.details["dns"], kept, "A6 knows before it's sent");
+            assert_eq!(noted.details["sent_at"].is_string(), name != "look");
+            self.log.borrow_mut().push(name.into());
+            self.die(name);
+            self.sent_at.set(Some(self.passed.get()));
+            if matches!(does, Ok(Did::Dns(DnsEnd::Done { restarts: true }))) {
+                self.number.set("8"); // It joins again after the restart.
+            }
+            does
         }
         fn current(&self, _: &Difference) -> Result<Value, String> {
             Err("not on a phone".into())
@@ -3229,6 +3285,249 @@ mod tests {
     }
 
     use RouterState::{Away, Back, Elsewhere, Silent, Vpn};
+
+    /// Does one job in the pretend router, and returns how it ended and what was done.
+    fn job(pc: &Restarting, cache: &Cache, action: &str) -> ((Status, &'static str), Vec<String>) {
+        let engine = Engine { pc, cache, ask: &|_| panic!("the manager asks"), say: &|_| {}, stop: &|| false };
+        let login = Login { username: "admin".into(), password: SECRET.into(), saved_for: None };
+        let (down, home) = (finding("internet_unreachable", "internet", "not-fixable"), at_home());
+        let accepted = Cell::new(0);
+        let yes = || accepted.set(accepted.get() + 1);
+        let end = match action {
+            RECONNECT_LINE => engine.reconnect_line(&down, &home, &login, &yes),
+            ROUTER_DNS => engine.router_dns(&down, &home, &login, &yes),
+            LOOK_ROUTER => engine.look_router(&down, &home, &login, &yes).map(|told| match told {
+                Ok(told) => {
+                    assert_eq!(told["line"], "up");
+                    (Status::Looked, LOOKED)
+                }
+                Err(why) => (Status::Failed, why),
+            }),
+            id => engine.put_back_dns(id.parse().unwrap(), &home, &login, &yes),
+        };
+        assert_eq!(pc.count("awake"), pc.count("asleep"), "the screen may go off again");
+        let log: Vec<String> =
+            pc.log.borrow().iter().filter(|l| !l.contains("awake") && *l != "asleep").cloned().collect();
+        assert_eq!(accepted.get() > 0, log.len() > 1 || end == Ok((Status::Failed, "not_possible")) && !log.is_empty());
+        for fix in cache.fixes(None, 20).unwrap() {
+            assert!(!fix.details.to_string().contains(SECRET));
+            assert!(fix.finished_at.is_some() && fix.details["reason"].is_string(), "{}", fix.details);
+        }
+        (end.unwrap(), log)
+    }
+
+    #[test]
+    fn a_look_and_a_reconnect() {
+        with_cache("jobs", |cache| {
+            let with = |does: Result<Did, Trouble>, solved_at, state| Restarting {
+                does: RefCell::new(vec![does]),
+                solved_at,
+                ..Restarting::new(cache, move |s| if state == Silent { ordinary(s) } else { state })
+            };
+            let line = |again| Ok(Did::Line(again));
+            let told = Ok(Did::Told(json!({"line": "up"})));
+            for (does, action, solved_at, state, end, log) in [
+                (told, LOOK_ROUTER, 0, Back, (Status::Looked, LOOKED), vec!["login", "look"]),
+                (line(Again::Line), RECONNECT_LINE, 40, Back, (Status::Fixed, LINE_BACK), vec!["login", "line"]),
+                (
+                    line(Again::Line),
+                    RECONNECT_LINE,
+                    999,
+                    Back,
+                    (Status::NoHelp, LINE_STILL_DOWN),
+                    vec!["login", "line"],
+                ),
+                (
+                    line(Again::Line),
+                    RECONNECT_LINE,
+                    40,
+                    Away,
+                    (Status::Unconfirmed, OTHER_NETWORK),
+                    vec!["login", "line"],
+                ),
+                (line(Again::Restart), RECONNECT_LINE, 100, Silent, (Status::Fixed, SOLVED), vec!["login", "line"]),
+                (Err(Trouble::LineOff), RECONNECT_LINE, 0, Back, (Status::Failed, "line_off"), vec!["login", "line"]),
+                (Err(Trouble::NotPossible), RECONNECT_LINE, 0, Back, (Status::Failed, "not_possible"), vec!["login"]),
+                (Err(Trouble::WrongPassword), LOOK_ROUTER, 0, Back, (Status::Failed, "wrong_password"), vec!["login"]),
+            ] {
+                let pc = with(does, solved_at, state);
+                assert_eq!(job(&pc, cache, action), (end, log.iter().map(|l| l.to_string()).collect()), "{end:?}");
+            }
+            let fixes = cache.fixes(None, 20).unwrap();
+            assert_eq!((fixes.len(), &fixes[7].details["told"]), (8, &json!({"line": "up"})));
+            assert!(!fixes.iter().any(can_undo));
+            // One wrong password, and one restart: both count for the limits of all four.
+            assert_eq!(blocked(cache, &at_home()).unwrap(), None);
+            for _ in 0..2 {
+                job(&with(Err(Trouble::WrongPassword), 0, Back), cache, LOOK_ROUTER);
+            }
+            assert_eq!(blocked(cache, &at_home()).unwrap(), Some("tries"));
+        });
+    }
+
+    #[test]
+    fn another_dns_in_the_router() {
+        let done = |restarts| Ok(Did::Dns(DnsEnd::Done { restarts }));
+        type Case = (&'static str, Vec<Result<Did, Trouble>>, u64, RouterState, (Status, &'static str), bool);
+        let cases: Vec<Case> = vec![
+            ("it helps", vec![done(true)], 100, Silent, (Status::Fixed, SOLVED), true),
+            ("it doesn't", vec![done(true), done(false)], 9999, Silent, (Status::NoHelp, DNS_BACK), false),
+            (
+                "and can't be put back",
+                vec![done(true), Err(Trouble::NoAnswer)],
+                9999,
+                Silent,
+                (Status::Unconfirmed, DNS_LEFT),
+                true,
+            ),
+            (
+                "and somebody else changed it",
+                vec![done(true), Ok(Did::Dns(DnsEnd::Other))],
+                9999,
+                Silent,
+                (Status::NoHelp, DNS_OTHER),
+                false,
+            ),
+            (
+                "the router answers oddly",
+                vec![Ok(Did::Dns(DnsEnd::Back))],
+                0,
+                Back,
+                (Status::RolledBack, DNS_BACK),
+                false,
+            ),
+            ("and nobody knows", vec![Ok(Did::Dns(DnsEnd::Unknown))], 0, Back, (Status::UndoFailed, DNS_UNKNOWN), true),
+            ("the phone joins again", vec![done(false)], 40, Back, (Status::Fixed, SOLVED), true),
+            ("it doesn't join", vec![done(false), done(false)], 9999, Back, (Status::NoHelp, DNS_BACK), false),
+            ("another Wi-Fi", vec![done(true)], 0, Elsewhere, (Status::Unconfirmed, OTHER_NETWORK), true),
+            ("refused", vec![Err(Trouble::Refused)], 0, Back, (Status::Failed, "refused"), false),
+        ];
+        for (n, (name, does, solved_at, state, end, can_go_back)) in cases.into_iter().enumerate() {
+            with_cache(&format!("dns{n}"), |cache| {
+                let pc = Restarting {
+                    does: RefCell::new(does),
+                    solved_at,
+                    ..Restarting::new(cache, move |s| if state == Silent { ordinary(s) } else { state })
+                };
+                let (ended, log) = job(&pc, cache, ROUTER_DNS);
+                assert_eq!(ended, end, "{name}: {log:?}");
+                assert!(pc.does.borrow().is_empty(), "{name}: {log:?}");
+                let fixes = cache.fixes(None, 9).unwrap();
+                let its = fixes.iter().find(|f| f.action == ROUTER_DNS).unwrap();
+                assert_eq!(
+                    (can_undo(its), undoable(cache).unwrap().len()),
+                    (can_go_back, usize::from(can_go_back)),
+                    "{name}"
+                );
+                if !can_go_back {
+                    return;
+                }
+                // The way for settings of this device isn't the one for this.
+                let engine = Engine { pc: &pc, cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
+                assert!(engine.undo_if(None, &|_| panic!("nothing to show")).is_err());
+                // Later, from the history.
+                let again = Restarting { does: RefCell::new(vec![done(false)]), ..Restarting::new(cache, |_| Back) };
+                let (ended, log) = job(&again, cache, &its.id.to_string());
+                assert_eq!(
+                    (ended, log),
+                    ((Status::Fixed, DNS_BACK), vec!["login".into(), "dns back".into()]),
+                    "{name}"
+                );
+                assert!(undoable(cache).unwrap().is_empty(), "{name}");
+                assert_eq!(cache.fixes(None, 9).unwrap().iter().find(|f| f.id == its.id).unwrap().status, UNDONE);
+            });
+        }
+        with_cache("no_dns", |cache| {
+            let pc = Restarting { dns: &[], ..Restarting::new(cache, |_| Back) };
+            assert_eq!(job(&pc, cache, ROUTER_DNS), ((Status::Failed, "not_possible"), vec![]), "nobody signed in");
+            let does = RefCell::new(vec![done(true)]);
+            let pc = Restarting { dns: &["8.8.8.8"], does, ..Restarting::new(cache, ordinary) };
+            let (end, log) = job(&pc, cache, ROUTER_DNS);
+            assert_eq!((end, &*log[1]), ((Status::Fixed, SOLVED), "first 8.8.8.8"));
+        });
+    }
+
+    /// Android ends the app right after it was sent.
+    #[test]
+    fn a_job_that_was_cut_off_is_never_sent_again() {
+        for (n, (action, dies, solved_at, end)) in [
+            (RECONNECT_LINE, "line", 0, Some((Status::Fixed, LINE_BACK))),
+            (ROUTER_DNS, "dns", 0, Some((Status::Fixed, SOLVED))),
+            (ROUTER_DNS, "dns", 9999, Some((Status::Unconfirmed, DNS_LEFT))),
+            (LOOK_ROUTER, "look", 0, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            with_cache(&format!("cut{n}"), |cache| {
+                let does = vec![Ok(Did::Line(Again::Line))];
+                let pc = Restarting { dies: Some(dies), does: RefCell::new(does), ..Restarting::new(cache, ordinary) };
+                let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&pc, cache, action)));
+                assert!(died.is_err());
+                let found = cut_off_restart(cache).unwrap().unwrap();
+                let Some(end) = end else {
+                    assert!(matches!(found, CutOff::BeforeSending));
+                    return;
+                };
+                let CutOff::Watchable(fix) = found else { panic!("{action}") };
+                let later = Restarting { solved_at, ..Restarting::new(cache, ordinary) };
+                later.sent_at.set(Some(Duration::ZERO));
+                let engine = Engine { pc: &later, cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
+                assert_eq!(engine.resume_restart(&fix), end, "{action}");
+                assert_eq!(later.count("login"), 0);
+                assert_eq!(undoable(cache).unwrap().len(), usize::from(action == ROUTER_DNS));
+                assert!(cut_off_restart(cache).unwrap().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn what_can_be_offered_in_the_router() {
+        let verdict = json!({"restart": true});
+        let names = |rule: &str, scan: &Value, blocked| -> Vec<&str> {
+            offers(Os::Android, rule, &verdict, scan, blocked).iter().map(|o| o.action).collect()
+        };
+        let with = |changes: &[(&str, Value)]| {
+            let mut scan = at_home();
+            scan["internet"] = json!({"reachable": true});
+            scan["router"]["family"] = json!("tplink_gdpr");
+            changes.iter().for_each(|(path, v)| *scan.pointer_mut(path).unwrap() = v.clone());
+            scan
+        };
+        let (line, names_fail) = ("internet_unreachable", "dns_not_resolving");
+        assert_eq!(names(line, &with(&[]), None), [RESTART_ROUTER, RECONNECT_LINE]);
+        assert_eq!(names(names_fail, &with(&[]), None), [RESTART_ROUTER, ROUTER_DNS]);
+        assert_eq!(names(names_fail, &with(&[("/internet/reachable", json!(false))]), None), [RESTART_ROUTER]);
+        assert_eq!(names(names_fail, &with(&[]), Some("twice")), [""; 0]);
+        // Only a guess how these are told.
+        let deco = with(&[("/router/family", json!("tplink_deco"))]);
+        assert_eq!(
+            (names(line, &deco, None), names(names_fail, &deco, None)),
+            (vec![RESTART_ROUTER], vec![RESTART_ROUTER])
+        );
+        let tenda = with(&[("/router/family", json!("tenda_ac"))]);
+        assert_eq!((names(line, &tenda, None), names(names_fail, &tenda, None).len()), (vec![RESTART_ROUTER], 2));
+        for scan in [
+            with(&[("/router/supported", json!(false))]),
+            with(&[("/phone/vpn", json!(true))]),
+            with(&[("/phone/wifi/open", json!(true))]),
+        ] {
+            assert_eq!(names(names_fail, &scan, None), [""; 0]);
+            assert!(!can_look(Os::Android, &verdict, &scan, None));
+        }
+        for (blocked, can) in [
+            (None, true),
+            (Some("twice"), true),
+            (Some("tries"), false),
+            (Some("locked"), false),
+            (Some(NOT_BACK), false),
+        ] {
+            assert_eq!(can_look(Os::Android, &verdict, &with(&[]), blocked), can);
+        }
+        assert!(
+            !can_look(Os::Windows, &verdict, &with(&[]), None) && !can_look(Os::Android, &json!({}), &with(&[]), None)
+        );
+    }
 
     /// A `stop` at every moment of a restart: what's on its way is finished, nothing new is sent,
     /// and the waiting ends at once.
