@@ -270,8 +270,9 @@ def train(args):
     for name in FILES:
         if name not in ("model.safetensors", "config.json") and (args.model / name).exists():
             shutil.copy(args.model / name, finished / name)
+    its_hash = sha256(args.model / "model.safetensors")
     tells = {
-        "base": f"{MODEL}@{COMMIT}", "speaks": "letter-1", "examples": len(ready), "steps": steps, "data_sha256": about["data"],
+        "base": f"{MODEL}@{COMMIT}" if its_hash == FILES["model.safetensors"] else "a pretend model", "speaks": "letter-1", "examples": len(ready), "steps": steps, "data_sha256": about["data"],
         "changed": "We changed this file: trained to choose the next step of a network repair",
         "notice": "Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms",
     }  # fmt: skip

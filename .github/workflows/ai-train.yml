@@ -1,0 +1,203 @@
+# Trains FunctionGemma 270M to choose the next step of a repair, makes the file for the phone out of it, and asks that very
+# file about faults that it has never seen. Nothing of it goes into the app by itself: a person looks at the numbers first.
+#
+# Run "measure" first. It trains only 100 examples, in about 20 minutes, and shows whether everything fits together, how
+# long the whole training will take, and how large the file gets. Its model is useless.
+# "train" takes some hours. If one job isn't enough, a second one goes on where the first one stopped.
+#
+# The run is green if the training went through, whether the model passed the gate or not. The result is a notice on the
+# run's page. Its file holds Google's Gemma, so the file NOTICE.txt always goes with it.
+name: AI training
+
+on:
+  workflow_dispatch: # Only by hand.
+    inputs:
+      what:
+        description: "measure: only 100 examples, to see that everything works. train: everything"
+        type: choice
+        options: [measure, train]
+        default: measure
+      epochs:
+        description: How often the model sees every example (only for train)
+        type: choice
+        options: ["1", "2", "3"]
+        default: "2"
+
+permissions:
+  contents: read
+
+# A training that runs is never stopped by a new one.
+concurrency:
+  group: ai-train-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TRAIN: rust/tests/ai/train
+  PIP: -m pip install --disable-pip-version-check --no-cache-dir --only-binary :all: --require-hashes --no-deps -q
+  MODEL_SHA256: af4f8a7c4c5eb82291759fd828720c7bcfcb92a5274556d13dde3caccf5f427b # As in train.py, which checks it.
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  faults:
+    name: Invent the faults
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable
+      - name: Build what makes the choices and the texts
+        working-directory: rust
+        run: cargo build --locked --no-default-features --bin ai1_advisor
+      - name: Make the faults. The hash of the held-out ones is noted before anything is trained
+        run: |
+          python3 "$TRAIN/simulate.py" --out "$RUNNER_TEMP/data" | tee made.txt
+          echo "::notice title=The held-out faults::$(grep '^held_out' made.txt)"
+      - name: Nothing held out may be in the training
+        run: python3 "$TRAIN/simulate.py" --check "$RUNNER_TEMP/data"
+      - name: What needs no model
+        run: |
+          python3 "$TRAIN/simulate.py" --judge "$RUNNER_TEMP/data" | tee judged.txt
+          echo "::notice title=Without a model::$(sed 's/%/%25/g' judged.txt | awk '{printf "%s%%0A", $0}' | head -c 3900)"
+      - run: cp rust/target/debug/ai1_advisor "$RUNNER_TEMP/data/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: faults
+          path: ${{ runner.temp }}/data
+          if-no-files-found: error
+
+  train:
+    name: Train
+    needs: faults
+    runs-on: ubuntu-latest # 4 processors, 16 GB of memory.
+    timeout-minutes: 355
+    outputs:
+      more: ${{ steps.train.outputs.more }}
+    steps: &train
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - name: Get the packages
+        run: |
+          python -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/python" $PIP -r "$TRAIN/requirements.txt"
+          df -h "$RUNNER_TEMP"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: faults
+          path: ${{ runner.temp }}/data
+      # Only the second job has something to go on with.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.job == 'go_on'
+        with:
+          name: half-trained
+          path: ${{ runner.temp }}/out
+      - id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/ai-train-model
+          key: ai-train-${{ env.MODEL_SHA256 }}
+      - name: Get Google's model, and check that it's the right one
+        run: '"$RUNNER_TEMP/python/bin/python" "$TRAIN/train.py" --get ~/ai-train-model'
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: ~/ai-train-model
+          key: ai-train-${{ env.MODEL_SHA256 }}
+      - id: train
+        name: Train
+        timeout-minutes: 335
+        env:
+          WHAT: ${{ inputs.what }}
+          EPOCHS: ${{ inputs.epochs }}
+        run: |
+          how=(--epochs "$EPOCHS")
+          [ "$WHAT" = train ] || how=(--examples 100 --epochs 1)
+          code=0
+          "$RUNNER_TEMP/python/bin/python" -W ignore "$TRAIN/train.py" --model ~/ai-train-model --data "$RUNNER_TEMP/data" \
+            --out "$RUNNER_TEMP/out" --minutes 300 "${how[@]}" | tee log.txt || code=${PIPESTATUS[0]}
+          echo "::notice title=${GITHUB_JOB}::$(grep -E '^(Before|After|Going|The time)|examples,|s an example' log.txt | tail -n 8 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+          # 75: the time was over, and the next job goes on.
+          [ "$code" = 0 ] && echo "more=false" >> "$GITHUB_OUTPUT" && exit 0
+          [ "$code" = 75 ] && echo "more=true" >> "$GITHUB_OUTPUT" && exit 0
+          exit "$code"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.train.outputs.more == 'true' && 'half-trained' || 'trained' }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  go_on:
+    name: Go on training
+    needs: train
+    if: needs.train.outputs.more == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      more: ${{ steps.train.outputs.more }}
+    steps: *train
+
+  file:
+    name: Make the phone's file and try it
+    needs: [train, go_on]
+    # Also if the second job wasn't needed.
+    if: "!cancelled() && (needs.train.outputs.more == 'false' || needs.go_on.outputs.more == 'false')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - name: Get the packages
+        run: |
+          python -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/python" $PIP -r "$TRAIN/requirements.txt"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: faults
+          path: ${{ runner.temp }}/data
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: trained
+          path: ${{ runner.temp }}/out
+      - name: Convert it, in 8 bit
+        run: |
+          mkdir -p "$RUNNER_TEMP/model"
+          "$RUNNER_TEMP/python/bin/python" -W ignore "$TRAIN/train.py" --convert "$RUNNER_TEMP/out" \
+            --file "$RUNNER_TEMP/model/functiongemma-270m-net.litertlm" | tee convert.txt
+          echo "::notice title=The file::$(tail -n 1 convert.txt)"
+      - name: Does LiteRT-LM read what the training did?
+        run: |
+          "$RUNNER_TEMP/python/bin/python" -W ignore "$TRAIN/train.py" --same-tokens "$RUNNER_TEMP/out" \
+            --file "$RUNNER_TEMP/model/functiongemma-270m-net.litertlm" --data "$RUNNER_TEMP/data"
+      - name: The trial, with the phone's file
+        env:
+          AI1_ADVISOR: ${{ runner.temp }}/data/ai1_advisor
+        run: |
+          chmod +x "$AI1_ADVISOR" # An artifact doesn't keep that.
+          "$RUNNER_TEMP/python/bin/python" rust/tests/ai/try_model.py --way letter --called "FunctionGemma 270M" \
+            --model "$RUNNER_TEMP/model/functiongemma-270m-net.litertlm" --data "$RUNNER_TEMP/data" \
+            --gate "$RUNNER_TEMP/model/gate.json" --minutes 60
+      - name: What has to go with it
+        run: |
+          cp "$RUNNER_TEMP/out/about.json" "$RUNNER_TEMP/model/"
+          printf '%s\n' \
+            'Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms' \
+            'We changed this file: trained to choose the next step of a network repair' > "$RUNNER_TEMP/model/NOTICE.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: functiongemma-270m-net-${{ inputs.what }}
+          path: ${{ runner.temp }}/model
+          if-no-files-found: error
