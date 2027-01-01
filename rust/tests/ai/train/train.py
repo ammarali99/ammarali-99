@@ -282,24 +282,27 @@ def train(args):
 
 
 def convert(folder, file):
-    """8 bit, for the processor of a phone. The longest text has about 300 tokens."""
+    """For the processor of a phone. The longest text has about 300 tokens. 8 bit, and 4 for Gemma 4 as Google's own file
+    has it, because that is ten times as large."""
     import tempfile
 
     from litert_torch.generative.export_hf import export
 
     began = time.monotonic()
+    large = json.loads((folder / "model" / "config.json").read_text(encoding="utf-8"))["model_type"].startswith("gemma4")
     with tempfile.TemporaryDirectory(dir=file.parent) as work:
         export.export(
             model=str(folder / "model"),
             output_dir=work,
             task="text_generation",
             target="cpu",
-            quantization_recipe="dynamic_wi8_afp32",
+            quantization_recipe="dynamic_wi4b32_afp32" if large else "dynamic_wi8_afp32",
             prefill_lengths=[128, 512],
             cache_length=1024,
             llm_metadata_max_num_tokens_override=1024,
             use_jinja_template=False,
             litert_lm_llm_metadata_override="none",  # Our own tokenizer and chat form count.
+            jinja_chat_template_override="",
         )
         made = list(Path(work).rglob("*.litertlm"))
         if len(made) != 1:
