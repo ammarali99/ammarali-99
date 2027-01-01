@@ -738,7 +738,7 @@
      "steps": [
        {"en": "Turn the phone's Wi-Fi off, wait 5 seconds, and turn it on again.", "ar": "أطفئ الواي فاي في الهاتف وانتظر 5 ثوانٍ ثم شغّله من جديد.", "picture": "switch"}
      ]}},
-  {"id": "far_5ghz",
+  {"id": "far_fast_wifi",
    "all": ["on_wifi", "wifi_weak", "on_5ghz"], "any": ["told_slow", "told_drops", "told_one_place"], "none": ["internet_down", "portal"],
    "finding": [], "who": "phone", "sure": "probably", "place": "link", "severity": "warning",
    "show": ["told_slow", "told_drops", "told_one_place", "wifi_weak", "on_5ghz"], "button": false, "question": null, "tell": null,
@@ -799,7 +799,7 @@
        {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
        {"en": "Put it where air gets to it, not in a cupboard or in the sun.", "ar": "ضعه في مكان يصله الهواء، لا في خزانة ولا تحت الشمس.", "picture": "place_router"}
      ]}},
-  {"id": "take_5ghz",
+  {"id": "take_fast_wifi",
    "all": ["on_wifi", "on_24ghz", "other_band_near"], "any": ["told_slow", "told_one_place"], "none": ["internet_down", "portal"],
    "finding": [], "who": "phone", "sure": "probably", "place": "link", "severity": "warning",
    "show": ["told_slow", "told_one_place", "on_24ghz", "other_band_near"], "button": false, "question": null, "tell": null,

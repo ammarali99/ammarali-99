@@ -2868,13 +2868,13 @@ mod tests {
     fn the_words_are_complete() {
         let words = words();
         assert_eq!(words["signs"].as_array().unwrap().len(), SIGNS.len());
-        assert_eq!(words["questions"]["light"], json!(["red", "fine", "none"]));
+        assert_eq!(words["questions"]["light"], json!(["red", "fine", "none", "dark", "dish"]));
         assert!(
             words["questions"].as_object().unwrap().values().all(|answers| !answers.as_array().unwrap().is_empty())
         );
         // Every question that a card asks is among them.
         assert!(built_in().cards.iter().filter_map(|c| c.question.as_deref()).all(|q| QUESTIONS.contains(&q)));
-        assert_eq!((check(BUILT_IN.as_bytes()), library_version()), (Ok(5), 5));
+        assert_eq!((check(BUILT_IN.as_bytes()), library_version()), (Ok(6), 6));
         assert_eq!(words["pictures"], json!(PICTURES));
         assert!(check(b"{}").is_err() && check(&[0xFF]).is_err());
     }
@@ -2910,7 +2910,7 @@ mod tests {
     #[test]
     fn a_library_with_a_mistake_is_refused() {
         let good = include_str!("data/cards.json");
-        assert_eq!(Library::read(good).unwrap().cards.len(), 44);
+        assert_eq!(Library::read(good).unwrap().cards.len(), 84);
         let with = |change: &dyn Fn(&mut Value)| {
             let mut library: Value = serde_json::from_str(good).unwrap();
             change(&mut library);
@@ -3110,14 +3110,20 @@ mod tests {
         assert_eq!(
             restarts,
             [
+                "sim_router_down",
                 "line_no_answer",
+                "only_mine",
                 "company_up",
+                "dish_down",
                 "company_light",
                 "line_or_company",
                 "ask_light",
                 "router_names",
                 "company_names",
-                "names"
+                "names",
+                "crowded",
+                "router_tired",
+                "line_slow"
             ]
         );
         for card in library.cards.iter().filter(|c| c.restart) {
@@ -3256,21 +3262,21 @@ mod tests {
         let shelf = Shelf::new(built_in());
         let version = |n: u32| changed(&|l| l["version"] = json!(n)).into_bytes();
         let before = shelf.now();
-        assert_eq!(shelf.put(&version(5), false), Ok(5));
-        assert_eq!(shelf.put(&version(4), false), Ok(5), "an older one changes nothing");
-        assert_eq!(shelf.put(&version(7), false), Ok(7));
-        assert_eq!(shelf.put(&version(6), false), Ok(7));
-        assert_eq!((before.version, shelf.now().version), (5, 7), "whoever began with the old one keeps it");
-        for junk in [&b"{}"[..], b"", &[0xFF, 0xFE], &version(8)[..5000], &vec![b' '; LARGEST_LIBRARY + 1]] {
+        assert_eq!(shelf.put(&version(6), false), Ok(6));
+        assert_eq!(shelf.put(&version(5), false), Ok(6), "an older one changes nothing");
+        assert_eq!(shelf.put(&version(8), false), Ok(8));
+        assert_eq!(shelf.put(&version(7), false), Ok(8));
+        assert_eq!((before.version, shelf.now().version), (6, 8), "whoever began with the old one keeps it");
+        for junk in [&b"{}"[..], b"", &[0xFF, 0xFE], &version(9)[..5000], &vec![b' '; LARGEST_LIBRARY + 1]] {
             assert!(shelf.put(junk, false).is_err() && shelf.put(junk, true).is_err());
         }
         assert!(shelf.put(changed(&|l| l["cards"][0]["all"] = json!(["new_sign"])).as_bytes(), false).is_err());
-        assert_eq!(shelf.now().version, 7);
+        assert_eq!(shelf.now().version, 8);
         // The spare key signed it: any number, but the app's own can't get older.
         assert_eq!(shelf.put(&version(99_999), false), Ok(99_999));
-        assert_eq!(shelf.put(&version(6), true), Ok(6));
+        assert_eq!(shelf.put(&version(7), true), Ok(7));
         assert_eq!(shelf.put(&version(99_999), false), Ok(99_999));
-        assert_eq!(shelf.put(&version(3), true), Ok(5));
+        assert_eq!(shelf.put(&version(4), true), Ok(6));
     }
 
     /// Every step has its drawing, and every drawing is in the page's file.
@@ -3439,7 +3445,7 @@ mod tests {
         std::fs::write(&situations, include_str!("tests/phone/cases_signs.json")).unwrap();
         let good = check_library(&cards, &situations);
         assert_eq!((&good["ok"], &good["problem"], &good["wrong"]), (&json!(true), &json!(null), &json!([])), "{good}");
-        assert_eq!((&good["version"], &good["cards"]), (&json!(5), &json!(44)));
+        assert_eq!((&good["version"], &good["cards"]), (&json!(6), &json!(84)));
 
         let line = ["router_answers", "internet_down"];
         let two = json!({"situations": [
