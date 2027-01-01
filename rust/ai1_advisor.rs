@@ -843,7 +843,7 @@ mod tests {
             texts.insert(text.to_string());
             seen += 1;
         }
-        assert_eq!((seen, texts.len()), (22, 21), "two differ only in the order of the signs");
+        assert_eq!((seen, texts.len()), (26, 25), "two differ only in the order of the signs");
     }
 
     #[test]
@@ -866,7 +866,7 @@ mod tests {
     }
 
     /// Every situation of the cases, with every end of a restart: what runs alone is always one of
-    /// the seven steps, is never done twice, and comes to an end.
+    /// the eight steps, is never done twice, and comes to an end.
     #[test]
     fn a_run_alone_stays_within_its_steps_and_ends() {
         let file: Value = serde_json::from_str(include_str!("tests/phone/cases_signs.json")).unwrap();
