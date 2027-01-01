@@ -2018,27 +2018,127 @@ impl Manager {
 
 // ---- The internet company ----
 // Its name, from the home's address on the internet (isp.rs) or from the person, whose word
-// always wins. Not built yet: the page gets no name, and the command isn't known.
+// always wins. It's kept for each network, and never goes into a case: what a person typed
+// could name a street.
 
-/// What this part has to remember while the app runs.
+/// What this part has to remember while the app runs: nothing, all of it is in A6.
 #[derive(Default)]
 struct Company {}
 
+/// Of so many networks the company is kept.
+const COMPANIES_KEPT: usize = 10;
+/// In place of a company's id: the person says that it's another one, and not which.
+const ANOTHER_COMPANY: &str = "another";
+
 impl Manager {
     /// A check was saved. It comes before the report, which can name the company.
-    fn company_after_check(&self, _cache: &Cache, _scan_id: i64, _scan: &Value) -> Result<(), String> {
-        Ok(())
+    fn company_after_check(&self, cache: &Cache, scan_id: i64, scan: &Value) -> Result<(), String> {
+        let phone = &scan["phone"];
+        let hotspot = phone["metered"] == true || scan["gateway"] == "172.20.10.1"; // An iPhone's.
+        let at_home = phone["checked"] == "wifi"
+            && phone["vpn"] == false
+            && !hotspot
+            && scan["internet"]["reachable"] == true
+            && scan["captive_portal"]["portal_detected"] != true;
+        let public = |value: &Value| {
+            value.as_str().and_then(|ip| ip.parse().ok()).filter(|ip| isp::is_public(*ip))
+        };
+        // The router's own word can be wrong, so it only counts if nobody else says anything.
+        let address = public(&scan["nat_type"]["public_ip"]).or_else(|| public(&scan["upnp_gateway"]["external_ip"]));
+        if let (true, Some(address), Some(place)) = (at_home, address, self.company_place(cache, scan_id)?) {
+            let mut all = cache.kept("isp")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
+            let id = isp::name_of(address).map(|company| company.id.as_str());
+            let said = all[&place]["said"].clone();
+            keep_company(cache, &mut all, place, json!({"id": id, "said": said, "at": self.machine.now().to_rfc3339()}))?;
+        }
+        self.name_for_report(cache, scan_id)
+    }
+
+    /// The network that a check was about, if it's one at home. None for mobile data.
+    fn company_place(&self, cache: &Cache, scan_id: i64) -> Result<Option<String>, String> {
+        let Some(scan) = cache.scan(scan_id)? else { return Ok(None) };
+        let (answers, usual) = (cache.answers(scan_id)?, usual_wifi(cache, &scan)?);
+        Ok(a2_rules::place(&scan.discovery, &answers, &usual).filter(|place| place != "mobile"))
+    }
+
+    /// What A5 needs for the ready message of this check.
+    fn name_for_report(&self, cache: &Cache, scan_id: i64) -> Result<(), String> {
+        let all = cache.kept("isp")?.unwrap_or_default();
+        let name = self.company_place(cache, scan_id)?.and_then(|place| company_name(&all[&place]));
+        cache.keep("isp_name", &json!({"scan_id": scan_id, "name": name.map(|(name, _)| name)}))
     }
 
     /// The command "isp": the person says which company it is, or takes that back.
+    /// `id`: one of the table, `another`, or null. Or `name`: as they typed it.
     fn company_command(&self, command: &Value) -> Done {
-        Err(Problem::from(format!("unknown command {}", command["do"])))
+        let said = match (&command["id"], &command["name"]) {
+            (Value::Null, Value::Null) => Value::Null,
+            (Value::Null, Value::String(name)) => match isp::clean_name(name) {
+                Some(name) => json!({"name": name}),
+                None => return Err(Problem::from("the name has no letters".to_string())),
+            },
+            (Value::String(id), Value::Null)
+                if id == ANOTHER_COMPANY || isp::company(id).is_some() =>
+            {
+                json!({"id": id})
+            }
+            _ => return Err(Problem::from("no such company".to_string())),
+        };
+        let cache = self.cache()?;
+        let Some((scan_id, _)) = cache.scan_times(1)?.pop() else { return Ok(()) };
+        let Some(place) = self.company_place(&cache, scan_id)? else {
+            return Err(Problem::from("the last check wasn't about a network at home".to_string()));
+        };
+        let mut all = cache.kept("isp")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let id = all[&place]["id"].clone();
+        keep_company(&cache, &mut all, place, json!({"id": id, "said": said, "at": self.machine.now().to_rfc3339()}))?;
+        self.name_for_report(&cache, scan_id)?;
+        // A check that's going on writes its own report.
+        if !self.busy.load(Ordering::SeqCst) { self.report_again(&cache)? }
+        Ok(())
     }
 
-    /// `isp` in the state. Null: nothing is known, and nobody is asked.
-    fn company_for_page(&self, _cache: &Cache) -> Result<Value, String> {
-        Ok(Value::Null)
+    /// `isp` in the state: {"name":{}|null,"from":"person"|"address"|null,"choices":[{"id","en","ar"}]}.
+    /// Null: the last check wasn't about a network at home.
+    fn company_for_page(&self, cache: &Cache) -> Result<Value, String> {
+        let Some((scan_id, _)) = cache.scan_times(1)?.pop() else { return Ok(Value::Null) };
+        let Some(place) = self.company_place(cache, scan_id)? else { return Ok(Value::Null) };
+        let entry = cache.kept("isp")?.unwrap_or_default()[&place].clone();
+        let name = company_name(&entry);
+        let from = if entry["said"].is_object() { Some("person") } else { name.as_ref().map(|(_, from)| *from) };
+        let choice = |c: &isp::Company| json!({"id": c.id, "en": c.en, "ar": c.ar});
+        let choices: Vec<Value> = isp::companies().iter().map(choice).collect();
+        Ok(json!({"name": name.map(|(name, _)| name), "from": from, "choices": choices}))
     }
+}
+
+/// The name that goes with an entry of "isp" in A6, and who says so. The person's word wins,
+/// also if it's only "another one".
+fn company_name(entry: &Value) -> Option<(Value, &'static str)> {
+    let known = |id: &Value| {
+        let company = isp::company(id.as_str()?)?;
+        Some(json!({"en": company.en, "ar": company.ar}))
+    };
+    let said = &entry["said"];
+    if said.is_object() {
+        let typed = said["name"].as_str().map(|name| json!({"en": name, "ar": name}));
+        return typed.or_else(|| known(&said["id"])).map(|name| (name, "person"));
+    }
+    known(&entry["id"]).map(|name| (name, "address"))
+}
+
+/// Writes one network's entry into A6, and lets the oldest ones go.
+fn keep_company(cache: &Cache, all: &mut Value, place: String, entry: Value) -> Result<(), String> {
+    all[&place] = entry;
+    let places = all.as_object_mut().ok_or("the companies aren't an object")?;
+    while places.len() > COMPANIES_KEPT {
+        let age = |(name, entry): &(&String, &Value)| (**name != place, entry["at"].as_str().map(String::from));
+        // Never the one that was just written: the clock can have been wrong before.
+        let others = places.iter().filter(|one| age(one).0);
+        let Some(oldest) = others.min_by_key(|one| age(one).1).map(|(name, _)| name.clone()) else { break };
+        places.remove(&oldest);
+    }
+    cache.keep("isp", all)
 }
 
 // ---- The model ----
@@ -2534,7 +2634,7 @@ mod tests {
         let blank = |t: &str| t.chars().all(|c| c.is_whitespace() || ('\u{2066}'..='\u{2069}').contains(&c));
         for f in &findings {
             let e = a5_report::explain(f);
-            for t in [&e.title, &e.meaning].into_iter().chain(&e.steps) {
+            for t in [&e.title, &e.meaning].into_iter().chain(e.steps.iter().map(|step| &step.text)) {
                 assert!(!blank(&t.en) && t.ar.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c)), "{about}: {t:?}");
             }
             // A1 writes the router notes itself, so they are never empty.

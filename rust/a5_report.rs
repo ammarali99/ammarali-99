@@ -2464,7 +2464,7 @@ mod tests {
         assert!(rules.len() >= 37, "{rules:?}");
         let explained = |rule: &str, e: &Explained| {
             assert_ne!(e.title.en, "A2's words", "{rule} has no explanation");
-            for text in [&e.title, &e.meaning].into_iter().chain(&e.steps) {
+            for text in [&e.title, &e.meaning].into_iter().chain(e.steps.iter().map(|step| &step.text)) {
                 assert!(!text.en.is_empty(), "{rule}");
                 assert!(text.ar.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c)), "{rule}: {}", text.ar);
             }
@@ -2495,7 +2495,7 @@ mod tests {
                 f["evidence"]["connection"] = json!(connection);
                 let e = explain(&f);
                 explained(&rule, &e);
-                for text in [&e.title, &e.meaning].into_iter().chain(&e.steps) {
+                for text in [&e.title, &e.meaning].into_iter().chain(e.steps.iter().map(|step| &step.text)) {
                     let odd = |words: &[&str], text: &str| words.iter().any(|w| text.to_lowercase().contains(w));
                     assert!(!odd(&["computer", "cable", "keyboard", "fn "], &text.en), "{rule}: {}", text.en);
                     assert!(!odd(&["كمبيوتر", "كيبل", "لوحة المفاتيح"], &text.ar), "{rule}: {}", text.ar);
@@ -2525,7 +2525,7 @@ mod tests {
         let first = |auto: Value| {
             let mut f = finding("clock_not_synced", "warning");
             f["evidence"] = json!({"device": "phone", "connection": "wifi", "auto_time": auto});
-            explain(&f).steps[0].en.clone()
+            explain(&f).steps[0].text.en.clone()
         };
         assert_eq!(first(json!(false)), "Turn on setting the time automatically.");
         assert_eq!(first(json!(null)), first(json!(false)));
@@ -2893,7 +2893,7 @@ mod tests {
             }
         }
         for tell in words("const TELL", "];") {
-            let message = message_for(tell, &[t("Sign.", "علامة.")], "2026-12-30T10:00:00+00:00").unwrap();
+            let message = message_for(tell, &[t("Sign.", "علامة.")], "2026-12-30T10:00:00+00:00", None).unwrap();
             for_a_phone(&json!(message), tell);
             assert!(message.en.contains("\n- Sign.\nPlease ") && message.ar.contains("\n- علامة.\nأرجو "));
         }
