@@ -2037,7 +2037,8 @@ PAGES.ai = () => {
   if (!ai) {
     return gone();
   }
-  return [topbar(), inner(heading(t("ai")), ...notes(), ...modelPanel(ai), para(t("ai_what")), para(t("ai_private")), para(t("ai_extra")),
+  const offers = ai.state === "offer"; // Nobody says yes before the page has said to what.
+  return [topbar(), inner(heading(t("ai")), ...notes(), ...(offers ? [] : modelPanel(ai)), para(t("ai_what")), para(t("ai_private")), para(t("ai_extra")), ...(offers ? modelPanel(ai) : []),
     row(pic("p-lock", "pic"), t("ai_terms"), el("bdi", {}, ai.name), () => { terms = null; send({ do: "ai", what: "terms" }); go("ai_terms"); }, "ai-terms"),
     para(ai.licence === "gemma" ? t("ai_gemma") : t("ai_apache")(ai.name), "soft"), ai.licence === "gemma" && para(t("ai_changed"), "soft"))];
 };
