@@ -5755,8 +5755,16 @@ pub mod phone {
 
     /// How far off the phone's clock is from the time in the test page's answer.
     pub(super) fn clock_drift(right: Option<DateTime<FixedOffset>>) -> Value {
-        let offset = right.map(|right| Utc::now().signed_duration_since(right).num_seconds());
-        json!({"synchronized": offset.map(|o| o.abs() <= CLOCK_LIMIT), "offset_seconds": offset})
+        drift_at(Utc::now(), right)
+    }
+
+    /// Nobody has to be asked about a clock that stands before the day on which this app was made. A day
+    /// less: the computer that made it may be a little wrong too.
+    fn drift_at(now: DateTime<Utc>, right: Option<DateTime<FixedOffset>>) -> Value {
+        let offset = right.map(|right| now.signed_duration_since(right).num_seconds());
+        let built = env!("BUILT_AT").parse::<i64>().unwrap_or_default();
+        let too_early = (now.timestamp() < built - 24 * 3600).then_some(false);
+        json!({"synchronized": offset.map(|o| o.abs() <= CLOCK_LIMIT).or(too_early), "offset_seconds": offset})
     }
 
     pub fn band(mhz: i64) -> Option<&'static str> {
@@ -6086,6 +6094,9 @@ pub mod phone {
             assert_eq!(at(290)["synchronized"], true);
             assert_eq!((&at(7200)["synchronized"], &at(-7200)["synchronized"]), (&json!(false), &json!(false)));
             assert!(clock_drift(None)["synchronized"].is_null());
+            let on = |day: &str| drift_at(format!("{day}T12:00:00Z").parse().unwrap(), None)["synchronized"].clone();
+            assert_eq!((on("2010-01-01"), on("2024-12-31")), (json!(false), json!(false)), "without any internet");
+            assert!(on("2999-01-01").is_null(), "that could be true one day");
         }
 
         /// Everything that needs no network, from what a phone really says.
