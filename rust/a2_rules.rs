@@ -16,9 +16,12 @@
 //! whose signs are all there. A card is only data. What a sign means, and which
 //! signs exist, is decided here.
 //!
-//! VERSION: 0.16.0
+//! VERSION: 0.17.0
 //!
 //! CHANGELOG
+//! 0.17.0 -- Each step of a card names its drawing (`PICTURES`): format 4. Cards of format 3
+//!           still work, and a drawing that this app doesn't know is left out. The router
+//!           without power is three steps, and "Check again" is none: that's the button.
 //! 0.16.0 -- The cards can be newer than the app: `install` takes a library that A7
 //!           brought, if it's understood completely and its version is higher (or the spare
 //!           key signed it). Cards can ask for the router (`brand:`, `family:`) and for a
@@ -1580,7 +1583,18 @@ struct Both {
 struct CardText {
     title: Both,
     meaning: Both,
-    steps: Vec<Both>,
+    steps: Vec<Step>,
+}
+
+/// One thing to do, with the drawing that goes with it, one of `PICTURES`. Cards of format 3
+/// have none.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    en: String,
+    ar: String,
+    #[serde(default)]
+    picture: Option<String>,
 }
 
 /// One verdict and the signs it needs: all of `all`, one of `any` unless that's
@@ -1623,7 +1637,30 @@ pub struct Library {
 
 /// The cards that are in the app.
 pub const BUILT_IN: &str = include_str!("data/cards.json");
-const FORMAT: u32 = 3;
+/// The newest format, and the oldest that's still read: its steps have no drawings.
+const FORMAT: u32 = 4;
+const OLDEST_FORMAT: u32 = 3;
+/// The drawings for the steps, which data/drawings.svg holds for the phone's page.
+pub const PICTURES: [&str; 18] = [
+    "plug_out",
+    "plug_in",
+    "wait",
+    "lights",
+    "los_light",
+    "fibre_wire",
+    "cable_ends",
+    "box_power",
+    "wifi_button",
+    "wifi_list",
+    "switch",
+    "airplane",
+    "sim",
+    "phone_restart",
+    "open_place",
+    "browser",
+    "call",
+    "closer",
+];
 /// A case has room for no more (`a7_sync::cases`), and a huge number would lock out every later library.
 const HIGHEST_VERSION: u32 = 99_999;
 const LARGEST_LIBRARY: usize = 256 * 1024;
@@ -1677,9 +1714,13 @@ impl Library {
         if json.len() > LARGEST_LIBRARY {
             return Err("the library is too large".into());
         }
-        let library: Library = serde_json::from_str(json).map_err(|e| format!("this isn't a library: {e}"))?;
-        if library.format != FORMAT {
+        let mut library: Library = serde_json::from_str(json).map_err(|e| format!("this isn't a library: {e}"))?;
+        if !(OLDEST_FORMAT..=FORMAT).contains(&library.format) {
             return Err(format!("the library has format {}, not {FORMAT}", library.format));
+        }
+        // A later app may have more drawings. Without one a step is still worth reading.
+        for step in library.cards.iter_mut().filter_map(|card| card.text.as_mut()).flat_map(|text| &mut text.steps) {
+            step.picture = step.picture.take().filter(|name| PICTURES.contains(&name.as_str()));
         }
         if !(1..=HIGHEST_VERSION).contains(&library.version) {
             return Err(format!("the library has the version {}", library.version));
@@ -1946,17 +1987,18 @@ impl Card {
             None if self.finding.is_empty() => return Some("has no words".into()),
             None => {}
             Some(text) => {
-                let empty = |b: &Both| b.en.trim().is_empty() || b.ar.trim().is_empty();
-                if [&text.title, &text.meaning].into_iter().chain(&text.steps).any(empty) {
+                let steps = text.steps.iter().map(|one| (&one.en, &one.ar));
+                let texts = [&text.title, &text.meaning].map(|both| (&both.en, &both.ar)).into_iter().chain(steps);
+                if texts.clone().any(|(en, ar)| en.trim().is_empty() || ar.trim().is_empty()) {
                     return Some("isn't in both languages".into());
                 }
                 if text.steps.len() > MOST_STEPS {
                     return Some(format!("has more than {MOST_STEPS} steps"));
                 }
                 let (title, meaning, step) = LONGEST;
-                let steps = text.steps.iter().map(|both| (both, step));
-                for (both, most) in [(&text.title, title), (&text.meaning, meaning)].into_iter().chain(steps) {
-                    for words in [&both.en, &both.ar] {
+                let most = [title, meaning].into_iter().chain(std::iter::repeat(step));
+                for ((en, ar), most) in texts.zip(most) {
+                    for words in [en, ar] {
                         if words.chars().count() > most {
                             return Some(format!("has a text with more than {most} letters"));
                         }
@@ -2021,14 +2063,18 @@ pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value
         "tell": card.tell,
         "covers": covers.map(|f| &f["finding_id"]).collect::<Vec<_>>(),
         "goal": goal,
-        "text": card.text.as_ref().map(CardText::to_json),
+        "text": card.text.as_ref().map(|text| text.to_json(library.format)),
     }))
 }
 
 impl CardText {
-    fn to_json(&self) -> Value {
+    /// A step of a card from before the drawings has no word about one: then A5 looks for one.
+    fn to_json(&self, format: u32) -> Value {
         let both = |b: &Both| json!({"en": b.en, "ar": b.ar});
-        let steps: Vec<Value> = self.steps.iter().map(both).collect();
+        let drawn = |s: &Step| json!({"en": s.en, "ar": s.ar, "picture": s.picture});
+        let plain = |s: &Step| json!({"en": s.en, "ar": s.ar});
+        let steps: Vec<Value> =
+            if format == OLDEST_FORMAT { self.steps.iter().map(plain).collect() } else { self.steps.iter().map(drawn).collect() };
         json!({"title": both(&self.title), "meaning": both(&self.meaning), "steps": steps})
     }
 }
@@ -2112,7 +2158,7 @@ pub fn nearly(signs: &[String]) -> Vec<Value> {
 /// One card as a verdict's "text", for the helper's suggestion.
 pub fn card_text(id: &str) -> Option<Value> {
     let library = LIBRARY.now();
-    library.cards.iter().find(|card| card.id == id)?.text.as_ref().map(CardText::to_json)
+    library.cards.iter().find(|card| card.id == id)?.text.as_ref().map(|text| text.to_json(library.format))
 }
 
 /// All the fixed words, for the server.
@@ -2122,6 +2168,7 @@ pub fn words() -> Value {
     json!({
         "format": FORMAT, "signs": SIGNS[..], "problems": PROBLEMS[..], "brands": BRANDS, "families": FAMILIES, "who": WHO,
         "sure": SURE, "places": PLACES, "questions": questions, "tell": TELL, "restart_helps": RESTART_HELPS,
+        "pictures": PICTURES,
     })
 }
 

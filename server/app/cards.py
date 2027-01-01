@@ -96,7 +96,9 @@ def write(cards: list[dict], version: int, file_format: int) -> bytes:
         else:
             both = lambda b: f'{{"en": {one(b["en"])}, "ar": {one(b["ar"])}}}'
             lines += ['   "text": {', f'     "title": {both(text["title"])},', f'     "meaning": {both(text["meaning"])},']
-            steps = ",\n".join(f"       {both(step)}" for step in text["steps"])
+            # The words first, then what a newer format brings along.
+            whole = lambda s: ", ".join(f"{one(k)}: {one(s[k])}" for k in ["en", "ar", *(k for k in s if k not in ("en", "ar"))])
+            steps = ",\n".join(f"       {{{whole(step)}}}" for step in text["steps"])
             lines.append(f'     "steps": [\n{steps}\n     ]}}}}' if steps else '     "steps": []}}')
         parts.append("\n".join(lines))
     head = f'{{\n"format": {file_format},\n"version": {version},\n"cards": [\n'
