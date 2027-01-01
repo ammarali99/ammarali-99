@@ -199,13 +199,32 @@ async function unseen(p) {
   assert(files.length > 2 && !forms.some((form) => seen.includes(form)), "the password is somewhere");
 }
 
+/* ---- The auto fix run ---- */
+const RUNS = "الإصلاح التلقائي يعمل";
+/** A fault for which the app offers a run. The light isn't red. */
+async function offered(facts) {
+  const p = await checked(facts);
+  await p.key("answer-light-fine");
+  await p.says(COMPANY);
+  await p.waitForSelector('[data-k="big-auto"]:enabled');
+  return p;
+}
+const runs = (p, from) => p.engine.events.slice(from).filter((e) => e.type === "run").map((e) => e.run);
+/** Waits for the end of the run, and for the page to be at rest. */
+async function ends(p, from, kind) {
+  const { run } = await p.engine.until((e) => e.type === "run" && e.run.end, from);
+  assert.equal(run.end.kind, kind, JSON.stringify([run.end, run.steps.map((s) => [s.id, s.state, s.said?.en, (s.picked || []).map((x) => [x.id, x.state, x.said?.en])])]));
+  await p.engine.done(from);
+  await p.waitForFunction(() => !isBusy());
+}
+
 /* ---- What to try next: whole stories, with everything that the customer sees ---- */
 const ACCESS = { location: "granted", wifi: { ssid: "MyHome" } }; // The app knows the Wi-Fi's name.
 const RED = "Is the LOS light on the fibre box red?", LIGHT = "Yes, red / No / I can't find it", AGAIN = "Check again", STEPS = "Show me step by step", END = "There's nothing left to try here", LETTER = "Message for the company";
 /** The heading, what to try next, "?" if that's only a guess, and the button or the answers. */
 const seen = (p) => p.evaluate(() => {
   const text = (n) => (n ? n.textContent.replaceAll("\u2060", "").replace(/[\u2068\u2069]/g, "") : null), one = (s) => document.querySelector(`#panel ${s}`);
-  const next = one(".next"), own = one('[data-k="next"]'), answers = [...document.querySelectorAll("#panel .answers button")], bigs = document.querySelectorAll("#panel .big");
+  const next = one(".next"), own = one('[data-k="next"]'), answers = [...document.querySelectorAll("#panel .answers button")], bigs = document.querySelectorAll('#panel .big:not([data-k="big-auto"])'); // The auto fix has tests of its own.
   const button = answers.length ? answers.map(text).join(" / ") : bigs.length === 1 ? text(bigs[0]) : `${bigs.length} big buttons`;
   const step = next ? text(next.querySelector("h2")) : own ? text(one("#asked")) || button : null;
   return [text(one("h1")), step && next && /Perhaps/.test(text(next.querySelector(".group"))) ? `${step}?` : step, button];
@@ -232,7 +251,7 @@ async function checksAgain(p, facts) {
 }
 /** Goes to the phone's settings and comes back. */
 async function visits(p, facts) {
-  await p.click("#panel .big");
+  await p.click('#panel .big:not([data-k="big-auto"])');
   await p.click("dialog .big");
   await p.engine.until((e) => e.waiting && !e.told);
   await sleep(150);
@@ -1158,6 +1177,129 @@ const TESTS = {
     assert(!panel.includes("افصل"), panel);
     return p;
   },
+  async "auto fix: the router is restarted, with its password, and that solved it"() {
+    const p = await offered(stuck()), from = p.engine.events.length;
+    await p.key("big-auto");
+    await p.says("هل تريد بدء الإصلاح التلقائي؟");
+    await p.fill('[data-k="router-password"]', SECRET);
+    await p.click("dialog .big");
+    await p.says(RUNS);
+    await p.waitForSelector('[data-step="restart_router"][data-state="now"]');
+    await p.says("تم حل المشكلة");
+    await p.engine.done(from);
+    await p.waitForSelector("text=أُعيد تشغيل الراوتر وعاد الإنترنت");
+    assert.deepEqual([p.engine.router, runs(p, from).at(-1).end.kind, runs(p, from).at(-1).end.by_step], [["login admin", "restart"], "solved", "do:restart_router"]);
+    assert.deepEqual([p.engine.calls[0], p.engine.calls.at(-1)], [["awake", "on"], ["awake", "off"]]);
+    await unseen(p);
+    await p.key("big-main");
+    await p.says(FINE);
+    return p;
+  },
+  async "auto fix: nothing helps, and then the person looks at the wires before calling"() {
+    const p = await offered(stuck({}, false)), from = p.engine.events.length;
+    await p.key("big-auto");
+    await p.says("هل تريد بدء الإصلاح التلقائي؟");
+    await p.fill('[data-k="router-password"]', SECRET);
+    await p.click("dialog .big");
+    await p.says(RUNS);
+    await ends(p, from, "only_you");
+    const last = runs(p, from).at(-1);
+    assert.deepEqual(last.steps.map((s) => [s.id, s.state]), [["restart_router", "no"], ["ai", "no"]]);
+    assert(last.steps[1].picked.some((s) => s.id === "wait:line" && s.state === "no"), JSON.stringify(last.steps[1].picked));
+    assert.equal(p.engine.router.filter((x) => x === "restart").length, 1);
+    await p.waitForSelector("text=الخطوة التالية عليك");
+    await p.key("fold-run");
+    await p.waitForSelector("#panel [data-step]");
+    assert(!(await p.panel()).includes("تم حل"));
+    assert(await p.locator('#panel [data-k$="-message"]').count(), "the message for the company is there");
+    await unseen(p);
+    return p;
+  },
+  async "auto fix: without the restart, and the line comes back while the app watches"() {
+    const p = await offered(stuck()), from = p.engine.events.length;
+    await p.key("big-auto");
+    await p.says("هل تريد بدء الإصلاح التلقائي؟");
+    await p.fill('[data-k="router-password"]', SECRET);
+    await p.key("second-without");
+    await p.waitForSelector('[data-step="wait:line"][data-state="now"]');
+    p.engine.write({ facts: phone({ validated: false }, ROUTER) }); // The internet is back, and Android notices it a moment later.
+    await sleep(700);
+    p.engine.write({ facts: phone({}, ROUTER) });
+    await ends(p, from, "solved");
+    await p.says("تم حل المشكلة");
+    await p.waitForSelector("text=عاد الإنترنت من نفسه");
+    assert.deepEqual([p.engine.router, runs(p, from).at(-1).steps[0].state], [[], "skipped"]);
+    await unseen(p); // Also a password that was typed and then not used.
+    return p;
+  },
+  async "auto fix: a router that the app can't restart has one question and no password"() {
+    const p = await offered(phone({ validated: false }, DOWN)), from = p.engine.events.length;
+    await p.key("big-auto");
+    await p.says("هل تريد بدء الإصلاح التلقائي؟");
+    assert.equal(await p.locator('dialog input, [data-k="second-without"]').count(), 0);
+    await p.click("dialog .second");
+    await p.engine.done(from);
+    await p.waitForSelector('[data-k="big-auto"]:enabled');
+    assert.equal(runs(p, from).length, 0, "no means that nothing starts");
+    const again = p.engine.events.length;
+    await p.key("big-auto");
+    await p.says("هل تريد بدء الإصلاح التلقائي؟");
+    await p.click("dialog .big");
+    await ends(p, again, "company");
+    assert.equal(p.engine.router.length, 0);
+    return p;
+  },
+  async "auto fix: stopped while it watches, and while the router restarts"() {
+    let p = await offered(stuck()), from = p.engine.events.length;
+    await p.key("big-auto");
+    await p.says("هل تريد بدء الإصلاح التلقائي؟");
+    await p.key("second-without");
+    await p.waitForSelector('[data-step="wait:line"][data-state="now"]');
+    await p.key("second-run-stop");
+    await ends(p, from, "stopped");
+    await p.waitForSelector("text=أوقفت الإصلاح التلقائي");
+    assert.deepEqual([p.wrong, p.engine.router], [[], []]);
+    await p.end();
+    p = await offered(stuck({ states: ["silent"] }));
+    from = p.engine.events.length;
+    await p.key("big-auto");
+    await p.says("هل تريد بدء الإصلاح التلقائي؟");
+    await p.fill('[data-k="router-password"]', SECRET);
+    await p.click("dialog .big");
+    for (const end = Date.now() + 20000; !p.engine.router.includes("restart") && Date.now() < end; await sleep(20));
+    await p.key("second-run-stop");
+    await ends(p, from, "stopped");
+    await p.waitForSelector("text=قد يكون الراوتر ما زال يعيد التشغيل");
+    assert.deepEqual(p.engine.router, ["login admin", "restart"]);
+    await unseen(p);
+    return p;
+  },
+  async "auto fix: the app is killed in it, and goes on when it's opened again"() {
+    const old = await offered(stuck({ states: ["silent"] }));
+    await old.key("big-auto");
+    await old.says("هل تريد بدء الإصلاح التلقائي؟");
+    await old.fill('[data-k="router-password"]', SECRET);
+    await old.click("dialog .big");
+    for (const end = Date.now() + 20000; !old.engine.router.includes("restart") && Date.now() < end; await sleep(20));
+    await sleep(300);
+    await old.end();
+    const p = await open(stuck({ states: [...Array(25).fill("silent"), "back"] }), { folder: old.engine.folder });
+    await p.says(RUNS);
+    await ends(p, 0, "solved");
+    await p.says("تم حل المشكلة");
+    assert.deepEqual([old.engine.router, p.engine.router], [["login admin", "restart"], []], "never a second restart");
+    await unseen(p);
+    return p;
+  },
+  async "auto fix: isn't offered where the app can't do anything"() {
+    for (const name of ["airplane mode", "sign-in page", "the phone keeps the app offline", "address from another network", "too far from a silent router", "Private DNS is broken", "the hotspot of another phone", "healthy"]) {
+      const p = await checked(STORIES[name][0]);
+      assert.equal(await p.locator('[data-k="big-auto"]').count(), 0, name);
+      assert.deepEqual(p.wrong, []);
+      await p.end();
+    }
+    return checked(STORIES.healthy[0]);
+  },
   async "a router that isn't answering yet isn't marked as broken"() {
     const p = await checked(phone({ validated: false }, DOWN, SILENT));
     await p.says("الراوتر لا يستجيب بعد");
@@ -1175,7 +1317,7 @@ for (const [name, [facts, title, place, what]] of Object.entries(STORIES)) {
     assert.deepEqual([sub.length, sub.every((s) => s.includes(what))], [what ? 1 : 0, true], sub.join());
     const mark = await p.evaluate(() => (document.querySelector("#break").classList.contains("off") ? "" : faultOf(way())));
     assert.equal(mark, place);
-    const bigs = await p.locator("#panel .big").count(), answers = await p.locator("#panel .answers button").count();
+    const bigs = await p.locator('#panel .big:not([data-k="big-auto"])').count(), answers = await p.locator("#panel .answers button").count();
     assert(answers ? answers > 1 && bigs <= 1 : bigs === 1, "one thing to do, or one question");
     if (title === FINE) {
       assert.equal(await p.locator("#panel .note, #stops .bad").count(), 0, "calm");

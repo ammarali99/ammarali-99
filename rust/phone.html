@@ -1394,11 +1394,11 @@ function verdictPanel(p, text) {
   const back = v.answered && v.answered !== "goal" && link(t("change_answer"), () => tell(v.answered, null));
   const restarts = button && a.kind === "restart", guide = () => go("guide", { id: p.finding_id, i: 0 });
   if (nextStep(p)) {
-    return [blame(p), para(text), any && fold(t("why_so"), "why", signs(p)), blocked(p), runPanel(p), advice(p), button && !(restarts && nextStep(p).action === "restart_router") && second(a.label, a.click, { icon: a.icon, k: a.kind, disabled: isBusy() }),
+    return [blame(p), para(text), runPanel(p), any && fold(t("why_so"), "why", signs(p)), blocked(p), advice(p), button && !(restarts && nextStep(p).action === "restart_router") && second(a.label, a.click, { icon: a.icon, k: a.kind, disabled: isBusy() }),
       p.steps.length > 0 && link(t("guide"), guide), !isEnd(p) && messageButton(p), back];
   }
   if (!q) {
-    return [blame(p), para(text), any && signs(p, 3), blocked(p), runPanel(p), button && nextLine(p), actionButton(p), restarts && p.steps.length > 0 && second(t("guide"), guide, { k: "guide" }), messageButton(p), back];
+    return [blame(p), para(text), runPanel(p), any && signs(p, 3), blocked(p), button && nextLine(p), actionButton(p), restarts && p.steps.length > 0 && second(t("guide"), guide, { k: "guide" }), messageButton(p), back];
   }
   const allow = q.id === "home_seen" && phone && (phone.permissions || {}).wifi_name === "ask" && link(t("look_itself"), () => send({ do: "ask_permission", what: "wifi_name" }));
   return [blame(p), para(text), runPanel(p), nextLine(p), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), !restarts && button,

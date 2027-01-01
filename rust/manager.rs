@@ -2132,9 +2132,14 @@ const RUN_STEPS: usize = 6;
 const RUN_LIMIT: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 /// A run that was cut off longer ago than this doesn't go on.
 const RUN_AGE: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
-/// Where the phone can do nothing by itself: a switch or a card in the phone, the company's line, a
-/// network of somebody else. VPN: then nothing is seen of the router.
-const NOT_ALONE: [&str; 14] = [
+/// Where the phone can do nothing by itself: a setting or a card in the phone, the distance to the
+/// router, the company's line, a network of somebody else. VPN: then nothing is seen of the router.
+const NOT_ALONE: [&str; 19] = [
+    "kept_out",
+    "fixed_address",
+    "private_dns",
+    "choose_goal",
+    "too_far",
     "airplane",
     "vpn",
     "home_wifi_off",
