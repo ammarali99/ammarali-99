@@ -250,6 +250,10 @@ of what's possible (`choices`) and picks one (`pick`). It works on every phone, 
   also be a download of 2.6 GB. `tests/ai/try_model.py` compares any other one, and only `pick` would be replaced.
 - **For training a smaller one**, `ai1_advisor --prompt -` turns situations into the very text that a model gets on the phone.
   `tests/ai/prompts.jsonl` has 22 of them. Nothing in the app uses it yet.
+- **The training** is in `tests/ai/train/`: `simulate.py` invents faults in homes, and `train.py` trains FunctionGemma 270M with
+  them and makes the phone's file. The workflow `AI training` does all of it, by hand, and says whether the model passed. All the
+  chances in `simulate.py` are our guesses, so a model learns no more than those. By the 20 held-out situations, even the
+  simulator itself picks well in only 13, where the rule has 17. `e2b_colab.ipynb` does the same for the large model.
 
 ### Learning from cases
 

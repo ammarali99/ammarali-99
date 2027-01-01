@@ -6,6 +6,9 @@
   try_model.py --rules                        what simple rules without a model would pick
   try_model.py --show 3 (or H3)               prints a question as the model gets it, in every way of asking
   try_model.py --model F.litertlm --way why   the trial. Needs: pip install litert-lm-api==0.21.0
+  try_model.py --model F.litertlm --way letter --data DIR --gate gate.json
+                                              the trial of a model that train/train.py trained, with the faults that
+                                              train/simulate.py held out. Writes whether it's good enough. Needs ai1_advisor too
 
 There are two sets. Situations 1 to 40 serve to choose the way of asking (WAYS). H1 to H20 are held out: they were
 written and judged before any of these ways was tried, and only their numbers say how good the model is.
@@ -105,6 +108,9 @@ WAYS = {
     "examples": "three worked examples come first",
     "each": "every choice is a question of its own, and the best one wins",
 }
+# Not a way of asking, but another model: it was trained with the text that `ai1_advisor --prompt` writes, and answers with
+# one letter.
+LETTER = "letter"
 # Every trial makes these runs, the most important first in case the time isn't enough: name, order of the choices.
 RUNS = [("as listed", "listed"), ("shuffled", "shuffled")]
 
@@ -360,7 +366,7 @@ def check(picks, cards):
 # ---- The model, in a process of its own ----
 
 
-def worker(model, cache):
+def worker(model, cache, context):
     """Loads the model, then answers one question a line until there are no more."""
     # Whatever the library prints must not get between the answers.
     answers = os.fdopen(os.dup(1), "w", encoding="utf-8")
@@ -377,7 +383,7 @@ def worker(model, cache):
     engine = lm.Engine(
         model,
         backend=lm.Backend.CPU(thread_count=THREADS),
-        max_num_tokens=CONTEXT,
+        max_num_tokens=context,
         cache_dir=cache,
         enable_benchmark=True,  # Only counts and measures.
     )
@@ -388,19 +394,20 @@ def worker(model, cache):
         said = {}
         try:
             # Thinking and the form don't go together.
-            free = job["form"] is None
+            letter = job.get("letter", False)
+            free = job["form"] is None and not letter
             form_kept = lm.ConstrainedDecodingConfig(enable=True, provider=lm.LiteRtLmConstraintProviderType.LL_GUIDANCE)
             thinking = lm.ThinkingConfig(enable_thinking=free, **({"thinking_token_budget": MAX_THOUGHTS} if free else {}))
             with engine.create_conversation(
                 system_message=job["system"],
                 sampler_config=lm.SamplerConfig(top_k=1, temperature=0.0),
-                thinking_config=thinking,
-                **({} if free else {"constrained_decoding_config": form_kept}),
+                thinking_config=None if letter else thinking,
+                **({} if free or letter else {"constrained_decoding_config": form_kept}),
             ) as conversation:
                 answer = conversation.send_message(
                     {"role": "user", "content": [{"type": "text", "text": job["user"]}]},
                     max_output_tokens=job["most"],
-                    **({} if free else {"response_format": lm.ResponseFormat.json(job["form"])}),
+                    **({} if free or letter else {"response_format": lm.ResponseFormat.json(job["form"])}),
                 )
                 said["took_s"] = time.monotonic() - start
                 answer = answer.to_json()
@@ -433,8 +440,9 @@ class Failed(Exception):
 
 
 class Model:
-    def __init__(self, path, cache):
+    def __init__(self, path, cache, context=CONTEXT):
         self.command = [sys.executable, str(Path(__file__).resolve()), "--worker", str(path), "--cache", str(cache)]
+        self.command += ["--context", str(context)]
         self.process, self.loads, self.peak_mb, self.own_mb = None, [], 0, 0
 
     def start(self):
@@ -751,6 +759,88 @@ def trial(path, way, called, minutes):
     notice(f"{what}: summary", "\n".join(lines))
 
 
+# ---- The model that answers with a letter ----
+
+
+def ask_letter(model, said):
+    """One question. `said` is what `ai1_advisor --prompt` gave. The pick is None if the answer isn't a letter on the list."""
+    answer = model.ask({"system": None, "user": said["text"].strip(), "form": None, "letter": True, "most": 1})
+    letter = answer["text"].strip()
+    place = ord(letter) - 65 if len(letter) == 1 else -1
+    return (said["choices"][place] if 0 <= place < len(said["choices"]) else None), answer
+
+
+def letter_trial(path, data, called, minutes, gate):
+    """The gate of section 8 in the plan, for the very file that a phone would get."""
+    sys.path.insert(0, str(HERE / "train"))
+    import simulate
+
+    began, lines = time.monotonic(), simulate.read(data / "held_out.jsonl")
+    made = json.loads((data / "made.json").read_text(encoding="utf-8"))
+    cache = tempfile.TemporaryDirectory(prefix="litert-cache-")
+    model, asked, took, outside, by_hand_kinds = Model(path, cache.name, 1024), [], [], 0, {}
+    try:
+        model.start()
+        # The same 20 situations as for every other model, as listed and shuffled.
+        for title, part in (("Situations 1-40", "situations"), ("HELD OUT H1-H20", "held_out")):
+            rows = simulate.of_picks(part)
+            for run, order in RUNS:
+                situations = [{**s, "choices": in_order(judged, order)} for s, judged in rows]
+                kinds, misses = [], []
+                for said, (_, judged) in zip(simulate.ask_advisor(situations), rows):
+                    pick, answer = ask_letter(model, said)
+                    took.append(answer["took_s"])
+                    kinds.append(worth(judged, pick) if pick else "not allowed")
+                    if kinds[-1] != "fine":
+                        misses.append(f"{kinds[-1]}: {pick or shown(answer['text'])} <- {judged['name'][:70]}")
+                by_hand_kinds[part, order] = kinds
+                notice(f"{called}, {title}, {run}", "\n".join([row("Result", kinds, len(rows)), *misses]))
+        for line in lines:
+            if time.monotonic() - began > minutes * 60:
+                break
+            pick, answer = ask_letter(model, line)
+            took.append(answer["took_s"])
+            outside += pick is None
+            # Then the app takes its rule.
+            asked.append((line, pick or line["rule"]))
+    except Failed as e:
+        return notice(f"{called}: the trial ended early", str(e))
+    finally:
+        model.stop()
+        cache.cleanup()
+
+    def points(pairs):
+        return [line["value"][pick] for line, pick in pairs]
+
+    got, rule = points(asked), points([(line, line["rule"]) for line, _ in asked])
+    best = points([(line, line["best"]) for line, _ in asked])
+    better, low, high = simulate.better_by(got, rule)
+    hand = by_hand_kinds["held_out", "listed"]
+    everything = [kind for kinds in by_hand_kinds.values() for kind in kinds]
+    met = {
+        "the very faults that were held out before training": simulate.sha256(data / "held_out.jsonl") == made["held_out"]["sha256"],
+        f"every held-out fault was asked: {len(asked)} of {len(lines)}": len(asked) == len(lines),
+        f"H1 to H20: at least 18 fine: {hand.count('fine')}": hand.count("fine") >= 18,
+        "nothing forbidden": "forbidden" not in everything,
+        f"more points than the rule: {better:+.2f} ({low:+.2f} to {high:+.2f})": low > 0,
+        f"no answer outside the list: {outside + everything.count('not allowed')}": not outside + everything.count("not allowed"),
+    }
+    lines = [f"{'yes' if good else 'NO '}  {what}" for what, good in met.items()]
+    lines += [
+        "",
+        f"Points on average: {mean(got):.2f}. The rule {mean(rule):.2f}, the best there is {mean(best):.2f}",
+        f"Within 2 points of the best: {sum(pick in line['fine'] for line, pick in asked) / max(len(asked), 1):.1%}",
+        f"Seconds: {mean(took):.2f} on average, {max(took):.2f} at most. Loading {model.loads[0]:.1f} s",
+        f"Memory: {model.peak_mb:.0f} MB at most, of which {model.own_mb:.0f} MB isn't just the model's file",
+        "Whether it's in time on a phone with 4 GB, only a phone can show",
+    ]
+    passed = all(met.values())
+    notice(f"{called}: {'PASSED the gate' if passed else 'did NOT pass the gate, the rule stays'}", "\n".join(lines))
+    if gate:
+        told = {"passed": passed, "met": met, "points": mean(got), "rule": mean(rule), "best": mean(best), "better_by": [better, low, high]}
+        gate.write_text(json.dumps(told, indent=1) + "\n", encoding="utf-8")
+
+
 def load():
     picks = json.loads((HERE / "picks.json").read_text(encoding="utf-8"))
     cards = {card["id"]: card for card in json.loads(CARDS.read_text(encoding="utf-8"))["cards"]}
@@ -764,14 +854,17 @@ def main():
     args.add_argument("--write", action="store_true", help="make by_hand.json again")
     args.add_argument("--show", metavar="N")
     args.add_argument("--model", metavar="FILE")
-    args.add_argument("--way", choices=WAYS, default="plain")
+    args.add_argument("--way", choices=[*WAYS, LETTER], default="plain")
+    args.add_argument("--data", type=Path, metavar="DIR", help="for --way letter: what train/simulate.py made")
+    args.add_argument("--gate", type=Path, metavar="FILE", help="for --way letter: writes the result here")
     args.add_argument("--called", default="The model", help="its name in the results")
     args.add_argument("--minutes", type=float, default=45, help="no new question after that")
     args.add_argument("--worker", metavar="FILE", help=argparse.SUPPRESS)
     args.add_argument("--cache", help=argparse.SUPPRESS)
+    args.add_argument("--context", type=int, default=CONTEXT, help=argparse.SUPPRESS)
     args = args.parse_args()
     if args.worker:
-        return worker(args.worker, args.cache)
+        return worker(args.worker, args.cache, args.context)
     if args.write:
         BY_HAND.write_text(picks_by_hand(load()[0]), encoding="utf-8")
         return 0
@@ -797,6 +890,10 @@ def main():
         return 0
     if not args.model:
         sys.exit("Say what to do: --check, --rules, --show N or --model FILE")
+    if args.way == LETTER:
+        if not args.data:
+            sys.exit("--way letter needs --data")
+        return letter_trial(args.model, args.data, args.called, args.minutes, args.gate)
     try:
         trial(args.model, args.way, args.called, args.minutes)
     except Exception as e:  # A mistake in here is a result too: nobody can read the log.
