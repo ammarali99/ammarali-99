@@ -2010,7 +2010,7 @@ mod tests {
                         });
                         let pick = pick.clone();
 
-                        assert!(checks < 9, "{}: {} {:?} never ends", case["name"], k.answers, k.picked);
+                        assert!(checks < 12, "{}: {} {:?} never ends", case["name"], k.answers, k.picked);
                         let mut later = k.answers.clone();
                         later.as_object_mut().map(|answers| answers.remove("restarted"));
                         let next = Story {

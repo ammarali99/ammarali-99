@@ -816,7 +816,8 @@ function finish(before) {
     toast(t("undone"));
   }
   if (state && state.report) {
-    wasBroken = state.report.status !== "good";
+    const top = unsolved()[0]; // If only the person saw a fault, the app can't say that it's over.
+    wasBroken = state.report.status !== "good" && !(top && top.verdict && top.verdict.answered === "trouble");
   }
   if (!ended && (!checked || state && state.report && state.report.status === "good")) {
     news = null;
@@ -1391,6 +1392,7 @@ function panel() {
   return [...notes(), ...followUp("first"), heading(title), ...(top && top.verdict ? verdictPanel(top, text) : [what && el("h2", {}, what), para(text), top && actionButton(top)]), top && link(t("about"), () => go("problem", { id: top.finding_id })),
     others.length > 0 && el("h2", { class: "group" }, t("also")), others.length > 0 && list(others),
     top ? !checksNow(top) && checkButton(t("again"), false) : checkButton(t("again")), other,
+    !top && report.trouble && second(t("still_wrong"), () => showSheet({ name: "trouble" }), { k: "trouble" }),
     checkedAt,
     solved.length > 0 && fold(`${t("solved_list")} (${solved.length})`, "solved", list(solved)), info.length > 0 && fold(`${t("good_to_know")} (${info.length})`, "info", list(info)),
     row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share"), askCompany(), offerModel(), ...followUp("under")];
@@ -1416,7 +1418,7 @@ function verdictPanel(p, text) {
   const allow = q.id === "home_seen" && phone && (phone.permissions || {}).wifi_name === "ask" && link(t("look_itself"), () => send({ do: "ask_permission", what: "wifi_name" }));
   return [blame(p), para(text), runPanel(p), nextLine(p), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), q.id === "light" && drawing("los_light"), para(say(q.about), "soft"), !restarts && button,
     el("div", { class: "choice answers", role: "group", "aria-label": say(q.text) }, q.answers.map((o) => el("button", { "data-k": `answer-${q.id}-${o.id}`, click: () => tell(q.id, o.id) }, say(o.text)))),
-    blocked(p), restarts && second(a.label, a.click, { k: "restart", disabled: isBusy() }), restarts && p.steps.length > 0 && link(t("guide"), guide), allow, back, a && !button && second(a.label, a.click, { k: "guide" }), any && fold(t("why_so"), "why", signs(p))];
+    blocked(p), restarts && second(a.label, a.click, { k: "restart", disabled: isBusy() }), restarts && p.steps.length > 0 && link(t("guide"), guide), ["others", "paid"].includes(q.id) && messageButton(p), allow, back, a && !button && second(a.label, a.click, { k: "guide" }), any && fold(t("why_so"), "why", signs(p))];
 }
 
 function outcomePanel() {
@@ -1918,6 +1920,18 @@ function runPanel(p) {
   return run && (end || run.can) && el("section", { class: run.can ? "run offers" : "run" }, end && say(news) !== say(end.text) && para(say(end.text)), end && fold(t("run_did"), "run", runList(run)),
     run.can && big(t("run_start"), () => start({ do: "auto", finding_id: p.finding_id }), { k: "auto", disabled: isBusy() }));
 }
+
+/* ---- Nothing was found, but the person knows that something is wrong ---- */
+Object.assign(WORDS.en, { still_wrong: "Something is still wrong" });
+Object.assign(WORDS.ar, { still_wrong: "ما زالت هناك مشكلة" });
+SHEETS.trouble = () => {
+  const q = state && state.report && state.report.trouble;
+  if (!q || isOld()) {
+    sheet = null;
+    return null;
+  }
+  return [heading(say(q.text)), el("div", { class: "choice answers", role: "group", "aria-label": say(q.text) }, q.answers.map((o) => el("button", { "data-k": `answer-trouble-${o.id}`, click: () => { sheet = null; tell("trouble", o.id); draw(); } }, say(o.text)))), link(t("close"), goBack)];
+};
 
 /* ---- The internet company: its name, and "Is this your company?" ---- */
 Object.assign(WORDS.en, { co_ask: "Is this your company?", co_from: "Your internet address belongs to it. If you pay a shop or an agent, it's the company they get the internet from.", co_yes: "Yes, that's it", co_other: "No, another one",

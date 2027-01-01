@@ -194,6 +194,10 @@ async function readyToRestart(facts, options) {
   const p = await checked(facts, options);
   await p.key("answer-light-fine");
   await p.says(COMPANY);
+  assert((await p.textContent('[data-k="second-restart"]')).includes(RESTART), "also before the next answer");
+  await sleep(1600); // Two taps in a row count as one.
+  await p.key("answer-others-unknown");
+  await p.waitForSelector('#panel [data-k="big-main"]');
   assert((await p.textContent('[data-k="big-main"]')).includes(RESTART));
   return p;
 }
@@ -257,7 +261,8 @@ const AI = "المساعد الذكي";
 
 /* ---- What to try next: whole stories, with everything that the customer sees ---- */
 const ACCESS = { location: "granted", wifi: { ssid: "MyHome" } }; // The app knows the Wi-Fi's name.
-const RED = "Is the LOS light on the fibre box red?", LIGHT = "Yes, red / No / I can't find it", AGAIN = "Check again", STEPS = "Show me step by step", END = "There's nothing left to try here", LETTER = "Message for the company";
+const RED = "Is the LOS light on the fibre box red?", LIGHT = "Yes, red / No / I can't find it / No light at all / I have a dish on the roof", OTHERS = "Do others near you have internet now?", NEARBY = "No, nobody / Yes / I don't know", AGAIN = "Check again", STEPS = "Show me step by step", END = "There's nothing left to try here", LETTER = "Message for the company";
+const TROUBLES = [["slow", "The app saw nothing slow just now"], ["some", "The internet works, but not for this app or site"], ["join", "A device can't join your Wi-Fi"]];
 /** The heading, what to try next, "?" if that's only a guess, and the button or the answers. */
 const seen = (p) => p.evaluate(() => {
   const text = (n) => (n ? n.textContent.replaceAll("\u2060", "").replace(/[\u2068\u2069]/g, "") : null), one = (s) => document.querySelector(`#panel ${s}`);
@@ -877,6 +882,23 @@ const TESTS = {
     await p.says("It works again");
     return p;
   },
+  async "trouble: everything works, but the person knows better"() {
+    const p = await begins(phone(ACCESS));
+    await p.says("Everything works");
+    for (const [answer, title] of TROUBLES) {
+      await p.key("second-trouble");
+      await p.waitForSelector("dialog .answers");
+      assert.equal(await p.locator("dialog .answers button").count(), 6);
+      await p.key(`answer-trouble-${answer}`);
+      await p.says(title);
+      await everyWord(p, "en");
+      await sleep(1600);
+      await checksAgain(p);
+      await p.waitForSelector('#panel [data-k="second-trouble"]'); // What the person said was about the last check.
+    }
+    assert.equal(p.engine.events.filter((e) => e.type === "error").length, 0);
+    return p;
+  },
   async "next: the subscription isn't paid"() {
     const pay = phone({ ...NOTHING, captive: true }, DOWN, { captive_portal: { portal_detected: true, status_code: 302, error: null } }, UPNP("Up", "Connected", "100.64.3.2")), p = await begins(pay);
     await sees(p, "This network wants you to sign in first", "Open Wi-Fi settings", "Open Wi-Fi settings");
@@ -912,6 +934,9 @@ const TESTS = {
     assert.deepEqual([await next(p), await p.locator("#panel .answers").count()], [null, 1], "what was said before is gone");
     await p.key("answer-light-none");
     await p.says("الخط أو شركة الإنترنت");
+    await sleep(1600); // Two taps in a row count as one.
+    await p.key("answer-others-unknown");
+    await p.waitForSelector("#panel .next");
     for (const words of [/ربما:[^]*السلك/, /ربما:[^]*شركة الإنترنت/, /لم يبقَ شيء نجربه هنا/]) {
       p.state = await p.evaluate(() => state);
       const [, way, text] = await next(p);
@@ -929,13 +954,14 @@ const TESTS = {
     const p = await begins(merge(stuck({}, false), ACCESS));
     await sees(p, "No internet reaches your router", RED, LIGHT);
     await p.key("answer-light-fine");
-    await sees(p, "The problem is probably at your internet company", null, "Restart the router");
+    await sees(p, "The problem is probably at your internet company", null, NEARBY);
     const from = p.engine.events.length;
-    await p.key("big-main");
+    await p.key("second-restart");
     await p.fill('[data-k="router-password"]', SECRET);
     await p.click("dialog .big");
     await p.engine.until((e) => e.type === "visited" && e.status === "no-help", from);
     await p.engine.done(from);
+    await p.key("answer-others-unknown");
     await sees(p, "The problem is probably at your internet company", "The wire between the router and the fibre box is probably loose?", AGAIN);
     const wire = await p.innerText(".next");
     assert(!wire.includes("Unplug"), "that was just done");
@@ -954,10 +980,10 @@ const TESTS = {
     await p.says("Your phone says the internet works");
     await p.click('[data-k$="-check"]');
     await p.key("goal-home");
-    await sees(p, "A Wi-Fi you used before is in sight", null, "Open Wi-Fi settings");
+    await sees(p, "A Wi-Fi you used before is in sight", null, "It says wrong password / It tries and gives up / It joins and drops");
     await visits(p, out);
-    await sees(p, "Not solved yet", null, STEPS);
-    await p.click("#panel .second"); // Try again.
+    await sees(p, "A Wi-Fi you used before is in sight", null, "It says wrong password / It tries and gives up / It joins and drops");
+    await p.click('#panel .big:not([data-k="big-auto"])'); // Try again.
     await p.click("dialog .big");
     await sleep(300);
     p.engine.away(phone({ ...SEEN, wifi: { ssid: "MyHome" }, networks: around }));
@@ -979,6 +1005,9 @@ const TESTS = {
     await p.key("big-main");
     await sees(p, "No internet reaches your router", RED, LIGHT);
     await p.key("answer-light-none"); // The check after a visit was only a quick one.
+    await sees(p, "The line or the internet company", OTHERS, NEARBY);
+    await sleep(1600);
+    await p.key("answer-others-unknown");
     await sees(p, "The line or the internet company", "Check everything once more", AGAIN);
     await checksAgain(p);
     await sees(p, "The line or the internet company", "The wire between the router and the fibre box is probably loose?", AGAIN);
@@ -1017,6 +1046,8 @@ const TESTS = {
   },
   async "next: the mobile data is used up"() {
     const p = await begins(phone({ ...MOBILE, ...SIM, validated: false }, DOWN), "mobile");
+    await sees(p, "Mobile data gets nothing through", null, NEARBY);
+    await p.key("answer-others-unknown");
     await sees(p, "Mobile data gets nothing through", null, STEPS);
     await checksAgain(p);
     await sees(p, "Mobile data gets nothing through", END, LETTER);
@@ -1043,6 +1074,9 @@ const TESTS = {
     await checksAgain(p, merge(stuck({}, false), { ...ACCESS, network: "10" }));
     await sees(p, "No internet reaches your router", RED, LIGHT);
     await p.key("answer-light-none");
+    await sees(p, "The line or the internet company", null, NEARBY);
+    await sleep(1600);
+    await p.key("answer-others-unknown");
     await sees(p, "The line or the internet company", "The router has only just started?", AGAIN);
     await checksAgain(p);
     await sees(p, "The line or the internet company", "The wire between the router and the fibre box is probably loose?", AGAIN);
@@ -1081,7 +1115,7 @@ const TESTS = {
     const { newest, waiting, ask } = await help(p);
     assert.deepEqual([newest, waiting, ask], [null, [], false], "and the case is gone");
     await worksAgain(p, server, 24);
-    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=5"]]);
+    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=6"]]);
     return p;
   },
   async "helping: each answer, and one case taken out again"() {
@@ -1294,12 +1328,15 @@ const TESTS = {
     await unseen(p);
     return p;
   },
-  async "auto fix: the company refuses the router, and the message says so"() {
+  async "auto fix: the company refuses the router, so the app asks about the subscription"() {
     const p = await runs_with_password(stuck({ told: { line: "down", kind: "pppoe", why: "login_refused" } }));
     await p.click("dialog .big");
-    await ends(p, p.from, "company");
+    await ends(p, p.from, "only_you");
     assert.deepEqual(p.engine.router, ["login admin", "look"]);
     assert.deepEqual(await marks(p), ["good", "good", "bad", "unknown"]);
+    // "Is your subscription still running?" comes first, then the message.
+    await p.key("answer-paid-yes");
+    await p.waitForSelector('#panel [data-k$="-message"]');
     await unseen(p);
     return p;
   },
@@ -1363,7 +1400,7 @@ const TESTS = {
     await p.key("big-auto");
     await p.says("هل تريد بدء الإصلاح التلقائي؟");
     await p.click("dialog .big");
-    await ends(p, again, "company");
+    await ends(p, again, "only_you");
     assert.equal(p.engine.router.length, 0);
     return p;
   },
@@ -1433,7 +1470,7 @@ const TESTS = {
     await q.click("dialog .big");
     const { run } = await q.engine.until((e) => e.type === "run" && e.run.end, from);
     await q.engine.done(from);
-    assert.deepEqual([run.by, run.steps[1].text.en, run.steps[1].picked.map((s) => s.id).slice(0, 2)], ["test-1", "AI fix", ["wait:line", "check:full"]]);
+    assert.deepEqual([run.by, run.steps[1].text.en, run.steps[1].picked.map((s) => s.id).slice(0, 2)], ["test-1", "AI fix", ["wait:line", "do:restart_router"]]);
     assert(q.engine.thinks.length > 0 && q.engine.thinks.every((text) => text.startsWith("TASK ") && !/192\.168|[\u0600-\u06ff]/.test(text)), JSON.stringify(q.engine.thinks));
     await q.key("fold-run");
     await q.waitForSelector("text=إصلاح بالذكاء الاصطناعي");
@@ -1461,7 +1498,7 @@ const TESTS = {
     await q.click("dialog .big");
     const { run } = await q.engine.until((e) => e.type === "run" && e.run.end, from);
     await q.engine.done(from);
-    assert.deepEqual([run.by, run.steps[1].text.en, run.steps[1].picked.map((s) => s.id).slice(0, 2)], ["rules-1", "Smart fix", ["check:full", "wait:line"]]);
+    assert.deepEqual([run.by, run.steps[1].text.en, run.steps[1].picked.map((s) => s.id).slice(0, 2)], ["rules-2", "Smart fix", ["do:restart_router", "check:full"]]);
     assert(!q.engine.events.slice(from).some((e) => e.type === "error"));
     return q;
   },

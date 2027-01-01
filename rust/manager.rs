@@ -1955,6 +1955,8 @@ impl Manager {
 const SAME_FAULT: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 /// How long an answer also counts for the next check.
 const STILL_TRUE: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+/// The same for what the neighbours have: a cut for everybody is often over soon.
+const OTHERS_TRUE: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 /// After such an end the router can only be restarted by hand.
 const BY_HAND: [router::Trouble; 2] = [router::Trouble::NotUnderstood, router::Trouble::Refused];
 
@@ -2223,6 +2225,16 @@ impl Manager {
             && let Some(answer) = then["at_home"].as_str().filter(|answer| *answer != "no")
         {
             cache.write_answer(scan_id, "at_home", Some(answer))?;
+        }
+        if scan.discovery["internet"]["reachable"] == false {
+            // Nobody has to ask the neighbours at every check. Who checks again after "it ended" may have paid.
+            let others = then["others"].as_str().filter(|_| within(&last.scanned_at, &scan.scanned_at, OTHERS_TRUE));
+            let paid = then["paid"].as_str().filter(|answer| *answer != "ended");
+            for (question, answer) in [("others", others), ("paid", paid)] {
+                if answer.is_some() {
+                    cache.write_answer(scan_id, question, answer)?;
+                }
+            }
         }
         if scan.discovery["internet"]["reachable"] == false
             && !off_wifi(&scan.discovery)
@@ -5603,7 +5615,8 @@ mod tests {
         let id = state["report"]["scan_id"].as_i64().unwrap();
         h.m.tell(id, "light", Some("none")).ok().unwrap();
         let state = h.m.state().unwrap();
-        assert_eq!(suggested(&state), ("do:restart_router", true, "company"));
+        // The card asks whether others have internet. The restart is still first, as it solves the most.
+        assert_eq!(suggested(&state), ("do:restart_router", false, "company"));
 
         // The button of the suggestion: A3 asks as always.
         let fix = json!({"do": "fix", "finding_id": first(&state)["finding_id"],
@@ -5618,11 +5631,13 @@ mod tests {
         let state = h.m.state().unwrap();
         let verdict = &first(&state)["verdict"];
         assert_eq!((&verdict["card"], &verdict["answered"]), (&json!("line_or_company"), &json!("light")));
+        assert_eq!(suggested(&state), ("ask:others", true, "company"));
+        let refused = h.says(fix);
+        assert!(refused.iter().any(|e| e["type"] == "error") && !refused.iter().any(|e| e["type"] == "question"));
+        let state = whole(&h, false);
         assert_eq!(suggested(&state), ("card:wire_loose", false, "company"));
         let steps = first(&state)["advice"]["steps"].to_string();
         assert!(steps.contains("Push both ends") && !steps.contains("Unplug"), "that was just done: {steps}");
-        let refused = h.says(fix);
-        assert!(refused.iter().any(|e| e["type"] == "error") && !refused.iter().any(|e| e["type"] == "question"));
 
         assert_eq!(suggested(&whole(&h, false)), ("card:company_up", false, "company"));
         for _ in 0..2 {
@@ -5637,10 +5652,10 @@ mod tests {
         let advice = cache.advice(latest[2].0).unwrap().unwrap();
         assert_eq!(
             (&advice["model"], &advice["pick"], &advice["sure"]),
-            (&json!("rules-1"), &json!("card:company_up"), &json!("medium"))
+            (&json!(ai1_advisor::PICKER), &json!("card:company_up"), &json!("medium"))
         );
         let case = cache.cases(None, 9).unwrap().remove(0).payload["case"].clone();
-        assert_eq!(case["ai"], json!({"model": "rules-1", "pick": "card:company_up", "sure": "medium"}));
+        assert_eq!(case["ai"], json!({"model": ai1_advisor::PICKER, "pick": "card:company_up", "sure": "medium"}));
 
         // It worked in between, so the next fault is a new one.
         assert_eq!(first(&whole(&h, true)), &Value::Null);
@@ -5655,8 +5670,8 @@ mod tests {
         let state = whole(&h, false);
         h.m.tell(state["report"]["scan_id"].as_i64().unwrap(), "light", Some("none")).ok().unwrap();
         assert_eq!(suggested(&h.m.state().unwrap()).0, "do:restart_router");
-        let picks: Vec<String> = (0..3).map(|_| suggested(&whole(&h, false)).0.to_string()).collect();
-        assert_eq!(picks, ["card:wire_loose", "card:company_up", "none"]);
+        let picks: Vec<String> = (0..4).map(|_| suggested(&whole(&h, false)).0.to_string()).collect();
+        assert_eq!(picks, ["ask:others", "card:wire_loose", "card:company_up", "none"]);
         assert!(first(&h.m.state().unwrap())["can_fix"] == true, "the button of the verdict stays");
         h.end();
     }
@@ -5672,7 +5687,7 @@ mod tests {
             picks.push(suggested(&whole(&h, false)).0.to_string());
         }
         picks.retain(|pick| pick != "none");
-        assert_eq!(picks, ["do:restart_router", "card:wire_loose", "card:company_up"]);
+        assert_eq!(picks, ["do:restart_router", "ask:others", "card:wire_loose", "card:company_up"]);
         h.end();
     }
 
@@ -5703,6 +5718,7 @@ mod tests {
         let state = h.check(false);
         h.m.tell(state["report"]["scan_id"].as_i64().unwrap(), "light", Some("none")).ok().unwrap();
         assert_eq!(suggested(&h.m.state().unwrap()).0, "do:restart_router");
+        assert_eq!(suggested(&h.check(false)).0, "ask:others");
         assert_eq!(suggested(&h.check(false)).0, "check:full");
         assert_eq!(suggested(&whole(&h, false)).0, "card:wire_loose");
         h.end();
@@ -5715,7 +5731,7 @@ mod tests {
         let state = whole(&h, false);
         let id = state["report"]["scan_id"].as_i64().unwrap();
         h.m.tell(id, "light", Some("none")).ok().unwrap();
-        for (reason, next) in [("still_on", "card:wire_loose"), ("busy", "do:restart_router")] {
+        for (reason, next) in [("still_on", "ask:others"), ("busy", "do:restart_router")] {
             let cache = h.m.cache().unwrap();
             let fix = cache.start_fix(
                 first(&state)["finding_id"].as_str().unwrap(),
@@ -6731,7 +6747,7 @@ mod tests {
         let offer = &state["run"];
         holds_together(offer);
         assert_eq!((&offer["can"], &offer["running"], &offer["id"]), (&json!(true), &json!(false), &Value::Null));
-        assert_eq!((rows(offer), &offer["by"]), (vec!["look:router=waiting".to_string()], &json!("rules-1")));
+        assert_eq!((rows(offer), &offer["by"]), (vec!["look:router=waiting".to_string()], &json!(ai1_advisor::PICKER)));
         assert_eq!(offer["finding_id"], first(&state)["finding_id"]);
 
         // No: nothing happens, and it's still offered.
@@ -6830,8 +6846,8 @@ mod tests {
     fn a_run_that_does_not_help_says_what_is_left() {
         for (light, kind, view, pick, tell) in [
             (None, "only_you", "question", json!("ask:light"), Value::Null),
-            (Some("none"), "only_you", "guide", json!("card:wire_loose"), Value::Null),
-            (Some("fine"), "only_you", "guide", json!("card:wire_loose"), Value::Null),
+            (Some("none"), "only_you", "question", json!("ask:others"), Value::Null),
+            (Some("fine"), "only_you", "question", json!("ask:others"), Value::Null),
         ] {
             let (folder, home, m, events) =
                 faulty(&format!("no-{}", light.unwrap_or("unasked")), quick_home(false), false, light);
@@ -6888,7 +6904,7 @@ mod tests {
         let line = |why: &str| json!({"line": "down", "kind": "pppoe", "why": why, "dns": [], "lan_dhcp": true});
         for (why, card, who, said, end, view) in [
             ("cable_out", "line_cable_out", json!("line"), "nothing is plugged", "only_you", "guide"),
-            ("login_refused", "line_refused", json!("company"), "the company refused", "company", "message"),
+            ("login_refused", "line_refused", json!("company"), "the company refused", "only_you", "question"),
         ] {
             let (folder, home, m, events) = faulty(&format!("look-{why}"), quick_home(true), false, None);
             *home.told.lock().unwrap() = line(why);
@@ -8016,9 +8032,9 @@ mod tests {
             c.end();
             run
         };
-        assert_eq!(by_rule["by"], "rules-1");
+        assert_eq!(by_rule["by"], ai1_advisor::PICKER);
         let same = |run: &Value| {
-            assert_eq!((rows(run), &run["by"], &run["end"]), (rows(&by_rule), &json!("rules-1"), &by_rule["end"]));
+            assert_eq!((rows(run), &run["by"], &run["end"]), (rows(&by_rule), &json!(ai1_advisor::PICKER), &by_rule["end"]));
         };
         type Way = Box<dyn Fn(&Brain)>;
         let ways: [(&str, Way); 5] = [
