@@ -1687,6 +1687,7 @@ mod tests {
     fn every_card_is_a_case() {
         let file: Value = serde_json::from_str(include_str!("tests/phone/cases.json")).unwrap();
         let mut left = a2_rules::cards();
+        let mut faults: Vec<String> = file["faults"].as_object().unwrap().keys().cloned().collect();
         for case in file["cases"].as_array().unwrap() {
             let name = &case["name"];
             let (scan, verdict) = judged(case, &file["parts"]);
@@ -1694,6 +1695,10 @@ mod tests {
             assert_eq!(found("card"), case["card"], "{name}");
             assert_eq!(found("restart") == true, case["restart"] == true, "{name}");
             left.retain(|card| case["card"] != *card);
+            for fault in case["faults"].as_array().into_iter().flatten() {
+                assert!(file["faults"][fault.to_string()].is_string(), "{name}: {fault}");
+                faults.retain(|one| *one != fault.to_string());
+            }
 
             let (findings, errors) = a2_rules::evaluate(&scan);
             assert!(errors.is_empty(), "{name}: {errors:?}");
@@ -1713,6 +1718,10 @@ mod tests {
                 assert!(!["MyHome", "Office", "Next door"].iter().any(|n| sent.contains(n)), "{name}: {sent}");
             }
             let problems = report["problems"].as_array().unwrap();
+            if !case["problem"].is_null() {
+                let notes = report["notes"].as_array().into_iter().flatten();
+                assert!(problems.iter().chain(notes).any(|p| p["rule_id"] == case["problem"]), "{name}: {report}");
+            }
             let Some(verdict) = verdict else { continue };
             let first = &problems[0]["verdict"];
             assert_eq!(first["card"], case["card"], "{name}: the verdict comes first");
@@ -1738,6 +1747,7 @@ mod tests {
             }
         }
         assert!(left.is_empty(), "no situation has these cards: {left:?}");
+        assert!(faults.is_empty(), "no situation has these faults: {faults:?}");
     }
 
     /// The situations again, as signs alone, for `a2_rules --check-library` and the server.
