@@ -19,9 +19,14 @@
 //! It loads A6 for itself, as A5 does, and knows nothing about A2: the manager passes on
 //! how a library is checked.
 //!
-//! VERSION: 0.1.2
+//! It also loads the file of a model for AI1 (`model`), from a public address and not from our
+//! server, and only after the person's yes for that.
+//!
+//! VERSION: 0.2.0
 //!
 //! CHANGELOG
+//! 0.2.0 -- Can load a model for AI1, in parts of 4 MB that go on where they stopped. data/models.json
+//!          says which ones there are. None is offered to customers yet.
 //! 0.1.2 -- Six signs from inside the router, and two more things that can be tried there.
 //!           Never what stands there: no name, password, number or address.
 //! 0.1.1 -- Four more makers of routers, and how seventeen of them write their models.
@@ -47,7 +52,7 @@ use std::process::ExitCode;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub const VERSION: &str = "0.1.2";
+pub const VERSION: &str = "0.2.0";
 
 /// To connect, and for one request with its answer.
 const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
@@ -901,7 +906,7 @@ pub mod cases {
                 || pick.strip_prefix("do:").is_some_and(|what| TRIED.contains(&what))
                 || pick.strip_prefix("card:").is_some_and(is_card)
         });
-        let known = ai["model"] == RULE || ai["model"] == model::Model::built_in().id;
+        let known = ai["model"] == RULE || model::built_in().iter().any(|model| ai["model"] == model.id);
         pick && known && is_one_of(&ai["sure"], &HELPER_SURE)
     }
 
@@ -992,9 +997,10 @@ pub mod cases {
     pub fn words() -> Value {
         let models: serde_json::Map<String, Value> =
             MODELS.iter().map(|(maker, models)| (maker.to_string(), json!(models))).collect();
+        let ai_models: Vec<&str> = [RULE].into_iter().chain(model::built_in().iter().map(|model| &*model.id)).collect();
         json!({
             "format": FORMAT, "brands": BRANDS, "tried": TRIED, "ends": ENDS, "helper_sure": HELPER_SURE,
-            "results": RESULTS, "solved_by": SOLVED_BY, "models": models, "ai_models": [RULE, &model::Model::built_in().id],
+            "results": RESULTS, "solved_by": SOLVED_BY, "models": models, "ai_models": ai_models,
             "picks": PICKS,
         })
     }
@@ -1033,12 +1039,305 @@ pub(crate) mod tests {
 
     #[test]
     fn the_models_facts_can_be_read() {
-        let model = model::Model::built_in();
-        assert!(model.urls.iter().all(|url| url.starts_with("https://") && url.ends_with(&model.file)));
-        assert!(model.sha256.len() == 64 && model.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        assert!(!model.file.contains(['/', '\\']) && !model.urls.is_empty() && model.size > 0);
-        // Only once it has shown that it's good enough.
-        assert!(!model.offer);
+        let all = model::built_in();
+        let ids: Vec<&str> = all.iter().map(|model| &*model.id).collect();
+        assert_eq!(ids, ["functiongemma-270m-net-1", "gemma-4-e2b-1"]);
+        for model in all {
+            assert!(model.urls.iter().all(|url| url.starts_with("https://") && url.ends_with(&model.file)));
+            assert!(model.is_complete() || model.shown == model::Shown::Nobody, "{}: it has no file yet", model.id);
+            assert_eq!((&*model.runtime, &*model.speaks), (model::RUNTIME, model::SPEAKS));
+            // Only once it has shown that it's good enough.
+            assert!(model.shown != model::Shown::Everybody);
+        }
+        assert!(!all[0].is_complete() && all[1].is_complete());
+    }
+
+    // ---- Loading a model ----
+
+    /// What the server with the model does with its next request, instead of sending the part.
+    #[derive(Clone)]
+    pub enum Trick {
+        /// It sends so many bytes and hangs up.
+        Cut(usize),
+        /// It sends so many bytes, and then nothing any more, but stays there.
+        Silent(usize),
+        /// Any other answer, such as the sign-in page of a hotel.
+        Says(Vec<u8>),
+    }
+
+    /// A web server with one file, which gives the part that is asked for.
+    pub struct FileWeb {
+        pub web: Web,
+        pub tricks: Arc<Mutex<Vec<Trick>>>,
+    }
+
+    impl FileWeb {
+        pub fn new(file: Vec<u8>) -> FileWeb {
+            let tricks = Arc::new(Mutex::new(Vec::<Trick>::new()));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (list, its_tricks, file) = (seen.clone(), tricks.clone(), Arc::new(file));
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let (list, tricks, file) = (list.clone(), its_tricks.clone(), file.clone());
+                    std::thread::spawn(move || while FileWeb::serve(&stream, &list, &tricks, &file).is_some() {});
+                }
+            });
+            FileWeb { web: Web { port, seen }, tricks }
+        }
+
+        /// None: the connection is over.
+        fn serve(
+            mut stream: &TcpStream,
+            seen: &Mutex<Vec<String>>,
+            tricks: &Mutex<Vec<Trick>>,
+            file: &[u8],
+        ) -> Option<()> {
+            let (mut head, mut byte) = (Vec::new(), [0]);
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).ok()?;
+                head.push(byte[0]);
+            }
+            let request = String::from_utf8(head).unwrap();
+            let asked = request.to_lowercase();
+            let range = asked.lines().find_map(|line| line.strip_prefix("range: bytes=")?.split_once('-'));
+            let (from, to): (usize, usize) = range.map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).unwrap();
+            seen.lock().unwrap().push(request);
+            let trick = Some(&mut *tricks.lock().unwrap()).filter(|all| !all.is_empty()).map(|all| all.remove(0));
+            let part = file.get(from..=to)?;
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{to}/{}\r\n\r\n",
+                part.len(),
+                file.len()
+            );
+            let (most, stays) = match trick {
+                None => (part.len(), true),
+                Some(Trick::Cut(most)) => (most, false),
+                Some(Trick::Silent(most)) => (most, true),
+                Some(Trick::Says(answer)) => {
+                    stream.write_all(&answer).ok()?;
+                    return None;
+                }
+            };
+            stream.write_all(head.as_bytes()).ok()?;
+            stream.write_all(&part[..most.min(part.len())]).ok()?;
+            if !stays {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return None;
+            }
+            Some(())
+        }
+    }
+
+    /// Bytes that aren't the same anywhere.
+    pub fn some_file(size: usize) -> Vec<u8> {
+        (0..size as u32).flat_map(|n| (n.wrapping_mul(2_654_435_761)).to_le_bytes()).take(size).collect()
+    }
+
+    /// The facts about a model whose file is at these ports.
+    pub fn model_of(file: &[u8], ports: &[u16]) -> model::Model {
+        let sha256 = hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, file).as_ref());
+        serde_json::from_value(json!({
+            "id": "test-1", "name": "Test", "file": "test-1.litertlm", "size": file.len(), "sha256": sha256,
+            "urls": ports.iter().map(|port| format!("http://127.0.0.1:{port}/test-1.litertlm")).collect::<Vec<_>>(),
+            "runtime": model::RUNTIME, "speaks": model::SPEAKS, "ram_mb": 2000, "free_ram_mb": 500, "api": 29,
+            "spare_mb": 100, "load_s": 2, "answer_s": 1, "licence": "apache-2.0", "shown": "everybody",
+        }))
+        .unwrap()
+    }
+
+    const PART: usize = model::PART as usize;
+
+    #[test]
+    fn a_model_is_loaded_part_by_part_and_goes_on_where_it_was_cut() {
+        let (folder, file) = (Folder::new(), some_file(2 * PART + 12_345));
+        let web = FileWeb::new(file.clone());
+        let m = model_of(&file, &[web.web.port]);
+        assert!(m.is_complete() && m.is_shown());
+        *web.tricks.lock().unwrap() = vec![Trick::Cut(1000), Trick::Cut(0), Trick::Cut(PART - 1)];
+        let loader = model::Loader::new(None);
+        let mut ends = vec![];
+        while model::have(&folder.0, &m) < m.size {
+            let before = model::have(&folder.0, &m);
+            ends.push(loader.next_part(&folder.0, &m, 0, &|| false));
+            assert!(model::have(&folder.0, &m) >= before && !model::is_ready(&folder.0, &m));
+            assert!(ends.len() < 20);
+        }
+        let cut = Err(Trouble::Offline);
+        assert_eq!(ends[..3], [cut, cut, cut]);
+        assert!(ends[3..].iter().all(Result::is_ok), "{ends:?}");
+        // A part in the middle of a file is never asked for twice.
+        let asked = web.web.got();
+        let from = |n: usize| asked[n].to_lowercase().split_once("range: bytes=").unwrap().1.to_string();
+        assert!(from(0).starts_with("0-") && from(1).starts_with("1000-") && from(2).starts_with("1000-"));
+        // Nothing but the plain request for the file leaves the phone.
+        for request in &asked {
+            let mut names: Vec<String> = request
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(": "))
+                .map(|(name, _)| name.to_lowercase())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["accept", "accept-encoding", "host", "range", "user-agent"], "{request}");
+            assert!(request.starts_with("GET /test-1.litertlm HTTP/1.1\r\n"), "{request}");
+        }
+
+        assert_eq!(model::finish(&folder.0, &m, &|| true), Err(Trouble::Stopped));
+        let whole = model::finish(&folder.0, &m, &|| false).unwrap();
+        assert_eq!(std::fs::read(&whole).unwrap(), file);
+        assert!(model::is_ready(&folder.0, &m) && model::have(&folder.0, &m) == m.size);
+        assert_eq!(model::finish(&folder.0, &m, &|| false), Ok(whole));
+        model::remove(&folder.0).unwrap();
+        model::remove(&folder.0).unwrap();
+        assert!(!folder.0.join(model::FOLDER).exists());
+    }
+
+    #[test]
+    fn a_wrong_file_is_never_used() {
+        let (folder, file) = (Folder::new(), some_file(100_000));
+        let mut other = file.clone();
+        other[70_000] ^= 1;
+        let web = FileWeb::new(other);
+        let m = model_of(&file, &[web.web.port]);
+        assert_eq!(model::Loader::new(None).next_part(&folder.0, &m, 0, &|| false), Ok(m.size));
+        assert!(!model::is_ready(&folder.0, &m));
+        assert_eq!(model::finish(&folder.0, &m, &|| false), Err(Trouble::NotGenuine));
+        assert!(!model::is_ready(&folder.0, &m) && model::have(&folder.0, &m) == 0, "it's deleted");
+        // Something longer that another app version left there.
+        std::fs::write(folder.0.join(model::FOLDER).join("test-1.litertlm.part"), some_file(100_001)).unwrap();
+        assert_eq!(model::Loader::new(None).next_part(&folder.0, &m, 0, &|| false), Err(Trouble::NotGenuine));
+        assert_eq!(model::have(&folder.0, &m), 0);
+    }
+
+    #[test]
+    fn strange_answers_leave_no_byte_of_a_model() {
+        let (folder, file) = (Folder::new(), some_file(50_000));
+        let web = FileWeb::new(file.clone());
+        let m = model_of(&file, &[web.web.port]);
+        let range = |range: &str| {
+            let head = format!("HTTP/1.1 206 OK\r\nContent-Length: 50000\r\nContent-Range: {range}\r\n\r\n");
+            [head.as_bytes(), &file].concat()
+        };
+        let strange = [
+            reply("200 OK", b"<html>Please sign in</html>").unwrap(),
+            reply("200 OK", &file).unwrap(),
+            reply("404 Not Found", b"").unwrap(),
+            reply("500 Oh", b"").unwrap(),
+            reply("206 Partial Content", &file).unwrap(),
+            range("bytes 1-50000/50001"),
+            range("bytes 0-49999/50001"),
+            range("bytes 0-49999/*"),
+        ];
+        for answer in strange {
+            web.tricks.lock().unwrap().push(Trick::Says(answer.clone()));
+            let end = model::Loader::new(None).next_part(&folder.0, &m, 0, &|| false);
+            assert_eq!(end, Err(Trouble::Refused), "{}", String::from_utf8_lossy(&answer[..60.min(answer.len())]));
+            assert_eq!(model::have(&folder.0, &m), 0);
+        }
+        // No web server at all.
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let both = model_of(&file, &[dead, web.web.port]);
+        let loader = model::Loader::new(None);
+        assert_eq!(loader.next_part(&folder.0, &both, 0, &|| false), Err(Trouble::Offline));
+        assert_eq!(loader.next_part(&folder.0, &both, 1, &|| false), Ok(both.size), "the second address");
+    }
+
+    #[test]
+    fn a_silent_server_and_a_stop_end_the_loading() {
+        let (folder, file) = (Folder::new(), some_file(50_000));
+        let web = FileWeb::new(file.clone());
+        let m = model_of(&file, &[web.web.port]);
+        let loader = model::Loader::new(None);
+        web.tricks.lock().unwrap().push(Trick::Silent(777));
+        let start = Instant::now();
+        assert_eq!(loader.next_part(&folder.0, &m, 0, &|| false), Err(Trouble::Offline));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(model::have(&folder.0, &m), 777, "what came stays");
+        web.tricks.lock().unwrap().push(Trick::Silent(23));
+        let start = Instant::now();
+        let end = loader.next_part(&folder.0, &m, 0, &|| start.elapsed() > Duration::from_millis(500));
+        assert_eq!(end, Err(Trouble::Stopped));
+        assert!(start.elapsed() < Duration::from_millis(1500), "a check doesn't wait for a dead connection");
+        assert_eq!(model::have(&folder.0, &m), 800);
+        assert_eq!(loader.next_part(&folder.0, &m, 0, &|| false), Ok(m.size));
+        assert!(model::finish(&folder.0, &m, &|| false).is_ok());
+    }
+
+    #[test]
+    fn another_address_may_send_us_on() {
+        let (folder, file) = (Folder::new(), some_file(50_000));
+        let store = FileWeb::new(file.clone());
+        let there = format!("http://127.0.0.1:{}/store/7?sign=1", store.web.port);
+        let door = Web::new(move |_| {
+            Some(format!("HTTP/1.1 302 Found\r\nLocation: {there}\r\nContent-Length: 0\r\n\r\n").into())
+        });
+        let m = model_of(&file, &[door.port]);
+        assert_eq!(model::Loader::new(None).next_part(&folder.0, &m, 0, &|| false), Ok(m.size));
+        assert!(model::finish(&folder.0, &m, &|| false).is_ok());
+        assert!(store.web.got()[0].starts_with("GET /store/7?sign=1 "));
+        let round = Web::new(|_| reply("302 Found\r\nLocation: /again", b""));
+        let m = model_of(&file, &[round.port]);
+        model::remove(&folder.0).unwrap();
+        assert!(model::Loader::new(None).next_part(&folder.0, &m, 0, &|| false).is_err());
+        assert!(round.got().len() <= 7);
+    }
+
+    #[test]
+    fn which_model_fits_which_phone() {
+        let of = |id: &str, size: u64, ram: u64, spare: u64| model::Model {
+            id: id.into(),
+            size,
+            ram_mb: ram,
+            spare_mb: spare,
+            ..model_of(b"x", &[1])
+        };
+        let all = [of("small", 300_000_000, 2800, 300), of("large", 2_600_000_000, 7000, 1500)];
+        let phone = |ram: u64, free: u64| json!({"library": "/x/liblitert-lm.so", "ram_mb": ram, "free_ram_mb": 1, "low_ram": false, "api": 29, "free_mb": free});
+        let best = |strength: &Value, all: &[model::Model]| model::best_for(strength, all).map(|m| m.id.clone());
+        for (ram, free, which) in [
+            (2799, 99_999, None),
+            (2800, 99_999, Some("small")),
+            (6999, 99_999, Some("small")),
+            (7000, 99_999, Some("large")),
+            (7000, 4100, Some("large")),
+            (7000, 4099, Some("small")),
+            (7000, 10, Some("small")), // The page says how much is missing.
+        ] {
+            assert_eq!(best(&phone(ram, free), &all).as_deref(), which, "{ram} {free}");
+        }
+        for (key, value) in
+            [("library", Value::Null), ("low_ram", json!(true)), ("api", json!(28)), ("ram_mb", Value::Null)]
+        {
+            let mut strength = phone(8000, 99_999);
+            strength[key] = value;
+            assert_eq!(best(&strength, &all), None, "{key}");
+        }
+        // Anything that isn't known for certain, and nobody gets it.
+        type Spoil = fn(&mut model::Model);
+        let spoils: [Spoil; 10] = [
+            |m| m.size = 0,
+            |m| m.sha256.clear(),
+            |m| m.sha256 = m.sha256.to_uppercase().replace(|c: char| c.is_ascii_digit(), "A"),
+            |m| m.urls.clear(),
+            |m| m.urls.push("http://example.com/x".into()),
+            |m| m.file = "../network_cache.db".into(),
+            |m| m.file = ".x".into(),
+            |m| m.runtime = "0.22.0".into(),
+            |m| m.speaks = "letter-2".into(),
+            |m| m.shown = model::Shown::Nobody,
+        ];
+        for (n, spoil) in spoils.iter().enumerate() {
+            let mut one = all[0].clone();
+            spoil(&mut one);
+            assert_eq!(best(&phone(8000, 99_999), &[one]), None, "{n}");
+        }
+        let mut strong = phone(64_000, 99_999);
+        strong["api"] = json!(36);
+        let built_in = best(&strong, model::built_in());
+        let for_testers = cfg!(feature = "testers").then_some("gemma-4-e2b-1");
+        assert_eq!(built_in.as_deref(), for_testers, "no customer is offered one of them yet");
     }
 
     // ---- A folder, a server and keys for a test ----
@@ -2092,57 +2391,355 @@ pub(crate) mod tests {
     }
 }
 
-// ---- The smart helper's model (owner C) ----
+// ---- The model for AI1 ----
 
-/// Loads the one large file of the smart helper, over a Wi-Fi that costs nothing.
-#[allow(unused_variables)] // Until the bodies are there.
+/// Loads the one large file of a model, after the person's yes. Nothing of the app needs it. What
+/// goes out is a plain request for a file at an address that is in the app, like a browser's, and nothing
+/// about the phone or the person. Only the file's SHA-256 decides whether it's the right one.
 pub mod model {
-    use super::Trouble;
+    use super::{CONNECT, Trouble, USER_AGENT};
+    use aws_lc_rs::digest;
     use serde::Deserialize;
+    use serde_json::Value;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{ErrorKind, Read, Write};
     use std::path::{Path, PathBuf};
+    use std::sync::LazyLock;
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    use std::time::{Duration, Instant};
 
-    /// data/model.json.
+    /// LiteRT-LM's version, for which android.yml has the hash. Each file was made for and tried with it.
+    pub const RUNTIME: &str = "0.21.0";
+    /// The form of the question that AI1 writes, `ai1_advisor::SPEAKS`. manager.rs compares the two.
+    pub const SPEAKS: &str = "letter-1";
+    /// So much is asked for at once.
+    pub const PART: u64 = 4 * 1024 * 1024;
+    /// Without a single byte for so long the connection is dead.
+    const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+    /// Its folder in the app's folder.
+    pub const FOLDER: &str = "model";
+    /// Shorter than this it isn't a licence. (The texts of Google's own terms aren't here yet.)
+    const SHORTEST_LICENCE: usize = 3000;
+
+    #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum Shown {
+        Nobody,
+        /// Only in an app that was built with the feature `testers`.
+        Testers,
+        Everybody,
+    }
+
+    #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+    pub enum Licence {
+        #[serde(rename = "apache-2.0")]
+        Apache,
+        /// Google's own terms, which also say what nobody may do with the model.
+        #[serde(rename = "gemma")]
+        Gemma,
+    }
+
+    impl Licence {
+        /// What the person can read in the app, also offline: a title and the text, as their makers published it.
+        pub fn texts(self) -> &'static [(&'static str, &'static str)] {
+            match self {
+                Licence::Apache => &[("Apache License 2.0", include_str!("data/apache-2.0.txt"))],
+                Licence::Gemma => &[
+                    ("Gemma Terms of Use", include_str!("data/gemma-terms.txt")),
+                    ("Gemma Prohibited Use Policy", include_str!("data/gemma-prohibited-use.txt")),
+                ],
+            }
+        }
+    }
+
+    /// One of data/models.json.
     #[derive(Deserialize, Clone, Debug)]
     #[serde(deny_unknown_fields)]
     pub struct Model {
-        /// The word for it in a case and in an advice.
+        /// The word for it in a case, in an advice and in a run.
         pub id: String,
+        /// What its maker calls it.
+        pub name: String,
         pub file: String,
         pub size: u64,
         pub sha256: String,
+        /// The second one only if the first doesn't answer.
         pub urls: Vec<String>,
-        /// The version of liblitert-lm.so that it was tried with.
         pub runtime: String,
+        pub speaks: String,
         /// The least memory and the oldest Android.
         pub ram_mb: u64,
         pub api: i64,
-        /// Whether customers get to see it.
-        pub offer: bool,
+        /// So much memory has to be free to load it, and so much storage to stay free.
+        pub free_ram_mb: u64,
+        pub spare_mb: u64,
+        /// Seconds. What takes longer doesn't help anybody.
+        pub load_s: u64,
+        pub answer_s: u64,
+        pub licence: Licence,
+        pub shown: Shown,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct List {
+        format: u32,
+        models: Vec<Model>,
+    }
+
+    /// The models that the app knows, whether it offers them or not.
+    pub fn built_in() -> &'static [Model] {
+        static ALL: LazyLock<Vec<Model>> = LazyLock::new(|| {
+            let list: List =
+                serde_json::from_str(include_str!("data/models.json")).expect("a test reads the app's own file");
+            assert_eq!(list.format, 1);
+            list.models
+        });
+        &ALL
+    }
+
+    /// The models for this app. An app for tests can have others, from a file in its folder.
+    #[allow(unused_variables)]
+    pub fn all(folder: &Path) -> Vec<Model> {
+        #[cfg(any(test, feature = "test-server"))]
+        // check_apk.sh looks for this name, so that no customer gets such an app.
+        if let Ok(text) = fs::read(folder.join(std::hint::black_box("test-models.json"))) {
+            return serde_json::from_slice::<List>(&text).expect("a test's models").models;
+        }
+        built_in().to_vec()
+    }
+
+    /// Whether this app is one for testers.
+    fn for_testers() -> bool {
+        #[cfg(feature = "testers")]
+        return !std::hint::black_box("build-for-testers").is_empty(); // check_apk.sh looks for these words too.
+        #[cfg(not(feature = "testers"))]
+        false
+    }
+
+    fn is_allowed(url: &str) -> bool {
+        let near = ["http://127.0.0.1:", "http://10.0.2.2:"].iter().any(|start| url.starts_with(start));
+        url.starts_with("https://") || cfg!(any(test, feature = "test-server")) && near
     }
 
     impl Model {
-        pub fn built_in() -> Model {
-            serde_json::from_str(include_str!("data/model.json")).expect("a test reads the app's own file")
+        /// Whether it can be loaded and used at all. One without its final file, or whose terms the app
+        /// doesn't have, is never offered, whatever `shown` says.
+        pub fn is_complete(&self) -> bool {
+            let hex = self.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            let plain = |word: &str| {
+                word.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            };
+            self.size > 0
+                && (self.sha256.len(), hex) == (64, true)
+                && plain(&self.file)
+                && !self.urls.is_empty()
+                && self.urls.iter().all(|url| is_allowed(url))
+                && (self.runtime.as_str(), self.speaks.as_str()) == (RUNTIME, SPEAKS)
+                && self.licence.texts().iter().all(|(_, text)| text.len() > SHORTEST_LICENCE)
         }
+
+        pub fn is_shown(&self) -> bool {
+            match self.shown {
+                Shown::Nobody => false,
+                Shown::Testers => for_testers(),
+                Shown::Everybody => true,
+            }
+        }
+
+        /// Whether this phone is strong enough. `strength` is what Android says, see `Machine::strength`.
+        pub fn fits(&self, strength: &Value) -> bool {
+            let number = |key: &str| strength[key].as_i64().unwrap_or(0);
+            strength["library"].is_string()
+                && strength["low_ram"] != true
+                && number("ram_mb") >= self.ram_mb as i64
+                && number("api") >= self.api
+        }
+
+        /// Whether there's storage for what is still missing of it.
+        pub fn has_room(&self, strength: &Value, have: u64) -> bool {
+            strength["free_mb"]
+                .as_u64()
+                .is_some_and(|free| free >= self.size.saturating_sub(have) / 1_000_000 + self.spare_mb)
+        }
+    }
+
+    /// The model for this phone: the largest that it can carry, and for which it has room. If there's room
+    /// for none, the smallest, so that the page can say how much is missing.
+    pub fn best_for<'a>(strength: &Value, models: &'a [Model]) -> Option<&'a Model> {
+        let fine = |m: &&Model| m.is_complete() && m.is_shown() && m.fits(strength);
+        let with_room = models.iter().filter(fine).filter(|m| m.has_room(strength, 0)).max_by_key(|m| m.size);
+        with_room.or_else(|| models.iter().filter(fine).min_by_key(|m| m.size))
+    }
+
+    /// Where the whole file is once it was checked.
+    pub fn path(folder: &Path, m: &Model) -> PathBuf {
+        folder.join(FOLDER).join(&m.file)
+    }
+
+    fn part_path(folder: &Path, m: &Model) -> PathBuf {
+        folder.join(FOLDER).join(format!("{}.part", m.file))
+    }
+
+    fn length(path: &Path) -> Option<u64> {
+        fs::metadata(path).ok().filter(fs::Metadata::is_file).map(|about| about.len())
+    }
+
+    /// Whether it's all there, and was checked.
+    pub fn is_ready(folder: &Path, m: &Model) -> bool {
+        length(&path(folder, m)) == Some(m.size)
     }
 
     /// How many bytes are there already.
     pub fn have(folder: &Path, m: &Model) -> u64 {
-        0
+        if is_ready(folder, m) { m.size } else { length(&part_path(folder, m)).unwrap_or(0) }
     }
 
-    /// Loads one more part. Returns how many bytes are there now.
-    pub fn next_part(folder: &Path, m: &Model, stop: &dyn Fn() -> bool) -> Result<u64, Trouble> {
-        Err(Trouble::Stopped)
+    /// The connection for one download. Between two parts it stays open.
+    pub struct Loader {
+        agent: ureq::Agent,
     }
 
-    /// Checks the whole file and gives it its name.
+    impl Loader {
+        /// `proxy`: the one that the phone's network asks for, as in A1.
+        pub fn new(proxy: Option<&str>) -> Loader {
+            use ureq::tls::{RootCerts, TlsConfig};
+            // As for our server.
+            let roots = if cfg!(target_os = "android") { RootCerts::WebPki } else { RootCerts::PlatformVerifier };
+            let agent = ureq::Agent::config_builder()
+                .timeout_connect(Some(CONNECT))
+                .timeout_recv_response(Some(SILENCE))
+                .timeout_per_read(Some(SILENCE))
+                .proxy(proxy.and_then(|proxy| ureq::Proxy::new(proxy).ok()))
+                .user_agent(USER_AGENT)
+                .http_status_as_error(false)
+                .max_redirects(5)
+                .https_only(!cfg!(any(test, feature = "test-server")))
+                .tls_config(TlsConfig::builder().root_certs(roots).build())
+                .build()
+                .new_agent();
+            Loader { agent }
+        }
+
+        /// Loads one more part from the address with this number. Returns how many bytes are there now. What
+        /// arrived before a break stays. `stop` is looked at ten times a second, also while nothing arrives.
+        pub fn next_part(
+            &self,
+            folder: &Path,
+            m: &Model,
+            which: usize,
+            stop: &dyn Fn() -> bool,
+        ) -> Result<u64, Trouble> {
+            let have = have(folder, m);
+            if have > m.size {
+                let _ = fs::remove_file(part_path(folder, m)); // Not ours.
+                return Err(Trouble::NotGenuine);
+            }
+            if have == m.size {
+                return Ok(have);
+            }
+            let url = m.urls.get(which % m.urls.len().max(1)).ok_or(Trouble::Refused)?.clone();
+            let want = PART.min(m.size - have);
+            let (agent, range) = (self.agent.clone(), format!("bytes={have}-{}", have + want - 1));
+            let its_range = format!("bytes {have}-{}/{}", have + want - 1, m.size);
+            // The network has a thread of its own, which ends by itself when nobody listens any more. So a
+            // check never waits for a dead connection, and nothing is written after this function has returned.
+            let (send, arrives) = sync_channel::<Result<Vec<u8>, Trouble>>(8);
+            std::thread::spawn(move || {
+                let work = || -> Result<(), Trouble> {
+                    let request = agent.get(&url).header("Range", &range).header("Accept-Encoding", "identity");
+                    let mut answer = request.call().map_err(|_| Trouble::Offline)?;
+                    let says = answer.headers().get("content-range").and_then(|its| its.to_str().ok());
+                    // Somebody's sign-in page, or a server that only gives everything at once.
+                    if answer.status().as_u16() != 206 || says != Some(its_range.as_str()) {
+                        return Err(Trouble::Refused);
+                    }
+                    let mut body = answer.body_mut().as_reader();
+                    let mut left = want;
+                    while left > 0 {
+                        let mut piece = vec![0; 64 * 1024];
+                        let many = match body.read(&mut piece) {
+                            Ok(0) => return Err(Trouble::Offline),
+                            Ok(many) => (many as u64).min(left),
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => return Err(Trouble::Offline),
+                        };
+                        piece.truncate(many as usize);
+                        left -= many;
+                        if send.send(Ok(piece)).is_err() {
+                            return Ok(()); // Nobody wants it any more.
+                        }
+                    }
+                    // Only a body that was read to its end leaves the connection open for the next part.
+                    let _ = body.read(&mut [0]);
+                    Ok(())
+                };
+                if let Err(trouble) = work() {
+                    let _ = send.send(Err(trouble));
+                }
+            });
+
+            let disk = |_| Trouble::DiskFull;
+            fs::create_dir_all(folder.join(FOLDER)).map_err(disk)?;
+            let mut file = OpenOptions::new().create(true).append(true).open(part_path(folder, m)).map_err(disk)?;
+            let (mut there, mut heard) = (have, Instant::now());
+            while there < have + want {
+                if stop() {
+                    return Err(Trouble::Stopped);
+                }
+                match arrives.recv_timeout(Duration::from_millis(100)) {
+                    Ok(piece) => {
+                        let piece = piece?;
+                        file.write_all(&piece).map_err(disk)?;
+                        (there, heard) = (there + piece.len() as u64, Instant::now());
+                    }
+                    Err(RecvTimeoutError::Timeout) if heard.elapsed() < SILENCE => {}
+                    Err(_) => return Err(Trouble::Offline),
+                }
+            }
+            file.sync_data().map_err(disk)?;
+            Ok(there)
+        }
+    }
+
+    /// Checks the whole file and gives it its name. A wrong one is deleted.
     pub fn finish(folder: &Path, m: &Model, stop: &dyn Fn() -> bool) -> Result<PathBuf, Trouble> {
-        Err(Trouble::Stopped)
+        let (part, whole) = (part_path(folder, m), path(folder, m));
+        if is_ready(folder, m) {
+            return Ok(whole);
+        }
+        let broken = |_| Trouble::DiskFull;
+        let mut file = File::open(&part).map_err(broken)?;
+        let (mut sum, mut piece, mut size) = (digest::Context::new(&digest::SHA256), vec![0; 1024 * 1024], 0);
+        loop {
+            if stop() {
+                return Err(Trouble::Stopped);
+            }
+            match file.read(&mut piece) {
+                Ok(0) => break,
+                Ok(many) => {
+                    sum.update(&piece[..many]);
+                    size += many as u64;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(broken(e)),
+            }
+        }
+        let its: String = sum.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+        if size != m.size || its != m.sha256 {
+            fs::remove_file(&part).map_err(broken)?;
+            return Err(Trouble::NotGenuine);
+        }
+        fs::rename(&part, &whole).map_err(broken)?;
+        Ok(whole)
     }
 
-    /// Deletes everything of it, also half a file.
+    /// Deletes everything of every model, also half a file, and what the library kept to start quicker.
     pub fn remove(folder: &Path) -> Result<(), String> {
-        Ok(())
+        match fs::remove_dir_all(folder.join(FOLDER)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("the model can't be deleted: {e}")),
+            _ => Ok(()),
+        }
     }
 }

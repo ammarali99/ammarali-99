@@ -20,6 +20,8 @@
 //!
 //! If the app was built with the address of our server, a person can agree to share finished
 //! faults, and newer advice comes from there (`a7_sync.rs`). Nothing else ever leaves the phone.
+//! If a person wants a model for the auto fix, its file is fetched with a plain request that says
+//! nothing about them. It runs on the phone, in a process of its own (`AiService.java`).
 //!
 //! VERSION: 0.6.0
 //!
@@ -27,6 +29,9 @@
 //! 0.6.0 -- The app can also look inside the router, let it connect again and give it another DNS,
 //!          with the same checks before the password is sent as for a restart. Another DNS can be
 //!          put back from the history, also with a typed password.
+//!          The page "Smart helper" for a model that the person can load: what it is, its size, its
+//!          terms, loading, pause, on, off and remove. Without a model for this phone nothing
+//!          of it can be seen.
 //! 0.5.0 -- The auto fix (see manager.rs): the page starts it, shows its steps, stops it, and says
 //!          how it ended. A look at the network can run beside it, so that "Stop" works at once.
 //!          A drawing for every step (`data/drawings.svg`), for who can't read well, and a clock
@@ -394,17 +399,18 @@ impl Machine for PhoneMachine {
     fn strength(&self) -> Option<Value> {
         self.0.strength()
     }
-    fn think(&self, job: &Value, limit: Duration) -> Option<String> {
-        self.0.think(job, limit)
+    fn think(&self, job: &Value) -> Option<String> {
+        self.0.call("think", &job.to_string())
     }
     fn stop_thinking(&self) {
-        self.0.stop_thinking();
+        self.0.call("think_stop", "");
     }
-    fn on_free_wifi(
+    fn on_network(
         &self,
+        any: bool,
         part: &mut dyn FnMut() -> Result<u64, a7_sync::Trouble>,
     ) -> Option<Result<u64, a7_sync::Trouble>> {
-        self.0.on_free_wifi(part)
+        self.0.on_network(any, part)
     }
 }
 
@@ -776,6 +782,8 @@ pub struct App {
     manager: Arc<Manager>,
     /// The last line at the top, so that the same one isn't sent again.
     last_live: Mutex<Value>,
+    /// Held while the manager hears that the app was left, or is on the screen again.
+    visits: Mutex<()>,
 }
 
 impl App {
@@ -795,7 +803,7 @@ impl App {
         // Before the page can ask for anything else.
         manager.resume();
         manager.start_helpers();
-        Ok(App { phone, manager, last_live: Mutex::new(Value::Null) })
+        Ok(App { phone, manager, last_live: Mutex::new(Value::Null), visits: Mutex::new(()) })
     }
 
     /// Android made the Java part anew.
@@ -824,10 +832,16 @@ impl App {
             let app = self.clone();
             std::thread::spawn(move || app.show_live(false));
         }
-        if what == "stopped" {
-            // Android waits for this call.
-            let app = self.clone();
-            std::thread::spawn(move || app.manager.leaving());
+        if ["started", "stopped"].contains(&what) {
+            // Android waits for this call, and the one before must not come after this one.
+            let (app, visible) = (self.clone(), what == "started");
+            std::thread::spawn(move || {
+                let _order = locked(&app.visits);
+                if visible != locked(&app.phone.life).visible {
+                    return; // It has changed again meanwhile.
+                }
+                if visible { app.manager.back() } else { app.manager.leaving() }
+            });
         }
     }
 
@@ -1097,36 +1111,37 @@ fn close_wifi_of_emulator(facts: &mut Value, folder: &Path) -> bool {
 }
 
 // ---- A model for AI1 ----
-// There's none: AI1 picks with a rule of its own (ai1_advisor.rs). These places are kept free
-// for one, step34-plan.md 8 and 11.
 
 impl Phone {
-    /// What Android says this phone is capable of.
+    /// What Android says this phone is capable of, see `Machine::strength`.
     fn strength(&self) -> Option<Value> {
-        None
+        serde_json::from_str(&self.call("strength", "")?).ok().filter(Value::is_object)
     }
 
-    /// Asks the model in the app's other process, at most this long.
-    fn think(&self, _job: &Value, _limit: Duration) -> Option<String> {
-        None
-    }
-
-    /// Ends that process.
-    fn stop_thinking(&self) {}
-
-    /// Runs `part` with our sockets on a Wi-Fi that costs nothing, if the phone is on one.
-    fn on_free_wifi(
+    /// Runs `part` with our sockets on a Wi-Fi that costs nothing and has no VPN, or with `any` on
+    /// whatever connection Android uses. None if there is none.
+    fn on_network(
         &self,
-        _part: &mut dyn FnMut() -> Result<u64, a7_sync::Trouble>,
+        any: bool,
+        part: &mut dyn FnMut() -> Result<u64, a7_sync::Trouble>,
     ) -> Option<Result<u64, a7_sync::Trouble>> {
-        None
+        let facts = self.facts(false)?;
+        if any {
+            let _bound = locked(&self.bound);
+            return (facts["default"] != "none").then(part);
+        }
+        // "Costs nothing" has to be said: a phone that doesn't know it gets no download.
+        let free = facts["checked"] == "wifi" && facts["vpn"] == false && facts["metered"] == false;
+        let _bound = self.bind_to(facts["network"].as_str().filter(|_| free)?).ok()?;
+        Some(part())
     }
 }
 
-/// What Engine.java would call in the process of a model, which has no `App`.
+/// What Engine.java calls in the process of the model (AiService.java), which has no `App`.
 #[cfg(feature = "phone")]
 mod java_helper {
     use super::java::Nothing;
+    use super::manager::ai1_advisor;
     use jni::EnvUnowned;
     use jni::objects::{JClass, JString};
 
@@ -1134,9 +1149,16 @@ mod java_helper {
     extern "system" fn Java_io_github_ammarali99_networkapp_Engine_think<'a>(
         mut env: EnvUnowned<'a>,
         _: JClass<'a>,
-        _job: JString<'a>,
+        job: JString<'a>,
     ) -> JString<'a> {
-        env.with_env(|_| Ok::<_, jni::errors::Error>(JString::null())).resolve::<Nothing>()
+        env.with_env(|env| {
+            let job = job.try_to_string(env)?;
+            // Android's own threads for this have little room, and the library wants more.
+            let thread = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+            let answer = thread.spawn(move || ai1_advisor::think(&job)).ok().and_then(|thread| thread.join().ok());
+            answer.map_or(Ok(JString::null()), |answer| env.new_string(answer))
+        })
+        .resolve::<Nothing>()
     }
 }
 
@@ -2041,6 +2063,11 @@ mod tests {
                     self.bound.fetch_sub(1, Ordering::SeqCst);
                     return Some("ok".into());
                 }
+                // The same as reading the facts.
+                "strength" => {
+                    let strength = locked(&self.facts)["strength"].clone();
+                    return strength.is_object().then(|| strength.to_string());
+                }
                 // What these say isn't for `calls`.
                 "seal" | "unseal" => {
                     let lost = what == "unseal" && self.lost_key.load(Ordering::SeqCst);
@@ -2082,6 +2109,39 @@ mod tests {
             let event = events.recv_timeout(Duration::from_secs(40)).expect(kind);
             if event["type"] == kind && !(kind == "question" && event["text"].is_null()) {
                 return event;
+            }
+        }
+    }
+
+    /// A model's file comes only over a Wi-Fi that costs nothing, and "costs nothing" has to be known. With a second
+    /// yes any connection will do.
+    #[test]
+    fn a_model_comes_only_over_the_right_connection() {
+        let wifi = json!({"checked": "wifi", "default": "wifi", "network": "7", "vpn": false, "metered": false});
+        for (change, free, any) in [
+            (json!({}), true, true),
+            (json!({"metered": true}), false, true),
+            (json!({"metered": null}), false, true),
+            (json!({"vpn": true}), false, true),
+            (json!({"vpn": null}), false, true),
+            (json!({"checked": "mobile", "default": "mobile"}), false, true),
+            (json!({"checked": "cable", "default": "cable"}), false, true),
+            (json!({"network": null}), false, true),
+            // The Wi-Fi is fine, while Android itself uses mobile data.
+            (json!({"default": "mobile"}), true, true),
+            (json!({"checked": "none", "default": "none", "network": null}), false, false),
+        ] {
+            let (app, shell, _) = app("model-network", with(wifi.clone(), change.clone()), true);
+            for (with_yes, expected) in [(false, free), (true, any)] {
+                let mut bound = None;
+                let done = PhoneMachine(app.phone.clone()).on_network(with_yes, &mut || {
+                    bound = Some(shell.bound.load(Ordering::SeqCst));
+                    Ok(7)
+                });
+                assert_eq!(done, expected.then_some(Ok(7)), "{change} {with_yes}");
+                // Only the free one is held: a network that comes or goes meanwhile changes nothing for our sockets.
+                assert_eq!(bound, expected.then_some(usize::from(!with_yes)), "{change} {with_yes}");
+                assert_eq!(shell.bound.load(Ordering::SeqCst), 0, "{change}: it's let go");
             }
         }
     }

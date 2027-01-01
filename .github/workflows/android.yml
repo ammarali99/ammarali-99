@@ -9,6 +9,7 @@ on:
       - "rust/Cargo.*"
       - "rust/data/**"
       - "rust/tests/phone/**"
+      - "rust/tests/ai/tiny.litertlm"
       - ".github/workflows/android.yml"
   workflow_dispatch:
 
@@ -52,13 +53,34 @@ jobs:
           } 2>&1 | tee tools.txt
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+      # Google's LiteRT-LM, for the model that a person can load. Without that library the app has no such page.
+      - name: Get the library for the model
+        run: |
+          {
+            for abi in arm64-v8a x86_64; do
+              rust/tests/phone/litert.sh $abi "$RUNNER_TEMP/litert-$abi/$abi"
+            done
+            rust/tests/phone/litert.sh linux "$RUNNER_TEMP/litert-linux"
+          } 2>&1 | tee litert.txt
+      # A tiny model that always says "B": the library, the file and our part of it fit together.
+      - name: Ask a model
+        working-directory: rust
+        run: |
+          cargo build --locked --no-default-features --bin ai1_advisor 2>&1 | tail -3
+          head -3 tests/ai/prompts.jsonl | python3 -c 'import json, sys
+          for line in sys.stdin: print(json.dumps(json.loads(line)["in"]))' > "$RUNNER_TEMP/asked.jsonl"
+          target/debug/ai1_advisor --prompt "$RUNNER_TEMP/asked.jsonl" --model tests/ai/tiny.litertlm \
+            --library "$RUNNER_TEMP/litert-linux/liblitert-lm.so" | tee "$RUNNER_TEMP/said.jsonl" | cut -c1-200
+          [ "$(grep -c '"answer":"B"' "$RUNNER_TEMP/said.jsonl")" = 3 ]
       - name: Build the engines
         working-directory: rust
         run: |
           {
-            for abi in arm64-v8a armeabi-v7a x86_64; do
+            for abi in armeabi-v7a x86_64; do
               cargo ndk -t $abi -P 29 -o "$RUNNER_TEMP/lib-$abi" build --locked --lib --profile phone --no-default-features --features phone
             done
+            # Testers also see a model that isn't good enough for everybody yet.
+            cargo ndk -t arm64-v8a -P 29 -o "$RUNNER_TEMP/lib-arm64-v8a" build --locked --lib --profile phone --no-default-features --features phone,testers
             # Only for the tests on an emulator: it knows pretend_server.py, which the emulator finds at this address.
             A7_KEYS=$(python3 tests/phone/pretend_server.py --public)
             export A7_KEYS A7_SERVER=http://10.0.2.2:8000
@@ -73,12 +95,12 @@ jobs:
           # Where the key of the test builds is made.
           export ANDROID_USER_HOME=$HOME/.android
           {
-            cp -R "$RUNNER_TEMP"/lib-arm*/* "$libs"
+            cp -R "$RUNNER_TEMP"/lib-arm*/* "$RUNNER_TEMP"/litert-arm64-v8a/* "$libs"
             ./gradlew --no-daemon --console=plain lintDebug assembleDebug
             cp $out/debug/app-debug.apk ../apk/network-app-test.apk
             # For the emulators, which need another processor's code. The release one is signed with the same test key.
             rm -r "$libs" && mkdir "$libs"
-            cp -R "$RUNNER_TEMP"/lib-for-tests/* "$libs"
+            cp -R "$RUNNER_TEMP"/lib-for-tests/* "$RUNNER_TEMP"/litert-x86_64/* "$libs"
             ./gradlew --no-daemon --console=plain assembleDebug
             cp $out/debug/app-debug.apk ../apk/emulator-debug.apk
             rm -r "$libs" && mkdir "$libs"
@@ -97,7 +119,7 @@ jobs:
       - name: Show the results
         if: always()
         run: |
-          for f in tools engines app apk; do
+          for f in tools litert engines app apk; do
             rust/tests/phone/show.sh "build: $f" $f.txt "${{ job.status }}"
           done
       # The app to try on a phone. Signed with a key that is thrown away: not for customers.

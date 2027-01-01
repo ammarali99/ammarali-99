@@ -19,7 +19,7 @@
 //! A7 (helping others, newer cards), AI1 (what to try next), the auto fix run, the internet
 //! company and a model for AI1 have a block each at the end. The rest calls them when a report
 //! is ready, a repair is over, and the app starts or is left. They only exist on a phone, and
-//! nothing depends on them. The model is only a place so far: nobody sees anything of it.
+//! nothing depends on them. A model is loaded on a thread of its own, only after the person's yes.
 //!
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
@@ -31,6 +31,11 @@
 //!          after it. What the router says counts as signs until the next check that is for a
 //!          person, and the line is connected again or the DNS changed only if it fits them.
 //!          "Put it back" in the history also works for the router's DNS.
+//!          A model on the phone can pick the steps of the auto fix run, always from the rules' own
+//!          list. The person loads it in the app, over a Wi-Fi that costs nothing or after a
+//!          second yes, never during a check or a repair, and can pause, switch off or remove it.
+//!          It has to pass a trial on that phone first. No answer, a strange one or a late one
+//!          means that the rule picks, and after three of them it's off.
 //! 0.7.0 -- The auto fix run on a phone: one question, then all steps that need nobody, one after
 //!          the other, at most 6 in 15 minutes. It can be stopped at any time, and it goes on
 //!          after Android ended the app in the middle. A3's limits are the same as for the button.
@@ -154,20 +159,25 @@ pub trait Machine: Send + Sync {
         Utc::now()
     }
 
-    // For the smart helper. Only a phone may have it.
+    // For a model. Only a phone may have one.
 
-    /// What the phone is capable of: {"arm64","library","ram_mb","free_ram_mb","low_ram","api","free_mb"}.
+    /// What the phone is capable of: {"library","ram_mb","free_ram_mb","low_ram","api","free_mb"}. `library` is
+    /// the path of liblitert-lm.so, or null if this app has none for this processor.
     fn strength(&self) -> Option<Value> {
         None
     }
-    /// Asks the model in a process of its own, at most this long. None: no answer.
-    fn think(&self, _job: &Value, _limit: Duration) -> Option<String> {
+    /// Asks the model in a process of its own: a job of `ai1_advisor::think`, and its answer. It waits
+    /// until there's one or the process ends. None: it ended, or couldn't start.
+    fn think(&self, _job: &Value) -> Option<String> {
         None
     }
+    /// Ends that process, also in the middle of a question.
     fn stop_thinking(&self) {}
-    /// Runs `part` with our sockets on a Wi-Fi that costs nothing. None if there is none now.
-    fn on_free_wifi(
+    /// Runs `part` with our sockets on a Wi-Fi that costs nothing and has no VPN, or with `any` on whatever
+    /// connection the phone uses. None if there is none now.
+    fn on_network(
         &self,
+        _any: bool,
         _part: &mut dyn FnMut() -> Result<u64, a7_sync::Trouble>,
     ) -> Option<Result<u64, a7_sync::Trouble>> {
         None
@@ -199,7 +209,7 @@ pub fn default_folder() -> PathBuf {
 }
 
 /// Every name the app itself opens in its folder.
-const FILES: [&str; 13] = [
+const FILES: [&str; 14] = [
     "network_cache.db",
     "network_cache.db-journal",
     "network_cache.key",
@@ -213,6 +223,7 @@ const FILES: [&str; 13] = [
     "app.lock",
     "crash.log",
     "window",
+    "model",
 ];
 
 /// Refuses a folder where a name leads somewhere else. The app often runs with
@@ -1692,6 +1703,11 @@ impl Manager {
         self.aside(|| self.stop_helping());
         self.aside(|| self.stop_model());
     }
+
+    /// The app is on the screen again.
+    pub fn back(&self) {
+        self.aside(|| self.go_on_with_model());
+    }
 }
 
 // ---- Helping others (A7) ----
@@ -1997,7 +2013,11 @@ fn within(then: &str, now: &str, limit: chrono::TimeDelta) -> bool {
 impl Manager {
     fn ai_after_report(&self, scan_id: i64) -> Result<(), String> {
         // Nobody sees a suggestion during a run. One comes at its end.
-        if self.is_running() { Ok(()) } else { self.advise(scan_id) }
+        if self.is_running() {
+            return Ok(());
+        }
+        self.aside(|| self.offer_model(scan_id));
+        self.advise(scan_id)
     }
 
     fn ai_after_repair(&self, scan_id: i64, _action: &str, _status: Status) -> Result<(), String> {
@@ -2076,12 +2096,20 @@ impl Manager {
         // The rest in the router only comes in a run, after a look inside.
         let offers = facts.offers.iter().filter(|offer| offer.button != Button::Router);
         let offers: Vec<&str> = offers.map(|offer| offer.action).collect();
-        let advice = ai1_advisor::advise(&facts.situation(&offers));
+        let s = facts.situation(&offers);
+        let mut advice = ai1_advisor::advise(&s);
+        let mut by = ai1_advisor::PICKER.to_string();
+        if let Some(rule) = &advice
+            && let Some((model, pick)) = self.model_for_person(scan, &s)
+        {
+            by = model;
+            advice = Some(ai1_advisor::instead(&s, rule, pick));
+        }
         let restarted =
             facts.tried.iter().rev().any(|t| t["what"] == a3_fix::RESTART_ROUTER && (t["end"] == "no-help"));
         Ok(advice.map_or(Value::Null, |advice| {
             let known = ai1_advisor::is_true(&advice.pick, &facts.signs);
-            json!({"known": known, "pick": advice.pick, "sure": advice.sure.name(), "model": ai1_advisor::PICKER, "tell": advice.tell,
+            json!({"known": known, "pick": advice.pick, "sure": advice.sure.name(), "model": by, "tell": advice.tell,
                    "restarted": restarted, "answers": facts.answers})
         }))
     }
@@ -2307,6 +2335,7 @@ struct Run<'a>(&'a Manager);
 impl Drop for Run<'_> {
     fn drop(&mut self) {
         self.0.running.stop.store(false, Ordering::SeqCst);
+        self.0.unload_model(); // Its memory is only needed here.
         let mut run = locked(&self.0.running.run);
         if run["running"] == true {
             close_rows(&mut run, "cut_off");
@@ -2521,6 +2550,7 @@ impl Manager {
         // With what it sees there AI1 picks the steps in the router that come after it.
         let waiting = |step: &String| json!({"id": step, "kind": "ready", "state": "waiting", "reason": ""});
         let mut rows: Vec<Value> = steps.iter().filter(|step| *step == LOOK_ROUTER).map(waiting).collect();
+        let rows_by_name = rows.len();
         rows.push(json!({"id": "ai", "kind": "ai", "state": "waiting", "reason": "", "picked": []}));
 
         let card = facts.verdict["card"].as_str().unwrap_or_default();
@@ -2535,7 +2565,7 @@ impl Manager {
         };
         Ok(json!({
             "id": null, "finding_id": first["finding_id"], "can": why.is_none(), "why": why, "running": false,
-            "by": ai1_advisor::PICKER, "steps": rows, "end": null, "before": before, "place": facts.place,
+            "by": self.picker_for(&steps, rows_by_name), "steps": rows, "end": null, "before": before, "place": facts.place,
             "home": home_of(&scan.discovery), "scans": [scan.id], "scan_id": scan.id, "answers": facts.answers,
             "started_at": null, "at": null, "seconds": 0, "changed": false, "restarted": null, "last_fix": null,
             "looked": null, "sent": false,
@@ -2659,8 +2689,9 @@ impl Manager {
         if choices.len() < 2 {
             return Ok(None);
         }
-        let by_model = self.picked_by_model(&s, &choices, true).filter(|pick| choices.contains(pick));
-        let pick = by_model.or_else(|| ai1_advisor::pick_alone(&s, &choices));
+        let by_model = self.picked_by_model(&s, &choices, true, &scan.discovery["router"]);
+        self.note_picker(run, &choices, by_model.as_ref().map(|(model, _)| &**model));
+        let pick = by_model.map(|(_, pick)| pick).or_else(|| ai1_advisor::pick_alone(&s, &choices));
         let Some(pick) = pick.filter(|pick| pick != ai1_advisor::NONE) else { return Ok(None) };
         if let Some(row) = picked_row(run) {
             row["state"] = json!("now");
@@ -2952,6 +2983,9 @@ impl Manager {
     /// Ends the run, whatever can still be saved of it.
     fn end_run(&self, cache: &Cache, run: &mut Value, kind: &str, word: &str, open: Value) {
         close_rows(run, kind);
+        if run["model_picked"] != true {
+            run["by"] = json!(ai1_advisor::PICKER);
+        }
         let by_step = if kind == "solved" { run["solved_by"].clone() } else { Value::Null };
         run["end"] =
             json!({"kind": kind, "word": word, "by_step": by_step.as_str().filter(|by| !by.is_empty()), "open": open});
@@ -3232,37 +3266,527 @@ fn keep_company(cache: &Cache, all: &mut Value, place: String, entry: Value) -> 
 }
 
 // ---- The model ----
-// A model on the phone that picks AI1's next step in place of the rule. There's none yet.
+// A model on the phone can pick AI1's next step in place of the rule, but only during an auto fix
+// run, and only from the list that the rules made. The person loads it, in the app, if they want it.
+// Nothing needs it: no model, no answer, a strange one or a late one means that the rule picks.
+
+use a7_sync::{Trouble, model};
+
+/// What is kept of it in A6: {"id": the model that the person wanted, "want": whether it's to be loaded,
+/// "any": also over a connection that costs something, "ready": it passed its trial, "on", "why": a word
+/// for why it stopped, "failures": answers in a row that didn't come, "wrong": files that weren't the
+/// right one, "slow": the models that are too slow here, "asked": the check after which it was offered}.
+const AI: &str = "ai";
+/// So many questions in a row without an answer, and it's switched off.
+const MOST_FAILURES: u64 = 3;
+/// How soon a download looks again whether it can go on.
+const LOOK_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
+/// At most so often the page hears how far it is.
+const TELL_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 1000 });
 
 /// What this part has to remember while the app runs.
 #[derive(Default)]
-struct Thinking {}
+struct Thinking {
+    /// Wakes the thread that loads the model.
+    bell: Mutex<Option<Sender<()>>>,
+    /// The app isn't on the screen.
+    left: AtomicBool,
+    /// The person said stop, until the thread has seen it.
+    pause: AtomicBool,
+    /// Held while `AI` is read, changed and saved.
+    noting: Mutex<()>,
+    /// What the thread does now ("getting", "checking", "trying"), and a word for what it waits for.
+    doing: Mutex<(&'static str, &'static str)>,
+    /// One question at a time.
+    asking: Mutex<()>,
+    /// The model is in the memory of the other process.
+    loaded: AtomicBool,
+    /// What it picked for the person in the last check: the check, the choices, the model and the pick.
+    picked: Mutex<Option<Picked>>,
+}
+
+type Picked = (i64, Vec<String>, String, String);
+
+/// What came of a question to the model.
+enum Said {
+    /// The word it answered, and the seconds it took, without loading.
+    Word(String, f64),
+    Nothing,
+    /// Something else comes first, which isn't the model's fault.
+    Stopped,
+}
 
 impl Manager {
-    /// Nothing to start: there's no model.
+    /// Starts the thread that loads a model, if this phone can have one.
     fn start_thinking(self: &Arc<Self>) -> Result<(), String> {
+        if self.machine.strength().is_none_or(|strength| strength["library"].is_null()) {
+            return Ok(());
+        }
+        let cache = self.cache()?;
+        let kept = cache.kept(AI)?.unwrap_or_default();
+        // A newer app can have another one, or none any more.
+        if kept["id"].is_string() && self.chosen(&kept).is_none() {
+            model::remove(&self.folder)?;
+            cache.keep(AI, &json!({"slow": kept["slow"], "asked": kept["asked"]}))?;
+        }
+        let (bell, rings) = channel();
+        let _ = bell.send(()); // One that was being loaded goes on by itself.
+        *locked(&self.thinking.bell) = Some(bell);
+        let manager = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            let mut again = false;
+            loop {
+                let rang = if again { rings.recv_timeout(LOOK_AGAIN) } else { rings.recv().map_err(Into::into) };
+                let Some(manager) = manager.upgrade().filter(|_| rang != Err(RecvTimeoutError::Disconnected)) else {
+                    return;
+                };
+                rings.try_iter().for_each(drop);
+                again = manager.aside(|| manager.get_model());
+            }
+        });
         Ok(())
     }
 
+    fn ring_for_model(&self) {
+        if let Some(bell) = &*locked(&self.thinking.bell) {
+            let _ = bell.send(());
+        }
+    }
+
+    /// The app was left: a part that is being loaded ends, and the memory gets free.
     fn stop_model(&self) -> Result<(), String> {
+        self.thinking.left.store(true, Ordering::SeqCst);
+        self.unload_model();
         Ok(())
     }
 
-    /// The model's pick, which is always one of the choices. None: there's no model, or no good
-    /// answer in time, and then the rule picks. `by_itself`: the choices are those of
-    /// `ai1_advisor::alone`.
-    fn picked_by_model(&self, _s: &ai1_advisor::Situation, _choices: &[String], _by_itself: bool) -> Option<String> {
-        None
+    fn go_on_with_model(&self) -> Result<(), String> {
+        if self.thinking.left.swap(false, Ordering::SeqCst) {
+            self.ring_for_model();
+        }
+        Ok(())
     }
 
-    /// The command "ai". It's for a model, and there's none.
+    fn unload_model(&self) {
+        if self.thinking.loaded.swap(false, Ordering::SeqCst) {
+            self.machine.stop_thinking();
+        }
+    }
+
+    /// Changes what is kept of the model.
+    fn note_model(&self, change: impl FnOnce(&mut Value)) -> Result<(), String> {
+        let _one = locked(&self.thinking.noting);
+        let cache = self.cache()?;
+        let mut kept = cache.kept(AI)?.filter(Value::is_object).unwrap_or_else(|| json!({}));
+        change(&mut kept);
+        cache.keep(AI, &kept)
+    }
+
+    /// The model that the person wanted, if this app still offers it.
+    fn chosen(&self, kept: &Value) -> Option<model::Model> {
+        let fine = |m: &model::Model| kept["id"] == *m.id && m.is_complete() && m.is_shown();
+        model::all(&self.folder).into_iter().find(fine)
+    }
+
+    /// The model for this phone, without those that were too slow here.
+    fn model_to_offer(&self, kept: &Value, strength: &Value) -> Option<model::Model> {
+        let mut all = model::all(&self.folder);
+        all.retain(|m| !kept["slow"].as_array().into_iter().flatten().any(|slow| *slow == *m.id));
+        model::best_for(strength, &all).cloned()
+    }
+
+    /// Loads the model that the person wants, part by part, then checks and tries it. It gives way to
+    /// everything else. Returns whether to look again soon.
+    fn get_model(&self) -> Result<bool, String> {
+        struct Over<'a>(&'a Manager);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                locked(&self.0.thinking.doing).0 = "";
+                self.0.tell_about_model();
+                if !self.0.busy.load(Ordering::SeqCst) {
+                    self.0.machine.computer().awake(false);
+                }
+            }
+        }
+        let thinking = &self.thinking;
+        let free = || !self.busy.load(Ordering::SeqCst);
+        let gone = || thinking.left.load(Ordering::SeqCst) || thinking.pause.load(Ordering::SeqCst);
+        let stop = || !free() || gone();
+        let waits = |for_what: &'static str| *locked(&thinking.doing) = ("", for_what);
+        if thinking.pause.swap(false, Ordering::SeqCst) {
+            waits("");
+        }
+        let cache = self.cache()?;
+        if cache.kept(AI)?.unwrap_or_default()["want"] != true {
+            return Ok(false);
+        }
+        let proxy = cache.scans(1)?.pop().map(|scan| scan.discovery);
+        let proxy = proxy.and_then(|scan| a1_discovery::probes::proxy_for("https", &scan["system_proxy_config"]));
+        let loader = model::Loader::new(proxy.as_deref());
+        let (mut troubles, mut told) = (0, None::<Instant>);
+        let _over = Over(self);
+        loop {
+            while !free() && !gone() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let kept = cache.kept(AI)?.unwrap_or_default();
+            let Some(m) = self.chosen(&kept).filter(|_| kept["want"] == true && !gone()) else { return Ok(false) };
+            let strength = self.machine.strength().unwrap_or_default();
+            let have = model::have(&self.folder, &m);
+            if !model::is_ready(&self.folder, &m) && !m.has_room(&strength, have) {
+                waits("space");
+                return Ok(true);
+            }
+            self.machine.computer().awake(true);
+            if have != m.size {
+                *locked(&thinking.doing) = ("getting", "");
+                if told.is_none_or(|told| told.elapsed() >= TELL_AGAIN) {
+                    self.tell_about_model();
+                    told = Some(Instant::now());
+                }
+                let part = &mut || loader.next_part(&self.folder, &m, troubles, &stop);
+                match self.machine.on_network(kept["any"] == true, part) {
+                    None => {
+                        waits(if kept["any"] == true { "offline" } else { "wifi" });
+                        return Ok(true);
+                    }
+                    Some(Ok(_)) => troubles = 0,
+                    Some(Err(Trouble::Stopped | Trouble::NotGenuine)) => {}
+                    Some(Err(Trouble::DiskFull)) => {
+                        waits("space");
+                        return Ok(true);
+                    }
+                    // The other address is next. After both of them it's time for a rest.
+                    Some(Err(_)) if troubles + 1 < m.urls.len() => troubles += 1,
+                    Some(Err(_)) => {
+                        waits("offline");
+                        return Ok(true);
+                    }
+                }
+                continue;
+            }
+            if !model::is_ready(&self.folder, &m) {
+                *locked(&thinking.doing) = ("checking", "");
+                self.tell_about_model();
+                match model::finish(&self.folder, &m, &stop) {
+                    Ok(_) | Err(Trouble::Stopped) => {}
+                    // It's deleted. Once more, and then it's not the connection's fault.
+                    Err(Trouble::NotGenuine) => self.note_model(|kept| {
+                        let wrong = kept["wrong"].as_u64().unwrap_or(0) + 1;
+                        kept["wrong"] = json!(wrong);
+                        if wrong > 1 {
+                            (kept["want"], kept["why"]) = (json!(false), json!("broken"));
+                        }
+                    })?,
+                    Err(_) => {
+                        waits("space");
+                        return Ok(true);
+                    }
+                }
+                continue;
+            }
+            if strength["free_ram_mb"].as_u64().is_none_or(|free| free < m.free_ram_mb) {
+                waits("memory");
+                return Ok(true);
+            }
+            *locked(&thinking.doing) = ("trying", "");
+            self.tell_about_model();
+            let passed = self.try_model(&m, &stop);
+            self.unload_model();
+            match passed {
+                None => continue, // A check came first.
+                Some(true) => self.note_model(|kept| {
+                    for (key, value) in [("want", json!(false)), ("ready", json!(true)), ("on", json!(true))] {
+                        kept[key] = value;
+                    }
+                    (kept["why"], kept["failures"]) = (Value::Null, json!(0));
+                })?,
+                Some(false) => self.note_model(|kept| {
+                    (kept["want"], kept["why"]) = (json!(false), json!("too_slow"));
+                    let mut slow = kept["slow"].as_array().cloned().unwrap_or_default();
+                    slow.push(json!(m.id));
+                    kept["slow"] = json!(slow);
+                })?,
+            }
+        }
+    }
+
+    /// Two questions: is it quick enough here, and does it answer with a letter of the list? None: something
+    /// else came first.
+    fn try_model(&self, m: &model::Model, stop: &dyn Fn() -> bool) -> Option<bool> {
+        for (text, choices) in ai1_advisor::trial() {
+            match self.ask_model(m, &text, Duration::MAX, stop) {
+                Said::Stopped => return None,
+                Said::Word(word, _) if ai1_advisor::read_letter(&word, &choices).is_some() => {}
+                Said::Word(..) | Said::Nothing => return Some(false),
+            }
+        }
+        Some(true)
+    }
+
+    /// Asks the model, in the other process. `most`: no longer than this, whatever the model may take.
+    fn ask_model(&self, m: &model::Model, text: &str, most: Duration, stop: &dyn Fn() -> bool) -> Said {
+        let _one = locked(&self.thinking.asking);
+        let Some(strength) = self.machine.strength() else { return Said::Nothing };
+        let cache = self.folder.join(model::FOLDER).join("cache");
+        let _ = std::fs::create_dir_all(&cache);
+        let job = json!({
+            "library": strength["library"], "model": model::path(&self.folder, m).to_string_lossy(),
+            "cache": cache.to_string_lossy(), "text": text,
+        });
+        let was_loaded = self.thinking.loaded.load(Ordering::SeqCst);
+        let mut said = self.ask_once(m, &job, was_loaded, most, stop);
+        if was_loaded && matches!(said, Said::Nothing) {
+            said = self.ask_once(m, &job, false, most, stop); // Android may have taken its memory back meanwhile.
+        }
+        said
+    }
+
+    fn ask_once(&self, m: &model::Model, job: &Value, loaded: bool, most: Duration, stop: &dyn Fn() -> bool) -> Said {
+        let seconds = m.answer_s + if loaded { 0 } else { m.load_s };
+        let end = Instant::now() + Duration::from_secs(seconds).min(most);
+        let (send, answer) = channel();
+        let (machine, job) = (self.machine.clone(), job.clone());
+        self.thinking.loaded.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || send.send(machine.think(&job)));
+        loop {
+            match answer.recv_timeout(Duration::from_millis(50)) {
+                Ok(Some(said)) => {
+                    let said: Value = serde_json::from_str(&said).unwrap_or_default();
+                    let took = said["answer_ms"].as_f64().unwrap_or(0.0) / 1000.0;
+                    match said["answer"].as_str() {
+                        Some(word) => return Said::Word(word.into(), took),
+                        None => break,
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) if stop() => {
+                    self.unload_model();
+                    return Said::Stopped;
+                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < end => {}
+                // It's too late, or the process has ended.
+                _ => break,
+            }
+        }
+        self.unload_model();
+        Said::Nothing
+    }
+
+    /// The model that may pick now.
+    fn model_in_use(&self) -> Option<model::Model> {
+        let kept = self.cache().ok()?.kept(AI).ok()??;
+        if kept["ready"] != true || kept["on"] != true {
+            return None;
+        }
+        self.chosen(&kept).filter(|m| model::is_ready(&self.folder, m))
+    }
+
+    /// The model's id and its pick, which is always one of the choices and never `NONE`. None: there's no
+    /// model, or no good answer in time, and then the rule picks. `by_itself`: the choices are those of
+    /// `ai1_advisor::alone`. `its_router` is what the scan says about the router.
+    fn picked_by_model(
+        &self,
+        s: &ai1_advisor::Situation,
+        choices: &[String],
+        by_itself: bool,
+        its_router: &Value,
+    ) -> Option<(String, String)> {
+        if !has_a_choice(choices) || self.run_stopped() {
+            return None;
+        }
+        let m = self.model_in_use()?;
+        let free = self.machine.strength()?["free_ram_mb"].as_u64()?;
+        if free < m.free_ram_mb && !self.thinking.loaded.load(Ordering::SeqCst) {
+            return None; // Not its fault, and the next time there may be more.
+        }
+        let (maker, kind) = router_for_model(its_router);
+        let text = ai1_advisor::letter(s, &maker, kind, choices, by_itself);
+        let left = self.thinking.left.load(Ordering::SeqCst);
+        let most = (RUN_LIMIT - self.age_of(&locked(&self.running.run).clone())).to_std().unwrap_or_default();
+        let said = self
+            .ask_model(&m, &text, most, &|| self.run_stopped() || !left && self.thinking.left.load(Ordering::SeqCst));
+        let pick = match said {
+            Said::Stopped => return None,
+            Said::Word(word, _) => ai1_advisor::read_letter(&word, choices),
+            Said::Nothing => None,
+        };
+        let failed = pick.is_none();
+        self.aside(|| {
+            self.note_model(|kept| {
+                let failures = if failed { kept["failures"].as_u64().unwrap_or(0) + 1 } else { 0 };
+                kept["failures"] = json!(failures);
+                if failures >= MOST_FAILURES {
+                    (kept["on"], kept["why"]) = (json!(false), json!("failed"));
+                }
+            })
+        });
+        Some((m.id, pick.filter(|pick| pick != ai1_advisor::NONE)?))
+    }
+
+    /// The same for the one thing that is left for the person at the end of a run. What it picked there also
+    /// counts for the page afterwards, as long as it's about the same.
+    fn model_for_person(&self, scan: &Scan, s: &ai1_advisor::Situation) -> Option<(String, String)> {
+        let choices = ai1_advisor::choices(s);
+        if self.is_running() {
+            let found = self.picked_by_model(s, &choices, false, &scan.discovery["router"]);
+            *locked(&self.thinking.picked) = found.clone().map(|(model, pick)| (scan.id, choices, model, pick));
+            return found;
+        }
+        let picked = locked(&self.thinking.picked).clone();
+        picked.filter(|its| its.0 == scan.id && its.1 == choices).map(|its| (its.2, its.3))
+    }
+
+    /// Who will pick the steps of a run that starts now, for its row on the page. `by_name`: so many of them are
+    /// asked for by name, and nobody picks those.
+    fn picker_for(&self, steps: &[String], by_name: usize) -> String {
+        let rest = steps.get(by_name..).unwrap_or_default();
+        let model = if has_a_choice(rest) { self.model_in_use() } else { None };
+        model.map_or(ai1_advisor::PICKER.into(), |m| m.id)
+    }
+
+    /// Notes who picked the next step. A run is the model's as soon as it picked one, and the rule's if the model
+    /// gave no answer before.
+    fn note_picker(&self, run: &mut Value, choices: &[String], model: Option<&str>) {
+        if let Some(model) = model {
+            (run["by"], run["model_picked"]) = (json!(model), json!(true));
+        } else if has_a_choice(choices) && run["model_picked"] != true {
+            run["by"] = json!(ai1_advisor::PICKER);
+        }
+    }
+
+    /// The command "ai". `what`: "get" (and "metered": also over a connection that costs something), "pause",
+    /// "remove", "on", "off", "later" (no, thanks) or "terms".
     fn ai_command(&self, command: &Value) -> Done {
-        Err(Problem::from(format!("unknown command {}", command["do"])))
+        let unknown = || Problem::from(format!("unknown command {} {}", command["do"], command["what"]));
+        let strength = self.machine.strength().filter(|its| its["library"].is_string()).ok_or_else(unknown)?;
+        let kept = self.cache()?.kept(AI)?.unwrap_or_default();
+        let m = self.chosen(&kept).or_else(|| self.model_to_offer(&kept, &strength)).ok_or_else(unknown)?;
+        match command["what"].as_str().unwrap_or_default() {
+            "get" => {
+                let any = command["metered"] == true;
+                if kept["why"] == "too_slow" || kept["ready"] == true {
+                    return Ok(());
+                }
+                self.note_model(|kept| {
+                    (kept["id"], kept["want"], kept["any"]) = (json!(m.id), json!(true), json!(any));
+                    (kept["why"], kept["wrong"]) = (Value::Null, json!(0));
+                })?;
+                *locked(&self.thinking.doing) = ("getting", "");
+                self.ring_for_model();
+            }
+            "pause" => {
+                self.note_model(|kept| (kept["want"], kept["any"]) = (json!(false), json!(false)))?;
+                self.thinking.pause.store(true, Ordering::SeqCst);
+                self.ring_for_model();
+            }
+            "remove" => {
+                self.note_model(|kept| *kept = json!({"slow": kept["slow"], "asked": kept["asked"]}))?;
+                self.thinking.pause.store(true, Ordering::SeqCst);
+                self.unload_model();
+                // The thread may still write its last piece.
+                let end = Instant::now() + Duration::from_secs(5);
+                while !locked(&self.thinking.doing).0.is_empty() && Instant::now() < end {
+                    self.ring_for_model();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                model::remove(&self.folder)?;
+            }
+            word @ ("on" | "off") if kept["ready"] == true => {
+                self.note_model(|kept| {
+                    (kept["on"], kept["failures"], kept["why"]) = (json!(word == "on"), json!(0), Value::Null);
+                })?;
+            }
+            "later" => self.note_model(|kept| kept["asked"] = json!(0))?,
+            "terms" => {
+                let texts: Vec<Value> =
+                    m.licence.texts().iter().map(|(title, text)| json!({"title": title, "text": text})).collect();
+                self.show(json!({"type": "terms", "id": m.id, "texts": texts}));
+            }
+            _ => return Err(unknown()),
+        }
+        Ok(())
     }
 
-    /// `ai` in the state. Null: this phone has no model.
-    fn ai_for_page(&self, _cache: &Cache) -> Result<Value, String> {
-        Ok(Value::Null)
+    fn tell_about_model(&self) {
+        let ai = self.aside(|| self.ai_for_page(&self.cache()?));
+        self.show(json!({"type": "ai", "ai": ai}));
+    }
+
+    /// `ai` in the state. Null: this phone has no model, and then the page doesn't mention it.
+    /// `state`: "offer", "getting", "checking", "trying", "paused", "ready", "off", "too_slow" or "broken". `why`: a word
+    /// for what it waits for, or why it's off. `ask`: the page may offer it now by itself.
+    fn ai_for_page(&self, cache: &Cache) -> Result<Value, String> {
+        let Some(strength) = self.machine.strength().filter(|its| its["library"].is_string()) else {
+            return Ok(Value::Null);
+        };
+        let kept = cache.kept(AI)?.unwrap_or_default();
+        let chosen = self.chosen(&kept);
+        let Some(m) = chosen.clone().or_else(|| self.model_to_offer(&kept, &strength)) else { return Ok(Value::Null) };
+        let have = if chosen.is_some() { model::have(&self.folder, &m) } else { 0 };
+        let (doing, waits) = *locked(&self.thinking.doing);
+        let mut why = kept["why"].as_str().unwrap_or_default();
+        let state = if chosen.is_none() {
+            why = if m.has_room(&strength, 0) { "" } else { "space" };
+            "offer"
+        } else if ["too_slow", "broken"].contains(&why) {
+            why
+        } else if kept["want"] == true {
+            why = waits;
+            if doing.is_empty() { "getting" } else { doing }
+        } else if kept["ready"] != true {
+            "paused"
+        } else if kept["on"] == true {
+            "ready"
+        } else {
+            "off"
+        };
+        let latest = cache.scan_times(1)?.pop().map(|(id, _)| id);
+        Ok(json!({
+            "state": state, "why": Some(why).filter(|why| !why.is_empty() && *why != state), "id": m.id, "name": m.name,
+            "size_mb": m.size.div_ceil(1_000_000), "have_mb": have / 1_000_000,
+            "needs_mb": m.size.saturating_sub(have).div_ceil(1_000_000) + m.spare_mb,
+            "licence": if m.licence == model::Licence::Gemma { "gemma" } else { "apache" },
+            "ask": state == "offer" && why.is_empty() && latest.is_some() && kept["asked"].as_i64() == latest,
+        }))
+    }
+
+    /// The first check that found working internet, and no fault, is the moment to offer a model. Only
+    /// that once.
+    fn offer_model(&self, scan_id: i64) -> Result<(), String> {
+        let cache = self.cache()?;
+        let (kept, Some(scan)) = (cache.kept(AI)?.unwrap_or_default(), cache.scan(scan_id)?) else { return Ok(()) };
+        let phone = &scan.discovery["phone"];
+        let calm = scan.discovery["internet"]["reachable"] == true
+            && phone["checked"] == "wifi"
+            && phone["vpn"] != true
+            && phone["metered"] != true
+            && cache.verdict(scan_id)?.unwrap_or_default().is_null();
+        let Some(strength) = self.machine.strength().filter(|_| calm && kept["asked"].is_null()) else { return Ok(()) };
+        let free = self.chosen(&kept).is_none();
+        let fits = self.model_to_offer(&kept, &strength).is_some_and(|m| m.has_room(&strength, 0));
+        if free && fits { self.note_model(|kept| kept["asked"] = json!(scan_id)) } else { Ok(()) }
+    }
+}
+
+/// Whether there's anything to pick: two steps or more, besides `NONE`.
+fn has_a_choice(choices: &[String]) -> bool {
+    choices.iter().filter(|choice| *choice != ai1_advisor::NONE).count() > 1
+}
+
+/// The router's maker and kind in the words of a model's question. The models learned only makers
+/// whose kind was known too, so without it neither is said.
+fn router_for_model(its: &Value) -> (String, &'static str) {
+    let family = its["family"].as_str();
+    let kind = match router::facts(its) {
+        Some(known) => &*known.kind,
+        None if family == Some("tplink_mr") => "sim_router",
+        None if family.is_some_and(|family| a2_rules::FAMILIES.contains(&family)) => "router",
+        None => ai1_advisor::UNKNOWN,
+    };
+    let maker = router::for_case(its)["brand"].as_str().map(str::to_lowercase);
+    match maker {
+        Some(maker) if kind != ai1_advisor::UNKNOWN => (maker, kind),
+        _ => (ai1_advisor::UNKNOWN.into(), ai1_advisor::UNKNOWN),
     }
 }
 
@@ -6103,7 +6627,7 @@ mod tests {
             (Some("none"), "only_you", "guide", json!("card:wire_loose"), Value::Null),
             (Some("fine"), "only_you", "guide", json!("card:wire_loose"), Value::Null),
         ] {
-            let (folder, home, m, events) = faulty(&format!("no-{light:?}"), quick_home(false), false, light);
+            let (folder, home, m, events) = faulty(&format!("no-{}", light.unwrap_or("unasked")), quick_home(false), false, light);
             let said = run_it(&m, &events, typed()).1;
             let run = end_of(&said);
             let all =
@@ -6764,6 +7288,512 @@ mod tests {
 
     fn id_of(state: &Value, rule: &str) -> String {
         problem(state, rule)["finding_id"].as_str().unwrap().into()
+    }
+
+    // ---- A model on the phone ----
+
+    use a7_sync::tests::{FileWeb, Trick, model_of, some_file};
+
+    /// What the other process says to a job. None: it ended.
+    type Answers = Box<dyn Fn(&Value) -> Option<String> + Send + Sync>;
+
+    /// The part of a phone that a model needs.
+    struct Brain {
+        strength: Mutex<Value>,
+        /// "free", "costs" or "none".
+        network: Mutex<&'static str>,
+        says: Mutex<Arc<Answers>>,
+        /// The texts that it was asked.
+        asked: Mutex<Vec<String>>,
+        ended: std::sync::atomic::AtomicU32,
+    }
+
+    impl Brain {
+        fn says(&self, answer: impl Fn(&Value) -> Option<String> + Send + Sync + 'static) {
+            *locked(&self.says) = Arc::new(Box::new(answer));
+        }
+        fn word(&self, word: &'static str) {
+            self.says(move |_| Some(json!({"answer": word, "load_ms": 5, "answer_ms": 3}).to_string()));
+        }
+        fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut locked(&self.asked))
+        }
+    }
+
+    struct Smart(Arc<Home>, Arc<Brain>);
+
+    impl Machine for Smart {
+        fn scan(&self, skip: Skip, stage: &dyn Fn(&'static str)) -> Value {
+            HomePhone(self.0.clone()).scan(skip, stage)
+        }
+        fn computer(&self) -> Box<dyn Computer> {
+            HomePhone(self.0.clone()).computer()
+        }
+        fn os(&self) -> Os {
+            Os::Android
+        }
+        fn key_lock(&self) -> Box<dyn KeyLock> {
+            HomePhone(self.0.clone()).key_lock()
+        }
+        fn strength(&self) -> Option<Value> {
+            Some(locked(&self.1.strength).clone())
+        }
+        fn think(&self, job: &Value) -> Option<String> {
+            locked(&self.1.asked).push(job["text"].as_str().unwrap().into());
+            let says = locked(&self.1.says).clone();
+            says(job)
+        }
+        fn stop_thinking(&self) {
+            self.1.ended.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_network(
+            &self,
+            any: bool,
+            part: &mut dyn FnMut() -> Result<u64, a7_sync::Trouble>,
+        ) -> Option<Result<u64, a7_sync::Trouble>> {
+            let network = *locked(&self.1.network);
+            (network == "free" || any && network == "costs").then(part)
+        }
+    }
+
+    /// A phone in that home, and a server with the one model that its app knows.
+    struct Clever {
+        folder: PathBuf,
+        home: Arc<Home>,
+        brain: Arc<Brain>,
+        web: FileWeb,
+        m: Arc<Manager>,
+        events: Receiver<Value>,
+    }
+
+    impl Clever {
+        fn new(name: &str, size: usize) -> Clever {
+            let (folder, home) = (folder(&format!("ai-{name}")), Arc::new(quick_home(false)));
+            let strength = json!({"library": "/x/liblitert-lm.so", "ram_mb": 8000, "free_ram_mb": 4000, "low_ram": false,
+                                  "api": 34, "free_mb": 9000});
+            let brain = Arc::new(Brain {
+                strength: Mutex::new(strength),
+                network: Mutex::new("free"),
+                says: Mutex::new(Arc::new(Box::new(|_| None))),
+                asked: Default::default(),
+                ended: Default::default(),
+            });
+            brain.word("B");
+            let file = some_file(size);
+            let web = FileWeb::new(file.clone());
+            std::fs::create_dir_all(&folder).unwrap();
+            let m = model_of(&file, &[web.web.port]);
+            let model = json!({
+                "id": m.id, "name": m.name, "file": m.file, "size": m.size, "sha256": m.sha256, "urls": m.urls,
+                "runtime": m.runtime, "speaks": m.speaks, "ram_mb": m.ram_mb, "free_ram_mb": m.free_ram_mb, "api": m.api,
+                "spare_mb": m.spare_mb, "load_s": m.load_s, "answer_s": m.answer_s, "licence": "apache-2.0",
+                "shown": "everybody",
+            });
+            let list = json!({"format": 1, "models": [model]});
+            std::fs::write(folder.join("test-models.json"), list.to_string()).unwrap();
+            let (m, events) = open(&folder, Smart(home.clone(), brain.clone()));
+            m.start_helpers();
+            Clever { folder, home, brain, web, m, events }
+        }
+
+        /// The app is closed and opened again.
+        fn again(self) -> Clever {
+            let Clever { folder, home, brain, web, m, .. } = self;
+            let gone = Arc::downgrade(&m);
+            drop(m);
+            let end = Instant::now() + Duration::from_secs(20);
+            while gone.strong_count() > 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (m, events) = open(&folder, Smart(home.clone(), brain.clone()));
+            m.start_helpers();
+            Clever { folder, home, brain, web, m, events }
+        }
+
+        fn ai(&self) -> Value {
+            self.m.state().unwrap()["ai"].clone()
+        }
+
+        fn wait(&self, state: &str, why: Value) -> Value {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let ai = self.ai();
+                if (ai["state"].as_str(), &ai["why"]) == (Some(state), &why) {
+                    return ai;
+                }
+                assert!(Instant::now() < end, "{state} {why}: {ai}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn tap(&self, what: &str) -> Vec<Value> {
+            drain(&self.events);
+            self.m.handle(json!({"do": "ai", "what": what}));
+            until_over(&self.events)
+        }
+
+        fn loaded(self) -> Clever {
+            self.tap("get");
+            self.wait("ready", Value::Null);
+            self.brain.asked();
+            self
+        }
+
+        fn fails(&self) -> Value {
+            self.m.cache().unwrap().kept(AI).unwrap().unwrap()["failures"].clone()
+        }
+
+        fn end(self) {
+            let Clever { folder, m, .. } = self;
+            let gone = Arc::downgrade(&m);
+            drop(m);
+            let end = Instant::now() + Duration::from_secs(20);
+            while gone.strong_count() > 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(gone.strong_count(), 0, "a thread holds the app");
+            remove(&folder);
+        }
+    }
+
+    const SMALL: usize = 300_000;
+
+    #[test]
+    fn a_model_is_offered_once_loaded_tried_and_removed() {
+        let c = Clever::new("life", SMALL);
+        let ai = c.ai();
+        assert_eq!((&ai["state"], &ai["ask"], &ai["name"]), (&json!("offer"), &json!(false), &json!("Test")));
+        assert!(c.web.web.got().is_empty() && c.brain.asked().is_empty());
+        // Without internet nobody thinks of it, and after the first good check it's offered, that once.
+        c.m.check(true, false).ok().unwrap();
+        assert_eq!(c.ai()["ask"], false);
+        c.home.internet.store(true, Ordering::SeqCst);
+        c.m.check(true, false).ok().unwrap();
+        assert_eq!(c.ai()["ask"], true);
+        c.m.check(true, false).ok().unwrap();
+        assert_eq!(c.ai()["ask"], false);
+        assert!(c.web.web.got().is_empty(), "nothing is loaded without a yes");
+
+        drain(&c.events);
+        c.tap("get");
+        let ai = c.wait("ready", Value::Null);
+        assert_eq!((&ai["have_mb"], &ai["size_mb"], &ai["licence"]), (&json!(0), &json!(1), &json!("apache")));
+        let asked = c.brain.asked();
+        assert_eq!(asked.len(), 2, "a trial with two questions");
+        assert!(asked[0].ends_with("ANSWER\n") && asked[0] != asked[1]);
+        assert!(c.brain.ended.load(Ordering::SeqCst) >= 1, "its memory is free again");
+        assert_eq!(c.web.web.got().len(), 1);
+
+        // It's there after a new start, and nothing is loaded again.
+        let c = c.again();
+        c.wait("ready", Value::Null);
+        c.tap("off");
+        assert_eq!(c.ai()["state"], "off");
+        c.tap("on");
+        assert_eq!(c.ai()["state"], "ready");
+        let terms = c.tap("terms").into_iter().find(|event| event["type"] == "terms").unwrap();
+        assert!(terms["texts"][0]["text"].as_str().unwrap().contains("TERMS AND CONDITIONS"));
+        c.tap("remove");
+        assert!(!c.folder.join(model::FOLDER).exists());
+        assert_eq!((&c.ai()["state"], &c.ai()["ask"]), (&json!("offer"), &json!(false)));
+        assert!(c.web.web.got().is_empty());
+        for odd in [json!({"do": "ai"}), json!({"do": "ai", "what": "x"}), json!({"do": "ai", "what": ["get"]})] {
+            drain(&c.events);
+            c.m.handle(odd);
+            assert!(until_over(&c.events).iter().any(|event| event["type"] == "error"));
+        }
+        c.end();
+    }
+
+    #[test]
+    fn a_model_waits_for_a_wifi_that_costs_nothing_or_a_second_yes() {
+        let c = Clever::new("metered", SMALL);
+        *locked(&c.brain.network) = "costs";
+        c.tap("get");
+        c.wait("getting", json!("wifi"));
+        assert!(c.web.web.got().is_empty());
+        // The second yes, which ends with a break.
+        c.web.tricks.lock().unwrap().push(Trick::Silent(100_000));
+        c.m.handle(json!({"do": "ai", "what": "get", "metered": true}));
+        let end = Instant::now() + Duration::from_secs(20);
+        while c.web.web.got().is_empty() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        c.tap("pause");
+        c.wait("paused", Value::Null);
+        c.tap("get");
+        c.wait("getting", json!("wifi"));
+        // By itself as soon as the free Wi-Fi is there.
+        *locked(&c.brain.network) = "free";
+        c.wait("ready", Value::Null);
+        c.end();
+    }
+
+    #[test]
+    fn a_cut_download_goes_on_by_itself_also_after_a_new_start() {
+        let c = Clever::new("cut", SMALL);
+        *c.web.tricks.lock().unwrap() = vec![Trick::Cut(1000), Trick::Cut(1000), Trick::Cut(1000)];
+        c.tap("get");
+        c.wait("ready", Value::Null);
+        let from: Vec<String> = c
+            .web
+            .web
+            .got()
+            .iter()
+            .map(|asked| asked.to_lowercase().split_once("bytes=").unwrap().1.split('-').next().unwrap().into())
+            .collect();
+        assert_eq!(from, ["0", "1000", "2000", "3000"]);
+        c.tap("remove");
+        *locked(&c.brain.network) = "none";
+        c.tap("get");
+        c.wait("getting", json!("wifi"));
+        let c = c.again();
+        *locked(&c.brain.network) = "free";
+        c.wait("ready", Value::Null);
+        c.end();
+    }
+
+    #[test]
+    fn a_wrong_file_is_loaded_once_more_and_then_never() {
+        let c = Clever::new("wrong", SMALL);
+        let answer = |file: &[u8]| {
+            let head = format!(
+                "HTTP/1.1 206 OK\r\nContent-Length: {SMALL}\r\nContent-Range: bytes 0-{}/{SMALL}\r\n\r\n",
+                SMALL - 1
+            );
+            Trick::Says([head.as_bytes(), file].concat())
+        };
+        let wrong = vec![7; SMALL];
+        c.web.tricks.lock().unwrap().push(answer(&wrong));
+        c.tap("get");
+        c.wait("ready", Value::Null);
+        c.tap("remove");
+        c.web.web.got();
+        *c.web.tricks.lock().unwrap() = vec![answer(&wrong), answer(&wrong)];
+        c.tap("get");
+        c.wait("broken", Value::Null);
+        assert_eq!((c.web.web.got().len(), model::have(&c.folder, &model::all(&c.folder)[0])), (2, 0));
+        // The person may try again.
+        c.tap("get");
+        c.wait("ready", Value::Null);
+        c.end();
+    }
+
+    #[test]
+    fn a_phone_that_cannot_carry_a_model() {
+        let c = Clever::new("weak", SMALL);
+        let set = |key: &str, value: Value| locked(&c.brain.strength)[key] = value;
+        set("free_mb", json!(50));
+        assert_eq!(
+            (&c.ai()["state"], &c.ai()["why"], &c.ai()["needs_mb"]),
+            (&json!("offer"), &json!("space"), &json!(101))
+        );
+        c.tap("get");
+        c.wait("getting", json!("space"));
+        assert!(c.web.web.got().is_empty());
+        set("free_mb", json!(9000));
+        set("free_ram_mb", json!(499));
+        c.wait("getting", json!("memory"));
+        assert!(c.brain.asked().is_empty());
+        // It's too slow here: it isn't used and not offered again.
+        c.brain.says(|_| {
+            std::thread::sleep(Duration::from_secs(4));
+            None
+        });
+        set("free_ram_mb", json!(4000));
+        c.wait("too_slow", Value::Null);
+        assert!(c.m.model_in_use().is_none());
+        c.tap("remove");
+        assert!(c.ai().is_null());
+        for (key, value) in [("ram_mb", json!(1000)), ("library", Value::Null), ("low_ram", json!(true))] {
+            let c = Clever::new(&format!("weak-{key}"), 10);
+            locked(&c.brain.strength)[key] = value;
+            assert!(c.ai().is_null());
+            assert!(c.tap("get").iter().any(|event| event["type"] == "error"));
+            c.end();
+        }
+        c.end();
+    }
+
+    #[test]
+    fn a_trial_without_a_letter_of_the_list_fails() {
+        for word in ["Z", "b", "", "B because", "AB", "1"] {
+            let c = Clever::new("trial", 1000);
+            c.brain.word(word);
+            c.tap("get");
+            c.wait("too_slow", Value::Null);
+            c.end();
+        }
+    }
+
+    /// Nothing is loaded or tried while the app checks or repairs something.
+    #[test]
+    fn a_check_comes_before_a_model() {
+        let c = Clever::new("gives-way", SMALL);
+        let busy = c.m.start().ok().unwrap();
+        c.m.note_model(|kept| *kept = json!({"id": "test-1", "want": true})).unwrap();
+        c.m.ring_for_model();
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(c.web.web.got().is_empty());
+        c.web.tricks.lock().unwrap().push(Trick::Silent(1000));
+        drop(busy);
+        let end = Instant::now() + Duration::from_secs(20);
+        while c.web.web.got().is_empty() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // In the middle of a part a check begins, and the trial waits for it too.
+        let busy = c.m.start().ok().unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(c.web.web.got().is_empty() && c.brain.asked().is_empty());
+        drop(busy);
+        c.wait("ready", Value::Null);
+        // When the person leaves the app, it stops, and goes on when they are back.
+        c.tap("remove");
+        c.web.web.got();
+        c.m.leaving();
+        c.tap("get");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(c.web.web.got().is_empty());
+        c.m.back();
+        c.wait("ready", Value::Null);
+        c.end();
+    }
+
+    /// Who picked, the rows, and the texts that the model got.
+    fn run_with(c: &Clever) -> (Value, Vec<String>) {
+        *locked(&c.home.restarted) = None;
+        c.home.internet.store(false, Ordering::SeqCst);
+        c.m.check(true, false).ok().unwrap();
+        c.brain.asked();
+        let run = end_of(&run_it(&c.m, &c.events, typed()).1);
+        (run, c.brain.asked())
+    }
+
+    #[test]
+    fn a_model_picks_the_steps_of_a_run() {
+        let c = Clever::new("picks", SMALL).loaded();
+        c.m.check(true, false).ok().unwrap();
+        assert!(c.brain.asked().is_empty(), "only a run asks it");
+        let (run, asked) = run_with(&c);
+        let rows = rows(&run);
+        // The rule would take the whole check first.
+        assert_eq!(rows[..3], ["restart_router=no", "wait:line=no", "check:full=no"], "{run}");
+        assert_eq!(run["by"], "test-1");
+        assert!(!asked.is_empty() && asked.iter().all(|text| !text.contains("192.168") && !text.contains("Marker")));
+        // What it picked for the person at the end is what the page suggests, under the model's name.
+        let state = c.m.state().unwrap();
+        assert_eq!(first(&state)["advice"]["pick"], run["end"]["open"]["pick"]);
+        assert_eq!(c.fails(), 0);
+        assert!(c.brain.ended.load(Ordering::SeqCst) >= 2, "its memory is free after the run");
+        c.end();
+    }
+
+    #[test]
+    fn whatever_a_model_does_the_run_goes_on_by_the_rule() {
+        let by_rule = {
+            let c = Clever::new("by-rule", 10);
+            let run = run_with(&c).0;
+            c.end();
+            run
+        };
+        assert_eq!(by_rule["by"], "rules-1");
+        let same = |run: &Value| {
+            assert_eq!((rows(run), &run["by"], &run["end"]), (rows(&by_rule), &json!("rules-1"), &by_rule["end"]));
+        };
+        type Way = Box<dyn Fn(&Brain)>;
+        let ways: [(&str, Way); 5] = [
+            ("junk", Box::new(|b| b.word("The router, I think"))),
+            ("outside", Box::new(|b| b.word("Z"))),
+            ("error", Box::new(|b| b.says(|_| Some(json!({"error": "no memory"}).to_string())))),
+            ("not-json", Box::new(|b| b.says(|_| Some("{".into())))),
+            ("crash", Box::new(|b| b.says(|_| None))),
+        ];
+        for (name, way) in ways {
+            let c = Clever::new(&format!("bad-{name}"), 1000).loaded();
+            way(&c.brain);
+            let (run, asked) = run_with(&c);
+            same(&run);
+            assert!(!asked.is_empty(), "{name}");
+            assert!(c.fails().as_u64().unwrap() >= 1, "{name}");
+            c.end();
+        }
+
+        // Three in a row, and it's off until the person wants it again.
+        let c = Clever::new("three", 1000).loaded();
+        c.brain.says(|_| None);
+        c.m.note_model(|kept| kept["failures"] = json!(MOST_FAILURES - 1)).unwrap();
+        same(&run_with(&c).0);
+        c.wait("off", json!("failed"));
+        c.tap("on");
+        assert_eq!((c.ai()["state"].clone(), c.fails()), (json!("ready"), json!(0)));
+        // Too little memory now isn't a failure.
+        locked(&c.brain.strength)["free_ram_mb"] = json!(100);
+        c.brain.asked();
+        assert!(
+            c.m.picked_by_model(&situation(), &words(&["check:full", "wait:line", "none"]), true, &Value::Null)
+                .is_none()
+        );
+        assert!(c.brain.asked().is_empty() && c.fails() == 0);
+        c.end();
+    }
+
+    fn words(all: &[&str]) -> Vec<String> {
+        all.iter().map(|word| word.to_string()).collect()
+    }
+
+    fn situation() -> ai1_advisor::Situation<'static> {
+        static NULL: Value = Value::Null;
+        ai1_advisor::Situation {
+            signs: &[],
+            verdict: &NULL,
+            offers: &[],
+            nearly: &[],
+            tried: &[],
+            quick: true,
+            picked: &[],
+            again: false,
+        }
+    }
+
+    #[test]
+    fn what_counts_as_a_pick_of_a_model() {
+        let c = Clever::new("pick", 1000).loaded();
+        let three = words(&["check:full", "wait:line", "none"]);
+        let pick = |choices: &[String]| c.m.picked_by_model(&situation(), choices, true, &Value::Null);
+        assert_eq!(pick(&three), Some(("test-1".into(), "wait:line".into())));
+        // "None of these" is an answer, but then the rule picks.
+        c.brain.word("C");
+        assert_eq!((pick(&three), c.fails()), (None, json!(0)));
+        // One choice is no choice.
+        c.brain.asked();
+        assert_eq!(pick(&words(&["check:full", "none"])), None);
+        assert!(c.brain.asked().is_empty());
+        // A late one.
+        c.brain.says(|_| {
+            std::thread::sleep(Duration::from_secs(5));
+            Some(json!({"answer": "B", "load_ms": 1, "answer_ms": 1}).to_string())
+        });
+        let start = Instant::now();
+        assert_eq!(pick(&three), None);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert_eq!(c.fails(), 1);
+        // Android took the process away since the last question. Once more, and nobody notices.
+        c.brain.word("B");
+        assert!(pick(&three).is_some());
+        let first = Mutex::new(true);
+        c.brain.says(move |_| {
+            let was_first = std::mem::replace(&mut *locked(&first), false);
+            (!was_first).then(|| json!({"answer": "A", "load_ms": 1, "answer_ms": 1}).to_string())
+        });
+        assert_eq!(pick(&three).unwrap().1, "check:full");
+        assert_eq!(c.fails(), 0);
+        // A file that was changed is none.
+        std::fs::write(model::path(&c.folder, &model::all(&c.folder)[0]), b"short").unwrap();
+        assert_eq!(pick(&three), None);
+        c.end();
+        assert_eq!(ai1_advisor::SPEAKS, model::SPEAKS);
     }
 
     /// The window waits for a "state" after every command. Without one it stays

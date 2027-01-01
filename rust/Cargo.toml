@@ -20,6 +20,8 @@ self-test = ["window"]
 phone = ["dep:jni"]
 # A7 also speaks with a server on this computer, for the tests. Never in what customers get.
 test-server = []
+# For testers: also offers the models that data/models.json has for them. Never in what customers get.
+testers = []
 
 [lib]
 name = "phone"

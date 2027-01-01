@@ -98,7 +98,7 @@ const running = new Set();
 class Engine {
   constructor(facts, folder = mkdtempSync(`${tmpdir()}/seam-`), server = null) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("A7_"))); // Usually an app without a server.
-    Object.assign(this, { folder, facts, events: [], calls: [], router: [], page: null, errors: "" });
+    Object.assign(this, { folder, facts, events: [], calls: [], router: [], thinks: [], page: null, errors: "" });
     this.program = spawn(program, ["bridge::bridge", "--ignored", "--exact", "--nocapture"], { env: { ...env, SEAM_FOLDER: folder, ...(server ? { A7_SERVER: server.address, A7_KEYS: "ab".repeat(32) } : {}) } });
     running.add(this);
     this.program.stderr.on("data", (d) => { this.errors += d; });
@@ -109,6 +109,7 @@ class Engine {
       if (said.ready) { ready(); }
       if (said.call) { this.calls.push(said.call); }
       if (said.router) { this.router.push(said.router); }
+      if (said.thinks) { this.thinks.push(said.thinks); }
       if (said.event) {
         this.events.push(said.event);
         this.page?.evaluate((e) => window.receive && window.receive(e), said.event).catch(() => {});
@@ -230,6 +231,29 @@ async function ends(p, from, kind) {
   await p.engine.done(from);
   await p.waitForFunction(() => !isBusy());
 }
+
+/* ---- A model on the phone. Its file and what it says are pretend; loading, checking and using it are real. ---- */
+const STRONG = { strength: { library: "/x/liblitert-lm.so", ram_mb: 8000, free_ram_mb: 4000, low_ram: false, api: 36, free_mb: 9000 }, thinks: JSON.stringify({ answer: "B", load_ms: 5, answer_ms: 3 }) };
+/** A folder for an app that knows one model, and the server that has its file. It hangs up in the middle of its first `cuts` answers. */
+async function withModel(cuts = 0) {
+  const file = Buffer.alloc(5_000_000, "zajil "), asked = [], folder = mkdtempSync(`${tmpdir()}/seam-`);
+  const server = createServer((request, answer) => {
+    const [, from, to] = request.headers.range.match(/^bytes=(\d+)-(\d+)$/).map(Number), part = file.subarray(from, to + 1);
+    asked.push([request.url, from]);
+    answer.writeHead(206, { "Content-Range": `bytes ${from}-${to}/${file.length}`, "Content-Length": part.length });
+    if (asked.length <= cuts) {
+      return answer.write(part.subarray(0, 100_000), () => setTimeout(() => answer.destroy(), 50));
+    }
+    return answer.end(part);
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  server.unref();
+  const model = { id: "test-1", name: "Gemma Test", file: "test-1.litertlm", size: file.length, sha256: createHash("sha256").update(file).digest("hex"), urls: [`http://127.0.0.1:${server.address().port}/test-1.litertlm`], runtime: "0.21.0", speaks: "letter-1",
+    ram_mb: 2000, api: 29, free_ram_mb: 500, spare_mb: 100, load_s: 20, answer_s: 20, licence: "apache-2.0", shown: "everybody" };
+  writeFileSync(`${folder}/test-models.json`, JSON.stringify({ format: 1, models: [model] }));
+  return { folder, asked };
+}
+const AI = "المساعد الذكي";
 
 /* ---- What to try next: whole stories, with everything that the customer sees ---- */
 const ACCESS = { location: "granted", wifi: { ssid: "MyHome" } }; // The app knows the Wi-Fi's name.
@@ -1385,6 +1409,74 @@ const TESTS = {
     await unseen(p);
     return p;
   },
+  async "a model: offered after a good check, loaded with breaks, and then it picks the steps of an auto fix"() {
+    const { folder, asked } = await withModel(2), p = await checked(phone(STRONG), { folder });
+    await p.says(FINE);
+    await p.key("ai-offer");
+    await p.waitForSelector("text=5 ميغابايت");
+    assert.equal(asked.length, 0, "nothing before the yes");
+    await p.key("big-ai-get");
+    await p.waitForSelector("text=سيساعد في الإصلاح التلقائي القادم");
+    assert.deepEqual([asked.map(([, from]) => from).slice(0, 3), p.engine.thinks.length], [[0, 100_000, 200_000], 2]);
+    await p.key("ai-terms");
+    await p.waitForSelector("text=TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION");
+    await p.end();
+
+    // Another day, the same phone: a fault. The rule would check everything first.
+    const q = await checked(merge(stuck({}, false), STRONG), { folder });
+    await q.key("answer-light-fine");
+    await q.waitForSelector('[data-k="big-auto"]:enabled');
+    const from = q.engine.events.length;
+    await q.key("big-auto");
+    await q.says("هل تريد بدء الإصلاح التلقائي؟");
+    await q.fill('[data-k="router-password"]', SECRET);
+    await q.click("dialog .big");
+    const { run } = await q.engine.until((e) => e.type === "run" && e.run.end, from);
+    await q.engine.done(from);
+    assert.deepEqual([run.by, run.steps[1].text.en, run.steps[1].picked.map((s) => s.id).slice(0, 2)], ["test-1", "AI fix", ["wait:line", "check:full"]]);
+    assert(q.engine.thinks.length > 0 && q.engine.thinks.every((text) => text.startsWith("TASK ") && !/192\.168|[\u0600-\u06ff]/.test(text)), JSON.stringify(q.engine.thinks));
+    await q.key("fold-run");
+    await q.waitForSelector("text=إصلاح بالذكاء الاصطناعي");
+    await q.key("nav-more");
+    await q.key("ai");
+    await q.key("second-ai-remove");
+    await q.key("second-ai-remove-yes");
+    await q.waitForSelector('[data-k="big-ai-get"]');
+    assert(!existsSync(`${folder}/model`));
+    return q;
+  },
+  async "a model that crashes: the auto fix goes on by the rule, and nobody notices"() {
+    const { folder } = await withModel(), p = await checked(phone(STRONG), { folder });
+    await p.key("ai-offer");
+    await p.key("big-ai-get");
+    await p.waitForSelector("text=سيساعد في الإصلاح التلقائي القادم");
+    await p.end();
+    const q = await checked(merge(stuck({}, false), { ...STRONG, thinks: null }), { folder });
+    await q.key("answer-light-fine");
+    await q.waitForSelector('[data-k="big-auto"]:enabled');
+    const from = q.engine.events.length;
+    await q.key("big-auto");
+    await q.says("هل تريد بدء الإصلاح التلقائي؟");
+    await q.fill('[data-k="router-password"]', SECRET);
+    await q.click("dialog .big");
+    const { run } = await q.engine.until((e) => e.type === "run" && e.run.end, from);
+    await q.engine.done(from);
+    assert.deepEqual([run.by, run.steps[1].text.en, run.steps[1].picked.map((s) => s.id).slice(0, 2)], ["rules-1", "Smart fix", ["check:full", "wait:line"]]);
+    assert(!q.engine.events.slice(from).some((e) => e.type === "error"));
+    return q;
+  },
+  async "a phone that can't have a model says nothing about one"() {
+    for (const facts of [{}, { strength: { ...STRONG.strength, library: null } }, { strength: { ...STRONG.strength, ram_mb: 1500 } }]) {
+      const { folder } = await withModel(), p = await checked(phone(facts), { folder });
+      await p.key("nav-more");
+      assert.equal(await p.locator('[data-k="ai"]').count(), 0);
+      assert(!(await p.innerText("#page")).includes(AI));
+      await p.end();
+    }
+    const p = await checked(phone(STRONG)); // The app's own list has none for customers yet.
+    assert.equal(await p.evaluate(() => state.ai), null);
+    return p;
+  },
   async "auto fix: isn't offered where the app can't do anything"() {
     for (const name of ["airplane mode", "sign-in page", "the phone keeps the app offline", "address from another network", "too far from a silent router", "Private DNS is broken", "the hotspot of another phone", "healthy"]) {
       const p = await checked(STORIES[name][0]);
@@ -1432,7 +1524,8 @@ for (const lang of ["ar", "en"]) {
 }
 
 let failed = 0;
-const waiting = Object.entries(TESTS).filter(([name]) => name.includes(process.argv[3] || ""));
+const only = process.env.ONLY || process.argv[3] || "";
+const waiting = Object.entries(TESTS).filter(([name]) => name.includes(only));
 await Promise.all(Array.from({ length: 8 }, async () => {
   for (let next = waiting.shift(); next; next = waiting.shift()) {
     const [name, run] = next;

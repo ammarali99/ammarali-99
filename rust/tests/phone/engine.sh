@@ -2,12 +2,14 @@
 # The engines as the phone loads them: the real library and the app's Engine.java, in an ordinary Java program.
 # Needs a JDK and no Android.
 #   rust/tests/phone/engine.sh [a file with the phone's facts, for one real check]
+# With LITERT=.../liblitert-lm.so (see litert.sh, for linux) it also asks the tiny model of tests/ai.
 set -euo pipefail
 rust=$(cd "$(dirname "$0")/../.." && pwd)
 java=$rust/../android/app/src/main/java/io/github/ammarali99/networkapp
 library=$(cd "$rust" && cargo build --locked --lib --no-default-features --features phone --message-format=json |
   python3 -c 'import json, sys
 print([f for l in sys.stdin if (m := json.loads(l)).get("target", {}).get("name") == "phone" for f in m.get("filenames") or []][-1])')
+export MODEL=$rust/tests/ai/tiny.litertlm
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 javac -Xlint:all -Werror -d "$out" "$java/Engine.java" "$rust/tests/phone/Harness.java"

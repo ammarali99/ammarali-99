@@ -6,6 +6,8 @@
 //! `found.gateway_latency.waited_s` the check waits for the router first, for 3 such parts.
 //! `facts.router_plays` is the router that is restarted, see `Plays`. What it's asked comes out as
 //! {"router": "login admin"}, {"router": "restart"}: never the password.
+//! `facts.strength` is what the phone is capable of, and `facts.thinks` what the model's process says: a text, or null if
+//! it ended. Each question comes out as {"thinks": its text}. The models are those of `test-models.json` in the folder.
 //! `facts.clock` is the time, such as "2027-01-10T10:00:00Z". Built with the feature `test-server`, A7 talks to the server
 //! that A7_SERVER and A7_KEYS name when this starts. Without them there is none, as in an app without a server.
 
@@ -205,6 +207,16 @@ impl Shell for Script {
                 say(json!({"event": serde_json::from_str::<Value>(argument).unwrap()}));
                 return None;
             }
+            "strength" => {
+                let strength = locked(&self.0)["strength"].clone();
+                return strength.is_object().then(|| strength.to_string());
+            }
+            "think" => {
+                let job: Value = serde_json::from_str(argument).unwrap();
+                say(json!({"thinks": job["text"]}));
+                return locked(&self.0)["thinks"].as_str().map(String::from);
+            }
+            "think_stop" => return Some("ok".into()),
             "begin" => {
                 let facts = locked(&self.0);
                 if !argument.is_empty() && facts["network"] != argument {
@@ -230,7 +242,7 @@ pub fn look_around(facts: &Value, skip: Skip, stage: &dyn Fn(&'static str)) -> V
     let Some(found) = facts["found"].as_object() else { return a1_discovery::phone::run(facts, skip, stage) };
     let mut facts = facts.clone();
     let pause = Duration::from_millis(facts["stage_ms"].as_u64().unwrap_or(0));
-    for key in ["found", "stage_ms", "refuses", "router_plays", "clock"] {
+    for key in ["found", "stage_ms", "refuses", "router_plays", "clock", "strength", "thinks"] {
         facts.as_object_mut().unwrap().shift_remove(key);
     }
     let mut scan = a1_discovery::phone::from_facts(&facts);

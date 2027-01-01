@@ -2,11 +2,14 @@ package io.github.ammarali99.networkapp;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.ActivityManager;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Resources;
@@ -26,8 +29,11 @@ import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.LocaleList;
 import android.os.Looper;
+import android.os.Parcel;
+import android.os.RemoteException;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
@@ -39,6 +45,7 @@ import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 import android.util.Base64;
 import android.util.Log;
+import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.Inet4Address;
@@ -237,6 +244,13 @@ final class Phone implements Engine.Shell {
                     return share(argument);
                 case "save":
                     return save(argument);
+                case "strength":
+                    return strength().toString();
+                case "think":
+                    return think(argument);
+                case "think_stop":
+                    leave(ai);
+                    return "ok";
                 default:
                     return null;
             }
@@ -773,6 +787,87 @@ final class Phone implements Engine.Shell {
     private String share(String text) throws Exception {
         Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
         return now(w -> openFirst(w, Intent.createChooser(send, w.getString(R.string.share_title))));
+    }
+
+    /* ---- The model that the person can load ---- */
+
+    private JSONObject strength() throws JSONException {
+        ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+        ActivityManager activities = context.getSystemService(ActivityManager.class);
+        activities.getMemoryInfo(memory);
+        File library = new File(context.getApplicationInfo().nativeLibraryDir, "liblitert-lm.so");
+        JSONObject strength = new JSONObject();
+        put(strength, "library", library.isFile() ? library.getPath() : null);
+        put(strength, "ram_mb", memory.totalMem / 1_000_000);
+        put(strength, "free_ram_mb", memory.availMem / 1_000_000);
+        put(strength, "low_ram", activities.isLowRamDevice());
+        put(strength, "api", Build.VERSION.SDK_INT);
+        put(strength, "free_mb", context.getNoBackupFilesDir().getUsableSpace() / 1_000_000);
+        return strength;
+    }
+
+    /** The way to AiService, from the first question until leave(). */
+    private static final class Link implements ServiceConnection {
+        final CountDownLatch open = new CountDownLatch(1);
+        volatile IBinder door;
+
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            door = binder;
+            open.countDown();
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            door = null;
+        }
+    }
+
+    private volatile Link ai;
+
+    private synchronized Link link() {
+        if (ai == null) {
+            Link fresh = new Link();
+            ai = fresh;
+            if (!context.bindService(new Intent(context, AiService.class), fresh, Context.BIND_AUTO_CREATE)) {
+                leave(fresh);
+            }
+        }
+        return ai;
+    }
+
+    /** The engines ask one question at a time, and give up by themselves when it takes too long. */
+    private String think(String job) throws InterruptedException {
+        Link link = link();
+        IBinder door = link != null && link.open.await(10, TimeUnit.SECONDS) ? link.door : null;
+        if (door != null) {
+            Parcel question = Parcel.obtain();
+            Parcel answer = Parcel.obtain();
+            try {
+                question.writeString(job);
+                if (door.transact(AiService.THINK, question, answer, 0)) {
+                    return answer.readString();
+                }
+            } catch (RemoteException e) {
+                Log.w(TAG, "The model's process has ended");
+            } finally {
+                question.recycle();
+                answer.recycle();
+            }
+        }
+        // Otherwise Android would start it again by itself.
+        leave(link);
+        return null;
+    }
+
+    /** Android then ends the service, and that ends its process. */
+    private synchronized void leave(Link link) {
+        if (link == null || ai != link) {
+            return;
+        }
+        ai = null;
+        link.open.countDown();
+        context.unbindService(link);
     }
 
     /* ---- Saving the report where the person wants it ---- */

@@ -115,6 +115,18 @@ final class Harness {
         check(page.contains("nonce=\"abc+/123==\"") && !page.contains("NONCE") && page.contains("\u0627"), "the page");
         passed("the page has its one-time word, before the engines run");
 
+        // As in the process of AiService, which never calls start().
+        check(Engine.think("{}").contains("\"error\"") && Engine.think("\u0634 no JSON").contains("\"error\""), "a model that can't be asked");
+        String library = System.getenv("LITERT"), model = System.getenv("MODEL");
+        if (library != null && model != null) {
+            String job = "{\"library\":\"" + library + "\",\"model\":\"" + model + "\",\"cache\":\"" + Path.of(args[0]).getParent() + "\",\"text\":\"TASK alone\"}";
+            for (int i = 0; i < 3; i++) {
+                String said = Engine.think(job);
+                check(said.contains("\"answer\":\"B\""), said);
+            }
+            passed("a real model file answers through Java");
+        }
+
         Engine.handle("{\"do\":\"show\"}");
         Engine.signal("resumed");
         passed("commands before the start do nothing");

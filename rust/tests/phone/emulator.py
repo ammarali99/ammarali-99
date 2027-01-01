@@ -1314,6 +1314,75 @@ def our_server():
         answers_here(pretend_server.PORT)
 
 
+def knows_model(file, name):
+    """The app starts anew and knows this one model, which the pretend server has."""
+    facts = {"id": name, "name": "A model for tests", "file": f"{name}.litertlm", "size": len(file), "sha256": hashlib.sha256(file).hexdigest(),
+             "urls": [f"http://10.0.2.2:{pretend_server.PORT}/{name}.litertlm"], "runtime": "0.21.0", "speaks": "letter-1", "ram_mb": 1000,
+             "free_ram_mb": 100, "api": 29, "spare_mb": 50, "load_s": 60, "answer_s": 30, "licence": "apache-2.0", "shown": "everybody"}
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as list_of_one:
+        json.dump({"format": 1, "models": [facts]}, list_of_one)
+        list_of_one.flush()
+        adb("push", list_of_one.name, "/data/local/tmp/test-models.json", check=True)
+    sh(f"am force-stop {APP}; chmod 644 /data/local/tmp/test-models.json; run-as {APP} cp /data/local/tmp/test-models.json no_backup/data/")
+    start()
+    page.wait("the app offers a model", 30, "state.ai && state.ai.state === 'offer'")
+
+
+def process_of_model():
+    return sh(f"pidof {APP}:ai")
+
+
+def a_model():
+    """The real library loads a real file in a process of its own, and its answer picks the steps of an auto fix. The file is
+    tiny and always says "B". A file full of nonsense, and the end of that process, do no harm to the app."""
+    tiny = (Path(__file__).parents[1] / "ai/tiny.litertlm").read_bytes()
+    nonsense = bytes(range(256)) * 4000
+    try:
+        with sync_stories.Server() as server:
+            server.files = {"/tiny-1.litertlm": tiny, "/nonsense-1.litertlm": nonsense}
+            knows_model(nonsense, "nonsense-1")
+            before = pid()
+            page.send(do="ai", what="get")
+            page.wait("a file full of nonsense", 180, "['too_slow', 'broken', 'ready'].includes(state.ai.state)")
+            say(page.js("state.ai.state") == "too_slow", "a file full of nonsense isn't used", page.js("state.ai"))
+            say(pid() == before != "", "and the app goes on")
+            page.send(do="ai", what="remove")
+            page.wait("it's removed", 20, "!state.ai")
+            knows_model(tiny, "tiny-1")
+            page.send(do="ai", what="get")
+            page.wait("the model passes its trial", 240, "['too_slow', 'broken', 'ready'].includes(state.ai.state)")
+            say(page.js("state.ai.state") == "ready", "the library loads a model on this phone and it answers", page.js("state.ai"))
+            until("its process ends", 20, lambda: not process_of_model())
+            say(pid() != "", "its memory is free again")
+        sh("svc data disable")
+        cut()
+        android_notices()
+        report = check()
+        problem = report["problems"][0]["finding_id"]
+        page.js("heard.length = 0")
+        page.send(do="auto", finding_id=problem)
+        page.wait("the question", 20, "heard.some((e) => e.type === 'question' && e.text)")
+        page.send(do="answer", yes=True)
+        picked = "state.run.steps.at(-1).picked"
+        page.wait("the first step", 120, f"state.run && state.run.running && {picked}.length > 0")
+        run = page.js("state.run")
+        say((run["by"], run["steps"][-1]["picked"][0]["id"]) == ("tiny-1", "wait:line"), "the model picks the step, not the rule",
+            f"{run['by']}: {[step['id'] for step in run['steps'][-1]['picked']]}")
+        # As if it crashed. The app doesn't notice before it asks the next time.
+        process = process_of_model()
+        if process:
+            sh(f"su 0 kill -9 {process}")
+        page.send(do="auto_stop")
+        page.wait("the auto fix ends", 60, f"{FREE} && state.run && !state.run.running")
+        say(pid() != "" and page.js("state.run.end.kind") == "stopped", "the app goes on without that process", page.js("state.run.end"))
+        page.send(do="ai", what="remove")
+        page.wait("it's removed", 20, "state.ai && state.ai.state === 'offer'")
+        say("No such file" in sh(f"run-as {APP} ls no_backup/data/model"), "no file of it is left")
+    finally:
+        sh(f"run-as {APP} rm -f no_backup/data/test-models.json; rm -f /data/local/tmp/test-models.json")
+        after_a_cut()
+
+
 def booted():
     """The emulator says it's ready some time before it is."""
     until("the start of Android", 180, lambda: sh("getprop sys.boot_completed") == "1" and "package:" in sh("pm path android"), every=2)
@@ -1435,7 +1504,7 @@ def main():
     tests = [routers[only]] if only else [
         checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, mobile_data_off, airplane_mode, wifi_off,
         private_dns, wrong_clock, line_down, router_silent, open_wifi, shut_out, mobile_down, wifi_name, other_screens, page_crash,
-        our_server, *sync_stories.tests(sys.modules[__name__])]
+        our_server, *sync_stories.tests(sys.modules[__name__]), a_model]
     for test in tests:
         run(test)
     log("the whole run")

@@ -3,7 +3,8 @@
    It must be loaded before the page's own script. window.DEMO chooses what it plays:
    { scenario, lang, welcomed, speed (1 = like real life, 20 = fast), checked (start with a finished check), after ("fixed", "not-yet", ...),
      router: { supported, saved, asks_name, can_remember, wifi_unknown, ... } (what the app knows about the router), blocked ("twice", "tries"), join (the phone leaves the Wi-Fi during a restart),
-     help: { share: true | false | null, question: "is_it_back" | "what_helped" | null, newest: true, waiting: 1, sent: 2, library: 5, is_new: true, under: true } (helping others; without it the app has no server) }
+     help: { share: true | false | null, question: "is_it_back" | "what_helped" | null, newest: true, waiting: 1, sent: 2, library: 5, is_new: true, under: true } (helping others; without it the app has no server),
+     ai: { state, why, have_mb, licence, ask, metered: true, ends: "too_slow" } (a model that this phone can have; without it there's none) }
    With `by_hand`, "check" or "restart", every step of that lasts until the test calls window.demoNext(), however slow the computer is.
      isp: { address: "earthlink", said: { id } | { name } } (the internet company: what its address says, and the person)
      next: "own" | "card" | "do" | "ask" | "check" | "end" | "nobody" (what AI1 suggests under the verdict, in the words of A5; "own" is the verdict's own question or button)
@@ -237,7 +238,7 @@
     type: "state", busy, admin: true, windows: false, notice: options.notice || null, platform: "android", version: "0.1.0", features: { restore: false, logins: false, auto_check: false, save: true, share: true }, settings: { ...settings }, now,
     report, report_text: report ? Object.fromEntries(["en", "ar"].map((l) => [l, `${report.headline[l]}\n${report.summary[l]}\n\n${report.problems.map((p) => `${p.title[l]}\n${p.meaning[l]}\n${p.steps.map((s, i) => `${i + 1}. ${s[l]}`).join("\n")}`).join("\n\n")}\n\n${iso("192.168.1.1")}`])) : { en: "", ar: "" },
     map: report && { local_ip: "192.168.1.5", router: report.facts.router, internet: report.facts.internet, wifi: phone.wifi, second_router: false, devices: (story.devices || few).map((d) => ({ mac: null, router: false, this: false, ...d })) },
-    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [], help: helpState(), ai: null, isp: ispState(),
+    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [], help: helpState(), ai: ai && { ...ai }, isp: ispState(),
   });
   /** The internet company, in the words of manager.rs. options.isp: { address: the table's id, said: what the person said before }, or null: not a network at home. */
   const COMPANIES = [["earthlink", "EarthLink", "ايرثلنك"], ["zain", "Zain", "زين"], ["newroz", "Newroz Telecom", "Newroz Telecom"], ["jazeera", "Al-Jazeera Al-Arabiya", "الجزيرة العربية"], ["korek", "Korek Telecom", "كورك تيليكوم"]].map(([id, en, ar]) => ({ id, en, ar }));
@@ -355,6 +356,26 @@
     }
     end();
   }
+  /** The model. options.ai: what differs from an offer, or nothing for a phone without one. It loads itself in a few steps. */
+  const ai = options.ai ? { state: "offer", why: null, id: "gemma-4-e2b-1", name: "Gemma 4 E2B", size_mb: 2589, have_mb: 0, needs_mb: 4089, licence: "apache", ask: false, ...options.ai } : null;
+  const tellAi = (changes) => { Object.assign(ai, changes); emit({ type: "ai", ai: { ...ai } }); };
+  async function getAi(any) {
+    if (ai.metered && !any) {
+      return tellAi({ state: "getting", why: "wifi" });
+    }
+    for (let have = ai.have_mb; have < ai.size_mb; have += 500) {
+      tellAi({ state: "getting", why: null, have_mb: have });
+      await wait(900);
+      if (ai.state !== "getting") {
+        return null;
+      }
+    }
+    for (const now of ["checking", "trying", ai.ends || "ready"]) {
+      tellAi({ state: now, why: null, have_mb: ai.size_mb });
+      await wait(900);
+    }
+    return null;
+  }
   const COMMANDS = {
     show() { emit(state()); emit({ type: "phone", ...phone }); },
     check, fix, undo,
@@ -392,6 +413,16 @@
       isp.said = name !== null ? { name } : id !== null ? { id } : null;
       report = report && makeReport();
       return emit(state());
+    },
+    ...ai && {
+      ai({ what, metered }) {
+        const does = {
+          get: () => { getAi(metered === true); }, pause: () => tellAi({ state: "paused", why: null }), on: () => tellAi({ state: "ready", why: null }), off: () => tellAi({ state: "off", why: null }), later: () => tellAi({ ask: false }),
+          remove: () => tellAi({ state: "offer", why: null, have_mb: 0, ask: false }),
+          terms: () => emit({ type: "terms", id: ai.id, texts: [{ title: "Apache License 2.0", text: `TERMS AND CONDITIONS\n\n${"1. Definitions. \"License\" shall mean the terms and conditions for use. ".repeat(40)}\n\nhttp://www.apache.org/licenses/LICENSE-2.0` }] }),
+        }[what];
+        return does ? (does(), emit(state())) : emit({ type: "error", text: T("Unknown command", "أمر غير معروف"), technical: "ai" });
+      },
     },
     forget_router() { its.saved = false; emit(state()); },
     settings(c) { for (const k of ["lang", "check_every_hours", "welcomed", "look"]) { if (k in c) { settings[k] = c[k]; } } emit(state()); },

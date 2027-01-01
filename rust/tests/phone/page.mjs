@@ -274,8 +274,87 @@ const TESTS = {
     await p.key("nav-more");
     assert.equal(await p.locator('[data-k="help"], [data-k="ai"]').count(), 0);
     assert.equal(await p.evaluate(() => state.help === null && state.ai === null), true);
-    await p.evaluate(() => window.receive({ ...state, help: {}, ai: {} }));
+    assert(!(await p.textContent("#page")).includes("smart helper"), "the privacy text doesn't mention it either");
+    await p.evaluate(() => window.receive({ ...state, help: {}, ai: { state: "offer", why: null, name: "Gemma 4 E2B", size_mb: 2589, have_mb: 0, needs_mb: 4089, licence: "apache", ask: false } }));
     assert.deepEqual(await p.locator('[data-k="help"] b, [data-k="ai"] b').allTextContents(), ["Help Zajil learn", "Smart helper"]);
+    assert((await p.textContent("#page")).includes("The website that keeps it sees this phone's internet address"));
+    return p;
+  },
+  async "a model: offered once under a good check, its size, loading, pause, off, on and remove"() {
+    const p = await open({ scenario: "good", checked: true, speed: 2, ai: { ask: true } });
+    await p.key("ai-offer");
+    await p.waitForSelector("text=2.6 GB");
+    assert(!(await p.textContent("#page")).includes("Gemma Terms"), "this one has another licence");
+    assert.equal((await p.sent()).filter((c) => c.do === "ai").length, 0, "looking loads nothing");
+    await p.key("ai-terms");
+    await p.waitForSelector(".legal p");
+    assert.equal(await p.getAttribute(".legal", "dir"), "ltr");
+    await p.back();
+    await p.key("big-ai-get");
+    await p.waitForFunction(() => document.querySelector(".loads")?.getAttribute("aria-valuenow") > 10);
+    await p.key("second-ai-pause");
+    await p.waitForSelector("text=The loading is paused");
+    await p.key("big-ai-get");
+    await p.waitForSelector("text=quick enough");
+    await p.waitForSelector("text=It helps in the next auto fix.");
+    await p.key("second-ai-off");
+    await p.waitForSelector("text=It's switched off.");
+    await p.key("second-ai-on");
+    await p.key("second-ai-remove");
+    await p.says("Remove the smart helper?");
+    await p.key("second-ai-remove-yes");
+    await p.waitForSelector('[data-k="big-ai-get"]');
+    assert.deepEqual((await p.sent()).filter((c) => c.do === "ai").map((c) => c.what), ["terms", "get", "pause", "get", "off", "on", "remove"]);
+    return p;
+  },
+  async "a model: no, thanks"() {
+    const p = await open({ scenario: "good", checked: true, ai: { ask: true } });
+    await p.key("ai-offer");
+    await p.click("text=No, thanks");
+    await p.waitForFunction(() => state.ai.ask === false && !document.querySelector('[data-k="ai-offer"]'));
+    assert.deepEqual((await p.sent()).filter((c) => c.do === "ai"), [{ do: "ai", what: "later" }]);
+    // Never pushed where something is wrong, and not without the engine's word.
+    const q = await open({ scenario: "good", checked: true, ai: {} });
+    assert.equal(await q.locator('[data-k="ai-offer"]').count(), 0);
+    await q.context().close();
+    return p;
+  },
+  async "a model over a connection that costs something: only after a second yes that names the size"() {
+    const p = await open({ checked: true, ai: { metered: true, size_mb: 294, licence: "gemma", name: "FunctionGemma 270M" } });
+    await p.key("nav-more");
+    await p.key("ai");
+    for (const text of ["By getting it you agree to Google's terms for Gemma.", "Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms", "We changed this file: trained to choose the next step of a network repair"]) {
+      assert((await p.textContent("#page")).includes(text), text);
+    }
+    await p.key("big-ai-get");
+    await p.waitForSelector("text=Waiting for a Wi-Fi without a data limit");
+    await p.key("second-ai-any");
+    await p.says("Load it over this connection?");
+    await p.key("second-ai-any-no");
+    await p.waitForFunction(() => !document.querySelector("dialog").open);
+    await p.key("second-ai-any");
+    await p.click("text=Yes, load 294 MB");
+    await p.waitForSelector("text=It helps in the next auto fix.");
+    assert.deepEqual((await p.sent()).filter((c) => c.what === "get"), [{ do: "ai", what: "get" }, { do: "ai", what: "get", metered: true }]);
+    return p;
+  },
+  async "a model that is too slow, switched off, or not for this phone any more"() {
+    const p = await open({ checked: true, ai: { size_mb: 294, ends: "too_slow" } });
+    await p.key("nav-more");
+    await p.key("ai");
+    await p.key("big-ai-get");
+    await p.waitForSelector("text=It's too slow on this phone.");
+    for (const [ai, text] of [[{ state: "off", why: "failed" }, "It gave no good answer three times"], [{ state: "broken", why: null }, "It couldn't be loaded."], [{ state: "offer", why: "space", needs_mb: 594 }, "594 MB are needed"], [{ state: "getting", why: "memory" }, "Close other apps"]]) {
+      await p.evaluate((x) => window.receive({ type: "ai", ai: { ...state.ai, ...x } }), ai);
+      await p.waitForSelector(`text=${text}`);
+    }
+    for (const nothing of [null, {}, { state: "something new" }]) {
+      await p.evaluate((x) => window.receive({ type: "ai", ai: x }), nothing);
+      await p.waitForFunction(() => pages.length === 0);
+      await p.key("nav-more");
+      assert.equal(await p.locator('[data-k="ai"]').count(), 0);
+      await p.evaluate(() => { goHome(); window.receive({ type: "ai", ai: { state: "offer", why: null, name: "x", size_mb: 1, have_mb: 0, needs_mb: 1, licence: "apache", ask: false } }); go("ai"); });
+    }
     return p;
   },
   async "helping: the question, the answer, everything that would be sent, and yes"() {
@@ -1045,11 +1124,13 @@ const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], 
   "next, own": [], "next, a card": [], "next, a repair": [], "next, the end": [],
   "auto fix": [OFFERED], "auto fix, its question": [OFFERED, ASKS], "auto fix, the password": [OFFERED, ASKS_KEY], "auto fix, running": [IN_RUN], "auto fix, over": [over("company"), "fold-run"], "auto fix, solved": [IN_RUN, over("solved")],
   company: ["company"], companies: ["company", "second-company-other"], "my company": ["#at-company", "company"], "next, own": [], "next, a card": [], "next, a repair": [], "next, the end": [],
-  goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [], helped: [], "helped, a sheet": ["helped"], "share a case": ["share-case", "fold-raw-newest"], helping: ["nav-more", "help", "fold-sent"], "not helping": ["nav-more", "help"] };
+  goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [], helped: [], "helped, a sheet": ["helped"], "share a case": ["share-case", "fold-raw-newest"], helping: ["nav-more", "help", "fold-sent"], "not helping": ["nav-more", "help"],
+  "a model": ["nav-more", "ai"], "a model is loaded": ["nav-more", "ai"], "a model is there": ["nav-more", "ai"], "a model, its terms": ["nav-more", "ai", "ai-terms"], "a model, the second yes": ["nav-more", "ai", "second-ai-any"], "a model is offered": [] };
 const CAN = { scenario: "restart", answers: { light: "fine" } };
 const PLAYED = { password: { ...CAN, router: { asks_name: true, wifi_unknown: true } }, saved: { ...CAN, router: { saved: true } }, restart: CAN, "restart question": { scenario: "restart" }, "restart blocked": { ...CAN, blocked: "tries" }, "router can": { router: { supported: true, saved: true } },
   waiting: { ...CAN, router: { saved: true }, speed: 1 }, join: { ...CAN, router: { saved: true } }, failed: { ...CAN, router: { saved: true }, after: "not_understood", speed: 100 }, "wrong password": { ...CAN, after: "wrong_password", router: { saved: true }, speed: 100 },
   helped: { scenario: "light", help: { question: "is_it_back" } }, "helped, a sheet": { scenario: "light", help: { question: "is_it_back", under: true } }, "share a case": { help: { newest: true } }, helping: { help: { share: true, waiting: 1, sent: 1, library: 5, is_new: true } }, "not helping": { help: { newest: true } },
+  "a model": { ai: { licence: "gemma", ask: true } }, "a model is loaded": { ai: { state: "getting", why: "wifi", have_mb: 1234 } }, "a model is there": { ai: { state: "ready" } }, "a model, its terms": { ai: {} }, "a model, the second yes": { ai: { state: "getting", why: "wifi", have_mb: 1234 } }, "a model is offered": { scenario: "good", ai: { ask: true } },
   "next, own": { scenario: "light", next: "own" }, "next, a card": { ...CAN, next: "card" }, "next, a repair": { ...CAN, next: "do" }, "next, the end": { ...CAN, next: "end" },
   ...Object.fromEntries(["", ", its question", ", the password", ", running", ", over", ", solved"].map((k) => [`auto fix${k}`, CAN])),
   company: { scenario: "good", isp: { address: "jazeera" } }, companies: { scenario: "good", isp: { address: "jazeera" } }, "my company": { isp: { said: { name: "Shabakat-Al-Hayy-Al-Jadeed-Al-Kabeer-123" } } },

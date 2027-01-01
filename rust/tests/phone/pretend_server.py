@@ -147,9 +147,10 @@ class Request(BaseHTTPRequestHandler):
             self.say(200, signed) if signed else self.say(204)
         elif url.path in self.ours.files:
             whole = self.ours.files[url.path]
-            start = self.headers.get("Range", "").removeprefix("bytes=").removesuffix("-")
+            start, _, end = self.headers.get("Range", "").removeprefix("bytes=").partition("-")
             if start.isdigit() and int(start) < len(whole):
-                self.say(206, whole[int(start):], Content_Range=f"bytes {start}-{len(whole) - 1}/{len(whole)}")
+                part = whole[int(start):int(end) + 1 if end.isdigit() else len(whole)]
+                self.say(206, part, Content_Range=f"bytes {start}-{int(start) + len(part) - 1}/{len(whole)}")
             else:
                 self.say(200, whole)
         else:
