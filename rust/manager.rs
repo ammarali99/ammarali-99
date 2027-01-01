@@ -3751,6 +3751,7 @@ mod tests {
         let words = a2_rules::words();
         assert_eq!((&words["who"], &words["sure"]), (&json!(cases::WHO), &json!(cases::SURE)));
         assert_eq!(cases::MODELS, router::MODELS);
+        assert!(router::catalogue().iter().all(|its| ai1_advisor::KINDS.contains(&its.kind.as_str())));
         for maker in router::makers().into_iter().chain(a2_rules::BRANDS) {
             assert!(cases::BRANDS.iter().any(|brand| brand.eq_ignore_ascii_case(maker)), "{maker}");
         }

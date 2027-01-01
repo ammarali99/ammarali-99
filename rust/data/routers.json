@@ -192,13 +192,6 @@
    {"is": "internet", "label": "Internet", "colour": null}],
   "starts_s": null, "faults": [],
   "sources": ["https://downloads.telmex.com/pdf/guia_modem_ZTE_F670L.pdf"], "read": "2027-01-01"},
- {"id": "zte_h6645p", "maker": "ZTE", "models": ["H6645P"], "kind": "router",
-  "lights": [
-   {"is": "power", "label": "POWER", "colour": null, "good": "stays on green", "bad": "off", "means": "no power"},
-   {"is": "line", "label": "WAN", "colour": "green", "good": "stays on", "bad": "off", "means": "no cable to the line"},
-   {"is": "internet", "label": "INTERNET", "colour": null, "good": "stays on green or blinks green", "bad": "stays on red", "means": "no internet"}],
-  "starts_s": null, "faults": [],
-  "sources": ["https://www.cetin.cz/documents/d/cetin.cz/zxhn-h6645p-home-gateway-user-manual-pdf"], "read": "2027-01-01"},
  {"id": "fiberhome_hg6245n", "maker": "FiberHome", "models": ["HG6245N"], "kind": "fibre_box",
   "lights": [
    {"is": "power", "label": "POWER", "colour": null, "good": "stays on green", "bad": "off", "means": "no power"},
@@ -306,9 +299,49 @@
    {"is": "internet", "label": "WAN", "colour": null}],
   "starts_s": null, "faults": [],
   "sources": ["https://cdn.shopify.com/s/files/1/0858/1703/3003/files/XPON-ONT-V2802RH-Datasheet-V1.0-EN.pdf"], "read": "2027-01-01"},
+ {"id": "huawei_eg8145v5", "maker": "Huawei", "models": ["EG8145V5"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": null, "good": "stays on", "bad": "blinks quickly", "means": "signing in to the company"},
+   {"is": "los", "label": "LOS", "colour": null, "good": "off", "bad": "blinks slowly", "means": "no light, or no fibre"}],
+  "starts_s": null, "faults": [
+   {"lights": "PON blinks slowly and LOS blinks slowly", "means": "fault in the box"},
+   {"lights": "PON off and LOS off", "means": "blocked by the company"}],
+  "sources": ["https://download.discomp.cz/Huawei/Manuals/EchoLife_EG8145V5_QSG.pdf"], "read": "2027-01-01"},
+ {"id": "mercusys_mf01g", "maker": "Mercusys", "models": ["MF01G"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "not signed in to the company"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, or too weak"}],
+  "starts_s": null, "faults": [
+   {"lights": "LOS stays on", "means": "cannot send light"}],
+  "sources": ["https://www.mercusys.com/cl/faq-1360/"], "read": "2027-01-01"},
+ {"id": "nokia_g140wc", "maker": "Nokia", "models": ["G-140W-C"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": "green", "good": "stays on", "bad": "blinks", "means": "fault in the box"},
+   {"is": "pon", "label": "LINK", "colour": "green", "good": "stays on", "bad": "off", "means": "no light, or no fibre"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "stays on", "means": "no light"},
+   {"is": "internet", "label": "INTERNET", "colour": "green", "good": "stays on or blinks", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://manualmachine.com/nokia/g140wc/20679022-user-manual"], "read": "2027-01-01"},
+ {"id": "nokia_g240wc", "maker": "Nokia", "models": ["G-240W-C"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on green", "bad": "stays on red", "means": "fault in the box"},
+   {"is": "pon", "label": "Link", "colour": "green", "good": "stays on", "bad": "off", "means": "no light, or no fibre"},
+   {"is": "auth", "label": "Auth", "colour": "green", "good": "stays on", "bad": "off", "means": "not signed in to the company"},
+   {"is": "internet", "label": "INTERNET", "colour": "green", "good": "stays on", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://manualslib.com/manual/1479162/Nokia-7368-Isam-Ont-G-240w-C.html?page=44", "https://manualslib.com/manual/1479162/Nokia-7368-Isam-Ont-G-240w-C.html?page=45"], "read": "2027-01-01"},
+ {"id": "zte_h6645p", "maker": "ZTE", "models": ["H6645P"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": null, "good": "stays on green", "bad": "off", "means": "no power"},
+   {"is": "line", "label": "WAN", "colour": "green", "good": "stays on", "bad": "off", "means": "no cable to the line"},
+   {"is": "internet", "label": "INTERNET", "colour": null, "good": "stays on green or blinks green", "bad": "stays on red", "means": "no internet"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.cetin.cz/documents/d/cetin.cz/zxhn-h6645p-home-gateway-user-manual-pdf"], "read": "2027-01-01"},
  {"id": "tenda_ac5", "maker": "Tenda", "models": ["AC5", "AC8"], "kind": "router",
   "lights": [
-   {"is": "status", "label": "", "colour": null, "good": "stays on", "bad": "blinks slowly", "means": "no internet"}],
+   {"is": "status", "label": null, "colour": null, "good": "stays on", "bad": "blinks slowly", "means": "no internet"}],
   "starts_s": null, "faults": [],
   "sources": ["https://static.tenda.com.cn/tdeweb/download/AC10V3.0/AC10V3.0_User%20Guide.pdf"], "read": "2027-01-01"},
  {"id": "tenda_ac10", "maker": "Tenda", "models": ["AC6", "AC7", "AC10", "AC11"], "kind": "router",
@@ -319,7 +352,7 @@
   "sources": ["https://static.tenda.com.cn/tdeweb/download/AC10V3.0/AC10V3.0_User%20Guide.pdf", "https://static.tenda.com.cn/tdeweb/download/AC6V5.0/AC6V5.0_User%20Guide.pdf"], "read": "2027-01-01"},
  {"id": "tenda_rx2pro", "maker": "Tenda", "models": ["RX2 Pro", "TX2 Pro"], "kind": "router",
   "lights": [
-   {"is": "status", "label": "", "colour": null, "good": "stays on green", "bad": "blinks slowly red", "means": "no internet"}],
+   {"is": "status", "label": null, "colour": null, "good": "stays on green", "bad": "blinks slowly red", "means": "no internet"}],
   "starts_s": null, "faults": [
    {"lights": "light blinks slowly orange", "means": "no cable to the line"}],
   "sources": ["https://static.tenda.com.cn/tdeweb/download/RX2%20Pro/RX2%20Pro%20User%20Guide.pdf"], "read": "2027-01-01"},
@@ -336,14 +369,6 @@
    {"is": "line", "label": "WAN", "colour": null, "good": "stays on or blinks", "bad": "off", "means": "no cable to the line"}],
   "starts_s": null, "faults": [],
   "sources": ["https://www.manualslib.com/manual/1283030/Tenda-F3.html?page=6"], "read": "2027-01-01"},
- {"id": "tenda_5g03", "maker": "Tenda", "models": ["5G03"], "kind": "sim_router",
-  "lights": [
-   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"},
-   {"is": "signal", "label": "5G/4G", "colour": null, "good": "stays on green or stays on orange", "bad": "off", "means": "no mobile network"}],
-  "starts_s": null, "faults": [
-   {"lights": "5G/4G blinks slowly green", "means": "weak signal"},
-   {"lights": "5G/4G blinks slowly orange", "means": "weak signal"}],
-  "sources": ["https://static.tenda.com.cn/tdeweb/download/5G03/5G03V1.0%20User%20Guide.pdf"], "read": "2027-01-01"},
  {"id": "tplink_wr840n", "maker": "TP-Link", "models": ["TL-WR840N"], "kind": "router",
   "lights": [
    {"is": "internet", "label": "Internet", "colour": null, "good": "stays on green", "bad": "stays on orange", "means": "no internet"}],
@@ -406,22 +431,6 @@
    {"lights": "Internet off", "means": "no cable to the line"},
    {"lights": "Power blinks slowly", "means": "starting"}],
   "sources": ["https://tp-link.com/us/user-guides/archer-ax50_v1/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
- {"id": "tplink_mr6400", "maker": "TP-Link", "models": ["TL-MR6400"], "kind": "sim_router",
-  "lights": [
-   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
-   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"},
-   {"is": "signal", "label": "Signal Strength", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
-  "starts_s": null, "faults": [
-   {"lights": "Power blinks", "means": "starting"}],
-  "sources": ["https://tp-link.com/us/user-guides/TL-MR6400_V4/chapter-1-get-to-know-about-your-4g-lte-router"], "read": "2027-01-01"},
- {"id": "tplink_archer_mr200", "maker": "TP-Link", "models": ["Archer MR200"], "kind": "sim_router",
-  "lights": [
-   {"is": "power", "label": "Power", "colour": "white", "good": "stays on", "bad": "off", "means": "no power"},
-   {"is": "internet", "label": "Internet", "colour": "white", "good": "stays on", "bad": "off", "means": "no internet"},
-   {"is": "signal", "label": "Signal Strength", "colour": "white", "good": "stays on", "bad": "off", "means": "no mobile network"}],
-  "starts_s": null, "faults": [
-   {"lights": "Power blinks", "means": "starting"}],
-  "sources": ["https://service-provider.tp-link.com/faq/351/"], "read": "2027-01-01"},
  {"id": "mercusys_mw305r", "maker": "Mercusys", "models": ["MW305R"], "kind": "router",
   "lights": [
    {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
@@ -478,81 +487,19 @@
   "sources": ["https://www.mi.com/global/support/faq/details/KA-106648/"], "read": "2027-01-01"},
  {"id": "xiaomi_ax3000t", "maker": "Xiaomi", "models": ["AX3000T"], "kind": "router",
   "lights": [
-   {"is": "status", "label": "", "colour": null, "good": "stays on blue", "bad": "stays on orange", "means": "starting, or no internet"}],
+   {"is": "status", "label": null, "colour": null, "good": "stays on blue", "bad": "stays on orange", "means": "starting, or no internet"}],
   "starts_s": null, "faults": [
    {"lights": "light off", "means": "no power"}],
   "sources": ["https://www.mi.com/global/support/faq/details/KA-108862/"], "read": "2027-01-01"},
  {"id": "huawei_ws5200", "maker": "Huawei", "models": ["WS5200"], "kind": "router",
   "lights": [
-   {"is": "status", "label": "", "colour": null, "good": "stays on green", "bad": "stays on red", "means": "starting, or no internet"}],
+   {"is": "status", "label": null, "colour": null, "good": "stays on green", "bad": "stays on red", "means": "starting, or no internet"}],
   "starts_s": null, "faults": [
    {"lights": "light blinks quickly green", "means": "new software going in"}],
   "sources": ["https://consumer.huawei.com/en/support/content/en-us15876300"], "read": "2027-01-01"},
- {"id": "huawei_b315", "maker": "Huawei", "models": ["B315"], "kind": "sim_router",
-  "lights": [
-   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
-   {"is": "internet", "label": "Network mode", "colour": null, "good": "stays on cyan or stays on blue or stays on yellow or stays on green", "bad": "stays on red", "means": "no mobile network"},
-   {"is": "signal", "label": "Signal strength", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
-  "starts_s": null, "faults": [],
-  "sources": ["https://www.cellc.co.za/cellc/static-content/PDF/Huawei-B315.pdf"], "read": "2027-01-01"},
- {"id": "huawei_b535", "maker": "Huawei", "models": ["B535-232"], "kind": "sim_router",
-  "lights": [
-   {"is": "internet", "label": "network status", "colour": null, "good": "stays on cyan or stays on blue", "bad": "stays on red", "means": "no mobile network"},
-   {"is": "signal", "label": "signal strength", "colour": "white", "good": "stays on"}],
-  "starts_s": null, "faults": [],
-  "sources": ["https://www.drei.at/media/common/pdf/support/servicedownloads/router/huawei-b535-232/4g-cpe-3-(b535-232).pdf"], "read": "2027-01-01"},
- {"id": "huawei_b593", "maker": "Huawei", "models": ["B593"], "kind": "sim_router",
-  "lights": [
-   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
-   {"is": "internet", "label": "Mode", "colour": null, "good": "stays on blue or blinks blue", "bad": "stays on red", "means": "no mobile network"},
-   {"is": "signal", "label": "Signal", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
-  "starts_s": null, "faults": [
-   {"lights": "Mode stays on purple", "means": "SIM card not read, or PIN missing"}],
-  "sources": ["https://manualslib.com/manual/2002679/Huawei-B593.html"], "read": "2027-01-01"},
- {"id": "zte_mf253v", "maker": "ZTE", "models": ["MF253V"], "kind": "sim_router",
-  "lights": [
-   {"is": "power", "label": "POWER", "colour": "blue", "good": "stays on", "bad": "off", "means": "no power"},
-   {"is": "internet", "label": "2G/3G/4G", "colour": null, "good": "stays on blue or stays on green or blinks blue or blinks green", "bad": "stays on red", "means": "no mobile network"},
-   {"is": "signal", "label": "SIG", "colour": "blue", "good": "stays on", "bad": "off", "means": "no mobile network"}],
-  "starts_s": null, "faults": [
-   {"lights": "SIG blinks", "means": "weak signal"}],
-  "sources": ["https://www.manualslib.com/manual/1276009/Zte-Mf253v.html?page=4"], "read": "2027-01-01"},
- {"id": "zte_mf253", "maker": "ZTE", "models": ["MF253"], "kind": "sim_router",
-  "lights": [
-   {"is": "internet", "label": "", "colour": null, "good": "stays on blue", "bad": "stays on red", "means": "no mobile network"}],
-  "starts_s": null, "faults": [],
-  "sources": ["https://knowledge.webafrica.co.za/wp-content/uploads/2020/09/ZTEMF253_LTE-1.pdf"], "read": "2027-01-01"},
- {"id": "zte_mf286c", "maker": "ZTE", "models": ["MF286C"], "kind": "sim_router",
-  "lights": [
-   {"is": "power", "label": "POWER", "colour": "blue", "good": "stays on", "bad": "off", "means": "no power"},
-   {"is": "internet", "label": "3G/4G", "colour": null, "good": "stays on blue or stays on green or blinks blue or blinks green", "bad": "stays on red", "means": "no mobile network"},
-   {"is": "signal", "label": "SIG", "colour": "blue", "good": "stays on", "bad": "off", "means": "no mobile network"}],
-  "starts_s": 120, "faults": [],
-  "sources": ["https://www.manualslib.com/manual/3041566/Zte-Mf286c.html"], "read": "2027-01-01"},
- {"id": "zte_mf288", "maker": "ZTE", "models": ["MF288"], "kind": "sim_router",
-  "lights": [
-   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
-   {"is": "signal", "label": "Signal", "colour": null, "good": "stays on green or stays on blue", "bad": "stays on red", "means": "no signal, a weak one, or no SIM card"}],
-  "starts_s": null, "faults": [],
-  "sources": ["https://support.bell.ca/Mobility/Smartphones_and_mobile_internet/ZTE-MF288.what_do_the_lights_on_my_mf288_indicate"], "read": "2027-01-01"},
- {"id": "dlink_dwr921", "maker": "D-Link", "models": ["DWR-921"], "kind": "sim_router",
-  "lights": [
-   {"is": "power", "label": "Power", "colour": null, "good": "stays on"},
-   {"is": "internet", "label": "4G", "colour": null, "good": "stays on or blinks"},
-   {"is": "signal", "label": "Signal Strength", "colour": null, "good": "stays on green", "bad": "blinks red", "means": "no signal, or no SIM card"}],
-  "starts_s": null, "faults": [],
-  "sources": ["https://eu.dlink.com/uk/en/-/media/consumer_products/dwr/dwr-921/manual/dwr_921_c1_manual_v3_01_ww.pdf"], "read": "2027-01-01"},
- {"id": "dlink_dwr953", "maker": "D-Link", "models": ["DWR-953"], "kind": "sim_router",
-  "lights": [
-   {"is": "system", "label": "Status", "colour": null, "good": "stays on"},
-   {"is": "internet", "label": "4G", "colour": null, "good": "stays on"},
-   {"is": "signal", "label": "Signal Strength", "colour": null, "good": "stays on green", "bad": "blinks red", "means": "SIM card not read, or PIN missing"}],
-  "starts_s": null, "faults": [
-   {"lights": "Signal Strength stays on red", "means": "weak signal"}],
-  "sources": ["https://ftp.dlink.de/dwr/dwr-953/documentation/DWR-953_man_reva1_Manual_en.pdf"], "read": "2027-01-01"},
  {"id": "linksys_mr7350", "maker": "Linksys", "models": ["MR7340", "MR7350"], "kind": "router",
   "lights": [
-   {"is": "status", "label": "", "colour": null, "good": "stays on blue", "bad": "stays on red", "means": "no internet"}],
+   {"is": "status", "label": null, "colour": null, "good": "stays on blue", "bad": "stays on red", "means": "no internet"}],
   "starts_s": null, "faults": [
    {"lights": "light blinks blue", "means": "starting"},
    {"lights": "light blinks red", "means": "no cable to the line"}],
@@ -590,51 +537,24 @@
    {"is": "line", "label": "WAN", "colour": "blue", "good": "stays on or blinks"}],
   "starts_s": null, "faults": [],
   "sources": ["https://manuals.online/toto-link/network-router/a3002ru/user-manual/1q74p"], "read": "2027-01-01"},
- {"id": "mikrotik_hap_lite", "maker": "MikroTik", "models": ["RB941-2nD"], "kind": "router",
+ {"id": "mikrotik_hap_lite", "maker": "MikroTik", "models": ["RB941-2nD", "hAP lite"], "kind": "router",
   "lights": [],
   "starts_s": null, "faults": [],
   "sources": ["https://manual.mikrotik.com/hardware/hap-lite"], "read": "2027-01-01"},
- {"id": "mikrotik_hap_ac_lite", "maker": "MikroTik", "models": ["RB952Ui-5ac2nD"], "kind": "router",
+ {"id": "mikrotik_hap_ac_lite", "maker": "MikroTik", "models": ["RB952Ui-5ac2nD", "hAP ac lite"], "kind": "router",
   "lights": [],
   "starts_s": null, "faults": [],
   "sources": ["https://manual.mikrotik.com/hardware/hap-ac-lite"], "read": "2027-01-01"},
- {"id": "mikrotik_hap_ax_lite", "maker": "MikroTik", "models": ["L41G-2axD"], "kind": "router",
+ {"id": "mikrotik_hap_ax_lite", "maker": "MikroTik", "models": ["L41G-2axD", "hAP ax lite"], "kind": "router",
   "lights": [],
   "starts_s": null, "faults": [],
   "sources": ["https://manual.mikrotik.com/hardware/hap-ax-lite"], "read": "2027-01-01"},
  {"id": "huawei_ax3", "maker": "Huawei", "models": ["AX3"], "kind": "router",
   "lights": [
-   {"is": "status", "label": "", "colour": null, "good": "stays on green", "bad": "stays on red", "means": "starting, or no internet"}],
+   {"is": "status", "label": null, "colour": null, "good": "stays on green", "bad": "stays on red", "means": "starting, or no internet"}],
   "starts_s": null, "faults": [
    {"lights": "light blinks quickly green", "means": "new software going in"}],
   "sources": ["https://consumer.huawei.com/nz/support/content/en-us15904504"], "read": "2027-01-01"},
- {"id": "huawei_eg8145v5", "maker": "Huawei", "models": ["EG8145V5"], "kind": "fibre_box",
-  "lights": [
-   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
-   {"is": "pon", "label": "PON", "colour": null},
-   {"is": "los", "label": "LOS", "colour": null}],
-  "starts_s": null, "faults": [
-   {"lights": "PON off and LOS off", "means": "blocked by the company"}],
-  "sources": ["https://manuals.plus/m/303567e39c5e26e439f4450d343be2733b205dea475220decafc6782c788d123"], "read": "2027-01-01"},
- {"id": "tenda_4g05", "maker": "Tenda", "models": ["4G05", "4G03 Pro"], "kind": "sim_router",
-  "lights": [
-   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "blinks", "means": "no internet"},
-   {"is": "signal", "label": "Signal strength", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
-  "starts_s": null, "faults": [],
-  "sources": ["https://static.tenda.com.cn/tdeweb/download/20240326/4G05%20User%20Manual.pdf"], "read": "2027-01-01"},
- {"id": "tenda_4g09", "maker": "Tenda", "models": ["4G03", "4G06", "4G07", "4G09"], "kind": "sim_router",
-  "lights": [
-   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
-   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"},
-   {"is": "signal", "label": "Signal", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
-  "starts_s": null, "faults": [],
-  "sources": ["https://static.tenda.com.cn/other/qrcoder/4G09V2.0&4G07V2.0&4G06V3.0&4G03V3.0%20User%20Guide.pdf"], "read": "2027-01-01"},
- {"id": "tenda_4g180", "maker": "Tenda", "models": ["4G180"], "kind": "sim_router",
-  "lights": [
-   {"is": "signal", "label": "Signal", "colour": null, "good": "stays on green", "bad": "stays on red", "means": "no mobile network"}],
-  "starts_s": null, "faults": [
-   {"lights": "Signal blinks green", "means": "no internet"}],
-  "sources": ["https://static.tenda.com.cn/tdeweb/download/4G180/4G180V3.0%20Quick%20Installation%20Guide.pdf"], "read": "2027-01-01"},
  {"id": "tenda_fh456", "maker": "Tenda", "models": ["FH456"], "kind": "router",
   "lights": [
    {"is": "system", "label": "SYS", "colour": null, "good": "blinks", "bad": "off", "means": "no power, or a fault in the box"},
@@ -649,7 +569,7 @@
   "sources": ["https://static.tenda.com.cn/tdeweb/download/AC21/AC21_User%20Guide.pdf"], "read": "2027-01-01"},
  {"id": "tenda_rx12", "maker": "Tenda", "models": ["RX12", "TX12", "RX12 Pro", "TX12 Pro", "RX27 Pro", "TX27 Pro"], "kind": "router",
   "lights": [
-   {"is": "status", "label": "", "colour": null, "good": "stays on green", "bad": "blinks slowly red", "means": "no internet"}],
+   {"is": "status", "label": null, "colour": null, "good": "stays on green", "bad": "blinks slowly red", "means": "no internet"}],
   "starts_s": 40, "faults": [],
   "sources": ["https://static.tenda.com.cn/tdeweb/download/TX12/TX12%20Quick%20Installation%20Guide.pdf"], "read": "2027-01-01"},
  {"id": "tenda_ac15", "maker": "Tenda", "models": ["AC15"], "kind": "router",
@@ -700,14 +620,14 @@
   "sources": ["https://tp-link.com/us/user-guides/archer-c58hp_v1/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
  {"id": "tplink_archer_ax3200", "maker": "TP-Link", "models": ["Archer AX3200"], "kind": "router",
   "lights": [
-   {"is": "status", "label": "", "colour": null, "good": "stays on blue", "bad": "stays on red", "means": "no internet"}],
+   {"is": "status", "label": null, "colour": null, "good": "stays on blue", "bad": "stays on red", "means": "no internet"}],
   "starts_s": null, "faults": [
    {"lights": "light blinks orange", "means": "starting"},
    {"lights": "light stays on orange", "means": "Wi-Fi is off"}],
   "sources": ["https://tp-link.com/us/user-guides/archer-ax3200_v1/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
  {"id": "tplink_wr802n", "maker": "TP-Link", "models": ["TL-WR802N"], "kind": "router",
   "lights": [
-   {"is": "status", "label": "", "colour": null, "good": "stays on", "bad": "blinks", "means": "no internet"}],
+   {"is": "status", "label": null, "colour": null, "good": "stays on", "bad": "blinks", "means": "no internet"}],
   "starts_s": null, "faults": [],
   "sources": ["https://tp-link.com/us/user-guides/tl-wr802n_v4/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
  {"id": "tplink_archer_vr300", "maker": "TP-Link", "models": ["Archer VR300"], "kind": "router",
@@ -726,14 +646,6 @@
   "starts_s": null, "faults": [
    {"lights": "Power blinks", "means": "starting"}],
   "sources": ["https://www.tp-link.com/en/user-guides/TD-W9960_V1.2/chapter-1-get-to-know-about-your-modem-router"], "read": "2027-01-01"},
- {"id": "mercusys_mf01g", "maker": "Mercusys", "models": ["MF01G"], "kind": "fibre_box",
-  "lights": [
-   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
-   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "not signed in to the company"},
-   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, or too weak"}],
-  "starts_s": null, "faults": [
-   {"lights": "LOS stays on", "means": "cannot send light"}],
-  "sources": ["https://www.mercusys.com/cl/faq-1360/"], "read": "2027-01-01"},
  {"id": "mercusys_mr70x", "maker": "Mercusys", "models": ["MR70X"], "kind": "router",
   "lights": [
    {"is": "status", "label": "System", "colour": null, "good": "stays on green", "bad": "off", "means": "no power"},
@@ -827,5 +739,110 @@
    {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "stays on orange", "means": "no internet"}],
   "starts_s": null, "faults": [
    {"lights": "Power stays on orange", "means": "starting"}],
-  "sources": ["https://www.manualowl.com/m/D-Link/DIR-850L/Manual/360977?page=10"], "read": "2027-01-01"}
+  "sources": ["https://www.manualowl.com/m/D-Link/DIR-850L/Manual/360977?page=10"], "read": "2027-01-01"},
+ {"id": "tenda_5g03", "maker": "Tenda", "models": ["5G03"], "kind": "sim_router",
+  "lights": [
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"},
+   {"is": "signal", "label": "5G/4G", "colour": null, "good": "stays on green or stays on orange", "bad": "off", "means": "no mobile network"}],
+  "starts_s": null, "faults": [
+   {"lights": "5G/4G blinks slowly green", "means": "weak signal"},
+   {"lights": "5G/4G blinks slowly orange", "means": "weak signal"}],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/5G03/5G03V1.0%20User%20Guide.pdf"], "read": "2027-01-01"},
+ {"id": "tplink_mr6400", "maker": "TP-Link", "models": ["TL-MR6400"], "kind": "sim_router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"},
+   {"is": "signal", "label": "Signal Strength", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
+  "starts_s": null, "faults": [
+   {"lights": "Power blinks", "means": "starting"}],
+  "sources": ["https://tp-link.com/us/user-guides/TL-MR6400_V4/chapter-1-get-to-know-about-your-4g-lte-router"], "read": "2027-01-01"},
+ {"id": "tplink_archer_mr200", "maker": "TP-Link", "models": ["Archer MR200"], "kind": "sim_router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "white", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Internet", "colour": "white", "good": "stays on", "bad": "off", "means": "no internet"},
+   {"is": "signal", "label": "Signal Strength", "colour": "white", "good": "stays on", "bad": "off", "means": "no mobile network"}],
+  "starts_s": null, "faults": [
+   {"lights": "Power blinks", "means": "starting"}],
+  "sources": ["https://service-provider.tp-link.com/faq/351/"], "read": "2027-01-01"},
+ {"id": "huawei_b315", "maker": "Huawei", "models": ["B315"], "kind": "sim_router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Network mode", "colour": null, "good": "stays on cyan or stays on blue or stays on yellow or stays on green", "bad": "stays on red", "means": "no mobile network"},
+   {"is": "signal", "label": "Signal strength", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.cellc.co.za/cellc/static-content/PDF/Huawei-B315.pdf"], "read": "2027-01-01"},
+ {"id": "huawei_b535", "maker": "Huawei", "models": ["B535-232"], "kind": "sim_router",
+  "lights": [
+   {"is": "internet", "label": "network status", "colour": null, "good": "stays on cyan or stays on blue", "bad": "stays on red", "means": "no mobile network"},
+   {"is": "signal", "label": "signal strength", "colour": "white", "good": "stays on"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.drei.at/media/common/pdf/support/servicedownloads/router/huawei-b535-232/4g-cpe-3-(b535-232).pdf"], "read": "2027-01-01"},
+ {"id": "huawei_b593", "maker": "Huawei", "models": ["B593"], "kind": "sim_router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Mode", "colour": null, "good": "stays on blue or blinks blue", "bad": "stays on red", "means": "no mobile network"},
+   {"is": "signal", "label": "Signal", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
+  "starts_s": null, "faults": [
+   {"lights": "Mode stays on purple", "means": "SIM card not read, or PIN missing"}],
+  "sources": ["https://manualslib.com/manual/2002679/Huawei-B593.html"], "read": "2027-01-01"},
+ {"id": "zte_mf253v", "maker": "ZTE", "models": ["MF253V"], "kind": "sim_router",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": "blue", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "2G/3G/4G", "colour": null, "good": "stays on blue or stays on green or blinks blue or blinks green", "bad": "stays on red", "means": "no mobile network"},
+   {"is": "signal", "label": "SIG", "colour": "blue", "good": "stays on", "bad": "off", "means": "no mobile network"}],
+  "starts_s": null, "faults": [
+   {"lights": "SIG blinks", "means": "weak signal"}],
+  "sources": ["https://www.manualslib.com/manual/1276009/Zte-Mf253v.html?page=4"], "read": "2027-01-01"},
+ {"id": "zte_mf253", "maker": "ZTE", "models": ["MF253"], "kind": "sim_router",
+  "lights": [
+   {"is": "internet", "label": null, "colour": null, "good": "stays on blue", "bad": "stays on red", "means": "no mobile network"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://knowledge.webafrica.co.za/wp-content/uploads/2020/09/ZTEMF253_LTE-1.pdf"], "read": "2027-01-01"},
+ {"id": "zte_mf286c", "maker": "ZTE", "models": ["MF286C"], "kind": "sim_router",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": "blue", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "3G/4G", "colour": null, "good": "stays on blue or stays on green or blinks blue or blinks green", "bad": "stays on red", "means": "no mobile network"},
+   {"is": "signal", "label": "SIG", "colour": "blue", "good": "stays on", "bad": "off", "means": "no mobile network"}],
+  "starts_s": 120, "faults": [],
+  "sources": ["https://www.manualslib.com/manual/3041566/Zte-Mf286c.html"], "read": "2027-01-01"},
+ {"id": "zte_mf288", "maker": "ZTE", "models": ["MF288"], "kind": "sim_router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "signal", "label": "Signal", "colour": null, "good": "stays on green or stays on blue", "bad": "stays on red", "means": "no signal, a weak one, or no SIM card"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://support.bell.ca/Mobility/Smartphones_and_mobile_internet/ZTE-MF288.what_do_the_lights_on_my_mf288_indicate"], "read": "2027-01-01"},
+ {"id": "dlink_dwr921", "maker": "D-Link", "models": ["DWR-921"], "kind": "sim_router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on"},
+   {"is": "internet", "label": "4G", "colour": null, "good": "stays on or blinks"},
+   {"is": "signal", "label": "Signal Strength", "colour": null, "good": "stays on green", "bad": "blinks red", "means": "no signal, or no SIM card"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://eu.dlink.com/uk/en/-/media/consumer_products/dwr/dwr-921/manual/dwr_921_c1_manual_v3_01_ww.pdf"], "read": "2027-01-01"},
+ {"id": "dlink_dwr953", "maker": "D-Link", "models": ["DWR-953"], "kind": "sim_router",
+  "lights": [
+   {"is": "system", "label": "Status", "colour": null, "good": "stays on"},
+   {"is": "internet", "label": "4G", "colour": null, "good": "stays on"},
+   {"is": "signal", "label": "Signal Strength", "colour": null, "good": "stays on green", "bad": "blinks red", "means": "SIM card not read, or PIN missing"}],
+  "starts_s": null, "faults": [
+   {"lights": "Signal Strength stays on red", "means": "weak signal"}],
+  "sources": ["https://ftp.dlink.de/dwr/dwr-953/documentation/DWR-953_man_reva1_Manual_en.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_4g05", "maker": "Tenda", "models": ["4G05", "4G03 Pro"], "kind": "sim_router",
+  "lights": [
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "blinks", "means": "no internet"},
+   {"is": "signal", "label": "Signal strength", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/20240326/4G05%20User%20Manual.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_4g09", "maker": "Tenda", "models": ["4G03", "4G06", "4G07", "4G09"], "kind": "sim_router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"},
+   {"is": "signal", "label": "Signal", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://static.tenda.com.cn/other/qrcoder/4G09V2.0&4G07V2.0&4G06V3.0&4G03V3.0%20User%20Guide.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_4g180", "maker": "Tenda", "models": ["4G180"], "kind": "sim_router",
+  "lights": [
+   {"is": "signal", "label": "Signal", "colour": null, "good": "stays on green", "bad": "stays on red", "means": "no mobile network"}],
+  "starts_s": null, "faults": [
+   {"lights": "Signal blinks green", "means": "no internet"}],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/4G180/4G180V3.0%20Quick%20Installation%20Guide.pdf"], "read": "2027-01-01"}
 ]}
