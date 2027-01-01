@@ -54,7 +54,128 @@ async function open({ size = [360, 800], dark = false, font = 100, calm = false,
   return page;
 }
 
+/* ---- The auto fix run, in the words of A5. The pretend engine has none, so the tests say what the engine would. ---- */
+const both = (en, ar) => ({ en, ar });
+const ROWS = {
+  restart_router: [both("Restart the router", "أعد تشغيل الراوتر"), both("Everyone on this Wi-Fi is offline for about 3 minutes.", "ينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق."), both("Restarting the router...", "جارٍ إعادة تشغيل الراوتر...")],
+  ai: [both("Smart fix", "إصلاح ذكي"), both("The app picks what it can still do by itself, one step after the other.", "يختار التطبيق ما يستطيع فعله بنفسه، خطوة بعد خطوة."), both("Choosing the next step...", "جارٍ اختيار الخطوة التالية...")],
+  "check:full": [both("Check everything", "افحص كل شيء"), both("The app looks at the whole way to the internet.", "ينظر التطبيق إلى الطريق كله حتى الإنترنت."), both("Checking everything...", "جارٍ فحص كل شيء...")],
+  "wait:line": [both("Watch whether the internet comes back", "راقب إن كان الإنترنت سيعود"), both("The app looks every 10 seconds, for 2 minutes.", "ينظر التطبيق كل 10 ثوانٍ، لمدة دقيقتين."), both("Waiting for the internet...", "بانتظار الإنترنت...")],
+};
+const SAID = { no: both("It didn't help.", "لم يفد ذلك."), yes: both("That solved it.", "هذا حل المشكلة."), skipped: both("You stopped it.", "أوقفتها أنت.") };
+const ENDS = {
+  solved: both("The internet came back by itself. The app only watched.", "عاد الإنترنت من نفسه. التطبيق راقب فقط."), only_you: both("The app did everything it can by itself. The next step is yours.", "فعل التطبيق كل ما يستطيع فعله بنفسه. الخطوة التالية عليك."),
+  company: both("The app did everything it can by itself. Now only the internet company can help.", "فعل التطبيق كل ما يستطيع فعله بنفسه. الآن لا يساعدك إلا شركة الإنترنت."), stopped: both("You stopped the auto fix.", "أوقفت الإصلاح التلقائي."),
+  cut_off: both("It looks like the phone isn't on your Wi-Fi any more, so the app stopped. Join it and check again.", "يبدو أن الهاتف لم يعد على شبكتك، لذلك توقف التطبيق. اتصل بها ثم افحص مرة أخرى."),
+};
+const aStep = (id, state, more = {}) => ({ id, state, kind: id === "ai" ? "ai" : "ready", text: ROWS[id][0], about: ROWS[id][1], now: ROWS[id][2], said: SAID[state] || null, ...more });
+const aRun = (steps, end = null, more = {}) => ({ id: "1-1", finding_id: "verdict", can: !end, why: null, running: !end, since_s: 41, by: "rules-1", steps, end: end && { kind: end, text: ENDS[end], by_step: null, open: null }, ...more });
+const OFFERED = aRun([aStep("restart_router", "waiting"), aStep("ai", "waiting", { picked: [] })], null, { id: null, running: false });
+const IN_RUN = aRun([aStep("restart_router", "no"), aStep("ai", "now", { picked: [aStep("check:full", "no"), aStep("wait:line", "now")] })]);
+const over = (end) => aRun([aStep("restart_router", "no"), aStep("ai", end === "solved" ? "yes" : "no", { picked: [aStep("check:full", "no"), aStep("wait:line", end === "solved" ? "yes" : end === "stopped" ? "skipped" : "no")] })], end);
+const LOGIN = { router: "TP-Link Archer C6", saved: false, asks_name: true, name: "admin", can_remember: true, wifi_unknown: false };
+const ASKS = { type: "question", kind: "auto", undo: false, finding_id: "verdict", text: both("Start the auto fix?", "هل تريد بدء الإصلاح التلقائي؟"), yes: both("Start", "ابدأ"), without: null, restart: null,
+  about: both("The app checks everything and watches whether the internet comes back. This takes a few minutes, and nothing is changed. You can stop it at any time.", "يفحص التطبيق كل شيء ويراقب إن كان الإنترنت سيعود. يستغرق ذلك بضع دقائق ولا يتغير أي شيء. يمكنك إيقافه في أي وقت.") };
+const ASKS_KEY = { ...ASKS, without: both("Start without the restart", "ابدأ دون إعادة التشغيل"), restart: LOGIN,
+  about: both("The app restarts your router, then checks everything, and watches whether the internet comes back. Everyone on this Wi-Fi will be offline for about 3 minutes. No setting is changed. You can stop it at any time.", "يعيد التطبيق تشغيل الراوتر، ثم يفحص كل شيء ويراقب إن كان الإنترنت سيعود. سينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. لن يتغير أي إعداد. يمكنك إيقافه في أي وقت.") };
+/** The engine says this about a run. */
+const tells = (p, run, more = {}) => p.evaluate(([r, m]) => window.receive({ ...state, type: "state", busy: Boolean(r && r.running), run: r, ...m }), [run, more]);
+
 const TESTS = {
+  async "auto fix: offered first, asked once, and the steps while it runs"() {
+    const p = await open({ scenario: "restart", checked: true, answers: { light: "fine" }, lang: "en" });
+    assert.equal(await p.locator('[data-k="big-auto"]').count(), 0, "nothing without a run");
+    await tells(p, OFFERED);
+    const filled = () => p.evaluate(() => [...document.querySelectorAll("#panel .big")].filter((b) => getComputedStyle(b).boxShadow !== "none").map((b) => b.textContent));
+    assert.deepEqual(await filled(), ["Start auto fix"], "one thing to press");
+    await p.key("big-auto");
+    const id = await p.evaluate(() => unsolved()[0].finding_id);
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "auto", finding_id: id }]);
+    await p.evaluate((q) => window.receive(q), ASKS);
+    await p.says("Start the auto fix?");
+    assert.equal(await p.locator("dialog input").count(), 0);
+    await p.click("dialog .big");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true }]);
+    await p.evaluate((run) => window.receive({ type: "run", run }), IN_RUN);
+    await p.says("The auto fix is running");
+    assert.deepEqual(await p.$$eval("[data-step]", (all) => all.map((n) => `${n.dataset.step} ${n.dataset.state}`)), ["restart_router no", "ai now", "check:full no", "wait:line now"]);
+    assert.match(await p.textContent("#aloud"), /Waiting for the internet/);
+    // What the checks and waits in it say by themselves doesn't take its place, or count as its end.
+    for (const e of [{ type: "check", stage: "internet" }, { type: "repair", finding_id: id, text: both("x", "x") }, { type: "repair", finding_id: id, step: "restarting", since: 5, text: both("x", "x") }]) {
+      await p.evaluate((x) => window.receive(x), e);
+      await p.says("The auto fix is running");
+    }
+    await p.clock(5);
+    await p.key("nav-more");
+    await p.key("nav-home");
+    await p.says("The auto fix is running");
+    await p.key("second-run-stop");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "auto_stop" }]);
+    assert(await p.isDisabled('[data-k="second-run-stop"]'));
+    await tells(p, over("stopped"));
+    await p.waitForSelector("text=You stopped the auto fix.");
+    assert.equal(await p.locator('[data-k="big-auto"], [data-k="second-run-stop"]').count(), 0);
+    return p;
+  },
+  async "auto fix: every end, and nothing is called solved that isn't"() {
+    for (const [end, text] of Object.entries(ENDS)) {
+      const p = await open({ scenario: "light", checked: true, answers: { light: "fine" }, lang: "ar" });
+      await tells(p, IN_RUN, { now: { type: "check", stage: "router" } });
+      await p.says("الإصلاح التلقائي يعمل");
+      await p.evaluate((run) => window.receive({ type: "run", run }), over(end));
+      await tells(p, over(end));
+      const words = await p.innerText("#panel");
+      assert(words.includes(text.ar), words);
+      assert.equal(words.split(text.ar).length, 2, "said once");
+      assert.equal(words.includes("تم حل المشكلة"), end === "solved");
+      if (end !== "solved") {
+        assert((await p.title()).includes("شركة الإنترنت"), "the verdict stays");
+        await p.key("fold-run");
+        assert(await p.isVisible("text=لم يفد ذلك."));
+        assert(await p.isVisible('[data-k="second-message"]'), "what the person can do is below it");
+      }
+      assert.deepEqual(p.wrong, []);
+      await p.context().close();
+    }
+  },
+  async "auto fix: the phone is on another network at the end, and that's still said"() {
+    const p = await open({ scenario: "light", checked: true, answers: { light: "fine" } });
+    await tells(p, IN_RUN);
+    await p.evaluate(() => window.receive({ type: "phone", ...phone, connection: "mobile", wifi: null }));
+    await p.says("The auto fix is running");
+    await tells(p, over("cut_off"));
+    assert((await p.innerText("#panel")).includes(ENDS.cut_off.en));
+    return p;
+  },
+  async "auto fix: the password, or without the restart"() {
+    const p = await open({ scenario: "restart", checked: true, answers: { light: "fine" } });
+    const ask = async (more = {}) => {
+      await tells(p, OFFERED);
+      await p.key("big-auto");
+      await p.evaluate((q) => window.receive(q), { ...ASKS_KEY, ...more });
+      await p.says("Start the auto fix?");
+    };
+    await ask();
+    assert.equal(await p.evaluate(() => window.demoShell.secret), true, "no pictures of the screen");
+    assert(await p.isDisabled("dialog .big"));
+    await p.fill('[data-k="router-password"]', "geheim");
+    await p.evaluate((q) => window.receive(q), ASKS_KEY); // Told again: what is typed stays.
+    await p.click("dialog .big");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true, password: "geheim", name: "admin", remember: true }]);
+    await tells(p, over("only_you"));
+    await ask();
+    await p.fill('[data-k="router-password"]', "geheim");
+    await p.key("second-without");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true, without: true }]);
+    await tells(p, over("only_you"));
+    await ask({ restart: { ...LOGIN, saved: true } });
+    assert.equal(await p.evaluate(() => window.demoShell.secret), false);
+    await p.click("dialog .text");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: false }]);
+    await tells(p, OFFERED);
+    await p.waitForSelector('[data-k="big-auto"]');
+    return p;
+  },
   async "first start: language, Zajil, permission, first check"() {
     const p = await open({ welcomed: false, permissions: { nearby: "ask" } });
     await p.key("ar");
@@ -812,17 +933,24 @@ const TESTS = {
 const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], devices: ["nav-devices"], more: ["nav-more"], history: ["nav-more", "history"], router: ["nav-more", "router"], "no router": ["nav-more", "router"], share: ["share"], place: ["#at-company"], question: ["big-main"],
   password: ["big-main"], saved: ["big-main"], restart: ["about"], "restart question": [], "restart blocked": [], "router can": ["nav-more", "router"], waiting: ["big-main", "answer"], join: ["big-main", "answer"], failed: ["big-main", "answer"], "wrong password": ["big-main", "answer"],
   "next, own": [], "next, a card": [], "next, a repair": [], "next, the end": [],
+  "auto fix": [OFFERED], "auto fix, its question": [OFFERED, ASKS], "auto fix, the password": [OFFERED, ASKS_KEY], "auto fix, running": [IN_RUN], "auto fix, over": [over("company"), "fold-run"], "auto fix, solved": [IN_RUN, over("solved")],
   goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [], helped: [], "helped, a sheet": ["helped"], "share a case": ["share-case", "fold-raw-newest"], helping: ["nav-more", "help", "fold-sent"], "not helping": ["nav-more", "help"] };
 const CAN = { scenario: "restart", answers: { light: "fine" } };
 const PLAYED = { password: { ...CAN, router: { asks_name: true, wifi_unknown: true } }, saved: { ...CAN, router: { saved: true } }, restart: CAN, "restart question": { scenario: "restart" }, "restart blocked": { ...CAN, blocked: "tries" }, "router can": { router: { supported: true, saved: true } },
   waiting: { ...CAN, router: { saved: true }, speed: 1 }, join: { ...CAN, router: { saved: true } }, failed: { ...CAN, router: { saved: true }, after: "not_understood", speed: 100 }, "wrong password": { ...CAN, after: "wrong_password", router: { saved: true }, speed: 100 },
   helped: { scenario: "light", help: { question: "is_it_back" } }, "helped, a sheet": { scenario: "light", help: { question: "is_it_back", under: true } }, "share a case": { help: { newest: true } }, helping: { help: { share: true, waiting: 1, sent: 1, library: 5, is_new: true } }, "not helping": { help: { newest: true } },
   "next, own": { scenario: "light", next: "own" }, "next, a card": { ...CAN, next: "card" }, "next, a repair": { ...CAN, next: "do" }, "next, the end": { ...CAN, next: "end" },
+  ...Object.fromEntries(["", ", its question", ", the password", ", running", ", over", ", solved"].map((k) => [`auto fix${k}`, CAN])),
   question: { scenario: "nowifi" }, devices: { scenario: "many" }, "no router": { router: null }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
   ...Object.fromEntries(["fibre", "message", "fault"].map((k) => [k, { scenario: "light", answers: { light: "red" } }])) };
 async function look(name, options) {
   const p = await open({ scenario: "provider", checked: name !== "start", calm: true, ...PLAYED[name], ...options });
   for (const k of SCREENS[name]) {
+    if (typeof k === "object") { // What the engine says about a run.
+      await (k.steps ? tells(p, k) : p.evaluate((q) => window.receive(q), k));
+      await p.waitForTimeout(120);
+      continue;
+    }
     if (k === "answer") { // The restart itself, stopped where it is looked at.
       await p.click("dialog .big");
       await p.waitForFunction((failed) => (failed ? outcome : now && now.step), ["failed", "wrong password"].includes(name));
