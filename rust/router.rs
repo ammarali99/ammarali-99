@@ -5590,6 +5590,394 @@ mod tests {
         });
     }
 
+    impl Running {
+        fn with(story: (&'static str, Option<&'static str>, &'static str), home: Home) -> Running {
+            Running::start(Fake::new(story, Plan { home, ..Default::default() }))
+        }
+
+        fn reconnect(&self, router: &Value, signed_in: &dyn Fn() -> bool) -> Result<Again, Trouble> {
+            reconnect_at(Ipv4Addr::LOCALHOST, self.port, router, &right(), signed_in)
+        }
+
+        fn look_inside(&self, router: &Value) -> Result<Value, Trouble> {
+            look_inside_at(Ipv4Addr::LOCALHOST, self.port, router, &right(), &|| true)
+        }
+
+        fn set_dns(&self, router: &Value, dns: &Dns, note: &dyn Fn(&Value) -> bool) -> Result<DnsEnd, Trouble> {
+            set_dns_at(Ipv4Addr::LOCALHOST, self.port, router, &right(), dns, note)
+        }
+
+        /// Logins, ends, starts, writes, restarts.
+        fn done(&self) -> [usize; 5] {
+            let seen = &self.fake.lock().unwrap().seen;
+            [seen.logins, seen.ends, seen.starts, seen.writes, seen.restarts]
+        }
+
+        fn dns(&self) -> [String; 2] {
+            self.fake.lock().unwrap().plan.home.dns.clone()
+        }
+    }
+
+    fn right() -> Login {
+        Login { username: USER.into(), password: PASSWORD.into(), saved_for: None }
+    }
+
+    const OURS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+
+    /// What each family can say about the same faults, and nothing that it can't know.
+    #[test]
+    fn a_look_says_how_the_line_is_and_nothing_secret() {
+        for_each_family(|story| {
+            let is = |families: &[&str]| families.contains(&story.0);
+            let speaks_of_it = is(&["tenda_ac", "tenda_n", "tenda_n_old", "tplink_cgi", "tplink_gdpr", "tplink_mr"]);
+            for (kind, line, mut state, address) in [
+                ("dhcp", "up", UP, "public"),
+                ("pppoe", "up", UP, "public"),
+                ("dhcp", "private", UP, "private"),
+                ("dhcp", "cable", CABLE, "none"),
+                ("pppoe", "refused", REFUSED, "none"),
+                ("pppoe", "silent", SILENT, "none"),
+                ("dhcp", "silent", EMPTY, "none"),
+            ] {
+                let router = Running::with(story, Home { kind, line, ..Default::default() });
+                let told = router.look_inside(&router_value(story)).unwrap();
+                let what = format!("{story:?} {kind} {line}: {told}");
+                for secret in SECRETS {
+                    assert!(!what.contains(secret), "{what}");
+                }
+                assert_eq!(router.done(), [1, 0, 0, 0, 0], "{what}");
+                assert_eq!(router.fake.lock().unwrap().seen.logouts, usize::from(signs_out(story.0)), "{what}");
+                assert_eq!(told["address"], address, "{what}");
+                let keys: Vec<&String> = told.as_object().unwrap().keys().collect();
+                assert_eq!(keys.len(), 10, "{what}");
+                if story.0 == "tenda_stok" {
+                    // It tells its address, and nobody knows where it says more.
+                    assert!(told["line"].is_null() && told["why"].is_null() && told["kind"].is_null(), "{what}");
+                    continue;
+                }
+                match (kind, line) {
+                    (_, "cable") if is(&["tplink_c80"]) => state = EMPTY,
+                    ("pppoe", "refused" | "silent") if !speaks_of_it && story.0 != "tplink_rpm" => state = DOWN,
+                    ("dhcp", "silent") if is(&["tenda_ac", "tenda_n", "tenda_n_old"]) => state = SILENT,
+                    ("dhcp", "silent") if is(&["tplink_deco"]) => state = DOWN,
+                    _ => {}
+                }
+                assert_eq!((&told["line"], &told["why"]), (&json!(state.0), &json!(state.1)), "{what}");
+                assert_eq!(told["kind"], kind, "{what}");
+                assert!(told["lan_dhcp"] == true || is(&["tplink_deco"]), "{what}");
+                assert!(told["dns"][0] == "10.1.1.1", "{what}");
+            }
+            let router = Running::with(story, Home { dhcp: false, ..Default::default() });
+            let told = router.look_inside(&router_value(story)).unwrap();
+            assert!(told["lan_dhcp"] == false || is(&["tplink_deco"]), "{told}");
+        });
+        let sim = Running::with(ALL[12], Home { line: "sim", ..Default::default() });
+        let told = sim.look_inside(&router_value(ALL[12])).unwrap();
+        assert_eq!((&told["line"], &told["kind"], &told["address"]), (&json!("up"), &json!("mobile"), &Value::Null));
+    }
+
+    /// Both write seven digits, and the same ones mean other things.
+    #[test]
+    fn the_two_tenda_lists_are_not_mixed() {
+        for (status, ac, n) in [
+            ("1310007", Some(UP), None),
+            ("1310107", Some(UP), None),
+            ("1310206", Some(SILENT), Some(UP)),
+            ("1310306", Some(SILENT), Some(UP)),
+            ("0100205", Some(REFUSED), Some(UP)),
+            ("0100305", Some(REFUSED), Some(UP)),
+            ("0100307", Some(DOWN), Some(REFUSED)),
+            ("0100207", Some(DOWN), Some(DOWN)),
+            ("0100001", Some(CABLE), None),
+            ("0100201", Some(CABLE), Some(CABLE)),
+            ("0100008", Some(SILENT), None),
+            ("0100208", Some(TRYING), Some(SILENT)),
+            ("0100209", Some(UP), None),
+            ("0101005", Some(DOWN), None),
+            ("0101307", None, Some(REFUSED)),
+            // A repeater, an access point, and what isn't in any list.
+            ("0102003", None, None),
+            ("0104102", None, None),
+            ("0100399", None, None),
+            ("", None, None),
+            ("131000", None, None),
+            ("13100070", None, None),
+            ("<html>1", None, None),
+        ] {
+            assert_eq!((tenda_ac_state(status), tenda_n_state(status)), (ac, n), "{status}");
+        }
+        for n in 0..10_000 {
+            let status = format!("010{n:04}");
+            for state in [tenda_ac_state(&status), tenda_n_state(&status)].into_iter().flatten() {
+                assert!(state.1.is_none() || state.0 == "down", "{status}");
+            }
+        }
+    }
+
+    #[test]
+    fn reading_what_stands_inside_never_crashes() {
+        let page = "var wanPara = new Array(1, \"a, )b\", 3,\n0,0 );";
+        assert_eq!(list_in(page, "wanPara").unwrap(), ["1", "a, )b", "3", "0", "0"]);
+        assert_eq!((list_in(page, "wan"), list_in("var a = new Array(1, 2", "a")), (None, None));
+        Random(5).texts(2000, &[page], |text| drop(list_in(text, "wanPara")));
+        let blocks = "[1,1,2,0,0,0]0\nenable=1\nusername=x\nDNSServers=1.1.1.1,8.8.8.8\n[1,1,3,0,0,0]0\n[error]0";
+        let found = entries_in(blocks, &["enable", "DNSServers"]);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0, "1,1,2,0,0,0");
+        assert_eq!((found[0].1.len(), value_of(&found[0].1, "DNSServers")), (2, "1.1.1.1,8.8.8.8"));
+        Random(6).texts(2000, &[blocks], |text| drop(entries_in(text, &["enable"])));
+        let log = |lines: &[&str]| log_says(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+        assert_eq!(log(&["CHAP authentication failed", "PPPoE connected", "PPPoE link down"]), None);
+        assert_eq!(log(&["PPPoE connected", "E=691 Authentication failure"]), Some(REFUSED));
+        for (a, b, same) in [
+            ("", "0.0.0.0", true),
+            ("0.0.0.0,0.0.0.0", "", true),
+            ("1.1.1.1,0.0.0.0", "1.1.1.1", true),
+            ("1.1.1.1,8.8.8.8", "8.8.8.8,1.1.1.1", false),
+            ("home", "", false),
+        ] {
+            assert_eq!(same_value(a, b), same, "{a} {b}");
+        }
+    }
+
+    /// Which families can do what. The README names them too.
+    #[test]
+    fn what_each_family_can_do() {
+        let those = |can: &dyn Fn(&Value) -> bool| -> BTreeSet<&str> {
+            ALL.into_iter().filter(|story| can(&router_value(*story))).map(|story| story.0).collect()
+        };
+        assert_eq!(
+            those(&can_reconnect),
+            BTreeSet::from(["tplink_rpm", "tplink_cgi", "tplink_gdpr", "tplink_luci", "tplink_c80", "tplink_mr"])
+        );
+        assert_eq!(
+            those(&can_set_dns),
+            BTreeSet::from(["tenda_ac", "tenda_n_old", "tplink_rpm", "tplink_cgi", "tplink_gdpr", "tplink_luci"])
+        );
+        assert_eq!(those(&can_look).len(), FAMILIES.len());
+        let not = json!({"family": "tplink_cgi", "supported": false});
+        assert!(!can_reconnect(&not) && !can_set_dns(&not) && !can_look(&not) && !can_look(&Value::Null));
+        for ip in ["8.8.8.8", "127.0.0.1"] {
+            let (ip, good) = (ip.parse().unwrap(), router_value(ALL[5]));
+            assert_eq!(reconnect(ip, &good, &right(), &|| true), Err(ODD));
+            assert_eq!(look_inside(ip, &good, &right(), &|| true), Err(ODD));
+            assert_eq!(set_dns(ip, &good, &right(), &Dns::Use(OURS), &|_| true), Err(ODD));
+        }
+    }
+
+    #[test]
+    fn the_line_is_ended_and_started_again() {
+        for_each_family(|story| {
+            let value = router_value(story);
+            let can = can_reconnect(&value);
+            for kind in ["dhcp", "pppoe", "static"] {
+                let its = match kind {
+                    "dhcp" => can,
+                    "pppoe" => can && story.0 != "tplink_mr" && !(story.0 == "tplink_luci" && story.1 != Some("sg")),
+                    _ => false,
+                };
+                let home = |deaf, says_no| Home { kind, deaf, says_no, ..Default::default() };
+                let router = Running::with(story, home(false, false));
+                let result = router.reconnect(&value, &|| router.done() == [1, 0, 0, 0, 0]);
+                let what = format!("{story:?} {kind}: {result:?} {:?}", router.fake.lock().unwrap().seen.lines);
+                if !its {
+                    assert_eq!(result, Err(Trouble::NotPossible), "{what}");
+                    assert_eq!(router.done(), [usize::from(can), 0, 0, 0, 0], "{what}");
+                    continue;
+                }
+                assert_eq!((result, router.done()), (Ok(Again::Line), [1, 1, 1, 0, 0]), "{what}");
+                assert_eq!(router.fake.lock().unwrap().seen.logouts, 1, "{what}");
+                // No name and no password of the line is ever sent.
+                for secret in SECRETS {
+                    assert!(!what.contains(secret), "{what}");
+                }
+
+                let router = Running::with(story, home(false, false));
+                assert_eq!(router.reconnect(&value, &|| false), Err(Trouble::Stopped), "{what}");
+                assert_eq!(router.done(), [1, 0, 0, 0, 0], "{what}");
+
+                let router = Running::with(story, home(false, true));
+                assert_eq!(router.reconnect(&value, &|| true), Err(Trouble::Refused), "{what}");
+                assert_eq!(router.done(), [1, 0, 0, 0, 0], "{what}");
+
+                // The line is off and doesn't start: then the whole router restarts.
+                let router = Running::with(story, home(true, false));
+                assert_eq!(router.reconnect(&value, &|| true), Ok(Again::Restart), "{what}");
+                assert_eq!(router.done(), [1, 1, 2, 0, 1], "{what}");
+
+                let plan = Plan { home: home(true, false), refuses: true, ..Default::default() };
+                let router = Running::start(Fake::new(story, plan));
+                assert_eq!(router.reconnect(&value, &|| true), Err(Trouble::LineOff), "{what}");
+            }
+        });
+        // With a SIM card in use the cable's line isn't the one that matters.
+        let sim = Running::with(ALL[12], Home { line: "sim", ..Default::default() });
+        assert_eq!(sim.reconnect(&router_value(ALL[12]), &|| true), Err(Trouble::NotPossible));
+        assert_eq!(sim.done()[1..], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_dns_is_changed_and_put_back() {
+        let use_ours = Dns::Use(OURS);
+        let ours = OURS.map(|ip| ip.to_string());
+        for_each_family(|story| {
+            let value = router_value(story);
+            if !can_set_dns(&value) {
+                let router = Running::with(story, Home::default());
+                let result = router.set_dns(&value, &use_ours, &|_| panic!("nothing to note"));
+                assert_eq!((result, router.done()), (Err(Trouble::NotPossible), [0; 5]), "{story:?}");
+                return;
+            }
+            let by_itself = usize::from(story.0 != "tenda_n_old");
+            for before in [[String::new(), String::new()], ["10.0.0.53".to_string(), "10.0.0.54".to_string()]] {
+                let home = |takes| Home { dns: before.clone(), takes, ..Default::default() };
+                let noted = Mutex::new(Value::Null);
+                let note = |v: &Value| {
+                    *noted.lock().unwrap() = v.clone();
+                    true
+                };
+                let router = Running::with(story, home(Takes::All));
+                let result = router.set_dns(&value, &use_ours, &|v| router.done()[3] == 0 && note(v));
+                let what = format!("{story:?} {result:?} {:?}", router.fake.lock().unwrap().seen.lines);
+                assert_eq!(result, Ok(DnsEnd::Done { restarts: true }), "{what}");
+                assert_eq!((router.done(), router.dns()), ([1, 0, 0, 1, by_itself], ours.clone()), "{what}");
+                let kept = noted.lock().unwrap().clone();
+                // Kept is the DNS and nothing else of the router.
+                let words =
+                    re!(r#""([^"]+)""#).captures_iter(&kept.to_string()).map(|c| c[1].to_string()).collect::<Vec<_>>();
+                let lan = lan_of(family_of(&value).unwrap()).unwrap();
+                let known = |w: &String| ["old", "ours"].contains(&&**w) || lan.dns.contains(&&**w) || is_dns(w);
+                assert!(words.iter().all(known), "{kept}");
+
+                // Put back later, in another sign-in.
+                let back = Dns::Back { old: &kept["old"], ours: &kept["ours"] };
+                let nothing = |_: &Value| true;
+                let result = router.set_dns(&value, &back, &nothing);
+                assert_eq!((result, router.dns()), (Ok(DnsEnd::Done { restarts: false }), before.clone()), "{what}");
+                assert_eq!(router.done(), [2, 0, 0, 2, by_itself], "{what}");
+                // Twice is once.
+                assert_eq!(router.set_dns(&value, &back, &nothing), Ok(DnsEnd::Done { restarts: false }), "{what}");
+                assert_eq!(router.done()[3], 2, "{what}");
+                // Somebody else has changed it since: left alone.
+                router.fake.lock().unwrap().plan.home.dns = ["8.8.4.4".into(), String::new()];
+                assert_eq!(router.set_dns(&value, &back, &nothing), Ok(DnsEnd::Other), "{what}");
+                assert_eq!(router.done()[3], 2, "{what}");
+                // It's ours already, and names fail all the same.
+                router.fake.lock().unwrap().plan.home.dns = ours.clone();
+                assert_eq!(router.set_dns(&value, &use_ours, &note), Err(Trouble::NotPossible), "{what}");
+
+                let router = Running::with(story, home(Takes::All));
+                assert_eq!(router.set_dns(&value, &use_ours, &|_| false), Err(Trouble::Stopped), "{what}");
+                assert_eq!((router.done(), router.dns()), ([1, 0, 0, 0, 0], before.clone()), "{what}");
+
+                let router = Running::with(story, home(Takes::Nothing));
+                assert_eq!(router.set_dns(&value, &use_ours, &note), Err(Trouble::Refused), "{what}");
+                assert_eq!((router.done(), router.dns()), ([1, 0, 0, 1, 0], before.clone()), "{what}");
+
+                let router = Running::with(story, Home { says_no: true, ..home(Takes::All) });
+                assert_eq!(router.set_dns(&value, &use_ours, &note), Err(Trouble::Refused), "{what}");
+                assert_eq!(router.done(), [1, 0, 0, 0, 0], "{what}");
+
+                // It makes something else of it, so the old one goes back at once.
+                let router = Running::with(story, home(Takes::Oddly));
+                assert_eq!(router.set_dns(&value, &use_ours, &note), Ok(DnsEnd::Back), "{what}");
+                assert_eq!((router.done(), router.dns()), ([1, 0, 0, 2, 0], before.clone()), "{what}");
+                let router = Running::with(story, home(Takes::Breaks));
+                assert_eq!(router.set_dns(&value, &use_ours, &note), Ok(DnsEnd::Unknown), "{what}");
+                assert_eq!((router.done(), router.dns()), ([1, 0, 0, 2, 0], before.clone()), "{what}");
+            }
+            // Off, or a setting that it doesn't show: nothing is written.
+            let lan = lan_of(family_of(&value).unwrap()).unwrap();
+            let off = Home { dhcp: false, ..Default::default() };
+            let gap = |name: &&'static str| Home { hides: Some(name), ..Default::default() };
+            for home in lan.names.iter().map(gap).chain([off]) {
+                let what = format!("{story:?} {:?} {}", home.hides, home.dhcp);
+                let router = Running::with(story, home);
+                let result = router.set_dns(&value, &use_ours, &|_| panic!("nothing to note"));
+                assert!(matches!(result, Err(Trouble::NotPossible | ODD)), "{what}: {result:?}");
+                assert_eq!(router.done(), [1, 0, 0, 0, 0], "{what}");
+            }
+        });
+        // One that keeps the last DNS instead of an empty one gets its own address.
+        for story in [ALL[8], ALL[9], ALL[10]] {
+            let router = Running::with(story, Home { takes: Takes::NotEmpty, dns: ours.clone(), ..Default::default() });
+            let (old, its) =
+                (json!({"pri_dns": "", "snd_dns": ""}), json!({"pri_dns": "1.1.1.1", "snd_dns": "8.8.8.8"}));
+            let result = router.set_dns(&router_value(story), &Dns::Back { old: &old, ours: &its }, &|_| true);
+            assert_eq!(result, Ok(DnsEnd::Done { restarts: false }));
+            assert_eq!(router.dns(), ["127.0.0.1".to_string(), String::new()]);
+        }
+    }
+
+    /// Silence, a cut, junk and so on at each single request after the login.
+    #[test]
+    fn whatever_goes_wrong_inside_the_line_is_not_left_off() {
+        for_each_family(|story| {
+            let value = &router_value(story);
+            let plan = |fault| Plan { fault, ..Default::default() };
+            let steps = |run: &dyn Fn(&Running)| {
+                let router = Running::start(Fake::new(story, plan(None)));
+                run(&router);
+                router.fake.lock().unwrap().seen.requests
+            };
+            let login =
+                steps(&|router| drop(look_inside_at(Ipv4Addr::LOCALHOST, router.port, value, &right(), &|| false)));
+            let login = login - usize::from(signs_out(story.0));
+            let (look, line) = (steps(&|r| drop(r.look_inside(value))), steps(&|r| drop(r.reconnect(value, &|| true))));
+            let dns = steps(&|r| drop(r.set_dns(value, &Dns::Use(OURS), &|_| true)));
+            for fault in [Fault::Silence, Fault::Cut, Fault::Junk, Fault::Huge, Fault::Away, Fault::Drip] {
+                std::thread::scope(|s| {
+                    for step in login..look {
+                        s.spawn(move || {
+                            let router = Running::start(Fake::new(story, plan(Some((step, fault)))));
+                            let result = router.look_inside(value);
+                            let what = format!("{story:?} {fault:?} at {step}: {result:?}");
+                            assert_eq!(router.done(), [1, 0, 0, 0, 0], "{what}");
+                            // Nothing that it says can be a fault that isn't there.
+                            let why = result.as_ref().map(|told| told["why"].clone()).unwrap_or_default();
+                            assert!(why.is_null(), "{what}");
+                        });
+                    }
+                    for step in login..line {
+                        s.spawn(move || {
+                            let router = Running::start(Fake::new(story, plan(Some((step, fault)))));
+                            let result = router.reconnect(value, &|| true);
+                            let [logins, ends, starts, writes, restarts] = router.done();
+                            let what = format!("{story:?} {fault:?} at {step}: {result:?} {:?}", router.done());
+                            assert!(logins == 1 && ends <= 1 && writes == 0 && restarts <= 1, "{what}");
+                            assert!(ends == 0 || starts >= 1, "the line is left off: {what}");
+                            assert_eq!(result.is_ok(), ends == 1, "{what}");
+                        });
+                    }
+                    for step in login..dns {
+                        s.spawn(move || {
+                            let router = Running::start(Fake::new(story, plan(Some((step, fault)))));
+                            let noted = AtomicUsize::new(0);
+                            let result = router.set_dns(value, &Dns::Use(OURS), &|_| {
+                                noted.fetch_add(1, Ordering::SeqCst);
+                                true
+                            });
+                            let [logins, _, _, writes, restarts] = router.done();
+                            let what = format!("{story:?} {fault:?} at {step}: {result:?} {:?}", router.done());
+                            assert!(logins == 1 && writes <= 2 && restarts <= 1, "{what}");
+                            assert!(writes == 0 || noted.load(Ordering::SeqCst) == 1, "{what}");
+                            let now = router.dns();
+                            match result {
+                                Err(Trouble::Refused | Trouble::NotPossible | ODD) | Ok(DnsEnd::Back) => {
+                                    assert_eq!(now, ["", ""], "{what}");
+                                }
+                                Ok(DnsEnd::Done { .. }) => assert_eq!(now[0], "1.1.1.1", "{what}"),
+                                Err(Trouble::NoAnswer) => assert_eq!(writes, 0, "{what}"),
+                                Ok(DnsEnd::Unknown) => {}
+                                _ => panic!("{what}"),
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    }
+
     #[test]
     fn locked_busy_and_other_answers_to_a_login() {
         let page = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<html></html>";
