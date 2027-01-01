@@ -2048,7 +2048,7 @@ impl Manager {
             *reason == a3_fix::STILL_ON || BY_HAND.iter().any(|trouble| *reason == trouble.name())
         });
         let mut offers = self.offers_for(cache, scan, &first)?;
-        offers.retain(|offer| !(by_hand && offer.action == a3_fix::RESTART_ROUTER));
+        offers.retain(|offer| !(by_hand && offer.needs_password));
         Ok(Some(Facts {
             nearly: a2_rules::nearly(&signs),
             quick: *locked(&self.advising.quick) == Some(scan.id),
@@ -2068,7 +2068,9 @@ impl Manager {
         // The first problem has no verdict if there's no fault, or if a repair has helped.
         let has_fault = |facts: &Facts| !facts.first["verdict"].is_null() && !facts.verdict.is_null();
         let Some(facts) = self.facts_of(cache, scan)?.filter(has_fault) else { return Ok(Value::Null) };
-        let offers: Vec<&str> = facts.offers.iter().map(|offer| offer.action).collect();
+        // The rest in the router only comes in a run, after a look inside.
+        let offers = facts.offers.iter().filter(|offer| offer.button != Button::Router);
+        let offers: Vec<&str> = offers.map(|offer| offer.action).collect();
         let advice = ai1_advisor::advise(&facts.situation(&offers));
         let restarted =
             facts.tried.iter().rev().any(|t| t["what"] == a3_fix::RESTART_ROUTER && (t["end"] == "no-help"));
@@ -2597,13 +2599,13 @@ impl Manager {
                 return Ok(());
             }
             let scan = cache.scans(1)?.pop().ok_or("there is no check any more".to_string())?;
-            if run["sent"] == true && key.is_some() && self.age_of(run) < RUN_LIMIT {
-                // The line may say something else now. Its words stay those of the step before.
-                run["sent"] = json!(false);
-                self.look_inside(cache, run, &scan, &mut key)?;
-                continue;
-            }
             let Some(step) = self.next_in_run(cache, run, &scan, key.is_some())? else {
+                // Before the last word: after a job in the router its line may say something else.
+                if run["sent"] == true && key.is_some() && self.age_of(run) < RUN_LIMIT {
+                    run["sent"] = json!(false);
+                    self.look_inside(cache, run, &scan, &mut key)?;
+                    continue;
+                }
                 let (kind, word, open) = self.what_is_left(cache, run, &scan)?;
                 self.end_run(cache, run, kind, &word, open);
                 return Ok(());
@@ -3959,6 +3961,19 @@ mod tests {
         slow: Mutex<Duration>,
         /// Waiting takes no real time.
         hurry: bool,
+        /// What a look inside the router says, as `router::look_inside` does.
+        told: Mutex<Value>,
+        /// The router's new line brings the internet back.
+        line_helps: bool,
+        /// Each job that it did, in order.
+        jobs: Mutex<Vec<&'static str>>,
+        /// Only names fail, until the router has another DNS or a restart helps.
+        names: bool,
+        /// What another DNS in the router leads to, and whether the earlier one could be put back.
+        dns_helps: bool,
+        goes_back: AtomicBool,
+        /// Those of the DNS servers that answer the phone.
+        dns_answers: Vec<&'static str>,
     }
 
     impl Home {
@@ -3982,7 +3997,18 @@ mod tests {
                 elsewhere: Default::default(),
                 slow: Default::default(),
                 hurry: false,
+                told: Mutex::new(json!({"line": null})),
+                line_helps: false,
+                jobs: Default::default(),
+                names: false,
+                dns_helps: false,
+                goes_back: true.into(),
+                dns_answers: vec!["1.1.1.1", "8.8.8.8"],
             })
+        }
+        fn restarts_now(&self) {
+            *self.restarted.lock().unwrap() = Some(self.time());
+            self.restarts.fetch_add(1, Ordering::SeqCst);
         }
         fn time(&self) -> Instant {
             *self.time.lock().unwrap()
@@ -4015,9 +4041,12 @@ mod tests {
             let router = json!({"brand": "TP-Link", "model": model, "firmware": null,
                                 "family": "tplink_gdpr", "kind": "pkcs1", "certain": true, "evidence": [],
                                 "supported": model.is_some(), "id": *self.0.id.lock().unwrap()});
+            let works = self.0.has_internet();
             json!({"gateway": gateway, "gateway_latency": {"received": received}, "router": router,
                    "dns_servers": ["192.168.1.1"],
-                   "internet": {"reachable": self.0.has_internet()},
+                   "dns_resolution": {"servers_tested": [{"server": "192.168.1.1", "working": works}],
+                                      "any_working": works, "raw_working": works},
+                   "internet": {"reachable": works || self.0.names},
                    "phone": {"api": self.0.api, "checked": "wifi", "wifi_on": true, "network": "7",
                              "wifi": {"open": if self.0.api < 31 { Value::Null } else { json!(false) }}}})
         }
@@ -4061,8 +4090,8 @@ mod tests {
         fn network(&self) -> Value {
             Value::Null
         }
-        fn working_dns(&self, _: &[String]) -> Vec<String> {
-            vec![]
+        fn working_dns(&self, servers: &[String]) -> Vec<String> {
+            servers.iter().filter(|ip| self.0.dns_answers.contains(&ip.as_str())).cloned().collect()
         }
         fn current(&self, _: &Difference) -> Result<Value, String> {
             Err("no".into())
@@ -4101,9 +4130,50 @@ mod tests {
             if !signed_in() {
                 return Err(router::Trouble::Stopped);
             }
-            *self.0.restarted.lock().unwrap() = Some(self.0.time());
-            self.0.restarts.fetch_add(1, Ordering::SeqCst);
+            self.0.jobs.lock().unwrap().push("restart");
+            self.0.restarts_now();
             Ok(())
+        }
+        fn in_router(
+            &self,
+            _: &a3_fix::Known,
+            login: &router::Login,
+            job: &a3_fix::Job,
+            signs_in: &dyn Fn() -> bool,
+            signed_in: &dyn Fn(&Value) -> bool,
+        ) -> Result<a3_fix::Did, router::Trouble> {
+            use a3_fix::Job;
+            if !signs_in() {
+                return Err(router::Trouble::Stopped);
+            }
+            self.0.logins.lock().unwrap().push(format!("{}:{}", login.username, login.password));
+            if login.password != self.0.password {
+                return Err(router::Trouble::WrongPassword);
+            }
+            let (name, kept) = match job {
+                Job::Look => ("look", Value::Null),
+                Job::Reconnect => ("line", Value::Null),
+                Job::Dns(router::Dns::Use(_)) => {
+                    ("dns", json!({"old": {"dns": "10.0.0.1"}, "ours": {"dns": "1.1.1.1"}}))
+                }
+                Job::Dns(_) => ("dns_back", Value::Null),
+            };
+            if !signed_in(&kept) {
+                return Err(router::Trouble::Stopped);
+            }
+            self.0.jobs.lock().unwrap().push(name);
+            Ok(match name {
+                "look" => a3_fix::Did::Told(self.0.told.lock().unwrap().clone()),
+                "line" => {
+                    self.0.internet.fetch_or(self.0.line_helps, Ordering::SeqCst);
+                    a3_fix::Did::Line(router::Again::Line)
+                }
+                "dns_back" if !self.0.goes_back.load(Ordering::SeqCst) => a3_fix::Did::Dns(router::DnsEnd::Unknown),
+                _ => {
+                    self.0.restarts_now();
+                    a3_fix::Did::Dns(router::DnsEnd::Done { restarts: true })
+                }
+            })
         }
         fn router_state(&self, _: &a3_fix::Known) -> a3_fix::RouterState {
             if self.0.elsewhere.load(Ordering::SeqCst) {
@@ -4118,7 +4188,8 @@ mod tests {
                 _ if self.0.dies => a3_fix::RouterState::Silent,
                 50..400 => a3_fix::RouterState::Silent,
                 _ => {
-                    self.0.internet.fetch_or(self.0.helps, Ordering::SeqCst);
+                    let dns = self.0.jobs.lock().unwrap().last().is_some_and(|job| *job == "dns");
+                    self.0.internet.fetch_or(if dns { self.0.dns_helps } else { self.0.helps }, Ordering::SeqCst);
                     a3_fix::RouterState::Back
                 }
             }
@@ -5893,7 +5964,7 @@ mod tests {
         if end.is_object() {
             let states = rows(run);
             assert!(!states.iter().any(|row| row.ends_with("=now") || row.ends_with("=waiting")), "{states:?}");
-            let yes = states.iter().filter(|row| row.ends_with("=yes")).count();
+            let yes = states.iter().filter(|row| row.ends_with("=yes") && !row.starts_with(LOOK_ROUTER)).count();
             assert!(yes <= usize::from(end["kind"] == "solved"), "{run}");
             assert_eq!(end["open"].is_object(), ["only_you", "company"].iter().any(|kind| end["kind"] == *kind));
         }
@@ -5925,7 +5996,7 @@ mod tests {
         let offer = &state["run"];
         holds_together(offer);
         assert_eq!((&offer["can"], &offer["running"], &offer["id"]), (&json!(true), &json!(false), &Value::Null));
-        assert_eq!((rows(offer), &offer["by"]), (vec!["restart_router=waiting".to_string()], &json!("rules-1")));
+        assert_eq!((rows(offer), &offer["by"]), (vec!["look:router=waiting".to_string()], &json!("rules-1")));
         assert_eq!(offer["finding_id"], first(&state)["finding_id"]);
 
         // No: nothing happens, and it's still offered.
@@ -5954,11 +6025,12 @@ mod tests {
         m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin", "remember": true}));
         let said = until_over(&events);
         let run = end_of(&said);
-        assert_eq!(rows(&run), ["restart_router=yes"]);
+        assert_eq!(rows(&run), ["look:router=yes", "do:reconnect_line=no", "do:restart_router=yes"]);
         assert_eq!((&run["end"]["kind"], &run["end"]["by_step"]), (&json!("solved"), &json!("do:restart_router")));
         assert_eq!(run["end"]["text"]["en"], "The router was restarted, and the internet works again.");
-        assert_eq!(run["steps"][1]["state"], "skipped");
-        assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!(run["steps"][1]["state"], "yes");
+        assert_eq!(*home.jobs.lock().unwrap(), ["look", "line", "restart"]);
+        assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (3, 1));
         assert!(!said.iter().any(|e| e["type"] == "visited"), "the run tells it");
         let state = said.last().unwrap();
         assert_eq!((&state["report"]["status"], &state["checks"].as_array().unwrap().len()), (&json!("good"), &2));
@@ -5980,7 +6052,7 @@ mod tests {
         m.check(true, false).ok().unwrap();
         let (question, said) = run_it(&m, &events, json!({"without": true}));
         assert_eq!(question["restart"]["saved"], true);
-        assert_eq!(rows(&end_of(&said))[0], "restart_router=skipped");
+        assert_eq!(rows(&end_of(&said))[0], "look:router=skipped");
         assert_eq!(home.restarts.load(Ordering::SeqCst), 1);
         close(&folder, m);
     }
@@ -5997,7 +6069,7 @@ mod tests {
         m.handle(json!({"do": "answer", "without": true, "password": SECRET, "name": "admin"}));
         let said = until_over(&events);
         let run = end_of(&said);
-        assert_eq!(rows(&run), ["restart_router=skipped", "wait:line=yes"]);
+        assert_eq!(rows(&run), ["look:router=skipped", "wait:line=yes"]);
         assert_eq!((&run["end"]["kind"], &run["end"]["by_step"]), (&json!("solved"), &json!("wait:line")));
         assert!(run["end"]["text"]["en"].as_str().unwrap().contains("by itself"));
         assert!(home.logins.lock().unwrap().is_empty());
@@ -6008,12 +6080,13 @@ mod tests {
         let (folder, home, m, events) = faulty("gone", quick_home(false), false, None);
         home.internet.store(true, Ordering::SeqCst);
         let run = end_of(&run_it(&m, &events, typed()).1);
-        assert_eq!((rows(&run), &run["end"]["by_step"]), (vec!["restart_router=skipped".into()], &Value::Null));
+        let nothing = vec!["look:router=yes".to_string(), "do:reconnect_line=skipped".into()];
+        assert_eq!((rows(&run), &run["end"]["by_step"]), (nothing, &Value::Null));
         assert_eq!(
             (&run["end"]["kind"], run["end"]["text"]["en"].as_str()),
             (&json!("solved"), Some("The internet works again."))
         );
-        assert!(home.logins.lock().unwrap().is_empty());
+        assert_eq!(*home.jobs.lock().unwrap(), ["look"]);
         close(&folder, m);
     }
 
@@ -6028,8 +6101,10 @@ mod tests {
             let (folder, home, m, events) = faulty(&format!("no-{light:?}"), quick_home(false), false, light);
             let said = run_it(&m, &events, typed()).1;
             let run = end_of(&said);
-            assert_eq!(rows(&run), ["restart_router=no", "check:full=no", "wait:line=no"], "{light:?}");
-            let restart = &run["steps"][0]["said"]["en"];
+            let all =
+                ["look:router=yes", "do:reconnect_line=no", "do:restart_router=no", "check:full=no", "wait:line=no"];
+            assert_eq!(rows(&run), all, "{light:?}");
+            let restart = &run["steps"][1]["picked"][1]["said"]["en"];
             assert_eq!(restart, "The router was restarted, but there's still no internet.");
             let state = said.last().unwrap();
             let id = &first(state)["finding_id"];
@@ -6038,7 +6113,7 @@ mod tests {
             // The page's suggestion is the same one, and it counts as new: nobody has seen one yet.
             let advice = &first(state)["advice"];
             assert_eq!(advice["pick"], pick, "{light:?}");
-            assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+            assert_eq!(*home.jobs.lock().unwrap(), ["look", "line", "restart", "look"], "once more at the end");
 
             // A second run would only repeat it.
             assert_eq!(state["run"]["can"], false);
@@ -6077,7 +6152,7 @@ mod tests {
         let (folder, home, m, events) = faulty("wrong", quick_home(true), false, None);
         let wrong = json!({"password": "nonsense", "name": "admin", "remember": true});
         let run = end_of(&run_it(&m, &events, wrong.clone()).1);
-        assert_eq!(rows(&run), ["restart_router=no", "check:full=no", "wait:line=no"]);
+        assert_eq!(rows(&run), ["look:router=no", "check:full=no", "wait:line=no"]);
         assert!(run["steps"][0]["said"]["en"].as_str().unwrap().contains("didn't accept the password"));
         assert_eq!(run["end"]["open"]["pick"], "ask:light");
         assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 0));
@@ -6085,9 +6160,9 @@ mod tests {
         // It can be tried again, until A3's own limit: no more than 3 sign-ins a day.
         for left in [true, false] {
             let state = m.state().unwrap();
-            assert!(rows(&json!({"steps": state["run"]["steps"]}))[0].starts_with("restart_router"));
+            assert!(rows(&json!({"steps": state["run"]["steps"]}))[0].starts_with("look:router"));
             let run = end_of(&run_it(&m, &events, wrong.clone()).1);
-            assert_eq!(rows(&run), ["restart_router=no"], "{left}: only the router is left");
+            assert_eq!(rows(&run), ["look:router=no"], "{left}: only the router is left");
         }
         assert_eq!(home.logins.lock().unwrap().len(), 3);
         m.check(true, false).ok().unwrap();
@@ -6183,7 +6258,7 @@ mod tests {
             assert!(when.elapsed() < Duration::from_millis(1000), "{at}: {:?}", when.elapsed());
             // One that was on its way at that very moment may still arrive.
             let now = (home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst));
-            assert!(now.0 <= 1 && now.1 <= 1 && now.0 >= logins && now.1 >= restarts, "{at}");
+            assert!(now.0 <= logins + 1 && now.1 <= 1 && now.0 >= logins && now.1 >= restarts, "{at}");
             ends.insert(format!(
                 "{} {}",
                 run["end"]["kind"],
@@ -6247,9 +6322,10 @@ mod tests {
             holds_together(&run);
             assert!(home.logins.lock().unwrap().is_empty() && home.restarts.load(Ordering::SeqCst) == 0, "{n}");
             assert_eq!(run["end"]["kind"], "only_you", "{n}: {run}");
-            // It knows whether the restart was sent.
-            let restart = rows(&run)[0].clone();
-            assert_eq!(restart, if sent > 0 { "restart_router=no" } else { "restart_router=skipped" }, "{n}: {event}");
+            // It knows whether the restart was sent, and never picks it again.
+            let restart = rows(&run).into_iter().find(|row| row.starts_with("do:restart_router"));
+            assert_eq!(restart.is_some(), sent > 0, "{n}: {event}");
+            assert!(restart.iter().all(|row| row.ends_with("=no")), "{n}: {restart:?}");
             kinds.insert(restart);
             assert!(m.cache().unwrap().fixes(None, 9).unwrap().iter().all(|fix| fix.status != "started"), "{n}");
             assert_eq!(m.state().unwrap()["notice"], Value::Null, "{n}");
@@ -6274,7 +6350,7 @@ mod tests {
         let state = m.state().unwrap();
         assert_eq!((&state["busy"], &state["run"]["end"]["kind"]), (&json!(false), &json!("cut_off")));
         holds_together(&state["run"]);
-        assert_eq!(home.logins.lock().unwrap().len(), 1);
+        assert_eq!(home.logins.lock().unwrap().len(), 4);
         close(&folder, m);
     }
 
@@ -6288,7 +6364,7 @@ mod tests {
     /// that isn't noted, and the app is free again.
     #[test]
     fn a_full_disk_in_the_middle_of_a_run() {
-        for (at, helps) in (0..7).flat_map(|at| [(at, true), (at, false)]) {
+        for (at, helps) in (0..14).flat_map(|at| [(at, true), (at, false)]) {
             let (folder, home, m, events) = faulty(&format!("full-{at}-{helps}"), quick_home(helps), false, None);
             drain(&events);
             m.handle(auto(&m));
@@ -6325,7 +6401,7 @@ mod tests {
             }
             let state = said.last().unwrap();
             holds_together(&state["run"]);
-            assert!(!m.is_running() && home.logins.lock().unwrap().len() <= 1);
+            assert!(!m.is_running() && home.logins.lock().unwrap().len() <= 4);
             let restarts = home.restarts.load(Ordering::SeqCst);
             assert!(restarts <= 1);
             if let Some(error) = said.iter().find(|event| event["type"] == "error") {
@@ -6355,11 +6431,10 @@ mod tests {
         }
         let state = m.state().unwrap();
         assert_eq!(first(&state)["restart"]["blocked"]["id"], "twice");
-        assert!(rows(&state["run"]).is_empty() && state["run"]["can"] == true);
-        let (question, said) = run_it(&m, &events, typed());
-        assert!(question["restart"].is_null() && question["without"].is_null());
-        assert!(question["about"]["en"].as_str().unwrap().contains("nothing is changed"));
-        assert_eq!(rows(&end_of(&said)), ["check:full=no", "wait:line=no"]);
+        // A look restarts nothing, so it's still possible.
+        assert_eq!((rows(&state["run"]), &state["run"]["can"]), (vec!["look:router=waiting".into()], &json!(true)));
+        let said = run_it(&m, &events, json!({"without": true})).1;
+        assert_eq!(rows(&end_of(&said)), ["look:router=skipped", "check:full=no", "wait:line=no"]);
         assert_eq!(home.restarts.load(Ordering::SeqCst), 2);
         close(&folder, m);
 
@@ -6371,14 +6446,14 @@ mod tests {
         let report = cache.report(scan.id).unwrap().unwrap();
         let mut run = h.m.plan_run(&cache, &scan, &report["problems"][0]).unwrap();
         run["started_at"] = json!(h.m.machine.now().to_rfc3339());
-        assert!(h.m.next_in_run(&cache, &mut run.clone(), &scan).unwrap().is_some());
+        assert!(h.m.next_in_run(&cache, &mut run.clone(), &scan, false).unwrap().is_some());
         *h.clock.lock().unwrap() += chrono::TimeDelta::minutes(15);
-        assert_eq!(h.m.next_in_run(&cache, &mut run.clone(), &scan).unwrap(), None);
+        assert_eq!(h.m.next_in_run(&cache, &mut run.clone(), &scan, false).unwrap(), None);
         *h.clock.lock().unwrap() -= chrono::TimeDelta::hours(5); // A clock that was set back.
-        assert!(h.m.next_in_run(&cache, &mut run.clone(), &scan).unwrap().is_some());
+        assert!(h.m.next_in_run(&cache, &mut run.clone(), &scan, false).unwrap().is_some());
         let done = json!({"id": "x", "state": "no", "reason": ""});
         picked_row(&mut run).unwrap()["picked"] = json!(vec![done; RUN_STEPS]);
-        assert_eq!(h.m.next_in_run(&cache, &mut run, &scan).unwrap(), None);
+        assert_eq!(h.m.next_in_run(&cache, &mut run, &scan, false).unwrap(), None);
         drop(cache);
         h.end();
     }
@@ -6455,7 +6530,7 @@ mod tests {
         while m.busy.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!(*home.jobs.lock().unwrap(), ["look", "line", "restart", "look"]);
         close(&folder, m);
     }
 
