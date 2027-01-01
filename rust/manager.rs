@@ -3589,6 +3589,16 @@ mod tests {
         wifi: Mutex<String>,
         /// Android's key for the vault. Another number is another key.
         lock: Arc<std::sync::atomic::AtomicU32>,
+        /// After so long the internet comes back by itself, in this home's own time.
+        line_back: Mutex<Option<Instant>>,
+        /// Until then the router doesn't answer.
+        starts_until: Mutex<Option<Instant>>,
+        /// The phone went to another Wi-Fi.
+        elsewhere: AtomicBool,
+        /// How long a look at the network really takes.
+        slow: Mutex<Duration>,
+        /// Waiting takes no real time.
+        hurry: bool,
     }
 
     impl Home {
@@ -3607,10 +3617,26 @@ mod tests {
                 api: 36,
                 wifi: Mutex::new("MarkerWifi_5G".into()),
                 lock: Arc::new(7.into()),
+                line_back: Default::default(),
+                starts_until: Default::default(),
+                elsewhere: Default::default(),
+                slow: Default::default(),
+                hurry: false,
             })
         }
         fn time(&self) -> Instant {
             *self.time.lock().unwrap()
+        }
+        fn has_internet(&self) -> bool {
+            let back = self.line_back.lock().unwrap().is_some_and(|at| self.time() >= at);
+            self.internet.fetch_or(back, Ordering::SeqCst) || back
+        }
+        fn is_starting(&self) -> bool {
+            self.starts_until.lock().unwrap().is_some_and(|until| self.time() < until)
+        }
+        fn is_slow(&self) {
+            let time = *self.slow.lock().unwrap();
+            std::thread::sleep(time);
         }
         fn passed(&self) -> Duration {
             self.restarted.lock().unwrap().map_or(Duration::MAX, |at| self.time() - at)
@@ -3621,14 +3647,17 @@ mod tests {
 
     impl Machine for HomePhone {
         fn scan(&self, skip: Skip, _: &dyn Fn(&'static str)) -> Value {
+            self.0.is_slow();
+            let gateway = if self.0.elsewhere.load(Ordering::SeqCst) { "10.0.0.1" } else { "192.168.1.1" };
+            let received = if self.0.is_starting() { 0 } else { 4 };
             // Like most routers it tells its model only over UPnP.
             let model = (!skip.upnp).then_some(*self.0.model.lock().unwrap());
             let router = json!({"brand": "TP-Link", "model": model, "firmware": null,
                                 "family": "tplink_gdpr", "kind": "pkcs1", "certain": true, "evidence": [],
                                 "supported": model.is_some(), "id": *self.0.id.lock().unwrap()});
-            json!({"gateway": "192.168.1.1", "gateway_latency": {"received": 4}, "router": router,
+            json!({"gateway": gateway, "gateway_latency": {"received": received}, "router": router,
                    "dns_servers": ["192.168.1.1"],
-                   "internet": {"reachable": self.0.internet.load(Ordering::SeqCst)},
+                   "internet": {"reachable": self.0.has_internet()},
                    "phone": {"api": self.0.api, "checked": "wifi", "wifi_on": true, "network": "7",
                              "wifi": {"open": if self.0.api < 31 { Value::Null } else { json!(false) }}}})
         }
@@ -3657,7 +3686,14 @@ mod tests {
             Os::Android
         }
         fn check(&self, f: &Value) -> Check {
-            if self.0.internet.load(Ordering::SeqCst) { Check::Gone } else { Check::Still(vec![f.clone()]) }
+            self.0.is_slow();
+            if self.0.elsewhere.load(Ordering::SeqCst) {
+                return Check::Unknown("the phone isn't on the Wi-Fi right now".into());
+            }
+            if self.0.has_internet() { Check::Gone } else { Check::Still(vec![f.clone()]) }
+        }
+        fn another(&self) -> Option<Box<dyn Computer + Send>> {
+            Some(Box::new(HomePhone(self.0.clone())))
         }
         fn connection(&self) -> Connection {
             Connection::Nothing
@@ -3685,7 +3721,7 @@ mod tests {
             (self.0.time(), SystemTime::now())
         }
         fn nap(&self, time: Duration) {
-            std::thread::sleep(time);
+            std::thread::sleep(if self.0.hurry { time / 50 } else { time });
             *self.0.time.lock().unwrap() += time;
         }
         fn restart_router(
@@ -3706,7 +3742,14 @@ mod tests {
             Ok(())
         }
         fn router_state(&self, _: &a3_fix::Known) -> a3_fix::RouterState {
+            if self.0.elsewhere.load(Ordering::SeqCst) {
+                return a3_fix::RouterState::Elsewhere;
+            }
+            if self.0.is_starting() {
+                return a3_fix::RouterState::Silent;
+            }
             match self.0.passed().as_millis() {
+                _ if self.0.restarted.lock().unwrap().is_none() => a3_fix::RouterState::Back,
                 ..50 => a3_fix::RouterState::Back,
                 _ if self.0.dies => a3_fix::RouterState::Silent,
                 50..400 => a3_fix::RouterState::Silent,
@@ -4566,7 +4609,10 @@ mod tests {
         assert_eq!(ai1_advisor::PICKER, a7_sync::cases::RULE);
         assert!(a7_sync::cases::PICKS.contains(&ai1_advisor::NONE));
         let done: Vec<&str> = ai1_advisor::ALONE.iter().filter_map(|step| step.strip_prefix("do:")).collect();
-        assert!(done.len() == 2 && done.iter().all(|action| a7_sync::cases::TRIED.contains(action)));
+        // A3 doesn't offer these yet. Once it does, a case has to know them too.
+        let (later, now): (Vec<&str>, Vec<&str>) =
+            done.into_iter().partition(|action| ["reconnect_line", "router_dns"].contains(action));
+        assert!(later.len() == 2 && now.len() == 2 && now.iter().all(|did| a7_sync::cases::TRIED.contains(did)));
     }
 
     // ---- Helping others (A7) ----
@@ -5191,6 +5237,639 @@ mod tests {
         }
         assert_eq!(gone.strong_count(), 0);
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    // ---- The auto fix run ----
+
+    /// A home where waiting takes no real time.
+    fn quick_home(helps: bool) -> Home {
+        Home { hurry: true, ..Arc::into_inner(Home::new(helps)).unwrap() }
+    }
+
+    /// A phone in that home after a check that found no internet, and after this answer about the light.
+    fn faulty(
+        name: &str,
+        home: Home,
+        whole: bool,
+        light: Option<&str>,
+    ) -> (PathBuf, Arc<Home>, Arc<Manager>, Receiver<Value>) {
+        let (folder, home) = (folder(&format!("run-{name}")), Arc::new(home));
+        let (m, events) = open(&folder, HomePhone(home.clone()));
+        m.check(!whole, false).ok().unwrap();
+        if light.is_some() {
+            m.tell(1, "light", light).ok().unwrap();
+        }
+        (folder, home, m, events)
+    }
+
+    fn auto(m: &Manager) -> Value {
+        json!({"do": "auto", "finding_id": first(&m.state().unwrap())["finding_id"]})
+    }
+
+    /// Starts a run with this answer, and returns the question and everything that came then.
+    fn run_it(m: &Arc<Manager>, events: &Receiver<Value>, answer: Value) -> (Value, Vec<Value>) {
+        drain(events);
+        m.handle(auto(m));
+        let question = wait_for(events, "question");
+        let mut command = json!({"do": "answer", "yes": true});
+        command.as_object_mut().unwrap().extend(answer.as_object().unwrap().clone());
+        m.handle(command);
+        (question, until_over(events))
+    }
+
+    fn typed() -> Value {
+        json!({"password": SECRET, "name": "admin", "remember": true})
+    }
+
+    /// "restart_router=no", "check:full=yes" and so on, without the row that holds the picked ones.
+    fn rows(run: &Value) -> Vec<String> {
+        let (ai, ready) = run["steps"].as_array().unwrap().split_last().unwrap();
+        assert_eq!((&ai["id"], &ai["kind"]), (&json!("ai"), &json!("ai")));
+        let all = ready.iter().chain(ai["picked"].as_array().unwrap());
+        all.map(|step| format!("{}={}", step["id"].as_str().unwrap(), step["state"].as_str().unwrap())).collect()
+    }
+
+    /// What has to be true of every run at every moment.
+    fn holds_together(run: &Value) {
+        let all = run["steps"].as_array().unwrap();
+        assert_eq!(all.iter().filter(|step| step["kind"] == "ai").count(), 1, "{run}");
+        let picked = all.last().unwrap()["picked"].as_array().unwrap();
+        for step in all.iter().chain(picked) {
+            let state = step["state"].as_str().unwrap();
+            assert!(["waiting", "now", "no", "yes", "skipped"].contains(&state), "{step}");
+            assert!(["text", "about", "now"].iter().all(|part| step[*part]["ar"].is_string()), "{step}");
+            assert_eq!(step["said"].is_object(), !["waiting", "now"].contains(&state), "{step}");
+            assert!(step.get("reason").is_none() && run.get("home").is_none() && run.get("place").is_none());
+        }
+        let ids: Vec<String> = rows(run).iter().map(|row| row.split('=').next().unwrap().into()).collect();
+        assert!(ids.len() <= RUN_STEPS && ids.iter().enumerate().all(|(i, id)| !ids[..i].contains(id)), "{ids:?}");
+        let end = &run["end"];
+        assert_eq!(end.is_null(), run["running"] == true || run["id"].is_null(), "{run}");
+        if end.is_object() {
+            let states = rows(run);
+            assert!(!states.iter().any(|row| row.ends_with("=now") || row.ends_with("=waiting")), "{states:?}");
+            let yes = states.iter().filter(|row| row.ends_with("=yes")).count();
+            assert!(yes <= usize::from(end["kind"] == "solved"), "{run}");
+            assert_eq!(end["open"].is_object(), ["only_you", "company"].iter().any(|kind| end["kind"] == *kind));
+        }
+    }
+
+    fn end_of(said: &[Value]) -> Value {
+        for event in said.iter().filter(|event| event["type"] == "run") {
+            holds_together(&event["run"]);
+        }
+        let run = said.iter().rfind(|event| event["type"] == "run").unwrap()["run"].clone();
+        assert!(run["running"] == false && run["end"].is_object(), "{run}");
+        let state = said.last().unwrap();
+        assert_eq!((&state["run"]["id"], &state["run"]["end"]), (&run["id"], &run["end"]), "the state says the same");
+        run
+    }
+
+    fn close(folder: &Path, m: Arc<Manager>) {
+        while Arc::strong_count(&m) > 1 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(m);
+        remove(folder);
+    }
+
+    #[test]
+    fn a_run_is_offered_asked_for_and_solved_by_the_restart() {
+        let (folder, home, m, events) = faulty("restart", quick_home(true), false, None);
+        let state = m.state().unwrap();
+        let offer = &state["run"];
+        holds_together(offer);
+        assert_eq!((&offer["can"], &offer["running"], &offer["id"]), (&json!(true), &json!(false), &Value::Null));
+        assert_eq!((rows(offer), &offer["by"]), (vec!["restart_router=waiting".to_string()], &json!("rules-1")));
+        assert_eq!(offer["finding_id"], first(&state)["finding_id"]);
+
+        // No: nothing happens, and it's still offered.
+        drain(&events);
+        m.handle(auto(&m));
+        wait_for(&events, "question");
+        m.handle(json!({"do": "answer", "yes": false}));
+        assert_eq!(until_over(&events).last().unwrap()["run"], *offer);
+        assert!(m.cache().unwrap().kept(RUN).unwrap().is_none());
+
+        drain(&events);
+        m.handle(auto(&m));
+        let question = wait_for(&events, "question");
+        assert_eq!((&question["kind"], &question["finding_id"]), (&json!("auto"), &offer["finding_id"]));
+        assert_eq!(
+            question["restart"],
+            json!({"router": "TP-Link TL-WR840N", "saved": false, "asks_name": true, "name": "admin",
+                   "can_remember": true, "wifi_unknown": false})
+        );
+        assert!(
+            question["without"]["ar"].is_string() && question["about"]["en"].as_str().unwrap().contains("3 minutes")
+        );
+        // A yes without a password leaves the question open.
+        m.handle(json!({"do": "answer", "yes": true, "password": ""}));
+        assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
+        m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin", "remember": true}));
+        let said = until_over(&events);
+        let run = end_of(&said);
+        assert_eq!(rows(&run), ["restart_router=yes"]);
+        assert_eq!((&run["end"]["kind"], &run["end"]["by_step"]), (&json!("solved"), &json!("do:restart_router")));
+        assert_eq!(run["end"]["text"]["en"], "The router was restarted, and the internet works again.");
+        assert_eq!(run["steps"][1]["state"], "skipped");
+        assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+        assert!(!said.iter().any(|e| e["type"] == "visited"), "the run tells it");
+        let state = said.last().unwrap();
+        assert_eq!((&state["report"]["status"], &state["checks"].as_array().unwrap().len()), (&json!("good"), &2));
+        assert_eq!(state["history"][0]["status"], "fixed");
+        assert!(!locked(&m.running.run)["running"].as_bool().unwrap() && !m.run_stopped());
+
+        // The password is only in the vault.
+        let shapes = credential_manager::search::shapes("admin", SECRET);
+        let clean = |what: &str, text: String| credential_manager::search::is_clean(what, text.as_bytes(), &shapes);
+        said.iter().for_each(|event| clean("an event", event.to_string()));
+        clean("the kept run", m.cache().unwrap().kept(RUN).unwrap().unwrap().to_string());
+        clean("the run", locked(&m.running.run).to_string());
+        credential_manager::search::folder_is_clean(&folder, &shapes);
+        assert_eq!(m.vault().unwrap().of_router(|_| true).unwrap().password, SECRET);
+
+        // The next time nobody has to type, and the restart can still be left out.
+        home.internet.store(false, Ordering::SeqCst);
+        *home.restarted.lock().unwrap() = None;
+        m.check(true, false).ok().unwrap();
+        let (question, said) = run_it(&m, &events, json!({"without": true}));
+        assert_eq!(question["restart"]["saved"], true);
+        assert_eq!(rows(&end_of(&said))[0], "restart_router=skipped");
+        assert_eq!(home.restarts.load(Ordering::SeqCst), 1);
+        close(&folder, m);
+    }
+
+    /// What came back by itself was repaired by nobody, and the run says so.
+    #[test]
+    fn a_line_that_comes_back_by_itself() {
+        let (folder, home, m, events) = faulty("line", quick_home(false), true, None);
+        *home.line_back.lock().unwrap() = Some(home.time() + Duration::from_secs(1));
+        // Without a yes of its own: "start without" is one.
+        drain(&events);
+        m.handle(auto(&m));
+        wait_for(&events, "question");
+        m.handle(json!({"do": "answer", "without": true, "password": SECRET, "name": "admin"}));
+        let said = until_over(&events);
+        let run = end_of(&said);
+        assert_eq!(rows(&run), ["restart_router=skipped", "wait:line=yes"]);
+        assert_eq!((&run["end"]["kind"], &run["end"]["by_step"]), (&json!("solved"), &json!("wait:line")));
+        assert!(run["end"]["text"]["en"].as_str().unwrap().contains("by itself"));
+        assert!(home.logins.lock().unwrap().is_empty());
+        assert!(said.last().unwrap()["history"].as_array().unwrap().is_empty(), "nothing was done");
+        close(&folder, m);
+
+        // It was over before the restart was sent.
+        let (folder, home, m, events) = faulty("gone", quick_home(false), false, None);
+        home.internet.store(true, Ordering::SeqCst);
+        let run = end_of(&run_it(&m, &events, typed()).1);
+        assert_eq!((rows(&run), &run["end"]["by_step"]), (vec!["restart_router=skipped".into()], &Value::Null));
+        assert_eq!(
+            (&run["end"]["kind"], run["end"]["text"]["en"].as_str()),
+            (&json!("solved"), Some("The internet works again."))
+        );
+        assert!(home.logins.lock().unwrap().is_empty());
+        close(&folder, m);
+    }
+
+    /// Nothing helps: every step once, and then the one thing that's left for the person.
+    #[test]
+    fn a_run_that_does_not_help_says_what_is_left() {
+        for (light, kind, view, pick, tell) in [
+            (None, "only_you", "question", json!("ask:light"), Value::Null),
+            (Some("none"), "only_you", "guide", json!("card:wire_loose"), Value::Null),
+            (Some("fine"), "only_you", "guide", json!("card:wire_loose"), Value::Null),
+        ] {
+            let (folder, home, m, events) = faulty(&format!("no-{light:?}"), quick_home(false), false, light);
+            let said = run_it(&m, &events, typed()).1;
+            let run = end_of(&said);
+            assert_eq!(rows(&run), ["restart_router=no", "check:full=no", "wait:line=no"], "{light:?}");
+            let restart = &run["steps"][0]["said"]["en"];
+            assert_eq!(restart, "The router was restarted, but there's still no internet.");
+            let state = said.last().unwrap();
+            let id = &first(state)["finding_id"];
+            let open = json!({"view": view, "finding_id": id, "pick": pick, "tell": tell});
+            assert_eq!((&run["end"]["kind"], &run["end"]["open"]), (&json!(kind), &open), "{light:?}");
+            // The page's suggestion is the same one, and it counts as new: nobody has seen one yet.
+            let advice = &first(state)["advice"];
+            assert_eq!(advice["pick"], pick, "{light:?}");
+            assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+
+            // A second run would only repeat it.
+            assert_eq!(state["run"]["can"], false);
+            assert!(state["run"]["why"]["en"].as_str().unwrap().contains("nothing left"));
+            drain(&events);
+            m.handle(auto(&m));
+            assert!(wait_for(&events, "error")["text"]["en"].as_str().unwrap().contains("nothing left"));
+            until_over(&events);
+
+            // After the person's own check the last run is over, and what was suggested isn't again.
+            m.check(true, false).ok().unwrap();
+            let state = m.state().unwrap();
+            assert_eq!(state["run"]["end"], Value::Null);
+            assert!(light.is_none() || first(&state)["advice"]["pick"] != pick, "{light:?}");
+            close(&folder, m);
+        }
+        // Only the company is left.
+        let (folder, _, m, events) = faulty("company", quick_home(false), false, Some("none"));
+        run_it(&m, &events, typed());
+        for _ in 0..3 {
+            m.check(true, false).ok().unwrap();
+        }
+        let run = end_of(&run_it(&m, &events, json!({})).1);
+        let (end, state) = (&run["end"], m.state().unwrap());
+        assert_eq!(
+            (&end["kind"], &end["open"]["view"], &end["open"]["tell"]),
+            (&json!("company"), &json!("message"), &json!("company"))
+        );
+        assert!(first(&state)["advice"]["message"].is_object() || first(&state)["verdict"]["message"].is_object());
+        close(&folder, m);
+    }
+
+    /// A wrong password is no reason to give up the rest, and there's no second try.
+    #[test]
+    fn a_wrong_password_goes_on_without_the_restart() {
+        let (folder, home, m, events) = faulty("wrong", quick_home(true), false, None);
+        let wrong = json!({"password": "nonsense", "name": "admin", "remember": true});
+        let run = end_of(&run_it(&m, &events, wrong.clone()).1);
+        assert_eq!(rows(&run), ["restart_router=no", "check:full=no", "wait:line=no"]);
+        assert!(run["steps"][0]["said"]["en"].as_str().unwrap().contains("didn't accept the password"));
+        assert_eq!(run["end"]["open"]["pick"], "ask:light");
+        assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 0));
+        assert!(!Vault::exists(&folder.join("credentials.vault")));
+        // It can be tried again, until A3's own limit: no more than 3 sign-ins a day.
+        for left in [true, false] {
+            let state = m.state().unwrap();
+            assert_eq!(rows(&json!({"steps": state["run"]["steps"]}))[0].starts_with("restart_router"), true);
+            let run = end_of(&run_it(&m, &events, wrong.clone()).1);
+            assert_eq!(rows(&run), ["restart_router=no"], "{left}: only the router is left");
+        }
+        assert_eq!(home.logins.lock().unwrap().len(), 3);
+        m.check(true, false).ok().unwrap();
+        let state = m.state().unwrap();
+        assert!(rows(&state["run"]).is_empty(), "the router is left alone now: {}", state["run"]);
+        close(&folder, m);
+    }
+
+    /// A router that is starting gets its time, and then a look at everything.
+    #[test]
+    fn waits_for_a_router_that_starts() {
+        let home = quick_home(false);
+        *home.starts_until.lock().unwrap() = Some(home.time() + Duration::from_secs(2));
+        *home.line_back.lock().unwrap() = Some(home.time() + Duration::from_secs(2));
+        let (folder, _, m, events) = faulty("starts", home, true, None);
+        let state = m.state().unwrap();
+        assert!(["router_starting", "router_frozen"].iter().any(|card| first(&state)["verdict"]["card"] == *card));
+        let run = end_of(&run_it(&m, &events, json!({})).1);
+        assert_eq!(
+            (rows(&run), &run["end"]["by_step"]),
+            (vec!["wait:router=no".into(), "check:full=yes".into()], &json!("check:full"))
+        );
+        close(&folder, m);
+    }
+
+    /// The phone joins another Wi-Fi, where the internet works. That solved nothing at home.
+    #[test]
+    fn another_network_solves_nothing() {
+        for (name, at) in [("wait", "wait:line"), ("check", "check:full")] {
+            let (folder, home, m, events) = faulty(&format!("away-{name}"), quick_home(false), false, None);
+            drain(&events);
+            m.handle(auto(&m));
+            wait_for(&events, "question");
+            m.handle(json!({"do": "answer", "yes": true, "without": true}));
+            let mut said = vec![];
+            loop {
+                let event = events.recv_timeout(Duration::from_secs(20)).unwrap();
+                let row = format!("{at}=now");
+                if event["type"] == "run" && event["run"]["running"] == true && rows(&event["run"]).contains(&row) {
+                    home.elsewhere.store(true, Ordering::SeqCst);
+                    home.internet.store(true, Ordering::SeqCst);
+                }
+                let over = event["type"] == "state" && event["busy"] == false;
+                said.push(event);
+                if over {
+                    break;
+                }
+            }
+            let run = said.iter().rfind(|event| event["type"] == "run").unwrap()["run"].clone();
+            holds_together(&run);
+            assert_eq!(run["end"]["kind"], "cut_off", "{at}: {run}");
+            assert!(run["end"]["text"]["en"].as_str().unwrap().contains("isn't on your Wi-Fi"));
+            close(&folder, m);
+        }
+    }
+
+    /// Stopped at each moment: the run ends within a second, and nothing is sent any more.
+    #[test]
+    fn a_run_can_be_stopped_at_any_moment() {
+        let mut at = 0;
+        let mut ends = std::collections::BTreeSet::new();
+        loop {
+            let (folder, home, m, events) = faulty(&format!("stop-{at}"), quick_home(false), false, None);
+            drain(&events);
+            m.handle(auto(&m));
+            wait_for(&events, "question");
+            // A look at the network takes long now, and nobody waits for it.
+            *home.slow.lock().unwrap() = Duration::from_millis(if at % 3 == 2 { 1500 } else { 0 });
+            m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin"}));
+            let (mut seen, mut stopped) = (0, None);
+            let said = loop {
+                let event = events.recv_timeout(Duration::from_secs(20)).unwrap();
+                if event["type"] == "state" && event["busy"] == false {
+                    break event;
+                }
+                seen += usize::from(["run", "repair", "check"].iter().any(|kind| event["type"] == *kind));
+                if seen > at && stopped.is_none() {
+                    // The page's old button does the same during a run.
+                    m.handle(json!({"do": if at % 2 == 0 { "auto_stop" } else { "stop" }}));
+                    stopped =
+                        Some((Instant::now(), home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)));
+                }
+            };
+            let run = &said["run"];
+            holds_together(run);
+            let Some((when, logins, restarts)) = stopped else {
+                assert_eq!(run["end"]["kind"], "only_you");
+                close(&folder, m);
+                break;
+            };
+            assert!(when.elapsed() < Duration::from_millis(1000), "{at}: {:?}", when.elapsed());
+            // One that was on its way at that very moment may still arrive.
+            let now = (home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst));
+            assert!(now.0 <= 1 && now.1 <= 1 && now.0 >= logins && now.1 >= restarts, "{at}");
+            ends.insert(format!(
+                "{} {}",
+                run["end"]["kind"],
+                run["end"]["text"]["en"].as_str().unwrap().contains("may still be")
+            ));
+            assert!(!m.run_stopped() && !m.is_running() && !m.busy.load(Ordering::SeqCst));
+            // The app is free again.
+            *home.slow.lock().unwrap() = Duration::ZERO;
+            m.check(true, false).ok().unwrap();
+            close(&folder, m);
+            at += 1;
+        }
+        assert!(at > 12, "{at}");
+        assert!(ends.contains("\"stopped\" true") && ends.contains("\"stopped\" false"), "{ends:?}");
+    }
+
+    /// Android ends the app at each moment that the run was noted. The next start goes on, sends
+    /// nothing to the router, and comes to an end.
+    #[test]
+    fn a_run_goes_on_after_the_app_was_closed() {
+        let copies: Arc<Mutex<Vec<(PathBuf, Value, usize)>>> = Default::default();
+        let (from, home) = (folder("run-killed"), Arc::new(quick_home(false)));
+        let (send, events) = channel();
+        let (send, kept, its_home, its_folder) = (Mutex::new(send), copies.clone(), home.clone(), from.clone());
+        let emit: Emit = Box::new(move |event| {
+            if event["type"] == "run" || event["type"] == "repair" && event["step"].is_string() {
+                let mut all = kept.lock().unwrap();
+                let to = folder(&format!("run-killed-{}", all.len()));
+                std::fs::create_dir_all(&to).unwrap();
+                for file in std::fs::read_dir(&its_folder).unwrap().flatten() {
+                    std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+                }
+                all.push((to, event.clone(), its_home.restarts.load(Ordering::SeqCst) as usize));
+            }
+            drop(send.lock().unwrap().send(event));
+        });
+        let m = Arc::new(Manager::new(&from, Arc::new(HomePhone(home.clone())), emit).unwrap());
+        m.check(true, false).ok().unwrap();
+        end_of(&run_it(&m, &events, typed()).1);
+        close(&from, m);
+
+        let copies = std::mem::take(&mut *copies.lock().unwrap());
+        assert!(copies.len() >= 7, "{}", copies.len());
+        let mut kinds = std::collections::BTreeSet::new();
+        for (n, (folder, event, sent)) in copies.into_iter().enumerate() {
+            let home = Arc::new(quick_home(false));
+            if sent > 0 {
+                *home.restarted.lock().unwrap() = Some(home.time());
+            }
+            let (m, events) = open(&folder, HomePhone(home.clone()));
+            let over = event["type"] == "run" && event["run"]["running"] == false;
+            m.resume();
+            assert_eq!(m.busy.load(Ordering::SeqCst), !over, "{n}");
+            let run = if over {
+                m.state().unwrap()["run"].clone()
+            } else {
+                // A page that opens now sees the same run.
+                assert!(m.state().unwrap()["run"]["id"].is_string(), "{n}");
+                end_of(&until_over(&events))
+            };
+            holds_together(&run);
+            assert!(home.logins.lock().unwrap().is_empty() && home.restarts.load(Ordering::SeqCst) == 0, "{n}");
+            assert_eq!(run["end"]["kind"], "only_you", "{n}: {run}");
+            // It knows whether the restart was sent.
+            let restart = rows(&run)[0].clone();
+            assert_eq!(restart, if sent > 0 { "restart_router=no" } else { "restart_router=skipped" }, "{n}: {event}");
+            kinds.insert(restart);
+            assert!(m.cache().unwrap().fixes(None, 9).unwrap().iter().all(|fix| fix.status != "started"), "{n}");
+            assert_eq!(m.state().unwrap()["notice"], Value::Null, "{n}");
+            close(&folder, m);
+        }
+        assert_eq!(kinds.len(), 2);
+    }
+
+    #[test]
+    fn an_old_run_does_not_go_on() {
+        let (folder, home, m, events) = faulty("old", quick_home(false), false, None);
+        end_of(&run_it(&m, &events, typed()).1);
+        let cache = m.cache().unwrap();
+        let mut run = cache.kept(RUN).unwrap().unwrap();
+        (run["running"], run["end"]) = (json!(true), Value::Null);
+        run["at"] = json!((Utc::now() - chrono::TimeDelta::minutes(11)).to_rfc3339());
+        cache.keep(RUN, &run).unwrap();
+        drop(cache);
+        close_only(m);
+        let (m, _events) = open(&folder, HomePhone(home.clone()));
+        m.resume();
+        let state = m.state().unwrap();
+        assert_eq!((&state["busy"], &state["run"]["end"]["kind"]), (&json!(false), &json!("cut_off")));
+        holds_together(&state["run"]);
+        assert_eq!(home.logins.lock().unwrap().len(), 1);
+        close(&folder, m);
+    }
+
+    fn close_only(m: Arc<Manager>) {
+        while Arc::strong_count(&m) > 1 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The phone's storage gets full at each step. The person hears how it ended, nothing is sent
+    /// that isn't noted, and the app is free again.
+    #[test]
+    fn a_full_disk_in_the_middle_of_a_run() {
+        for (at, helps) in (0..7).flat_map(|at| [(at, true), (at, false)]) {
+            let (folder, home, m, events) = faulty(&format!("full-{at}-{helps}"), quick_home(helps), false, None);
+            drain(&events);
+            m.handle(auto(&m));
+            wait_for(&events, "question");
+            let full = a3_fix::a4_rollback::a1_discovery::a6_cache::connect(&m.db()).unwrap();
+            let fill = || {
+                for table in ["scans", "findings", "fixes", "reports", "verdicts", "answers", "kept", "advice"] {
+                    for what in ["INSERT", "UPDATE"] {
+                        let sql = format!(
+                            "CREATE TRIGGER full_{table}_{what} BEFORE {what} ON {table} \
+                             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
+                        );
+                        full.execute(&sql, []).unwrap();
+                    }
+                }
+            };
+            if at == 0 {
+                fill();
+            }
+            m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin"}));
+            let (mut seen, mut said) = (0, vec![]);
+            loop {
+                let event = events.recv_timeout(Duration::from_secs(20)).unwrap();
+                seen += usize::from(event["type"] == "run" || event["type"] == "repair" && event["step"].is_string());
+                if seen == at && at > 0 {
+                    fill();
+                    seen += 1;
+                }
+                let over = event["type"] == "state" && event["busy"] == false;
+                said.push(event);
+                if over {
+                    break;
+                }
+            }
+            let state = said.last().unwrap();
+            holds_together(&state["run"]);
+            assert!(!m.is_running() && home.logins.lock().unwrap().len() <= 1);
+            let restarts = home.restarts.load(Ordering::SeqCst);
+            assert!(restarts <= 1);
+            if let Some(error) = said.iter().find(|event| event["type"] == "error") {
+                assert!(
+                    error["text"]["en"].as_str().unwrap().starts_with("The phone's storage is full"),
+                    "{at}: {error}"
+                );
+                let end = &said.iter().rfind(|event| event["type"] == "run").unwrap()["run"]["end"];
+                assert!(["cut_off", "solved"].iter().any(|kind| end["kind"] == *kind), "{at} {helps}: {end}");
+                assert!(end["kind"] != "solved" || helps && restarts == 1, "{at} {helps}: {end}");
+            }
+            assert!(at > 0 || restarts == 0 && home.logins.lock().unwrap().is_empty(), "nothing is sent unnoted");
+            drop(full);
+            close(&folder, m);
+        }
+    }
+
+    /// The limits of the button are those of the run: two restarts a day, and the run's own time.
+    #[test]
+    fn the_limits_of_a_run() {
+        let (folder, home, m, events) = faulty("limits", quick_home(true), false, None);
+        for _ in 0..2 {
+            assert_eq!(end_of(&run_it(&m, &events, typed()).1)["end"]["kind"], "solved");
+            home.internet.store(false, Ordering::SeqCst);
+            *home.restarted.lock().unwrap() = None;
+            m.check(true, false).ok().unwrap();
+        }
+        let state = m.state().unwrap();
+        assert_eq!(first(&state)["restart"]["blocked"]["id"], "twice");
+        assert!(rows(&state["run"]).is_empty() && state["run"]["can"] == true);
+        let (question, said) = run_it(&m, &events, typed());
+        assert!(question["restart"].is_null() && question["without"].is_null());
+        assert!(question["about"]["en"].as_str().unwrap().contains("nothing is changed"));
+        assert_eq!(rows(&end_of(&said)), ["check:full=no", "wait:line=no"]);
+        assert_eq!(home.restarts.load(Ordering::SeqCst), 2);
+        close(&folder, m);
+
+        // After 15 minutes no new step begins, and after 6 neither.
+        let h = Helper::new("run-time", None);
+        h.check(false);
+        let cache = h.m.cache().unwrap();
+        let scan = cache.scans(1).unwrap().pop().unwrap();
+        let report = cache.report(scan.id).unwrap().unwrap();
+        let mut run = h.m.plan_run(&cache, &scan, &report["problems"][0]).unwrap();
+        run["started_at"] = json!(h.m.machine.now().to_rfc3339());
+        assert!(h.m.next_in_run(&cache, &mut run.clone(), &scan).unwrap().is_some());
+        *h.clock.lock().unwrap() += chrono::TimeDelta::minutes(15);
+        assert_eq!(h.m.next_in_run(&cache, &mut run.clone(), &scan).unwrap(), None);
+        *h.clock.lock().unwrap() -= chrono::TimeDelta::hours(5); // A clock that was set back.
+        assert!(h.m.next_in_run(&cache, &mut run.clone(), &scan).unwrap().is_some());
+        let done = json!({"id": "x", "state": "no", "reason": ""});
+        picked_row(&mut run).unwrap()["picked"] = json!(vec![done; RUN_STEPS]);
+        assert_eq!(h.m.next_in_run(&cache, &mut run, &scan).unwrap(), None);
+        drop(cache);
+        h.end();
+    }
+
+    /// Where only the person or a company can do anything, no run is offered.
+    #[test]
+    fn no_run_where_the_app_can_do_nothing() {
+        let library: Value = serde_json::from_str(a2_rules::BUILT_IN).unwrap();
+        let cards = library["cards"].as_array().unwrap();
+        let has = |card: &Value, sign: &str| card["all"].as_array().unwrap().iter().any(|s| s == sign);
+        for card in cards {
+            let id = card["id"].as_str().unwrap();
+            assert!(!has(card, "goal_mobile") || NOT_ALONE.contains(&id), "{id}");
+        }
+        assert!(NOT_ALONE.iter().all(|id| cards.iter().any(|card| card["id"] == *id)));
+
+        for (answer, why) in [("red", "Only the internet company"), ("none", "")] {
+            let (folder, _, m, events) = faulty(&format!("not-{answer}"), quick_home(false), false, Some(answer));
+            let run = m.state().unwrap()["run"].clone();
+            assert_eq!(run["can"], why.is_empty(), "{answer}");
+            if !why.is_empty() {
+                assert!(run["why"]["en"].as_str().unwrap().starts_with(why));
+                m.handle(auto(&m));
+                assert!(wait_for(&events, "error")["text"]["en"].as_str().unwrap().starts_with(why));
+            }
+            close(&folder, m);
+        }
+        let facts = |checked: &str, more: Value| {
+            let mut scan = json!({"gateway": null, "internet": {"reachable": false}, "gateway_latency": {"received": 0},
+                "phone": {"api": 36, "checked": checked, "wifi_on": true, "network": "1", "mobile": {"sim": "absent"}}});
+            scan["phone"].as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            scan
+        };
+        for (name, scan) in [
+            ("none", facts("none", json!({}))),
+            ("airplane", facts("none", json!({"airplane": true, "wifi_on": false}))),
+            ("mobile", facts("mobile", json!({"mobile": {"sim": "ready", "data_on": true}}))),
+            ("vpn", facts("wifi", json!({"vpn": true}))),
+        ] {
+            let folder = folder(&format!("run-not-{name}"));
+            let (m, _) = open(&folder, PhoneLike(Mutex::new(vec![scan]), Default::default()));
+            m.check(true, false).ok().unwrap();
+            let run = m.state().unwrap()["run"].clone();
+            assert!(run.is_null() || run["can"] == false && run["why"]["ar"].is_string(), "{name}: {run}");
+            close(&folder, m);
+        }
+        // A computer has no run, and a healthy home doesn't need one.
+        let (m, events) = manager("run-computer", Pretend::default());
+        m.check(true, false).ok().unwrap();
+        assert_eq!(m.state().unwrap()["run"], Value::Null);
+        m.handle(json!({"do": "auto", "finding_id": "x"}));
+        assert!(wait_for(&events, "error")["technical"].as_str().unwrap().contains("unknown command"));
+        let (folder, home, m, events) = faulty("well", quick_home(false), false, None);
+        home.internet.store(true, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        assert_eq!(m.state().unwrap()["run"], Value::Null);
+        m.handle(json!({"do": "auto", "finding_id": "x"}));
+        assert!(wait_for(&events, "error")["text"]["en"].is_string());
+        m.handle(json!({"do": "auto_stop"}));
+        assert!(!m.run_stopped(), "there is nothing to stop");
+        close(&folder, m);
+    }
+
+    #[test]
+    fn two_taps_are_one_run() {
+        let (folder, home, m, events) = faulty("taps", quick_home(false), false, None);
+        let command = auto(&m);
+        drain(&events);
+        [&command, &command].into_iter().for_each(|command| m.handle(command.clone()));
+        wait_for(&events, "question");
+        let yes = json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin"});
+        let fix = json!({"do": "fix", "finding_id": command["finding_id"]});
+        [&yes, &yes, &command, &fix, &yes].into_iter().for_each(|command| m.handle(command.clone()));
+        while m.busy.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!((home.logins.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (1, 1));
+        close(&folder, m);
     }
 
     fn adapter_off() -> Value {
