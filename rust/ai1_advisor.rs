@@ -393,6 +393,220 @@ pub fn letter(s: &Situation, maker: &str, kind: &str, choices: &[String], by_its
     )
 }
 
+// ---- The model itself ----
+// A file that the person has loaded, and Google's LiteRT-LM that reads it. On a phone this runs in a
+// process of its own (AiService.java): if the library crashes, only that process ends. A model never
+// sees or says anything but the text of `letter` and one of its letters.
+
+/// How many parts of a word, at most, the question and the answer can have. The model's file is made for it.
+const MODEL_TOKENS: i32 = 1024;
+const MODEL_THREADS: i32 = 4;
+
+/// The pick that this answer stands for. None: it isn't exactly one letter of the list.
+pub fn read_letter(answer: &str, choices: &[String]) -> Option<String> {
+    let mut letters = answer.trim().chars();
+    let (Some(letter), None) = (letters.next(), letters.next()) else { return None };
+    let place = ('A'..='Z').position(|its| its == letter)?;
+    choices.get(place).cloned()
+}
+
+/// Asks a model: {"library","model","cache","text"}. The library is the path of liblitert-lm.so, the
+/// cache a folder in which it keeps what makes the next start quicker. Gives
+/// {"answer":"B","load_ms":850,"answer_ms":120}, or {"error"}. The model stays loaded for the next question.
+pub fn think(job: &str) -> String {
+    let ask = |job: &Value| -> Result<Value, String> {
+        let word = |key: &str| job[key].as_str().ok_or(format!("{key} is missing"));
+        litert::ask(word("library")?, word("model")?, word("cache")?, word("text")?)
+    };
+    let said = serde_json::from_str(job).map_err(|e| e.to_string()).and_then(|job| ask(&job));
+    said.unwrap_or_else(|e| json!({"error": e})).to_string()
+}
+
+#[cfg(not(unix))]
+mod litert {
+    pub fn ask(_: &str, _: &str, _: &str, _: &str) -> Result<serde_json::Value, String> {
+        Err("there is no library for this system".into())
+    }
+}
+
+/// The few functions of LiteRT-LM 0.21.0 that are needed. The library isn't linked but opened when
+/// it's used, so that the app also starts without it. Their names and arguments are those of `_ffi.py` in
+/// Google's Python package of the same version.
+#[cfg(unix)]
+mod litert {
+    use super::{MODEL_THREADS, MODEL_TOKENS};
+    use serde_json::{Value, json};
+    use std::ffi::{CStr, CString, c_char, c_float, c_int, c_void};
+    use std::ptr::null_mut;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Instant;
+
+    unsafe extern "C" {
+        fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    const NOW: c_int = 2;
+    const SILENT: c_int = 1000;
+    const TOP_K: c_int = 1;
+
+    type Handle = *mut c_void;
+
+    #[derive(Clone, Copy)]
+    struct Library(Handle);
+
+    /// Calls a function by its name. All of them answer 0 if it went well.
+    macro_rules! call {
+        ($library:expr, $name:literal, $($argument:expr => $kind:ty),*) => {{
+            // SAFETY: the types are those of the library's own version 0.21.0, and check_apk.sh makes
+            // sure that the app has just that one.
+            let code = unsafe {
+                let its: unsafe extern "C" fn($($kind),*) -> c_int = std::mem::transmute($library.find($name)?);
+                its($($argument),*)
+            };
+            if code == 0 { Ok(()) } else { Err(format!("{}: {code} {}", $name, $library.last_error())) }
+        }};
+    }
+
+    /// Something that the library has made. It goes when it isn't needed any more.
+    struct Made {
+        its: Handle,
+        delete: unsafe extern "C" fn(Handle),
+    }
+
+    impl Drop for Made {
+        fn drop(&mut self) {
+            // SAFETY: the library made it, and nobody else deletes it.
+            unsafe { (self.delete)(self.its) }
+        }
+    }
+
+    impl Library {
+        fn open(path: &str) -> Result<Library, String> {
+            let name = text(path)?;
+            // SAFETY: the text ends with a zero.
+            let library = unsafe { dlopen(name.as_ptr(), NOW) };
+            if library.is_null() { Err("the library can't be opened".into()) } else { Ok(Library(library)) }
+        }
+
+        fn find(self, name: &str) -> Result<Handle, String> {
+            let its = text(name)?;
+            // SAFETY: the library is open, and the text ends with a zero.
+            let found = unsafe { dlsym(self.0, its.as_ptr()) };
+            if found.is_null() { Err(format!("the library has no {name}")) } else { Ok(found) }
+        }
+
+        fn last_error(self) -> String {
+            let Ok(found) = self.find("litert_lm_get_last_error_message") else { return String::new() };
+            // SAFETY: it takes nothing, and gives a text that stays until the next call, or null.
+            unsafe {
+                let its: unsafe extern "C" fn() -> *const c_char = std::mem::transmute(found);
+                let said = its();
+                if said.is_null() { String::new() } else { CStr::from_ptr(said).to_string_lossy().into_owned() }
+            }
+        }
+
+        fn made(self, its: Handle, delete: &str) -> Result<Made, String> {
+            let found = self.find(delete)?;
+            if its.is_null() {
+                return Err(format!("nothing was made for {delete}"));
+            }
+            // SAFETY: every `..._delete` takes one handle and gives nothing.
+            Ok(Made { its, delete: unsafe { std::mem::transmute::<Handle, unsafe extern "C" fn(Handle)>(found) } })
+        }
+    }
+
+    fn text(its: &str) -> Result<CString, String> {
+        CString::new(its).map_err(|_| "a zero in a text".into())
+    }
+
+    struct Engine {
+        model: String,
+        library: Library,
+        its: Made,
+    }
+
+    // SAFETY: it's only used with the lock below, by one thread at a time.
+    unsafe impl Send for Engine {}
+
+    static LOADED: Mutex<Option<Engine>> = Mutex::new(None);
+
+    fn load(library: &str, model: &str, cache: &str) -> Result<Engine, String> {
+        let library = Library::open(library)?;
+        call!(library, "litert_lm_set_min_log_level", SILENT => c_int)?;
+        let (path, cpu, cache) = (text(model)?, text("cpu")?, text(cache)?);
+        let (none, mut settings) = (std::ptr::null::<c_char>(), null_mut());
+        call!(library, "litert_lm_engine_settings_create", path.as_ptr() => *const c_char, cpu.as_ptr() => *const c_char,
+            none => *const c_char, none => *const c_char, &mut settings => *mut Handle)?;
+        let settings = library.made(settings, "litert_lm_engine_settings_delete")?;
+        call!(library, "litert_lm_engine_settings_set_max_num_tokens", settings.its => Handle, MODEL_TOKENS => c_int)?;
+        call!(library, "litert_lm_engine_settings_set_num_threads", settings.its => Handle, MODEL_THREADS => c_int)?;
+        call!(library, "litert_lm_engine_settings_set_cache_dir", settings.its => Handle, cache.as_ptr() => *const c_char)?;
+        let mut engine = null_mut();
+        call!(library, "litert_lm_engine_create", settings.its => Handle, &mut engine => *mut Handle)?;
+        Ok(Engine { model: model.into(), library, its: library.made(engine, "litert_lm_engine_delete")? })
+    }
+
+    impl Engine {
+        /// One question in the user's turn of the model's own form, and the likeliest answer. Like the trial in
+        /// rust/tests/ai/try_model.py: one part of a word at most, and nothing that holds it to a form.
+        fn answer(&self, question: &str) -> Result<String, String> {
+            let library = self.library;
+            let mut sampler = null_mut();
+            call!(library, "litert_lm_sampler_params_create", TOP_K => c_int, &mut sampler => *mut Handle)?;
+            let sampler = library.made(sampler, "litert_lm_sampler_params_delete")?;
+            call!(library, "litert_lm_sampler_params_set_top_k", sampler.its => Handle, 1 => c_int)?;
+            call!(library, "litert_lm_sampler_params_set_temperature", sampler.its => Handle, 0.0 => c_float)?;
+            let mut session = null_mut();
+            call!(library, "litert_lm_session_config_create", &mut session => *mut Handle)?;
+            let session = library.made(session, "litert_lm_session_config_delete")?;
+            call!(library, "litert_lm_session_config_set_sampler_params", session.its => Handle, sampler.its => Handle)?;
+            let mut config = null_mut();
+            call!(library, "litert_lm_conversation_config_create", &mut config => *mut Handle)?;
+            let config = library.made(config, "litert_lm_conversation_config_delete")?;
+            call!(library, "litert_lm_conversation_config_set_session_config", config.its => Handle, session.its => Handle)?;
+            let mut talk = null_mut();
+            call!(library, "litert_lm_conversation_create", self.its.its => Handle, config.its => Handle, &mut talk => *mut Handle)?;
+            let talk = library.made(talk, "litert_lm_conversation_delete")?;
+            let mut limits = null_mut();
+            call!(library, "litert_lm_conversation_optional_args_create", &mut limits => *mut Handle)?;
+            let limits = library.made(limits, "litert_lm_conversation_optional_args_delete")?;
+            call!(library, "litert_lm_conversation_optional_args_set_max_output_tokens", limits.its => Handle, 1 => c_int)?;
+
+            let message = json!({"role": "user", "content": [{"type": "text", "text": question}]});
+            let (message, context) = (text(&message.to_string())?, text("{}")?);
+            let mut said = null_mut();
+            call!(library, "litert_lm_conversation_send_message", talk.its => Handle, message.as_ptr() => *const c_char,
+                context.as_ptr() => *const c_char, limits.its => Handle, &mut said => *mut Handle)?;
+            let said = library.made(said, "litert_lm_json_response_delete")?;
+            let mut words: *const c_char = std::ptr::null();
+            call!(library, "litert_lm_json_response_get_string", said.its => Handle, &mut words => *mut *const c_char)?;
+            if words.is_null() {
+                return Err("an empty answer".into());
+            }
+            // SAFETY: the library's text stays as long as `said`.
+            let words = unsafe { CStr::from_ptr(words) }.to_string_lossy();
+            let words: Value = serde_json::from_str(&words).map_err(|e| format!("the answer isn't JSON: {e}"))?;
+            let parts = words["content"].as_array().into_iter().flatten();
+            Ok(parts.filter_map(|part| part["text"].as_str()).collect())
+        }
+    }
+
+    pub fn ask(library: &str, model: &str, cache: &str, question: &str) -> Result<Value, String> {
+        let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = Instant::now();
+        if loaded.as_ref().is_none_or(|engine| engine.model != model) {
+            *loaded = None; // Never two in the memory.
+            *loaded = Some(load(library, model, cache)?);
+        }
+        let ready = Instant::now();
+        let engine = loaded.as_ref().ok_or("no model")?;
+        // It was trained without the last new line.
+        let answer = engine.answer(question.trim())?;
+        let ms = |from: Instant, to: Instant| to.duration_since(from).as_millis() as u64;
+        Ok(json!({"answer": answer, "load_ms": ms(start, ready), "answer_ms": ms(ready, Instant::now())}))
+    }
+}
+
 // ---- The program: options and printing ----
 
 /// What to try next (Module AI1): picks the next step from a fixed list
@@ -409,6 +623,14 @@ struct Args {
     /// rust/tests/ai/prompts.jsonl shows what goes in and out
     #[arg(long, value_name = "PATH")]
     prompt: Option<String>,
+
+    /// With --prompt: also ask this model (a .litertlm file), as the app does on a phone. Adds {"said","pick"}
+    #[arg(long, value_name = "FILE", requires = "prompt", requires = "library")]
+    model: Option<String>,
+
+    /// LiteRT-LM for this computer: liblitert-lm.so from the Python package litert-lm-api 0.21.0
+    #[arg(long, value_name = "FILE", requires = "model")]
+    library: Option<String>,
 }
 
 /// A situation as `--prompt` reads it. Only the signs have to be there.
@@ -521,12 +743,21 @@ fn prompt(line: &str) -> Result<Value, String> {
     Ok(json!({"card": card, "choices": choices, "rule": rule.as_deref().unwrap_or(NONE), "text": text}))
 }
 
-/// Answers each line at once, so that another program can ask one after the other.
-fn prompts(lines: impl BufRead) -> Result<(), String> {
+/// Answers each line at once, so that another program can ask one after the other. `model`: the file
+/// and the library.
+fn prompts(lines: impl BufRead, model: Option<(&str, &str)>) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
     for (n, line) in lines.lines().enumerate() {
         let line = line.map_err(|e| format!("nothing to read: {e}"))?;
-        let answer = prompt(&line).map_err(|e| format!("line {}: {e}", n + 1))?;
+        let mut answer = prompt(&line).map_err(|e| format!("line {}: {e}", n + 1))?;
+        if let Some((model, library)) = model {
+            // ":nocache": nothing is written next to the model.
+            let job = json!({"library": library, "model": model, "cache": ":nocache", "text": answer["text"]});
+            let said: Value = serde_json::from_str(&think(&job.to_string())).unwrap_or_default();
+            let choices: Vec<String> = serde_json::from_value(answer["choices"].clone()).unwrap_or_default();
+            answer["pick"] = json!(said["answer"].as_str().and_then(|letter| read_letter(letter, &choices)));
+            answer["said"] = said;
+        }
         writeln!(out, "{answer}").and_then(|()| out.flush()).map_err(|e| format!("can't write: {e}"))?;
     }
     Ok(())
@@ -571,7 +802,7 @@ fn run(args: &Args) -> Result<(), String> {
     };
     let mut input = BufReader::new(input);
     if args.prompt.is_some() {
-        return prompts(input);
+        return prompts(input, args.model.as_deref().zip(args.library.as_deref()));
     }
     let mut question = String::new();
     input.read_to_string(&mut question).map_err(|e| format!("nothing to read: {e}"))?;
