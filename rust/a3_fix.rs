@@ -75,7 +75,7 @@ pub mod a2_rules;
 
 use a2_rules::{FIX_AUTO, FIX_NONE, INFO, SEVERITIES};
 use a4_rollback::a1_discovery::a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix, now_utc};
-use a4_rollback::a1_discovery::router::{self, Again, Dns, DnsEnd, Login, Trouble};
+use a4_rollback::a1_discovery::router::{self, Again, ChangeEnd, Dns, Login, Trouble};
 use a4_rollback::a1_discovery::util::Os;
 use a4_rollback::diff::Difference;
 use a4_rollback::{Outcome, actions, same};
@@ -257,7 +257,7 @@ pub enum Did {
     /// How the line is, as `router::look_inside` says it.
     Told(Value),
     Line(Again),
-    Dns(DnsEnd),
+    Dns(ChangeEnd),
 }
 
 /// Everything A3 reads from or does to the computer. Separate from the engine,
@@ -1378,8 +1378,8 @@ impl Engine<'_> {
         let mut try_it = self.sign_in(ROUTER_DNS, what, finding, known(scan), login, job, accepted)?;
         let end = match &try_it.did {
             Err(reason) => return Ok((Status::Failed, reason)),
-            Ok(Did::Dns(DnsEnd::Done { restarts })) => *restarts,
-            Ok(Did::Dns(DnsEnd::Back)) => {
+            Ok(Did::Dns(ChangeEnd::Done { restarts })) => *restarts,
+            Ok(Did::Dns(ChangeEnd::Back)) => {
                 self.end_restart(try_it.id, &mut try_it.details, Status::RolledBack, DNS_BACK);
                 return Ok((Status::RolledBack, DNS_BACK));
             }
@@ -1449,8 +1449,8 @@ impl Engine<'_> {
         let mut try_it = self.sign_in(ROUTER_DNS_BACK, what, finding, known.clone(), login, job, accepted)?;
         let (status, reason) = match try_it.did {
             Err(reason) => return Ok((Status::Failed, reason)),
-            Ok(Did::Dns(DnsEnd::Done { .. })) => (Status::Fixed, DNS_BACK),
-            Ok(Did::Dns(DnsEnd::Other)) => (Status::Failed, DNS_OTHER),
+            Ok(Did::Dns(ChangeEnd::Done { .. })) => (Status::Fixed, DNS_BACK),
+            Ok(Did::Dns(ChangeEnd::Other)) => (Status::Failed, DNS_OTHER),
             Ok(_) => (Status::Failed, DNS_UNKNOWN),
         };
         self.end_restart(try_it.id, &mut try_it.details, status, reason);
@@ -3192,7 +3192,7 @@ mod tests {
             self.log.borrow_mut().push(name.into());
             self.die(name);
             self.sent_at.set(Some(self.passed.get()));
-            if matches!(does, Ok(Did::Dns(DnsEnd::Done { restarts: true }))) {
+            if matches!(does, Ok(Did::Dns(ChangeEnd::Done { restarts: true }))) {
                 self.number.set("8"); // It joins again after the restart.
             }
             does
@@ -3373,7 +3373,7 @@ mod tests {
 
     #[test]
     fn another_dns_in_the_router() {
-        let done = |restarts| Ok(Did::Dns(DnsEnd::Done { restarts }));
+        let done = |restarts| Ok(Did::Dns(ChangeEnd::Done { restarts }));
         type Case = (&'static str, Vec<Result<Did, Trouble>>, u64, RouterState, (Status, &'static str), bool);
         let cases: Vec<Case> = vec![
             ("it helps", vec![done(true)], 100, Silent, (Status::Fixed, SOLVED), true),
@@ -3388,7 +3388,7 @@ mod tests {
             ),
             (
                 "and somebody else changed it",
-                vec![done(true), Ok(Did::Dns(DnsEnd::Other))],
+                vec![done(true), Ok(Did::Dns(ChangeEnd::Other))],
                 9999,
                 Silent,
                 (Status::NoHelp, DNS_OTHER),
@@ -3396,13 +3396,20 @@ mod tests {
             ),
             (
                 "the router answers oddly",
-                vec![Ok(Did::Dns(DnsEnd::Back))],
+                vec![Ok(Did::Dns(ChangeEnd::Back))],
                 0,
                 Back,
                 (Status::RolledBack, DNS_BACK),
                 false,
             ),
-            ("and nobody knows", vec![Ok(Did::Dns(DnsEnd::Unknown))], 0, Back, (Status::UndoFailed, DNS_UNKNOWN), true),
+            (
+                "and nobody knows",
+                vec![Ok(Did::Dns(ChangeEnd::Unknown))],
+                0,
+                Back,
+                (Status::UndoFailed, DNS_UNKNOWN),
+                true,
+            ),
             ("the phone joins again", vec![done(false)], 40, Back, (Status::Fixed, SOLVED), true),
             ("it doesn't join", vec![done(false), done(false)], 9999, Back, (Status::NoHelp, DNS_BACK), false),
             ("another Wi-Fi", vec![done(true)], 0, Elsewhere, (Status::Unconfirmed, OTHER_NETWORK), true),

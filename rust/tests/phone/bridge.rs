@@ -12,7 +12,7 @@
 //! that A7_SERVER and A7_KEYS name when this starts. Without them there is none, as in an app without a server.
 
 use super::*;
-use router::{Again, Dns, DnsEnd};
+use router::{Again, ChangeEnd, Dns};
 use std::io::{BufRead, Write};
 
 /// A router for the script and for the tests in phone.rs. What A1 finds in `facts.found.router` is what
@@ -163,10 +163,10 @@ pub mod driver {
         Ok(match word.as_str() {
             "line" => Did::Line(Again::Line),
             "restart" => Did::Line(Again::Restart),
-            "done" => Did::Dns(DnsEnd::Done { restarts: !back }),
-            "back" => Did::Dns(DnsEnd::Back),
-            "other" => Did::Dns(DnsEnd::Other),
-            _ => Did::Dns(DnsEnd::Unknown),
+            "done" => Did::Dns(ChangeEnd::Done { restarts: !back }),
+            "back" => Did::Dns(ChangeEnd::Back),
+            "other" => Did::Dns(ChangeEnd::Other),
+            _ => Did::Dns(ChangeEnd::Unknown),
         })
     }
     pub fn working_dns(phone: &Phone, servers: &[String]) -> Vec<String> {

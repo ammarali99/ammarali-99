@@ -2175,7 +2175,8 @@ impl Manager {
         let place = |scan: &Scan| a2_rules::place(&scan.discovery, &Value::Null, &[]);
         let Some(here) = place(now) else { return Ok(()) };
         let today = |scan: &&Scan| within(&scan.scanned_at, &now.scanned_at, SAME_FAULT);
-        let checks: Vec<&Scan> = checks.iter().filter(today).filter(|scan| place(scan).as_ref() == Some(&here)).collect();
+        let checks: Vec<&Scan> =
+            checks.iter().filter(today).filter(|scan| place(scan).as_ref() == Some(&here)).collect();
         let run = self.latest_run(cache)?;
         let in_run: Vec<i64> = run["scans"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
         let sent = cache.fixes(None, 200)?.into_iter().filter(|fix| a3_fix::IN_ROUTER.contains(&&*fix.action));
@@ -4831,10 +4832,10 @@ mod tests {
                     self.0.internet.fetch_or(self.0.line_helps, Ordering::SeqCst);
                     a3_fix::Did::Line(router::Again::Line)
                 }
-                "dns_back" if !self.0.goes_back.load(Ordering::SeqCst) => a3_fix::Did::Dns(router::DnsEnd::Unknown),
+                "dns_back" if !self.0.goes_back.load(Ordering::SeqCst) => a3_fix::Did::Dns(router::ChangeEnd::Unknown),
                 _ => {
                     self.0.restarts_now();
-                    a3_fix::Did::Dns(router::DnsEnd::Done { restarts: true })
+                    a3_fix::Did::Dns(router::ChangeEnd::Done { restarts: true })
                 }
             })
         }
@@ -6761,7 +6762,8 @@ mod tests {
             (Some("none"), "only_you", "guide", json!("card:wire_loose"), Value::Null),
             (Some("fine"), "only_you", "guide", json!("card:wire_loose"), Value::Null),
         ] {
-            let (folder, home, m, events) = faulty(&format!("no-{}", light.unwrap_or("unasked")), quick_home(false), false, light);
+            let (folder, home, m, events) =
+                faulty(&format!("no-{}", light.unwrap_or("unasked")), quick_home(false), false, light);
             let said = run_it(&m, &events, typed()).1;
             let run = end_of(&said);
             let all =
@@ -8263,7 +8265,9 @@ mod tests {
         let sent = ["2027-01-10T12:00:00Z".to_string()];
         let all: Vec<&Scan> = ours.iter().collect();
         assert!(!history::drops(&all, &[], &sent) && history::drops(&all, &[], &[]));
-        for silent in [json!({"/gateway_latency": {"received": 0, "answers_tcp": false}}), json!({"/gateway_latency": null})] {
+        for silent in
+            [json!({"/gateway_latency": {"received": 0, "answers_tcp": false}}), json!({"/gateway_latency": null})]
+        {
             let mut each = three.clone();
             each[2].1.as_object_mut().unwrap().extend(silent.as_object().unwrap().clone());
             assert!(!drops(&each, &[], &[]), "then it isn't the line: {silent}");
