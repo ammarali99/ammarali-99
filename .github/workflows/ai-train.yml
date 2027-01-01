@@ -10,7 +10,12 @@
 name: AI training
 
 on:
-  workflow_dispatch: # Only by hand.
+  # GitHub only offers "by hand" once this file is on master. Until then a push to our own branch that changes
+  # run.txt starts it: "measure", or "train" if the message of the commit has [train] in it.
+  push:
+    branches: ["claude/**"]
+    paths: [rust/tests/ai/train/run.txt]
+  workflow_dispatch: # By hand.
     inputs:
       what:
         description: "measure: only 100 examples, to see that everything works. train: everything"
@@ -115,8 +120,8 @@ jobs:
         name: Train
         timeout-minutes: 335
         env:
-          WHAT: ${{ inputs.what }}
-          EPOCHS: ${{ inputs.epochs }}
+          WHAT: ${{ (inputs.what || (contains(github.event.head_commit.message, '[train]') && 'train') || 'measure') }}
+          EPOCHS: ${{ inputs.epochs || '2' }}
         run: |
           how=(--epochs "$EPOCHS")
           [ "$WHAT" = train ] || how=(--examples 100 --epochs 1)
@@ -198,6 +203,6 @@ jobs:
             'We changed this file: trained to choose the next step of a network repair' > "$RUNNER_TEMP/model/NOTICE.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: functiongemma-270m-net-${{ inputs.what }}
+          name: functiongemma-270m-net-${{ (inputs.what || (contains(github.event.head_commit.message, '[train]') && 'train') || 'measure') }}
           path: ${{ runner.temp }}/model
           if-no-files-found: error
