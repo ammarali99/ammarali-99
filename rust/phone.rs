@@ -13,7 +13,7 @@
 //!   - Android ends the app while the person is in the settings.
 //!
 //! Nothing is ever changed by itself. The only password is that of the person's own
-//! router, for restarting it. It's kept only if they want that, in a file whose key
+//! router, for looking at its line and repairing it. It's kept only if they want that, in a file whose key
 //! Android locks with one that never leaves the phone. It's sent only to that router,
 //! over the Wi-Fi that was checked, in the way of the router's own page. That isn't safe
 //! from somebody on the same Wi-Fi, see "Limits of the restart" in README.md.
@@ -21,9 +21,12 @@
 //! If the app was built with the address of our server, a person can agree to share finished
 //! faults, and newer advice comes from there (`a7_sync.rs`). Nothing else ever leaves the phone.
 //!
-//! VERSION: 0.5.0
+//! VERSION: 0.6.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- The app can also look inside the router, let it connect again and give it another DNS,
+//!          with the same checks before the password is sent as for a restart. Another DNS can be
+//!          put back from the history, also with a typed password.
 //! 0.5.0 -- The auto fix (see manager.rs): the page starts it, shows its steps, stops it, and says
 //!          how it ended. A look at the network can run beside it, so that "Stop" works at once.
 //!          A drawing for every step (`data/drawings.svg`), for who can't read well, and a clock
@@ -84,7 +87,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// The drawings for what a person does by hand. They go where the page has its other ones.
@@ -2469,7 +2472,7 @@ mod tests {
         let mut facts = with(at_home(), json!({"validated": false, "retested": false}));
         facts["found"] = with(found, json!({"router": router}));
         facts["router_plays"] = json!({
-            "password": SECRET, "states": ["back", "silent", "silent", "back"],
+            "password": SECRET, "states": ["back", "silent", "silent", "back"], "told": {"line": "down"},
             "then": {"validated": true, "retested": null, "found": all_good()},
         });
         facts
@@ -2698,6 +2701,17 @@ mod tests {
             assert_eq!(signs_in.load(Ordering::SeqCst), usize::from(!log.is_empty()), "{name}");
             assert_eq!(signed_in.load(Ordering::SeqCst), usize::from(end.is_ok()), "{name}");
             assert_eq!(shell.bound.load(Ordering::SeqCst), 0, "{name}");
+
+            // The same for everything else that the app does in there.
+            let dns = || router::Dns::Use([[1, 1, 1, 1].into(), [8, 8, 8, 8].into()]);
+            for (job, its) in [(Job::Look, "look"), (Job::Reconnect, "line"), (Job::Dns(dns()), "dns")] {
+                locked(&shell.router.log).clear();
+                let ended = computer.in_router(&known, &typed(), &job, &|| true, &|_| true).map(|_| ());
+                assert_eq!(ended, end, "{name}: {its}");
+                let log: Vec<&str> = log.iter().map(|line| if *line == "restart" { its } else { line }).collect();
+                assert_eq!(*locked(&shell.router.log), log, "{name}: {its}");
+                assert_eq!(shell.bound.load(Ordering::SeqCst), 0, "{name}: {its}");
+            }
         }
 
         // The phone moves on between the login and the restart.
