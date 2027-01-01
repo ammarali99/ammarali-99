@@ -40,9 +40,11 @@
 //! How these routers are spoken to comes from notes, not from real routers. What's a
 //! guess is marked with "Guess".
 //!
-//! VERSION: 0.6.0
+//! VERSION: 0.7.0
 //!
 //! CHANGELOG
+//! 0.7.0 -- What was loaded about a model (`data/packs`) counts before the built-in list. Names every router
+//!          of a network that says it's one, not only the one that the phone uses.
 //! 0.6.0 -- Another Wi-Fi channel for four families, and back. The look inside also tells a missing SIM
 //!          card, the same addresses on both sides, a Wi-Fi that sleeps at set hours and a list of devices.
 //!          Only tried with pretend routers.
@@ -74,10 +76,10 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.6.0";
+pub const VERSION: &str = "0.7.0";
 
 /// For recognising it. A frozen router must not hold up a check.
 const TIME: Duration = Duration::from_secs(10);
@@ -265,6 +267,10 @@ fn pattern_of(maker: &str) -> Option<&'static Regex> {
         LazyLock::new(|| MODELS.map(|(_, models)| Regex::new(&format!(r"\b(?:{models})\b")).ok()));
     PATTERNS[MODELS.iter().position(|(name, _)| *name == maker)?].as_ref()
 }
+
+/// One test at a time changes what is loaded.
+#[cfg(test)]
+pub static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Every maker that `for_case` can name, for the test that A7 knows them too.
 #[cfg(test)]
@@ -3500,7 +3506,7 @@ pub fn for_case(router: &Value) -> Value {
 pub const CATALOGUE: &str = include_str!("data/routers.json");
 
 /// What a manual or a maker's support page says about a model, or about a few with the same lights.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     /// A fixed word, such as "huawei_eg8245w5".
@@ -3521,7 +3527,7 @@ pub struct Entry {
 }
 
 /// A light, with fixed words in English: "stays on", "blinks slowly red", "off".
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Light {
     /// What it's about, such as "los" or "internet".
@@ -3537,7 +3543,7 @@ pub struct Light {
 }
 
 /// "PON off and LOS off" means "blocked by the company".
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Fault {
     pub lights: String,
@@ -3551,6 +3557,155 @@ impl Entry {
     }
 }
 
+/// The routers of a catalogue, or what's wrong with it. Only what was read somewhere, and only in fixed words,
+/// because a small model learns from it, the page shows it, and some of it comes from the internet.
+fn read_checked(text: &str) -> Result<Vec<Entry>, String> {
+    const LIGHTS: [&str; 10] =
+        ["fault", "power", "system", "status", "pon", "los", "auth", "line", "internet", "signal"];
+    // A new one needs a new app, because free text from the internet must never get on the page.
+    const LABELS: [&str; 40] = [
+        "2G/3G/4G",
+        "3G/4G",
+        "4G",
+        "5G/4G",
+        "ADSL",
+        "ALARM",
+        "AUTH",
+        "Alarm",
+        "Auth",
+        "Broadband",
+        "CPU",
+        "DSL",
+        "GPON",
+        "INET",
+        "INT",
+        "INTERNET",
+        "Internet",
+        "LINK",
+        "LOS",
+        "Link",
+        "Mode",
+        "Network",
+        "Network mode",
+        "PON",
+        "POWER",
+        "PWR",
+        "Power",
+        "Power/Status",
+        "SIG",
+        "SYS",
+        "Signal",
+        "Signal Strength",
+        "Signal strength",
+        "Status",
+        "System",
+        "WAN",
+        "network",
+        "network status",
+        "signal strength",
+        "system",
+    ];
+    const COLOURS: [&str; 4] = ["green", "blue", "red", "white"];
+    const MEANS: [&str; 25] = [
+        "blocked by the company",
+        "cannot send light",
+        "fault in the box",
+        "new software going in",
+        "no cable to the line",
+        "no internet",
+        "no internet, or no cable to the line",
+        "no light",
+        "no light, or no fibre",
+        "no light, or too weak",
+        "no light, too weak or no fibre",
+        "no mobile network",
+        "no power",
+        "no power, or a fault in the box",
+        "no signal on the phone line",
+        "no signal, a weak one, or no SIM card",
+        "no signal, or no SIM card",
+        "not signed in to the company",
+        "not signed in to the company, or no light",
+        "signing in to the company",
+        "SIM card not read, or PIN missing",
+        "starting",
+        "starting, or no internet",
+        "weak signal",
+        "Wi-Fi is off",
+    ];
+    let state = r"(?:off|(?:stays on|blinks|blinks slowly|blinks quickly)(?: (?:green|blue|red|white|orange|yellow|purple|cyan))?)";
+    let states = Regex::new(&format!("^{state}(?: or {state})*$")).map_err(|e| e.to_string())?;
+    let sign = Regex::new(&format!("^(.+?) {state}$")).map_err(|e| e.to_string())?;
+    let entries = read_catalogue(text)?;
+    let (mut ids, mut models) = (BTreeSet::new(), BTreeSet::new());
+    for e in &entries {
+        let wrong = |what: &str| Err(format!("{}: {what}", e.id));
+        if !re!(r"^[a-z0-9]+(?:_[a-z0-9]+)+$").is_match(&e.id) || !ids.insert(e.id.clone()) {
+            return wrong("its id");
+        }
+        if e.sources.is_empty() || !e.sources.iter().all(|s| re!(r"^https://[a-z0-9.-]+\.[a-z]+/\S+$").is_match(s)) {
+            return wrong("no source");
+        }
+        if !re!(r"^20\d\d-[01]\d-[0-3]\d$").is_match(&e.read) {
+            return wrong("the day it was read");
+        }
+        if !["fibre_box", "router", "sim_router"].contains(&e.kind.as_str()) {
+            return wrong("its kind");
+        }
+        let Some(pattern) = pattern_of(&e.maker) else { return wrong("its maker") };
+        if e.models.is_empty() {
+            return wrong("no model");
+        }
+        for model in &e.models {
+            if pattern.find(model).is_none_or(|m| m.as_str() != model) {
+                return wrong(&format!("{model} isn't in MODELS"));
+            }
+            if !models.insert((e.maker.clone(), plain_model(model))) {
+                return wrong(&format!("{model} is there twice"));
+            }
+        }
+        if e.starts_s.is_some_and(|s| !(10..=600).contains(&s)) {
+            return wrong("its start");
+        }
+        let mut seen = BTreeSet::new();
+        for light in &e.lights {
+            if !LIGHTS.contains(&light.is.as_str())
+                || !seen.insert(&light.is)
+                || light.label.as_deref().is_some_and(|label| !LABELS.contains(&label))
+            {
+                return wrong("a light");
+            }
+            if light.colour.as_deref().is_some_and(|c| !COLOURS.contains(&c)) {
+                return wrong("a colour");
+            }
+            let both = [&light.good, &light.bad];
+            if both.iter().any(|s| s.as_deref().is_some_and(|s| !states.is_match(s))) {
+                return wrong("a light's state");
+            }
+            if light.bad.is_some() != light.means.is_some() || light.good.is_some() && light.good == light.bad {
+                return wrong("good and bad");
+            }
+        }
+        if e.faults.len() > 12 {
+            return wrong("too many faults");
+        }
+        for fault in &e.faults {
+            for one in fault.lights.split(" and ") {
+                let named = sign.captures(one).map(|c| c[1].to_string());
+                let is = |l: &Light| named.as_deref() == Some(l.label.as_deref().unwrap_or("light"));
+                if !e.lights.iter().any(is) {
+                    return wrong("a fault of a light that it doesn't have");
+                }
+            }
+        }
+        let mut means = e.lights.iter().filter_map(|l| l.means.as_ref()).chain(e.faults.iter().map(|f| &f.means));
+        if let Some(unknown) = means.find(|m| !MEANS.contains(&m.as_str())) {
+            return wrong(unknown);
+        }
+    }
+    Ok(entries)
+}
+
 fn read_catalogue(text: &str) -> Result<Vec<Entry>, String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -3562,7 +3717,7 @@ fn read_catalogue(text: &str) -> Result<Vec<Entry>, String> {
     if file.format == 1 { Ok(file.routers) } else { Err(format!("format {}", file.format)) }
 }
 
-/// Everything that's known.
+/// What the app knows from the start, also in an outage.
 pub fn catalogue() -> &'static [Entry] {
     static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| read_catalogue(CATALOGUE).unwrap_or_default());
     &ENTRIES
@@ -3580,7 +3735,69 @@ fn plain_model(model: &str) -> String {
 pub fn facts(router: &Value) -> Option<&'static Entry> {
     let maker = router["maker"].as_str().or(router["brand"].as_str())?;
     let model = plain_model(router["model"].as_str()?);
-    catalogue().iter().find(|e| e.maker == maker && e.models.iter().any(|its| plain_model(its) == model))
+    let is_it = |e: &&'static Entry| e.maker == maker && e.models.iter().any(|its| plain_model(its) == model);
+    let loaded = LOADED.read().unwrap_or_else(PoisonError::into_inner);
+    loaded.iter().copied().find(is_it).or_else(|| catalogue().iter().find(is_it))
+}
+
+// ---- Packs: what is loaded for the routers of this network ----
+
+/// What was loaded counts before the built-in list, which can be older.
+static LOADED: RwLock<Vec<&'static Entry>> = RwLock::new(Vec::new());
+
+/// Whether the app understands a pack completely.
+pub fn check_pack(text: &str) -> Result<(), String> {
+    read_checked(text).map(drop)
+}
+
+/// Takes these packs in place of all earlier ones. One that isn't right is left out.
+pub fn use_packs(texts: &[&str]) {
+    let all: Vec<Entry> = texts.iter().filter_map(|text| read_checked(text).ok()).flatten().collect();
+    let mut loaded = LOADED.write().unwrap_or_else(PoisonError::into_inner);
+    let ids = |its: &mut dyn Iterator<Item = &Entry>| its.map(|e| format!("{e:?}")).collect::<Vec<_>>();
+    if ids(&mut loaded.iter().copied()) != ids(&mut all.iter()) {
+        // A few KB stay in memory for each change, and there's hardly more than one a week.
+        *loaded = all.into_iter().map(|e| &*Box::leak(Box::new(e))).collect();
+    }
+}
+
+/// A router that a check saw: the maker, the model in the form of `plain_model`, and both as people write them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Known {
+    pub maker: String,
+    pub model: Option<String>,
+    pub name: String,
+}
+
+/// Every router of this network whose maker is known: the one that the phone uses, and others that say over UPnP
+/// that they are one. Nothing of it says whose network it is.
+pub fn in_network(scan: &Value) -> Vec<Known> {
+    let known = |maker: &str, model: Option<&str>| {
+        pattern_of(maker)?;
+        let name = [Some(maker), model].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        Some(Known { maker: maker.into(), model: model.map(plain_model), name })
+    };
+    let its = for_case(&scan["router"]);
+    let mut all: Vec<Known> =
+        its["brand"].as_str().and_then(|maker| known(maker, its["model"].as_str())).into_iter().collect();
+    for device in scan["upnp_devices"].as_array().into_iter().flatten().take(50) {
+        let field = |key: &str| device[key].as_str().map(clean).unwrap_or_default();
+        let kind = field("device_type");
+        if device["ip"] == scan["gateway"]
+            || !["InternetGateway", "AccessPoint", "WFADevice"].iter().any(|k| kind.contains(k))
+        {
+            continue;
+        }
+        let names = format!("{} {} {}", field("manufacturer"), field("model_name"), field("model_number"));
+        let brand = Brand::ALL.into_iter().find(|brand| brand.is_named_in(&names)).map(Brand::name);
+        let Some(maker) = brand.or_else(|| maker_in(&names)).filter(|maker| *maker != OTHER) else { continue };
+        let model =
+            pattern_of(maker).and_then(|p| p.find_iter(&names).map(|m| m.as_str()).find(|m| !SPEEDS.contains(m)));
+        all.extend(known(maker, model));
+    }
+    let mut seen = BTreeSet::new();
+    all.retain(|its| seen.insert(its.name.clone()));
+    all
 }
 
 /// The maker and model of a page's title that is nothing but a model of the list, such as
@@ -3899,111 +4116,9 @@ mod tests {
         assert_eq!(maker_in("Bazte 5"), None);
     }
 
-    /// What's wrong with a catalogue. Only what was read somewhere, and only in fixed words,
-    /// because a small model learns from it and a report may show it.
-    fn wrong_in(text: &str) -> Result<(), String> {
-        const LIGHTS: [&str; 10] =
-            ["fault", "power", "system", "status", "pon", "los", "auth", "line", "internet", "signal"];
-        const COLOURS: [&str; 4] = ["green", "blue", "red", "white"];
-        const MEANS: [&str; 25] = [
-            "blocked by the company",
-            "cannot send light",
-            "fault in the box",
-            "new software going in",
-            "no cable to the line",
-            "no internet",
-            "no internet, or no cable to the line",
-            "no light",
-            "no light, or no fibre",
-            "no light, or too weak",
-            "no light, too weak or no fibre",
-            "no mobile network",
-            "no power",
-            "no power, or a fault in the box",
-            "no signal on the phone line",
-            "no signal, a weak one, or no SIM card",
-            "no signal, or no SIM card",
-            "not signed in to the company",
-            "not signed in to the company, or no light",
-            "signing in to the company",
-            "SIM card not read, or PIN missing",
-            "starting",
-            "starting, or no internet",
-            "weak signal",
-            "Wi-Fi is off",
-        ];
-        let state = r"(?:off|(?:stays on|blinks|blinks slowly|blinks quickly)(?: (?:green|blue|red|white|orange|yellow|purple|cyan))?)";
-        let states = Regex::new(&format!("^{state}(?: or {state})*$")).unwrap();
-        let sign = Regex::new(&format!("^(.+?) {state}$")).unwrap();
-        let entries = read_catalogue(text)?;
-        let (mut ids, mut models) = (BTreeSet::new(), BTreeSet::new());
-        for e in &entries {
-            let wrong = |what: &str| Err(format!("{}: {what}", e.id));
-            if !re!(r"^[a-z0-9]+(?:_[a-z0-9]+)+$").is_match(&e.id) || !ids.insert(e.id.clone()) {
-                return wrong("its id");
-            }
-            if e.sources.is_empty() || !e.sources.iter().all(|s| re!(r"^https://[a-z0-9.-]+\.[a-z]+/\S+$").is_match(s))
-            {
-                return wrong("no source");
-            }
-            if !re!(r"^20\d\d-[01]\d-[0-3]\d$").is_match(&e.read) {
-                return wrong("the day it was read");
-            }
-            if !["fibre_box", "router", "sim_router"].contains(&e.kind.as_str()) {
-                return wrong("its kind");
-            }
-            let Some(pattern) = pattern_of(&e.maker) else { return wrong("its maker") };
-            if e.models.is_empty() {
-                return wrong("no model");
-            }
-            for model in &e.models {
-                if pattern.find(model).is_none_or(|m| m.as_str() != model) {
-                    return wrong(&format!("{model} isn't in MODELS"));
-                }
-                if !models.insert((e.maker.clone(), plain_model(model))) {
-                    return wrong(&format!("{model} is there twice"));
-                }
-            }
-            if e.starts_s.is_some_and(|s| !(10..=600).contains(&s)) {
-                return wrong("its start");
-            }
-            let mut seen = BTreeSet::new();
-            for light in &e.lights {
-                if !LIGHTS.contains(&light.is.as_str()) || !seen.insert(&light.is) || light.label.as_deref() == Some("")
-                {
-                    return wrong("a light");
-                }
-                if light.colour.as_deref().is_some_and(|c| !COLOURS.contains(&c)) {
-                    return wrong("a colour");
-                }
-                let both = [&light.good, &light.bad];
-                if both.iter().any(|s| s.as_deref().is_some_and(|s| !states.is_match(s))) {
-                    return wrong("a light's state");
-                }
-                if light.bad.is_some() != light.means.is_some() || light.good.is_some() && light.good == light.bad {
-                    return wrong("good and bad");
-                }
-            }
-            for fault in &e.faults {
-                for one in fault.lights.split(" and ") {
-                    let named = sign.captures(one).map(|c| c[1].to_string());
-                    let is = |l: &Light| named.as_deref() == Some(l.label.as_deref().unwrap_or("light"));
-                    if !e.lights.iter().any(is) {
-                        return wrong("a fault of a light that it doesn't have");
-                    }
-                }
-            }
-            let mut means = e.lights.iter().filter_map(|l| l.means.as_ref()).chain(e.faults.iter().map(|f| &f.means));
-            if let Some(unknown) = means.find(|m| !MEANS.contains(&m.as_str())) {
-                return wrong(unknown);
-            }
-        }
-        Ok(())
-    }
-
     #[test]
     fn every_entry_has_a_source_and_only_known_words() {
-        assert_eq!(wrong_in(CATALOGUE), Ok(()));
+        assert_eq!(check_pack(CATALOGUE), Ok(()));
         assert!(catalogue().len() >= 100, "{}", catalogue().len());
         for maker in makers() {
             assert!(maker == OTHER || catalogue().iter().any(|e| e.maker == maker), "{maker}");
@@ -4015,7 +4130,7 @@ mod tests {
              "lights": [{"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light"}],
              "starts_s": null, "faults": [{"lights": "LOS stays on", "means": "cannot send light"}],
              "sources": ["https://www.example.com/f660"], "read": "2027-01-01"}]});
-        assert_eq!(wrong_in(&good.to_string()), Ok(()));
+        assert_eq!(check_pack(&good.to_string()), Ok(()));
         for (place, bad) in [
             ("/format", json!(2)),
             ("/routers/0/id", json!("ZTE F660")),
@@ -4033,6 +4148,7 @@ mod tests {
             ("/routers/0/read", json!("today")),
             ("/routers/0/lights/0/is", json!("lamp")),
             ("/routers/0/lights/0/label", json!("")),
+            ("/routers/0/lights/0/label", json!("Call 0770123")),
             ("/routers/0/lights/0/colour", json!("reddish")),
             ("/routers/0/lights/0/good", json!("fine")),
             ("/routers/0/lights/0/good", json!("blinks")),
@@ -4044,18 +4160,108 @@ mod tests {
         ] {
             let mut file = good.clone();
             *file.pointer_mut(place).unwrap() = bad.clone();
-            assert!(wrong_in(&file.to_string()).is_err(), "{place} {bad}");
+            assert!(check_pack(&file.to_string()).is_err(), "{place} {bad}");
         }
         for (two, why) in [("zte_f660", "one id twice"), ("zte_f660_b", "one model twice")] {
             let mut file = good.clone();
             let mut again = file["routers"][0].clone();
             again["id"] = json!(two);
             file["routers"].as_array_mut().unwrap().push(again);
-            assert!(wrong_in(&file.to_string()).is_err(), "{why}");
+            assert!(check_pack(&file.to_string()).is_err(), "{why}");
         }
         let mut more = good.clone();
         more["routers"][0]["common_in_iraq"] = json!(true);
-        assert!(wrong_in(&more.to_string()).is_err(), "a field that nobody knows");
+        assert!(check_pack(&more.to_string()).is_err(), "a field that nobody knows");
+    }
+
+    /// The files in data/packs, which the app loads for the routers of a network: made from the catalogue, never by
+    /// hand. After a change of it: WRITE_PACKS=1 cargo test the_packs_hold_the_catalogue
+    #[test]
+    fn the_packs_hold_the_catalogue() {
+        use sha2::{Digest, Sha256};
+        let all: Value = serde_json::from_str(CATALOGUE).unwrap();
+        let all = all["routers"].as_array().unwrap();
+        let (mut files, mut packs) = (std::collections::BTreeMap::new(), Vec::new());
+        let mut add = |maker: &str, models: Vec<String>, name: String, routers: Vec<&Value>| {
+            let text = format!("{}\n", json!({"format": 1, "routers": routers}));
+            assert_eq!(check_pack(&text), Ok(()));
+            let sha: String = Sha256::digest(&text).iter().map(|b| format!("{b:02x}")).collect();
+            packs.push(json!({"maker": maker, "models": models, "file": name, "size": text.len(), "sha256": sha}));
+            assert!(files.insert(name.clone(), text).is_none(), "{name} twice");
+        };
+        for (e, its) in catalogue().iter().zip(all) {
+            let models = e.models.iter().map(|model| plain_model(model)).collect();
+            add(&e.maker, models, format!("{}.json", e.id), vec![its]);
+        }
+        for maker in makers().into_iter().filter(|maker| *maker != OTHER).collect::<BTreeSet<_>>() {
+            let plain = maker.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "");
+            add(maker, vec![], format!("all_{plain}.json"), all.iter().filter(|e| e["maker"] == maker).collect());
+        }
+        let lines: Vec<String> = packs.iter().map(|pack| format!("  {pack}")).collect();
+        files.insert("index.json".into(), format!("{{\"format\": 1, \"packs\": [\n{}\n]}}\n", lines.join(",\n")));
+
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/packs");
+        if std::env::var_os("WRITE_PACKS").is_some() {
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            files.iter().for_each(|(name, text)| std::fs::write(folder.join(name), text).unwrap());
+        }
+        let there: BTreeSet<String> =
+            std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(there, files.keys().cloned().collect());
+        for (name, text) in files {
+            // Git may give a Windows computer other line ends.
+            let found = std::fs::read_to_string(folder.join(&name)).unwrap().replace("\r\n", "\n");
+            assert!(found == text, "{name}: write the packs again");
+        }
+    }
+
+    #[test]
+    fn which_routers_are_in_a_network() {
+        let upnp = |ip: &str, kind: &str, maker: &str, model: &str| {
+            json!({"ip": ip, "device_type": format!("urn:schemas-upnp-org:device:{kind}:1"), "manufacturer": maker,
+                   "model_name": model, "model_number": null, "friendly_name": "Ammar's"})
+        };
+        let mut scan = json!({
+            "gateway": "192.168.1.1",
+            "router": {"brand": "Tenda", "maker": "Tenda", "model": "AC10 v3", "certain": true},
+            "upnp_devices": [
+                upnp("192.168.1.1", "InternetGatewayDevice", "Tenda", "AC10"),
+                upnp("192.168.1.9", "InternetGatewayDevice", "Huawei Technologies", "HG8145V5"),
+                upnp("192.168.1.9", "WANDevice", "Huawei Technologies", "HG8145V5"),
+                upnp("192.168.1.7", "WFADevice", "TP-Link", "Repeater"),
+                upnp("192.168.1.8", "MediaRenderer", "Xiaomi", "Mi TV"),
+                upnp("192.168.1.6", "InternetGatewayDevice", "Somebody", "X1"),
+            ],
+        });
+        let names = |scan: &Value| in_network(scan).into_iter().map(|its| its.name).collect::<Vec<_>>();
+        assert_eq!(names(&scan), ["Tenda AC10 v3", "Huawei HG8145V5", "TP-Link"]);
+        assert_eq!(in_network(&scan)[0].model.as_deref(), Some("AC10"));
+        scan["router"] = Value::Null;
+        assert_eq!(names(&scan), ["Huawei HG8145V5", "TP-Link"]);
+        assert!(in_network(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_loaded_pack_counts_before_the_built_in_list() {
+        let _alone = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
+        let its = json!({"maker": "Linksys", "model": "WRT1900"});
+        let before = facts(&json!({"maker": "Linksys", "model": "no such one"}));
+        assert!(before.is_none());
+        let pack = |label: &str| {
+            json!({"format": 1, "routers": [{"id": "linksys_wrt1900", "maker": "Linksys", "models": ["WRT1900"],
+                "kind": "router", "lights": [{"is": "internet", "label": label, "colour": null, "good": "stays on",
+                "bad": "off", "means": "no internet"}], "starts_s": null, "faults": [],
+                "sources": ["https://www.example.com/x"], "read": "2027-01-01"}]})
+            .to_string()
+        };
+        assert_eq!(check_pack(&pack("INET")), Ok(()));
+        use_packs(&["{", &pack("INET")]);
+        assert_eq!(facts(&its).unwrap().label("internet"), Some("INET"));
+        use_packs(&[&pack("Call us: 0770")]);
+        assert!(facts(&its).is_none_or(|known| known.label("internet") != Some("Call us: 0770")));
+        use_packs(&[]);
+        assert!(facts(&json!({"maker": "Huawei", "model": "EG8145V5"})).is_some());
     }
 
     #[test]

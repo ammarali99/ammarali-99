@@ -105,7 +105,7 @@ class Engine {
     this.gone = new Promise((done) => this.program.on("exit", done));
     this.ready = new Promise((ready) => createInterface({ input: this.program.stdout }).on("line", (line) => {
       const at = line.indexOf("{");
-      const said = at < 0 ? {} : JSON.parse(line.slice(at));
+      const said = at < 0 || (this.ended && !line.endsWith("}")) ? {} : JSON.parse(line.slice(at)); // A killed one can stop in the middle of a line.
       if (said.ready) { ready(); }
       if (said.call) { this.calls.push(said.call); }
       if (said.router) { this.router.push(said.router); }
@@ -129,7 +129,7 @@ class Engine {
     throw new Error(`the engine didn't say it: ${test} ${this.errors.slice(-400)}`);
   }
   done(from = 0) { return this.until((e) => e.type === "state" && !e.busy && e.report, from); }
-  async kill() { this.program.kill("SIGKILL"); await this.gone; running.delete(this); }
+  async kill() { this.ended = true; this.program.kill("SIGKILL"); await this.gone; running.delete(this); }
 }
 
 /** `slow`: so many milliseconds pass before the engine hears a tap, as on a busy phone. */
@@ -153,7 +153,13 @@ async function open(facts, { folder, server, welcomed = true, lang, size = [360,
     await (await context.newCDPSession(p)).send("Page.setFontSizes", { fontSizes: { standard: font } });
   }
   await p.goto(HOME);
-  p.key = (k) => p.click(`[data-k="${k}"]`);
+  p.key = async (k) => {
+    if (["big-auto", "big-main", "big-message"].includes(k) && !await p.locator(`[data-k="${k}"]`).count() && await p.locator('[data-k="big-ways"]').count()) { // It stands behind "Fix it", with the other ways.
+      await p.click('[data-k="big-ways"]');
+    }
+    const among = k === "big-main" ? ["big-main", "second-restart", "second-visit", "second-repair", "second-guide"] : k === "big-message" ? [k, "second-message"] : [k];
+    return p.locator(among.map((one) => `[data-k="${one}"]`).join(", ")).first().click();
+  };
   p.says = (text) => p.waitForFunction((x) => [...document.querySelectorAll("dialog[open] h1, main:not([hidden]) h1")].some((h) => h.textContent.replaceAll("\u2060", "").includes(x)), text, { timeout: 30000 });
   p.panel = () => p.innerText("#panel");
   p.end = async () => { await engine.kill(); await context.close(); };
@@ -197,8 +203,9 @@ async function readyToRestart(facts, options) {
   assert((await p.textContent('[data-k="second-restart"]')).includes(RESTART), "also before the next answer");
   await sleep(1600); // Two taps in a row count as one.
   await p.key("answer-others-unknown");
-  await p.waitForSelector('#panel [data-k="big-main"]');
-  assert((await p.textContent('[data-k="big-main"]')).includes(RESTART));
+  await p.waitForSelector('#panel [data-k="big-ways"]');
+  await p.key("big-ways");
+  assert((await p.textContent('[data-k="second-restart"]')).includes(RESTART));
   return p;
 }
 async function restart(p, password, more = async () => {}) {
@@ -224,7 +231,7 @@ async function offered(facts) {
     await p.key("answer-light-fine");
     await p.says(COMPANY);
   }
-  await p.waitForSelector('[data-k="big-auto"]:enabled');
+  await p.waitForSelector('[data-k="big-ways"]:enabled');
   return p;
 }
 const runs = (p, from) => p.engine.events.slice(from).filter((e) => e.type === "run").map((e) => e.run);
@@ -266,7 +273,7 @@ const TROUBLES = [["slow", "The app saw nothing slow just now"], ["some", "The i
 /** The heading, what to try next, "?" if that's only a guess, and the button or the answers. */
 const seen = (p) => p.evaluate(() => {
   const text = (n) => (n ? n.textContent.replaceAll("\u2060", "").replace(/[\u2068\u2069]/g, "") : null), one = (s) => document.querySelector(`#panel ${s}`);
-  const next = one(".next"), own = one('[data-k="next"]'), answers = [...document.querySelectorAll("#panel .answers button")], bigs = document.querySelectorAll('#panel .big:not([data-k="big-auto"])'); // The auto fix has tests of its own.
+  const next = one(".next"), own = one('[data-k="next"]'), answers = [...document.querySelectorAll("#panel .answers button")], bigs = document.querySelectorAll('#panel .big:not([data-k="big-ways"])'); // The auto fix has tests of its own.
   const button = answers.length ? answers.map(text).join(" / ") : bigs.length === 1 ? text(bigs[0]) : `${bigs.length} big buttons`;
   const step = next ? text(next.querySelector("h2")) : own ? text(one("#asked")) || button : null;
   return [text(one("h1")), step && next && /Perhaps/.test(text(next.querySelector(".group"))) ? `${step}?` : step, button];
@@ -274,7 +281,16 @@ const seen = (p) => p.evaluate(() => {
 async function sees(p, ...expected) {
   await p.waitForFunction((title) => document.querySelector("#panel h1").textContent.replaceAll("\u2060", "") === title, expected[0], { timeout: 30000 }).catch(() => {});
   await sleep(100);
-  assert.deepEqual(await seen(p), expected);
+  const found = await seen(p), behind = { [STEPS]: "second-guide", [LETTER]: "second-message" }[expected.at(-1)];
+  if (behind && found[2] === "0 big buttons") { // All that's left to do stands behind "Fix it", with the other ways.
+    assert.deepEqual([found[0], found[1]], [expected[0], null]);
+    await p.key("big-ways");
+    assert.equal(await p.locator(`#panel [data-k="${behind}"]`).count(), 1, behind);
+    assert.deepEqual(await p.locator("#panel .next h2").allTextContents(), expected[1] ? [expected[1]] : []);
+    await p.keyboard.press("Escape");
+  } else {
+    assert.deepEqual(found, expected);
+  }
   const words = await p.panel();
   assert(!OTHER.en.test(words) && !/smart|\bAI\b/i.test(words), words);
   const step = expected[1];
@@ -293,7 +309,7 @@ async function checksAgain(p, facts) {
 }
 /** Goes to the phone's settings and comes back. */
 async function visits(p, facts) {
-  await p.click('#panel .big:not([data-k="big-auto"])');
+  await p.click('#panel .big:not([data-k="big-ways"])');
   await p.click("dialog .big");
   await p.engine.until((e) => e.waiting && !e.told);
   await sleep(150);
@@ -332,7 +348,7 @@ async function theDayAfter(server) {
   await p.waitForSelector("text=كان في الإنترنت عندك مشكلة");
   await p.key("helped-paid");
   await p.key("share-case");
-  await p.says("هل تساعد زاجل على التعلم؟");
+  await p.says("هل تساعد التطبيق على التعلم؟");
   return p;
 }
 const help = (p) => p.evaluate(() => state.help);
@@ -373,7 +389,7 @@ async function everyWord(p, lang) {
     await p.click(`#at-${place}`);
     await look(place);
     await p.keyboard.press("Escape");
-    await p.waitForFunction(() => !document.querySelector("dialog").open);
+    await p.waitForFunction(() => !view);
   }
   for (const { finding_id: id, steps, rule_id, button } of p.state.report.problems) {
     await p.evaluate((x) => go("problem", { id: x }), id);
@@ -416,14 +432,14 @@ const TESTS = {
     const p = await open(phone({ stage_ms: 300 }), { welcomed: false, calm: false, slow: 400 });
     assert.equal(await p.getAttribute("html", "dir"), "rtl");
     await p.key("ar");
-    await p.says("هذا زاجل");
+    await p.says("شبكتك، مرسومة بالضوء");
     await p.evaluate(() => { window.titles = []; new MutationObserver(() => { const h = document.querySelector("#panel h1"); if (h && !welcoming() && h.textContent !== window.titles.at(-1)) { window.titles.push(h.textContent); } }).observe(document.querySelector("#panel"), { childList: true, subtree: true }); });
     await p.key("big-main");
     await p.says(FINE);
     const titles = await p.evaluate(() => window.titles);
     // From the tap until the engine's first word: something happens, and nothing is claimed yet. Then every step of the check,
     // one after the other, and the result.
-    assert.deepEqual(titles, ["لحظة من فضلك…", "يبدأ زاجل من هاتفك", "الآن ينظر حوله في شبكتك", "الآن يستمع إلى الواي فاي", "الآن يطير إلى الإنترنت", "الآن يسأل الراوتر", "عاد زاجل", FINE]);
+    assert.deepEqual(titles, ["لحظة من فضلك…", "نبدأ من هاتفك", "نبحث من حولك", "نستمع إلى الواي فاي", "نخرج إلى الإنترنت", "نسأل الراوتر", "نجمع كل شيء", FINE]);
     return p;
   },
   async "take me there: solved, and it's in the history without an undo"() {
@@ -572,15 +588,15 @@ const TESTS = {
   async "the app is killed in a check, and the settings stay"() {
     const old = await open(phone({ validated: false, stage_ms: 500 }, DOWN));
     await old.key("nav-more");
-    await old.click('[data-k$="-dark"]');
+    await old.click('[data-k$="-tree"]');
     await old.click('[data-k$="-en"]');
-    await old.engine.until((e) => e.type === "state" && e.settings.lang === "en" && e.settings.look === "dark");
+    await old.engine.until((e) => e.type === "state" && e.settings.lang === "en" && e.settings.look === "tree");
     await old.key("nav-home");
     await old.key("big-check");
     await sleep(700);
     await old.end();
     const p = await open(STORIES["the line is down"][0], { folder: old.engine.folder });
-    assert.deepEqual([await p.getAttribute("html", "data-look"), await p.getAttribute("html", "dir")], ["dark", "ltr"]);
+    assert.deepEqual(await p.evaluate(() => [layout(), document.documentElement.dir]), ["tree", "ltr"]);
     await p.key("big-check");
     await p.says("No internet reaches your router");
     await p.key("share");
@@ -650,7 +666,7 @@ const TESTS = {
     const p = await checked(STORIES["the line is down"][0]);
     p.engine.away(phone(MOBILE));
     await p.says("هاتفك يقول إن الإنترنت يعمل");
-    assert(await p.locator("#break.off").count());
+    assert.equal(await p.locator("#at-break:visible, [data-k=big-ways]").count(), 0);
     assert.notEqual(await p.getAttribute("#at-company", "data-value"), "bad");
     p.engine.away(p.engine.facts);
     await p.says(LINE);
@@ -939,9 +955,11 @@ const TESTS = {
     await p.waitForSelector("#panel .next");
     for (const words of [/ربما:[^]*السلك/, /ربما:[^]*شركة الإنترنت/, /لم يبقَ شيء نجربه هنا/]) {
       p.state = await p.evaluate(() => state);
+      if (!await p.locator("#panel .next").count()) { await p.key("big-ways"); }
       const [, way, text] = await next(p);
       assert.equal(way, "rtl");
       assert.match(text, words);
+      if (await p.locator('[data-k="close"]').count()) { await p.keyboard.press("Escape"); }
       await everyWord(p, "ar");
       const from = p.engine.events.length;
       p.engine.write({ do: "check" });
@@ -983,7 +1001,7 @@ const TESTS = {
     await sees(p, "A Wi-Fi you used before is in sight", null, "It says wrong password / It tries and gives up / It joins and drops");
     await visits(p, out);
     await sees(p, "A Wi-Fi you used before is in sight", null, "It says wrong password / It tries and gives up / It joins and drops");
-    await p.click('#panel .big:not([data-k="big-auto"])'); // Try again.
+    await p.click('#panel .big:not([data-k="big-ways"])'); // Try again.
     await p.click("dialog .big");
     await sleep(300);
     p.engine.away(phone({ ...SEEN, wifi: { ssid: "MyHome" }, networks: around }));
@@ -1157,7 +1175,7 @@ const TESTS = {
     await p.engine.until((e) => e.type === "error");
     assert.equal(p.state.help, null);
     await p.key("nav-more");
-    assert(!/زاجل على التعلم|خادمنا/.test(await p.innerText("#page")));
+    assert(!/التطبيق على التعلم|خادمنا/.test(await p.innerText("#page")));
     return p;
   },
   async "restart the router: no help, then the light, and not a third time today"() {
@@ -1394,7 +1412,7 @@ const TESTS = {
     assert.equal(await p.locator('dialog input, [data-k="second-without"]').count(), 0);
     await p.click("dialog .second");
     await p.engine.done(from);
-    await p.waitForSelector('[data-k="big-auto"]:enabled');
+    await p.waitForSelector('[data-k="big-ways"]:enabled');
     assert.equal(runs(p, from).length, 0, "no means that nothing starts");
     const again = p.engine.events.length;
     await p.key("big-auto");
@@ -1462,7 +1480,7 @@ const TESTS = {
     // Another day, the same phone: a fault. The rule would check everything first.
     const q = await checked(merge(stuck({}, false), STRONG), { folder });
     await q.key("answer-light-fine");
-    await q.waitForSelector('[data-k="big-auto"]:enabled');
+    await q.waitForSelector('[data-k="big-ways"]:enabled');
     const from = q.engine.events.length;
     await q.key("big-auto");
     await q.says("هل تريد بدء الإصلاح التلقائي؟");
@@ -1490,7 +1508,7 @@ const TESTS = {
     await p.end();
     const q = await checked(merge(stuck({}, false), { ...STRONG, thinks: null }), { folder });
     await q.key("answer-light-fine");
-    await q.waitForSelector('[data-k="big-auto"]:enabled');
+    await q.waitForSelector('[data-k="big-ways"]:enabled');
     const from = q.engine.events.length;
     await q.key("big-auto");
     await q.says("هل تريد بدء الإصلاح التلقائي؟");
@@ -1517,7 +1535,7 @@ const TESTS = {
   async "auto fix: isn't offered where the app can't do anything"() {
     for (const name of ["airplane mode", "sign-in page", "the phone keeps the app offline", "address from another network", "too far from a silent router", "Private DNS is broken", "the hotspot of another phone", "healthy"]) {
       const p = await checked(STORIES[name][0]);
-      assert.equal(await p.locator('[data-k="big-auto"]').count(), 0, name);
+      assert.equal(await p.locator('[data-k="big-ways"]').count(), 0, name);
       assert.deepEqual(p.wrong, []);
       await p.end();
     }
@@ -1538,10 +1556,10 @@ for (const [name, [facts, title, place, what]] of Object.entries(STORIES)) {
     const p = await checked(facts), seen = await p.innerText("#panel h1"), sub = await p.locator("#panel h1 + h2").allInnerTexts();
     assert(seen.replaceAll("\u2060", "").includes(title), seen);
     assert.deepEqual([sub.length, sub.every((s) => s.includes(what))], [what ? 1 : 0, true], sub.join());
-    const mark = await p.evaluate(() => (document.querySelector("#break").classList.contains("off") ? "" : faultOf(way())));
+    const mark = await p.evaluate(() => (broken() && faultOf(way()) || ""));
     assert.equal(mark, place);
-    const bigs = await p.locator('#panel .big:not([data-k="big-auto"])').count(), answers = await p.locator("#panel .answers button").count();
-    assert(answers ? answers > 1 && bigs <= 1 : bigs === 1, "one thing to do, or one question");
+    const bigs = await p.locator('#panel .big:not([data-k="big-ways"])').count(), answers = await p.locator("#panel .answers button").count();
+    assert(answers ? answers > 1 && bigs <= 1 : bigs === 1 || !bigs && await p.locator('[data-k="big-ways"]').count() === 1, "one thing to do, or one question");
     if (title === FINE) {
       assert.equal(await p.locator("#panel .note, #stops .bad").count(), 0, "calm");
     }
@@ -1562,7 +1580,7 @@ for (const lang of ["ar", "en"]) {
 
 let failed = 0;
 const only = process.env.ONLY || process.argv[3] || "";
-const waiting = Object.entries(TESTS).filter(([name]) => name.includes(only));
+const waiting = Object.entries(TESTS).filter(([name]) => only.split("|").some((part) => name.includes(part)));
 await Promise.all(Array.from({ length: 8 }, async () => {
   for (let next = waiting.shift(); next; next = waiting.shift()) {
     const [name, run] = next;

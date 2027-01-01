@@ -24,9 +24,11 @@
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.9.0
+//! VERSION: 0.10.0
 //!
 //! CHANGELOG
+//! 0.10.0 -- On a phone: each check notes which routers it saw. A7 then loads what is known about exactly
+//!          these models in the background, and after a month without a router its file goes.
 //! 0.9.0 -- Three signs from earlier checks: the router has moved, was reset, or its line cuts out often.
 //!          What a person said about others and about the bill counts for the next check too. The auto
 //!          fix can change the Wi-Fi channel, under the same yes.
@@ -355,6 +357,7 @@ pub struct Manager {
     results: Mutex<Value>,
     /// Something the customer should know since the app started.
     notice: Mutex<Option<Text>>,
+    knowing: Knowing,
     helping: Helping,
     advising: Advising,
     running: Running,
@@ -460,6 +463,7 @@ impl Manager {
             answer: Mutex::new(None),
             results: Mutex::new(json!({})),
             notice: Mutex::new(None),
+            knowing: Knowing::default(),
             helping: Helping::default(),
             advising: Advising::default(),
             running: Running::default(),
@@ -1438,6 +1442,7 @@ impl Manager {
             "logins": logins,
             "help": self.aside(|| self.help_for_page(&cache)),
             "ai": self.aside(|| self.ai_for_page(&cache)),
+            "routers": self.aside(|| self.routers_for_page(&cache)),
             "run": self.aside(|| self.run_for_page(&cache)),
             "isp": self.aside(|| self.company_for_page(&cache)),
         }))
@@ -1455,7 +1460,7 @@ impl Manager {
         if self.on_phone() {
             settings["check_every_hours"] = json!(0);
             settings["welcomed"] = json!(saved["welcomed"] == true);
-            settings["look"] = json!(one_of("look", &["auto", "light", "dark"]).unwrap_or("auto"));
+            settings["look"] = json!(one_of("look", &["around", "tree"]).unwrap_or("around"));
         }
         settings
     }
@@ -1620,6 +1625,7 @@ impl Manager {
             "forget_router" if self.on_phone() => self.forget_router(),
             "share" | "case_answer" | "case_drop" if self.on_phone() => self.help_command(command),
             "ai" if self.on_phone() => self.ai_command(command),
+            "routers" if self.on_phone() => self.routers_command(command),
             "auto" if self.on_phone() => self.auto_fix(word("finding_id")),
             "isp" if self.on_phone() => self.company_command(command),
             "close_notice" => {
@@ -1685,6 +1691,7 @@ impl Manager {
 
     /// The report on the latest check was written, after a check or an answer.
     fn after_report(&self, scan_id: i64) {
+        self.aside(|| self.routers_after_report(scan_id));
         self.aside(|| self.help_after_report(scan_id));
         self.aside(|| self.ai_after_report(scan_id));
     }
@@ -1700,6 +1707,7 @@ impl Manager {
 
     /// The app has started. Called once.
     pub fn start_helpers(self: &Arc<Self>) {
+        self.aside(|| self.start_knowing());
         self.aside(|| self.start_helping());
         self.aside(|| self.start_thinking());
     }
@@ -1713,6 +1721,126 @@ impl Manager {
     /// The app is on the screen again.
     pub fn back(&self) {
         self.aside(|| self.go_on_with_model());
+    }
+}
+
+// ---- What is known about the routers of this network (A7's packs) ----
+// A check says which routers there are. What is known about exactly these is loaded in the background, and
+// goes again a month after the last check that saw the router. A2's words, AI1 and the page use it.
+
+#[derive(Default)]
+struct Knowing {
+    /// Wakes the thread that loads.
+    bell: Mutex<Option<Sender<()>>>,
+    /// Held while `ROUTERS` is read, changed and saved.
+    noting: Mutex<()>,
+}
+
+/// Its name in A6.
+const ROUTERS: &str = "routers";
+
+impl Manager {
+    fn known_routers(cache: &Cache) -> Result<packs::Kept, String> {
+        Ok(cache.kept(ROUTERS)?.and_then(|kept| serde_json::from_value(kept).ok()).unwrap_or_default())
+    }
+
+    fn note_routers(&self, change: impl FnOnce(&mut packs::Kept)) -> Result<(), String> {
+        let _alone = locked(&self.knowing.noting);
+        let cache = self.cache()?;
+        let before = Manager::known_routers(&cache)?;
+        let mut kept = before.clone();
+        change(&mut kept);
+        if kept != before {
+            cache.keep(ROUTERS, &json!(kept))?;
+        }
+        if kept.texts() != before.texts() {
+            router::use_packs(&kept.texts());
+        }
+        Ok(())
+    }
+
+    /// Takes what was loaded earlier, and starts the thread that loads what's missing.
+    fn start_knowing(self: &Arc<Self>) -> Result<(), String> {
+        let kept = Manager::known_routers(&self.cache()?)?;
+        if !kept.texts().is_empty() {
+            router::use_packs(&kept.texts());
+        }
+        let (bell, rings) = channel();
+        *locked(&self.knowing.bell) = Some(bell);
+        let manager = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            while rings.recv().is_ok() {
+                rings.try_iter().for_each(drop);
+                let Some(manager) = manager.upgrade() else { return };
+                manager.aside(|| {
+                    manager.wait_until_free();
+                    manager.load_packs()
+                });
+            }
+        });
+        Ok(())
+    }
+
+    fn load_packs(&self) -> Result<(), String> {
+        let cache = self.cache()?;
+        let (mut kept, scan) = (Manager::known_routers(&cache)?, cache.scans(1)?.pop());
+        let proxy = scan.and_then(|s| a1_discovery::probes::proxy_for("https", &s.discovery["system_proxy_config"]));
+        let homes = packs::homes(&self.folder);
+        let still = || Manager::known_routers(&cache).is_ok_and(|kept| !kept.off);
+        // Silent without internet: the next check tries again.
+        if kept.load(&homes, proxy.as_deref(), self.machine.now(), &router::check_pack, &still) == Ok(true) {
+            self.note_routers(|now| now.take(kept))?;
+            let routers = self.routers_for_page(&cache)?;
+            self.show(json!({"type": "routers", "routers": routers}));
+        }
+        Ok(())
+    }
+
+    fn routers_after_report(&self, scan_id: i64) -> Result<(), String> {
+        let Some(scan) = self.cache()?.scan(scan_id)? else { return Ok(()) };
+        let seen: Vec<_> =
+            router::in_network(&scan.discovery).into_iter().map(|its| (its.maker, its.model, its.name)).collect();
+        self.note_routers(|kept| kept.saw(&seen, self.machine.now()))?;
+        if scan.discovery["internet"]["reachable"] == true {
+            self.ring_for_packs();
+        }
+        Ok(())
+    }
+
+    fn ring_for_packs(&self) {
+        if let Some(bell) = &*locked(&self.knowing.bell) {
+            let _ = bell.send(());
+        }
+    }
+
+    /// The command "routers": `what` is "on" or "off".
+    fn routers_command(&self, command: &Value) -> Done {
+        let on = match command["what"].as_str() {
+            Some("on") => true,
+            Some("off") => false,
+            _ => return Err(format!("unknown command {} {}", command["do"], command["what"]).into()),
+        };
+        self.note_routers(|kept| kept.switch(on))?;
+        if on {
+            self.ring_for_packs();
+        }
+        Ok(())
+    }
+
+    /// `routers` in the state: whether the app loads anything, each router that it saw in the last month and what
+    /// is there for it ("model", "maker" or null), and what is known about the one of the last check.
+    fn routers_for_page(&self, cache: &Cache) -> Result<Value, String> {
+        let kept = Manager::known_routers(cache)?;
+        let one = |its: &packs::Router| {
+            let has = its.pack.as_ref().map(|pack| if pack.exact { "model" } else { "maker" });
+            json!({"name": its.name, "last": its.last, "has": has})
+        };
+        let scan = cache.scans(1)?.pop().map(|scan| scan.discovery).unwrap_or_default();
+        let facts = router::facts(&scan["router"]).map(|its| {
+            let name = format!("{} {}", its.maker, scan["router"]["model"].as_str().unwrap_or_default());
+            json!({"name": name, "lights": its.lights, "faults": its.faults, "starts_s": its.starts_s})
+        });
+        Ok(json!({"on": !kept.off, "seen": kept.routers.values().map(one).collect::<Vec<_>>(), "facts": facts}))
     }
 }
 
@@ -3493,7 +3621,7 @@ fn keep_company(cache: &Cache, all: &mut Value, place: String, entry: Value) -> 
 // run, and only from the list that the rules made. The person loads it, in the app, if they want it.
 // Nothing needs it: no model, no answer, a strange one or a late one means that the rule picks.
 
-use a7_sync::{Trouble, model};
+use a7_sync::{Trouble, model, packs};
 
 /// What is kept of it in A6: {"id": the model that the person wanted, "want": whether it's to be loaded,
 /// "any": also over a connection that costs something, "ready": it passed its trial, "on", "why": a word
@@ -7954,6 +8082,87 @@ mod tests {
         c.tap("get");
         c.wait("ready", Value::Null);
         c.end();
+    }
+
+    /// The whole way, with the files that are really in the repository.
+    #[test]
+    fn what_is_known_about_a_router_comes_and_goes_by_itself() {
+        let _alone = router::LOADING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let web = Web::new(|request| {
+            let file = request.split(' ').nth(1)?.strip_prefix('/')?;
+            let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("data/packs").join(file));
+            reply("200 OK", text.ok()?.replace("\r\n", "\n").as_bytes())
+        });
+        let h = Helper::new("packs", None);
+        std::fs::write(h.folder.join("test-packs.txt"), format!("http://127.0.0.1:{}", web.port)).unwrap();
+        h.m.start_helpers();
+        let has = || {
+            let seen = h.m.state().unwrap()["routers"]["seen"].clone();
+            let one = |its: &Value| (its["name"].as_str().unwrap().to_string(), its["has"].clone());
+            seen.as_array().unwrap().iter().map(one).collect::<Vec<_>>()
+        };
+        let wait = |what: &[(&str, Value)]| {
+            let end = Instant::now() + Duration::from_secs(20);
+            let what: Vec<_> = what.iter().map(|(name, has)| (name.to_string(), has.clone())).collect();
+            while has() != what {
+                assert!(Instant::now() < end, "{:?}", has());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (own, maker) = (json!("model"), json!("maker"));
+
+        // An outage: the router is noted, and nothing is asked for.
+        *h.home.model.lock().unwrap() = "Archer C6";
+        h.check(false);
+        assert_eq!(has(), [("TP-Link Archer C6".into(), Value::Null)]);
+        assert!(web.got().is_empty());
+        // Internet is back: exactly this model, and nothing more.
+        h.check(true);
+        wait(&[("TP-Link Archer C6", own.clone())]);
+        let asked = web.got();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[1].starts_with("GET /tplink_archer_c6.json "));
+        assert!(!asked.concat().contains("192.168."), "{asked:?}");
+        let facts = h.m.state().unwrap()["routers"]["facts"].clone();
+        assert!(facts["lights"].as_array().is_some_and(|lights| !lights.is_empty()), "{facts}");
+        assert!(h.events.try_iter().any(|event| event["type"] == "routers"));
+
+        // Another one, which nobody has read about: everything of its maker.
+        *h.home.model.lock().unwrap() = "Archer C9999";
+        h.later(24 * 20);
+        h.check(true);
+        wait(&[("TP-Link Archer C6", own.clone()), ("TP-Link Archer C9999", maker.clone())]);
+        // The first one is gone for a month.
+        h.later(24 * 11);
+        h.check(true);
+        wait(&[("TP-Link Archer C9999", maker)]);
+        // And back.
+        *h.home.model.lock().unwrap() = "Archer C6";
+        h.check(true);
+        let end = Instant::now() + Duration::from_secs(20);
+        while has()[0].1 != own {
+            assert!(Instant::now() < end, "{:?}", has());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Switched off: the files go, and nothing is asked for any more.
+        h.says(json!({"do": "routers", "what": "off"}));
+        let state = h.m.state().unwrap();
+        assert_eq!(state["routers"]["on"], false);
+        assert!(has().iter().all(|(_, has)| has.is_null()));
+        assert!(state["routers"]["facts"].is_object(), "what the app knew from the start stays");
+        web.got();
+        h.check(true);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(web.got().is_empty());
+        h.says(json!({"do": "routers", "what": "on"}));
+        let end = Instant::now() + Duration::from_secs(20);
+        while has()[0].1 != own {
+            assert!(Instant::now() < end, "{:?}", has());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        router::use_packs(&[]);
+        h.end();
     }
 
     #[test]

@@ -110,8 +110,9 @@ WAN path, DNS, and now the deeper quality/interception picture are up.
 That's a decided, repeatedly-revisited carve-out rather than an unnoticed
 rule break. No other module gets this exception.
 
-A7 has its own two ways out, each only after the person's yes and never needed for a fix:
-sharing finished cases and fetching cards, and loading the file of a model.
+A7 has its own three ways out, never needed for a fix. Two only after the person's yes:
+sharing finished cases and fetching cards, and loading the file of a model. The third goes by
+itself (Ammar, 2027-01-02) and can be switched off: small files about the router models of this network.
 
 **Credential Manager** lives locally inside the Core Engine (not the cloud) —
 device/router login credentials, encrypted at rest, never leave the device.
@@ -147,22 +148,23 @@ running anywhere yet. The app is in `rust/`, one file per engine, the server in
 | File | Version | What it is |
 |---|---|---|
 | `a1_discovery.rs` | 0.22.2 | A1 |
-| `router.rs` | 0.6.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Knows the lights of over 120 kinds of routers from their manuals (`data/routers.json`). For A3 on a phone, with its password: looks inside, lets it connect again, changes its DNS or Wi-Fi channel and puts it back, restarts it. Only tried with pretend routers |
+| `router.rs` | 0.7.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Knows the lights of over 120 kinds of routers from their manuals (`data/routers.json`). For A3 on a phone, with its password: looks inside, lets it connect again, changes its DNS or Wi-Fi channel and puts it back, restarts it. Only tried with pretend routers |
 | `a2_rules.rs` | 0.19.0 | A2, 27 rules, and 12 more that only a phone needs. On a phone also the verdict: who is at fault, from the 84 cards in `data/cards.json` |
 | `a3_fix.rs` | 0.9.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and does five things in the router |
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
 | `a5_report.rs` | 0.9.0 | A5, English and Arabic |
 | `a6_cache.rs` | 0.10.0 | A6 |
-| `a7_sync.rs` | 0.3.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address. Also loads a model's file (`data/models.json`) |
+| `a7_sync.rs` | 0.4.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address. Also loads a model's file (`data/models.json`), and what is known about the routers of this network (`data/packs`) |
 | `ai1_advisor.rs` | 0.5.0 | AI1, only on a phone: picks the next step to try, by rules. Can ask a model for it during an auto fix |
 | `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them in the router |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
-| `phone.rs` + `phone.html` | 0.7.0 | The Android app: the same engines as one library, and the page the customer sees |
+| `phone.rs` + `phone.html` | 0.8.0 | The Android app: the same engines as one library, and the page the customer sees |
 
 **Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
-app is a small Java shell in `android/` around `phone.rs`. Its look is new: a
-pigeon flies along the wire from the phone to the router, the internet company
-and the websites, and the wire is cut where the problem is. Android lets no
+app is a small Java shell in `android/` around `phone.rs`. Its look is
+Ammar's choice "Network of sparks 2" (2027-01-01): black, the network drawn in sparks,
+only the faulty part red, blue at work, green when fixed. A tap on the red part opens
+auto fix (ready steps, then the AI by itself), do it yourself, and tell the company. Android lets no
 ordinary app change Wi-Fi, DNS, IP or proxy settings, so **a repair on a phone
 means: open the right settings screen, say what to press, check again on return
 and say honestly whether it's solved.** There is nothing to undo there. What it
@@ -214,6 +216,11 @@ phone suggests one next step at a time from a safe list, and says whom to call w
 nothing is left. Ammar chose rules written by hand over Gemma 4, which picked worse in
 two trials (`rust/tests/ai/try_model.py`). The computer's window shows neither A7, AI1 nor
 the verdict yet.
+
+**What is known about a router is loaded for it (Ammar, 2027-01-02).** After a check with internet
+A7 loads the file of exactly the router models that it saw, or that of the whole maker, from this
+repository (`data/packs`). A router that wasn't seen for a month loses its file. The built-in
+list stays for outages. See "What is loaded for a router" in `rust/README.md`.
 
 **A model on the phone.** The app can load a language model after a yes: FunctionGemma 270M,
 which we train, or Gemma 4 E2B on strong phones. It only picks the next step of an auto fix

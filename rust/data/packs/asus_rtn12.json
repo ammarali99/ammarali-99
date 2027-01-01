@@ -1,0 +1,1 @@
+{"format":1,"routers":[{"id":"asus_rtn12","maker":"ASUS","models":["RT-N12"],"kind":"router","lights":[{"is":"power","label":"Power","colour":null,"good":"stays on","bad":"off","means":"no power"}],"starts_s":null,"faults":[],"sources":["https://www.manualslib.com/manual/355070/Asus-Rt-N12.html?page=7"],"read":"2027-01-01"}]}

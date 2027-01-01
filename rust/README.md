@@ -9,18 +9,18 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.22.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.5.0, which [recognises the router](#recognising-the-router), and for A3 [does things in it](#in-the-router), and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
+| A1 Discovery | `a1_discovery.rs` v0.22.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.7.0, which [recognises the router](#recognising-the-router), and for A3 [does things in it](#in-the-router), and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
 | A2 Rule Engine | `a2_rules.rs` v0.18.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
 | A3 Fix Engine | `a3_fix.rs` v0.8.0 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
 | A5 Report Generator | `a5_report.rs` v0.8.0 | New. Explains everything in plain English and Arabic |
 | A6 Encrypted Cache | `a6_cache.rs` v0.10.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers, verdicts, finished faults and newer cards |
-| A7 Sync | `a7_sync.rs` v0.2.0 | New, only on a phone. [Learning from cases](#learning-from-cases), off until there's a server. It also loads the file of [a model](#a-model-on-the-phone) |
+| A7 Sync | `a7_sync.rs` v0.4.0 | New, only on a phone. [Learning from cases](#learning-from-cases), off until there's a server. It also loads the file of [a model](#a-model-on-the-phone) and [what is known about this router](#what-is-loaded-for-a-router) |
 | AI1 Advisor | `ai1_advisor.rs` v0.4.0 | New, only on a phone. [What to try next](#what-to-try-next), by rules written by hand. During an auto fix [a model](#a-model-on-the-phone) can pick |
 | Credential Manager | `credential_manager.rs` v0.3.0 | New. Keeps router logins. Only the phone uses them, [in the router](#in-the-router) |
 | Manager | `manager.rs` v0.8.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
-| Phone app | `phone.rs` + `phone.html` v0.6.0 | New. The same on Android |
+| Phone app | `phone.rs` + `phone.html` v0.8.0 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `data/drawings.svg`, a drawing for each step;
@@ -142,6 +142,13 @@ Hardware addresses, the firewall and the DHCP search can't be seen on Android; t
 
 **Router check.** More > Router check shows which router it is, whether the app can restart it, and the saved password's
 "Forget". It can send what the app found out as a short text.
+
+**The look.** The page is black. The network is drawn in sparks on a canvas: the phone, the router, the internet company and
+the internet, and a few devices. At a fault everything is grey and only the faulty part is red and breathes; at work it's blue,
+when all is well green, and amber for something small. A tap on the red part opens the ways to fix it: auto fix (the ready
+steps and the AI in one list), do it yourself, tell the company. Any other part shows what is known of it. Under "More" the
+person picks "Around you" or "Tree". A fibre box of its own isn't drawn, because a phone can't see one. The two fonts
+(Space Grotesk, IBM Plex Sans Arabic, both under the SIL Open Font License) are inside the page, cut down to the letters it needs.
 
 ### Restarting the router
 
@@ -408,6 +415,24 @@ the same is there. Many were read through a tool that describes the page, so a l
 look. A test refuses an entry without a source, a model that is there twice, and any word that isn't fixed. Nobody wrote down
 which of them are common in Iraq, because no source says it. How a router is restarted is in `FAMILIES`, not here.
 
+### What is loaded for a router
+
+Ammar's wish: the knowledge about a router comes by itself, only for the models that are there, and goes with them.
+
+- **What:** `data/packs` has one small file for each entry of `data/routers.json` (about 0.6 KB), one for each maker, and
+  `index.json` with their sizes and SHA-256. They are made by a test, never by hand: `WRITE_PACKS=1 cargo test the_packs_hold_the_catalogue`.
+  Without the variable the same test fails if they don't fit the catalogue any more.
+- **When:** each check notes the routers that it saw: the one that the phone uses, and any other that says over UPnP that it's a router or an
+  access point. If the internet works, A7 loads the file of exactly that model. Is there none, or is the model unknown, then that of the whole maker.
+  After 30 days without the router its file goes, and if the router comes back, the file does too. The list is asked for again after a week.
+- **From where:** the public repository on GitHub, `master` first and then the branch of the pull request (take that out of `packs::HOMES` after the merge). GitHub sees
+  which model is asked for and the phone's internet address. Unlike a case or a model this needs no yes, because nothing of the person goes out; the page says it, and it can be switched off.
+- **Why it's safe:** the app takes a file only if its SHA-256 is the one in the index and every word in it is on the app's own list
+  (`read_checked`). So a changed file could at most say something wrong about a light, never a text, an address or a command.
+- **The built-in list stays** (78 KB, 9 KB in the APK). A phone in an outage can't load anything, and that's when the app is needed.
+  So today a file brings nothing that a fresh app doesn't know. It matters for models that are added and for corrections, which now reach phones without a new app.
+- **Who uses it:** A2's words about the lights, the kind of router that AI1 and a model are told, and the page (More > What the app knows about your router).
+
 **Nothing here has been tried on a real router.** It's tested with pretend ones only. These parts are guesses: the address of
 the C80 question, that a Tenda AC's page itself holds `/login/Auth` or leads to `/main.html`, that a Tenda's model name tells
 its family, and that a page shows the firmware before the login. A wrong guess leaves a field empty or "not certain".
@@ -520,6 +545,7 @@ it on all three systems. It needs `cargo build --features self-test`, which is n
   translate. Same as the Python version.
 - `wmic` (link speed, drivers) is missing from newer Windows 11 versions; those two checks then say so.
 - SNMP isn't built.
+- On a phone A4 does nothing. What the app changes in a router, A3 puts back.
 - A4 puts DNS servers back as fixed ones, even if DHCP had supplied them: a scan doesn't record which it was. The
   servers are the same.
 - A3 doesn't have that problem: before a fix it asks the system whether the servers were typed in.

@@ -425,6 +425,7 @@
       },
     },
     forget_router() { its.saved = false; emit(state()); },
+    routers() {}, // The test itself says what comes of it.
     settings(c) { for (const k of ["lang", "check_every_hours", "welcomed", "look"]) { if (k in c) { settings[k] = c[k]; } } emit(state()); },
     close_notice() { options.notice = null; emit(state()); },
     save_report() { emit({ type: "saved", path: "network-report-2026-12-30.html" }); },

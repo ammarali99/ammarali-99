@@ -23,9 +23,11 @@
 //! If a person wants a model for the auto fix, its file is fetched with a plain request that says
 //! nothing about them. It runs on the phone, in a process of its own (`AiService.java`).
 //!
-//! VERSION: 0.7.0
+//! VERSION: 0.8.0
 //!
 //! CHANGELOG
+//! 0.8.0 -- The page has a new look: the network drawn in sparks, red where the fault is, blue at work and green
+//!          when all is well. A tap on the red part opens the ways to fix it. The lights of this router, in words.
 //! 0.7.0 -- "Something is still wrong" for who has trouble though the internet works, and the new
 //!          questions on the page. Android also tells whether battery saver or roaming is on, how much the
 //!          phone is loading, whether its mobile data works, and the time of day.
@@ -95,7 +97,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// The drawings for what a person does by hand. They go where the page has its other ones.
@@ -2288,7 +2290,10 @@ mod tests {
         app.handle(r#"{"do":"show"}"#);
         let state = wait_for(&events, "state");
         assert_eq!((&state["platform"], &state["settings"]["lang"]), (&json!("android"), &json!("ar")));
-        assert_eq!(state["settings"], json!({"lang": "ar", "check_every_hours": 0, "welcomed": false, "look": "auto"}));
+        assert_eq!(
+            state["settings"],
+            json!({"lang": "ar", "check_every_hours": 0, "welcomed": false, "look": "around"})
+        );
         assert_eq!(state["features"]["restore"], false);
         app.handle(r#"{"do":"check"}"#);
         let state = wait_for(&events, "state");

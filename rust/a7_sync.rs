@@ -22,9 +22,16 @@
 //! It also loads the file of a model for AI1 (`model`), from a public address and not from our
 //! server, and only after the person's yes for that.
 //!
-//! VERSION: 0.3.0
+//! And it loads what is known about the routers of this network (`packs`): small files from the
+//! public place where the app's code is, one for each model. That goes by itself, unless the person
+//! switched it off. The place sees which file is asked for, and this phone's internet address.
+//! Each word in such a file is checked against a fixed list, so it can't bring a text, an address or a command.
+//!
+//! VERSION: 0.4.0
 //!
 //! CHANGELOG
+//! 0.4.0 -- Loads a pack for each router model of the network, or for its whole maker, and drops
+//!          it once that router wasn't seen for 30 days.
 //! 0.3.0 -- The new signs, questions and steps as fixed words of a case. Cases of older apps, with
 //!          the rule "rules-1", still count.
 //! 0.2.0 -- Can load a model for AI1, in parts of 4 MB that go on where they stopped. data/models.json
@@ -54,7 +61,7 @@ use std::process::ExitCode;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.4.0";
 
 /// To connect, and for one request with its answer.
 const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
@@ -164,25 +171,29 @@ impl Server {
         Ok(Cards { library, by_spare: its_key > 0 })
     }
 
-    /// A new one each time, so no connection stays open and nothing is remembered: no
-    /// cookies, no redirects.
     fn client(&self) -> ureq::Agent {
-        use ureq::tls::{RootCerts, TlsConfig};
-        // As in A1: asking Android for its certificates needs a Java part of its own.
-        let roots = if cfg!(target_os = "android") { RootCerts::WebPki } else { RootCerts::PlatformVerifier };
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(CONNECT))
-            .timeout_global(Some(PATIENCE))
-            .proxy(self.proxy.as_deref().and_then(|proxy| ureq::Proxy::new(proxy).ok()))
-            .user_agent(USER_AGENT)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .max_idle_connections(0)
-            .tls_config(TlsConfig::builder().root_certs(roots).build())
-            .build()
-            .new_agent()
+        client(self.proxy.as_deref())
     }
+}
+
+/// A new one each time, so no connection stays open and nothing is remembered: no
+/// cookies, no redirects.
+fn client(proxy: Option<&str>) -> ureq::Agent {
+    use ureq::tls::{RootCerts, TlsConfig};
+    // As in A1: asking Android for its certificates needs a Java part of its own.
+    let roots = if cfg!(target_os = "android") { RootCerts::WebPki } else { RootCerts::PlatformVerifier };
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT))
+        .timeout_global(Some(PATIENCE))
+        .proxy(proxy.and_then(|proxy| ureq::Proxy::new(proxy).ok()))
+        .user_agent(USER_AGENT)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .max_idle_connections(0)
+        .tls_config(TlsConfig::builder().root_certs(roots).build())
+        .build()
+        .new_agent()
 }
 
 /// A library that one of our keys signed.
@@ -2799,6 +2810,434 @@ pub mod model {
         match fs::remove_dir_all(folder.join(FOLDER)) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("the model can't be deleted: {e}")),
             _ => Ok(()),
+        }
+    }
+}
+
+// ---- What is known about the routers of this network ----
+
+/// One small file for each router model, loaded only for the models that a check saw. If there's none for a model,
+/// the one for its whole maker comes instead. The app's own list stays the safety net: it's there in an
+/// outage, on a phone that never had internet since the app came.
+pub mod packs {
+    use super::{Trouble, client, time_in};
+    use aws_lc_rs::digest;
+    use chrono::{DateTime, TimeDelta, Utc};
+    use regex::Regex;
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::path::Path;
+    use std::sync::LazyLock;
+
+    /// The place of the code, which everybody can read. The second is for the time before the first one has them.
+    const HOMES: [&str; 2] = [
+        "https://raw.githubusercontent.com/ammarali99/ammarali-99/master/rust/data/packs",
+        "https://raw.githubusercontent.com/ammarali99/ammarali-99/claude/project-thread-d9v6e2/rust/data/packs",
+    ];
+    const LARGEST: usize = 256 * 1024;
+    /// A router that no check saw for so long is gone, and what was loaded for it goes too.
+    pub const GONE: TimeDelta = TimeDelta::days(30);
+    /// More routers than this aren't kept. A device on the Wi-Fi can claim to be any number of them.
+    const MOST: usize = 8;
+    /// After so long the list of packs is asked for again, in case that something was corrected.
+    const OLD: TimeDelta = TimeDelta::days(7);
+    /// And after so long for a router that the list doesn't have.
+    const MISSING: TimeDelta = TimeDelta::days(1);
+
+    /// One file of the list. Without models it's for everything of this maker.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Pack {
+        pub maker: String,
+        pub models: Vec<String>,
+        pub file: String,
+        pub size: usize,
+        pub sha256: String,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Index {
+        format: u32,
+        packs: Vec<Pack>,
+    }
+
+    impl Index {
+        /// The pack for this model, otherwise the one for its maker.
+        fn best(&self, maker: &str, model: Option<&str>) -> Option<&Pack> {
+            let exact = |pack: &&Pack| model.is_some_and(|model| pack.models.iter().any(|its| its == model));
+            let of_maker = || self.packs.iter().filter(|pack| pack.maker == maker);
+            of_maker().find(exact).or_else(|| of_maker().find(|pack| pack.models.is_empty()))
+        }
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Loaded {
+        pub sha256: String,
+        /// For exactly this model, and not for its whole maker.
+        pub exact: bool,
+        pub text: String,
+    }
+
+    /// A router that a check saw.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Router {
+        pub maker: String,
+        pub model: Option<String>,
+        pub name: String,
+        pub last: String,
+        pub pack: Option<Loaded>,
+    }
+
+    /// What A6 keeps of all this.
+    #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+    #[serde(default)]
+    pub struct Kept {
+        pub off: bool,
+        index: Option<Index>,
+        index_at: String,
+        pub routers: BTreeMap<String, Router>,
+    }
+
+    fn since(time: &str, now: DateTime<Utc>) -> Option<TimeDelta> {
+        // One in the future means that the clock was wrong.
+        time_in(&json!(time)).map(|time| now - time).filter(|since| *since >= TimeDelta::zero())
+    }
+
+    impl Kept {
+        /// A check saw these routers: (maker, model, name), the one that the phone uses first. Those that weren't seen
+        /// for 30 days go. So they do if the clock is a month ahead, but then they only have to be loaded again.
+        pub fn saw(&mut self, routers: &[(String, Option<String>, String)], now: DateTime<Utc>) {
+            let today = now.to_rfc3339();
+            let routers = &routers[..routers.len().min(MOST)];
+            for (maker, model, name) in routers {
+                let its = self.routers.entry(name.clone()).or_insert_with(|| Router {
+                    maker: maker.clone(),
+                    model: model.clone(),
+                    name: name.clone(),
+                    last: today.clone(),
+                    pack: None,
+                });
+                its.last = today.clone();
+            }
+            self.routers.retain(|_, its| match since(&its.last, now) {
+                Some(since) => since < GONE,
+                None => {
+                    its.last = today.clone();
+                    true
+                }
+            });
+            self.keep_few(routers);
+        }
+
+        /// Those of this check stay, and of the others the latest.
+        fn keep_few(&mut self, now: &[(String, Option<String>, String)]) {
+            while self.routers.len() > MOST {
+                let others = self.routers.values().filter(|its| now.iter().all(|(_, _, name)| *name != its.name));
+                let Some(oldest) = others.min_by_key(|its| time_in(&json!(its.last))).map(|its| its.name.clone())
+                else {
+                    return;
+                };
+                self.routers.remove(&oldest);
+            }
+        }
+
+        pub fn switch(&mut self, on: bool) {
+            self.off = !on;
+            if self.off {
+                self.index = None;
+                self.routers.values_mut().for_each(|its| its.pack = None);
+            }
+        }
+
+        /// The texts of all packs, those for an exact model first.
+        pub fn texts(&self) -> Vec<&str> {
+            let mut all: Vec<&Loaded> = self.routers.values().filter_map(|its| its.pack.as_ref()).collect();
+            all.sort_by_key(|pack| (!pack.exact, &pack.sha256));
+            all.dedup_by_key(|pack| &pack.sha256);
+            all.into_iter().map(|pack| pack.text.as_str()).collect()
+        }
+
+        fn needs_index(&self, now: DateTime<Utc>) -> bool {
+            let age = since(&self.index_at, now);
+            let Some((index, age)) = self.index.as_ref().zip(age) else { return true };
+            let missing = |its: &Router| {
+                index
+                    .best(&its.maker, its.model.as_deref())
+                    .is_none_or(|pack| its.model.is_some() && pack.models.is_empty())
+            };
+            age >= OLD || age >= MISSING && self.routers.values().any(missing)
+        }
+
+        /// What `load` has to bring for the list in here: each router with its pack.
+        fn wanted(&self) -> Vec<(String, Pack)> {
+            let Some(index) = &self.index else { return vec![] };
+            let pack = |(key, its): (&String, &Router)| {
+                let best = index.best(&its.maker, its.model.as_deref())?;
+                let have = its.pack.as_ref().is_some_and(|have| have.sha256 == best.sha256);
+                (!have).then(|| (key.clone(), best.clone()))
+            };
+            self.routers.iter().filter_map(pack).collect()
+        }
+
+        /// Loads what is missing and returns whether anything changed. Nothing of it waits for a check or
+        /// stops one. `check` says whether the app understands a pack completely, `still` whether the person still wants it.
+        pub fn load(
+            &mut self,
+            homes: &[String],
+            proxy: Option<&str>,
+            now: DateTime<Utc>,
+            check: &dyn Fn(&str) -> Result<(), String>,
+            still: &dyn Fn() -> bool,
+        ) -> Result<bool, Trouble> {
+            if self.off || self.routers.is_empty() || homes.is_empty() {
+                return Ok(false);
+            }
+            let before = self.clone();
+            if self.needs_index(now) {
+                let index = ask(homes, proxy, "index.json", read_index)?;
+                (self.index, self.index_at) = (Some(index), now.to_rfc3339());
+            }
+            for (key, pack) in self.wanted() {
+                if !still() {
+                    break;
+                }
+                let is_it = |text: &str| {
+                    let same = text.len() == pack.size && sha256(text) == pack.sha256;
+                    (same && check(text).is_ok()).then(|| text.to_string())
+                };
+                // One that can't be had now doesn't keep the others from coming. The next check tries again.
+                let text = match ask(homes, proxy, &pack.file, is_it) {
+                    Ok(text) => text,
+                    Err(Trouble::Offline) => break,
+                    Err(_) => continue,
+                };
+                if let Some(its) = self.routers.get_mut(&key) {
+                    its.pack = Some(Loaded { sha256: pack.sha256, exact: !pack.models.is_empty(), text });
+                }
+            }
+            Ok(*self != before)
+        }
+
+        /// Takes over what another copy of this loaded in the meantime.
+        pub fn take(&mut self, loaded: Kept) {
+            if self.off {
+                return;
+            }
+            (self.index, self.index_at) = (loaded.index, loaded.index_at);
+            for (key, its) in loaded.routers {
+                if let Some(mine) = self.routers.get_mut(&key) {
+                    mine.pack = its.pack;
+                }
+            }
+        }
+    }
+
+    fn sha256(text: &str) -> String {
+        digest::digest(&digest::SHA256, text.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn read_index(text: &str) -> Option<Index> {
+        static FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9_]{1,60}\.json$").unwrap());
+        let index: Index = serde_json::from_str(text).ok()?;
+        let fine = |pack: &Pack| FILE.is_match(&pack.file) && pack.size <= LARGEST;
+        (index.format == 1 && index.packs.iter().all(fine)).then_some(index)
+    }
+
+    /// Asks one place after the other, until one has what `read` takes.
+    fn ask<T>(
+        homes: &[String],
+        proxy: Option<&str>,
+        file: &str,
+        read: impl Fn(&str) -> Option<T>,
+    ) -> Result<T, Trouble> {
+        let mut trouble = Trouble::Offline;
+        for home in homes {
+            let Ok(mut answer) = client(proxy).get(format!("{home}/{file}")).call() else { continue };
+            trouble = Trouble::Refused;
+            if answer.status().as_u16() != 200 {
+                continue;
+            }
+            let mut text = String::new();
+            if answer.body_mut().as_reader().take(LARGEST as u64 + 1).read_to_string(&mut text).is_err() {
+                trouble = Trouble::Offline;
+                continue;
+            }
+            match read(&text).filter(|_| text.len() <= LARGEST) {
+                Some(found) => return Ok(found),
+                None => trouble = Trouble::NotUnderstood,
+            }
+        }
+        Err(trouble)
+    }
+
+    /// Where the packs are. A test has its own place, in a file in the app's folder, and without that none.
+    #[allow(unused_variables)]
+    pub fn homes(folder: &Path) -> Vec<String> {
+        #[cfg(any(test, feature = "test-server"))]
+        if let Ok(text) = std::fs::read_to_string(folder.join("test-packs.txt")) {
+            return text.lines().map(String::from).collect();
+        }
+        if cfg!(test) { vec![] } else { HOMES.map(String::from).to_vec() }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::tests::{Web, reply};
+        use super::*;
+
+        fn day(n: i64) -> DateTime<Utc> {
+            DateTime::parse_from_rfc3339("2027-01-01T10:00:00Z").unwrap().to_utc() + TimeDelta::days(n)
+        }
+
+        fn router(maker: &str, model: Option<&str>) -> (String, Option<String>, String) {
+            (maker.into(), model.map(String::from), format!("{maker} {}", model.unwrap_or("")).trim().into())
+        }
+
+        /// A server with these packs: (maker, model or "" for all, the text).
+        fn server(packs: &[(&str, &str, &str)]) -> (Web, Vec<String>) {
+            let list: Vec<_> = packs
+                .iter()
+                .enumerate()
+                .map(|(i, (maker, model, text))| {
+                    let models: Vec<&str> = Some(*model).filter(|m| !m.is_empty()).into_iter().collect();
+                    json!({"maker": maker, "models": models, "file": format!("f{i}.json"), "size": text.len(), "sha256": sha256(text)})
+                })
+                .collect();
+            let index = json!({"format": 1, "packs": list}).to_string();
+            let texts: Vec<String> = packs.iter().map(|(_, _, text)| text.to_string()).collect();
+            let web = Web::new(move |request| {
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                let text = match path.strip_prefix("/f").and_then(|rest| rest.strip_suffix(".json")) {
+                    Some(i) => texts.get(i.parse::<usize>().ok()?)?,
+                    None if path == "/index.json" => &index,
+                    None => return reply("404 Not Found", b""),
+                };
+                reply("200 OK", text.as_bytes())
+            });
+            let home = vec![format!("http://127.0.0.1:{}", web.port)];
+            (web, home)
+        }
+
+        const ANY: &dyn Fn(&str) -> Result<(), String> = &|_| Ok(());
+        const YES: &dyn Fn() -> bool = &|| true;
+
+        #[test]
+        fn each_router_gets_its_own_pack_or_that_of_its_maker() {
+            let (web, home) =
+                server(&[("Tenda", "AC10", "ten"), ("Tenda", "", "all of Tenda"), ("ZTE", "F660", "zte")]);
+            let mut kept = Kept::default();
+            assert_eq!(kept.load(&home, None, day(0), ANY, YES), Ok(false), "no router, no question");
+            assert!(web.got().is_empty());
+
+            kept.saw(&[router("Tenda", Some("AC10")), router("Tenda", Some("AC99")), router("Cudy", None)], day(0));
+            assert_eq!(kept.load(&home, None, day(0), ANY, YES), Ok(true));
+            let of =
+                |kept: &Kept, name: &str| kept.routers[name].pack.as_ref().map(|pack| (pack.text.clone(), pack.exact));
+            assert_eq!(of(&kept, "Tenda AC10"), Some(("ten".into(), true)));
+            assert_eq!(of(&kept, "Tenda AC99"), Some(("all of Tenda".into(), false)));
+            assert_eq!(of(&kept, "Cudy"), None);
+            assert_eq!(kept.texts(), ["ten", "all of Tenda"]);
+            // What goes out is the name of a file and nothing else.
+            let asked = web.got();
+            assert_eq!(asked.len(), 3, "never ZTE's: {asked:?}");
+
+            // A list that is young enough does for a new router, and nothing comes twice.
+            kept.saw(&[router("ZTE", Some("F660"))], day(0) + TimeDelta::hours(1));
+            assert_eq!(kept.load(&home, None, day(0) + TimeDelta::hours(1), ANY, YES), Ok(true));
+            assert_eq!(of(&kept, "ZTE F660"), Some(("zte".into(), true)));
+            assert_eq!(web.got().len(), 1);
+            assert_eq!(kept.load(&home, None, day(0) + TimeDelta::hours(2), ANY, YES), Ok(false));
+            // The list is asked for again a day later, because it had nothing for two of them.
+            kept.load(&home, None, day(1), ANY, YES).unwrap();
+            assert_eq!(web.got().len(), 1);
+        }
+
+        #[test]
+        fn a_router_that_is_gone_for_a_month_takes_its_pack_with_it() {
+            let (_web, home) = server(&[("Tenda", "AC10", "ten"), ("ZTE", "F660", "zte")]);
+            let (tenda, zte) = (router("Tenda", Some("AC10")), router("ZTE", Some("F660")));
+            let mut kept = Kept::default();
+            kept.saw(&[tenda.clone(), zte.clone()], day(0));
+            kept.load(&home, None, day(0), ANY, YES).unwrap();
+            kept.saw(std::slice::from_ref(&zte), day(29));
+            assert_eq!(kept.texts().len(), 2);
+            kept.saw(std::slice::from_ref(&zte), day(30));
+            assert_eq!(kept.texts(), ["zte"]);
+            assert!(!serde_json::to_string(&kept.routers).unwrap().contains("ten"), "nothing of it stays");
+            // It's back: loaded again by itself.
+            kept.saw(std::slice::from_ref(&tenda), day(31));
+            kept.load(&home, None, day(31), ANY, YES).unwrap();
+            assert_eq!(kept.texts(), ["zte", "ten"]);
+            // A clock that was wrong removes nothing.
+            kept.saw(&[], day(-400));
+            assert_eq!(kept.texts().len(), 2);
+            kept.saw(&[], day(-371));
+            assert_eq!(kept.texts().len(), 2);
+        }
+
+        #[test]
+        fn a_device_that_claims_to_be_many_routers() {
+            let (web, home) = server(&[("TP-Link", "", "all"), ("ZTE", "F660", "zte")]);
+            let own = router("ZTE", Some("F660"));
+            let mut kept = Kept::default();
+            for n in 0..5 {
+                let many = (0..30).map(|i| router("TP-Link", Some(&format!("C{n}{i}"))));
+                let all: Vec<_> = [own.clone()].into_iter().chain(many).collect();
+                kept.saw(&all, day(n));
+                assert_eq!(kept.routers.len(), MOST);
+                assert!(kept.routers.contains_key("ZTE F660"));
+            }
+            kept.load(&home, None, day(5), ANY, YES).unwrap();
+            assert_eq!(kept.texts(), ["zte", "all"], "the same text only once");
+            // Switched off in the middle of it.
+            let mut again = Kept::default();
+            again.saw(std::slice::from_ref(&own), day(5));
+            web.got();
+            assert_eq!(again.load(&home, None, day(5), ANY, &|| false), Ok(true), "only the list");
+            assert!(again.texts().is_empty() && web.got().len() == 1);
+        }
+
+        #[test]
+        fn nothing_strange_is_taken() {
+            let (_web, home) = server(&[("Tenda", "AC10", "ten")]);
+            let mut kept = Kept::default();
+            kept.saw(&[router("Tenda", Some("AC10"))], day(0));
+            // One that the app doesn't understand.
+            kept.load(&home, None, day(0), &|_| Err("no".into()), YES).unwrap();
+            assert!(kept.texts().is_empty());
+            // One that isn't the one of the list.
+            let other = Web::new(|request| {
+                let list = json!({"format": 1, "packs": [
+                    {"maker": "Tenda", "models": ["AC10"], "file": "a.json", "size": 3, "sha256": "00"}]});
+                reply("200 OK", if request.contains("index") { list.to_string() } else { "ten".into() }.as_bytes())
+            });
+            let mut wrong = Kept { routers: kept.routers.clone(), ..Kept::default() };
+            wrong.load(&[format!("http://127.0.0.1:{}", other.port)], None, day(0), ANY, YES).unwrap();
+            assert!(wrong.texts().is_empty());
+            // Lists that lead elsewhere.
+            for file in ["../a.json", "a/b.json", "https://example.com/a.json", "A.json", "index"] {
+                let pack = json!({"maker": "Tenda", "models": [], "file": file, "size": 3, "sha256": "00"});
+                assert_eq!(read_index(&json!({"format": 1, "packs": [pack]}).to_string()), None, "{file}");
+            }
+            // The first place is silent, and the second has it.
+            let two = [String::from("http://127.0.0.1:1"), home[0].clone()];
+            assert_eq!(kept.load(&two, None, day(8), ANY, YES), Ok(true));
+            assert_eq!(kept.texts(), ["ten"]);
+            assert_eq!(
+                Kept { index: None, ..kept.clone() }.load(&two[..1], None, day(8), ANY, YES),
+                Err(Trouble::Offline)
+            );
+
+            // Switched off: gone, and nothing is asked for.
+            let loaded = kept.clone();
+            kept.switch(false);
+            assert!(kept.texts().is_empty());
+            assert_eq!(kept.load(&home, None, day(9), ANY, YES), Ok(false));
+            kept.take(loaded);
+            assert!(kept.texts().is_empty(), "also if it was just being loaded");
         }
     }
 }

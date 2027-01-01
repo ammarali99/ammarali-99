@@ -1,0 +1,1 @@
+{"format":1,"routers":[{"id":"zte_mf253","maker":"ZTE","models":["MF253"],"kind":"sim_router","lights":[{"is":"internet","label":null,"colour":null,"good":"stays on blue","bad":"stays on red","means":"no mobile network"}],"starts_s":null,"faults":[],"sources":["https://knowledge.webafrica.co.za/wp-content/uploads/2020/09/ZTEMF253_LTE-1.pdf"],"read":"2027-01-01"}]}

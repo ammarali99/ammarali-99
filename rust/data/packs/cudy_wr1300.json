@@ -1,0 +1,1 @@
+{"format":1,"routers":[{"id":"cudy_wr1300","maker":"Cudy","models":["WR1300"],"kind":"router","lights":[{"is":"power","label":"Power","colour":null,"good":"stays on"},{"is":"line","label":"WAN","colour":null}],"starts_s":180,"faults":[],"sources":["https://www.cudy.com/cdn/shop/files/WR1300_V5_Quick_Installation_Guide-EN.pdf"],"read":"2027-01-01"}]}

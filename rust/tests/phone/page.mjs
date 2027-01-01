@@ -32,7 +32,12 @@ async function open({ size = [360, 800], dark = false, font = 100, calm = false,
     await page.evaluate((f) => { document.documentElement.style.fontSize = `${f}%`; }, font);
   }
   await page.waitForTimeout(150);
-  page.key = (k) => page.click(`[data-k="${k}"]`);
+  page.key = async (k) => {
+    if (k === "big-auto" && !await page.locator(`[data-k="${k}"]`).count()) { // It stands behind "Fix it", with the other ways.
+      await page.click('[data-k="big-ways"]');
+    }
+    await page.click(`[data-k="${k}"]`);
+  };
   page.title = () => page.textContent("main:not([hidden]) h1").then((x) => x.replaceAll("\u2060", ""));
   page.says = (text) => page.waitForFunction((x) => [...document.querySelectorAll("dialog[open] h1, main:not([hidden]) h1")].some((h) => h.textContent.replaceAll("\u2060", "").includes(x)), text);
   page.sent = () => page.evaluate(() => window.demoSent);
@@ -89,6 +94,12 @@ const TESTS = {
     assert.equal(await p.locator('[data-k="big-auto"]').count(), 0, "nothing without a run");
     await tells(p, OFFERED);
     const filled = () => p.evaluate(() => [...document.querySelectorAll("#panel .big")].filter((b) => getComputedStyle(b).boxShadow !== "none").map((b) => b.textContent));
+    assert.deepEqual(await filled(), ["Fix it"], "one thing to press");
+    await p.click("#at-company"); // The red part leads to the same place.
+    assert.deepEqual(await p.$$eval("[data-step]", (all) => all.map((n) => n.dataset.step)), ["look:router", "ai"], "the ready fixes and the AI together");
+    assert.deepEqual(await p.$$eval("#panel .pair button", (all) => all.map((n) => n.textContent)), ["Tell the company", "Do it yourself"]);
+    await p.back();
+    await p.key("big-ways");
     assert.deepEqual(await filled(), ["Start auto fix"], "one thing to press");
     await p.key("big-auto");
     const id = await p.evaluate(() => unsolved()[0].finding_id);
@@ -175,17 +186,17 @@ const TESTS = {
     await p.click("dialog .text");
     assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: false }]);
     await tells(p, OFFERED);
-    await p.waitForSelector('[data-k="big-auto"]');
+    await p.waitForSelector('[data-k="big-ways"]');
     return p;
   },
-  async "first start: language, Zajil, permission, first check"() {
+  async "first start: language, welcome, permission, first check"() {
     const p = await open({ welcomed: false, permissions: { nearby: "ask" } });
     await p.key("ar");
     assert.equal(await p.getAttribute("html", "dir"), "rtl");
-    await p.says("هذا زاجل");
+    await p.says("شبكتك، مرسومة بالضوء");
     assert.equal(await p.isVisible("nav"), false);
     await p.key("big-main");
-    await p.says("هل تسمح له");
+    await p.says("هل تسمح للتطبيق");
     assert(!(await p.sent()).some((c) => c.do === "ask_permission"), "explained before asking");
     await p.key("big-main");
     await p.says("هاتفك يقول");
@@ -197,7 +208,7 @@ const TESTS = {
   async "first start without a permission to ask goes straight to the check"() {
     const p = await open({ welcomed: false });
     await p.key("en");
-    await p.says("This is Zajil");
+    await p.says("Your network, in light");
     await p.key("big-main");
     await p.says("Everything works");
     assert.deepEqual((await p.sent()).slice(-2), [{ do: "settings", welcomed: true }, { do: "check" }]);
@@ -211,10 +222,82 @@ const TESTS = {
     await p.waitForSelector("text=That's not a fault");
     return p;
   },
+  async "what is known about a router: every light in both languages, its file, and the switch"() {
+    const { routers } = JSON.parse(readFileSync(new URL("../../data/routers.json", import.meta.url), "utf8")), p = await open({ scenario: "good", checked: true, lang: "ar" });
+    await p.key("nav-more");
+    assert.equal(await p.locator('[data-k="routers"]').count(), 0, "not without the engine's word");
+    const seen = [{ name: "TP-Link Archer C6", last: "2027-01-01T10:00:00Z", has: "model" }, { name: "Huawei X1", last: "2027-01-01T10:00:00Z", has: "maker" }, { name: "Nokia", last: "2027-01-01T10:00:00Z", has: null }];
+    await p.evaluate((routers) => window.receive({ ...state, routers }), { on: true, seen, facts: null });
+    assert((await p.textContent("#page")).includes("ملفات صغيرة عن طراز الراوتر"), "the privacy text says it");
+    await p.key("routers");
+    const labels = new Set(routers.flatMap((r) => r.lights.map((l) => l.label)).filter(Boolean));
+    for (const lang of ["ar", "en"]) {
+      await p.evaluate((to) => { lang = state.settings.lang = to; draw(); }, lang);
+      for (const r of routers) {
+        const rows = await p.evaluate((facts) => { state.routers.facts = facts; draw(); return [...document.querySelectorAll(".lights-of li")].map((li) => [li.textContent, [...li.querySelectorAll("bdi")].map((b) => b.textContent)]); }, { name: `${r.maker} ${r.models[0]}`, lights: r.lights, faults: r.faults, starts_s: r.starts_s });
+        assert.equal(rows.length, r.lights.filter((l) => l.good || l.bad).length + r.faults.length, r.id);
+        for (const [text, names] of rows) {
+          assert(names.every((name) => labels.has(name)), `${r.id}: ${names}`);
+          const rest = names.reduce((left, name) => left.replace(name, ""), text);
+          assert(!/undefined|null/.test(rest) && (lang === "en" || !/[a-z]{2}/i.test(rest.replace("PIN", ""))), `${r.id}: ${text}`);
+        }
+      }
+    }
+    assert.deepEqual(await p.locator("#page .rows:not(.lights-of) small").allTextContents(), ["Its file is here", "No file for this model. The one for all of Huawei is here.", "No file yet. The app uses what it knew from the start."]);
+    await p.key("second-routers-switch");
+    assert.deepEqual(await p.evaluate(() => window.demoSent.at(-1)), { do: "routers", what: "off" });
+    await p.evaluate(() => window.receive({ type: "routers", routers: { ...state.routers, on: false } }));
+    assert((await p.textContent("#page")).includes("The app loads nothing."));
+    await p.evaluate((its) => { state.routers.facts = { ...its, name: "Huawei EG8145V5" }; window.goBack(); tab = "home"; draw(); pick("router"); }, routers.find((r) => r.id === "huawei_eg8145v5"));
+    await p.key("second-lights");
+    await p.says("What the app knows about your router");
+    return p;
+  },
+  async "the picture: each state has its light, its broken part, and the tap that leads on"() {
+    const seen = (p) => p.evaluate(() => [shown.tone, shown.sore || null, shown.cut, ...MAIN.map((id) => N[id].state)].join(" "));
+    for (const [story, is, pill] of [
+      [{ scenario: "good" }, "green   won won won won", null], [{ scenario: "slow" }, "amber router  ok weak ok ok", "What to do"], [{ scenario: "dns" }, "red internet  ok ok ok bad", "Fix"],
+      [{ scenario: "nowifi" }, "red  phone ok off off off", "Fix"], [{ scenario: "airplane" }, "red phone phone bad off off off", "Fix"], [{ scenario: "mobile" }, "green   won gone won won", null],
+      [{ scenario: "frozen" }, "red router router ok bad off off", "What to do"], [{ scenario: "light" }, "red  router ok ok off off", "What to do"],
+      [{ scenario: "restart", answers: { light: "fine" } }, "red company company ok ok bad off", "Fix"]]) {
+      const p = await open({ checked: true, ...story });
+      assert.equal(await seen(p), is, story.scenario);
+      assert.deepEqual(await p.locator("#stops em").allTextContents(), pill ? [pill] : [], story.scenario);
+      if (pill) {
+        await p.click("#stops em");
+        await p.waitForFunction(() => view && view.name === "ways" && shown.form);
+        assert(await p.locator("#panel .big, #panel .second").count() > 0, "a way to go on");
+        assert.equal(await p.evaluate(() => window.goBack()), true);
+        assert.equal(await seen(p), is);
+      }
+      assert.deepEqual(p.wrong, []);
+      await p.context().close();
+    }
+    const p = await open({ checked: true }), at = (id) => p.evaluate((x) => [N[x].x, N[x].y], id), box = await p.locator("#area").boundingBox();
+    await p.waitForFunction(() => Math.abs(spin) < .0005);
+    const [x, y] = await at("router"), before = await at("phone");
+    await p.mouse.move(box.x + x, box.y + y);
+    await p.mouse.down();
+    await p.mouse.move(box.x + x + 30, box.y + y - 40, { steps: 4 });
+    await p.waitForFunction(([a, b]) => N.router.x > a + 15 && N.router.y < b - 20, [x, y]);
+    await p.mouse.up();
+    assert.equal(await p.evaluate(() => view), null, "pulling isn't a tap");
+    await p.waitForFunction(([a, b]) => Math.hypot(N.router.x - a, N.router.y - b) < 12, [x, y]);
+    await p.mouse.dblclick(box.x + 12, box.y + box.height - 12); // Close up, the addresses can be read.
+    await p.waitForFunction(() => cam.s > 1.8 && getComputedStyle(document.querySelector("#at-router bdi"), "::after").content.includes("192.168.1.1"));
+    await p.mouse.dblclick(box.x + 12, box.y + box.height - 12);
+    await p.waitForFunction(() => cam.s < 1.02);
+    assert(Math.hypot((await at("phone"))[0] - before[0], (await at("phone"))[1] - before[1]) < 12, "and back");
+    await p.click("#at-router");
+    await p.waitForSelector("#panel >> text=192.168.1.1");
+    await p.click("#area"); // A tap on the picture closes it.
+    await p.waitForFunction(() => !view);
+    return p;
+  },
   async "a check shows its steps and ends"() {
     const p = await open({ by_hand: "check" });
     await p.key("big-check");
-    for (const words of ["Zajil starts at your phone", "Now he looks around", "listens to your Wi-Fi", "flies out to the internet", "asks your router", "Zajil is back"]) {
+    for (const words of ["Starting at your phone", "Looking around you", "Listening to your Wi-Fi", "Going out to the internet", "Asking your router", "Putting it all together"]) {
       await p.says(words);
       assert.equal(await p.getAttribute("#tiles", "role"), "progressbar");
       await p.next();
@@ -232,7 +315,7 @@ const TESTS = {
     await p.click("dialog .big");
     await p.says("Your turn");
     await p.says("Solved!");
-    assert.equal(await p.locator(".flock i").count(), 11);
+    assert.deepEqual(await p.evaluate(() => [shown.form, shown.tone]), ["i-done", "green"]);
     await p.key("big-main");
     assert.equal(await p.getAttribute("#at-internet", "data-value"), "good");
     await p.says("Everything works");
@@ -276,7 +359,7 @@ const TESTS = {
     assert.equal(await p.evaluate(() => state.help === null && state.ai === null), true);
     assert(!(await p.textContent("#page")).includes("smart helper"), "the privacy text doesn't mention it either");
     await p.evaluate(() => window.receive({ ...state, help: {}, ai: { state: "offer", why: null, name: "Gemma 4 E2B", size_mb: 2589, have_mb: 0, needs_mb: 4089, licence: "apache", ask: false } }));
-    assert.deepEqual(await p.locator('[data-k="help"] b, [data-k="ai"] b').allTextContents(), ["Help Zajil learn", "Smart helper"]);
+    assert.deepEqual(await p.locator('[data-k="help"] b, [data-k="ai"] b').allTextContents(), ["Help the app learn", "Smart helper"]);
     assert((await p.textContent("#page")).includes("The website that keeps it sees this phone's internet address"));
     return p;
   },
@@ -365,7 +448,7 @@ const TESTS = {
     await p.evaluate(() => { for (let i = 0; i < 3; i += 1) { document.querySelector('[data-k="helped-paid"]')?.click(); } });
     await p.waitForSelector("#toast >> text=Thank you!");
     await p.key("share-case");
-    await p.says("Help Zajil learn?");
+    await p.says("Help the app learn?");
     const seen = await p.innerText("dialog");
     for (const text of ["Exactly this would be sent:", "TP-Link TL-WR840N (tplink_gdpr)", "The LOS light isn't red.", "Solved. I paid or renewed", "Random number", "can't be taken back"]) {
       assert(seen.includes(text), text);
@@ -414,7 +497,7 @@ const TESTS = {
     const q = await open({ speed: 2, help: { question: "what_helped" } });
     await q.waitForSelector(".helped");
     await q.key("big-check");
-    await q.says("Zajil starts");
+    await q.says("Starting at");
     assert.equal(await q.locator(".helped").count(), 0);
     return p;
   },
@@ -424,7 +507,7 @@ const TESTS = {
     assert((await p.innerText("#page")).includes("The app also asks our server for newer advice"));
     await p.key("help");
     assert.deepEqual(await p.locator("[data-case] .second").evaluateAll((all) => all.map((n) => n.getAttribute("aria-label").replace(/[\u2066-\u2069]/g, ""))), ["Delete 1: 2027-01-10", "Delete 2: 2027-01-10"], "for whoever only hears the page");
-    for (const text of ["You're helping", "Zajil has learned something new (version 5).", "Waiting to be sent", "Sent so far: 2"]) {
+    for (const text of ["You're helping", "The app has learned something new (version 5).", "Waiting to be sent", "Sent so far: 2"]) {
       await p.waitForSelector(`text=${text}`);
     }
     await p.key("second-drop-11");
@@ -436,7 +519,7 @@ const TESTS = {
     // An app without a server says nothing about one.
     const q = await open({ checked: true });
     await q.key("nav-more");
-    assert(!/server|Help Zajil/.test(await q.innerText("#page")));
+    assert(!/server|Help the app/.test(await q.innerText("#page")));
     return p;
   },
   async "opening and closing quickly keeps Back right"() {
@@ -509,8 +592,9 @@ const TESTS = {
     await p.waitForFunction(() => state.isp.from === "person");
     assert.deepEqual(await last(), { do: "isp", id: "earthlink" });
     assert.equal(await p.locator('#panel [data-k="company"]').count(), 0, "not asked again");
+    assert.equal(await p.textContent("#at-company"), "EarthLink", "its name is in the picture");
     await p.click("#at-company");
-    assert.equal(await p.innerText('dialog [data-k="company"] b'), "EarthLink");
+    assert.equal(await p.innerText('#panel [data-k="company"] b'), "EarthLink");
     await p.key("company");
     await p.says("Who is your internet company?");
     assert.deepEqual(await p.locator('.companies [aria-pressed="true"]').allInnerTexts(), ["EarthLink"]);
@@ -522,12 +606,12 @@ const TESTS = {
     await p.waitForFunction(() => state.isp.name && state.isp.name.en === "Shabakat Al-Hayy");
     assert.deepEqual(await last(), { do: "isp", name: "Shabakat Al-Hayy" });
     for (const [key, said, name] of [["company-zain", "zain", "Zain"], ["second-company-unknown", "another", null], ["text-Forget what I said", null, "EarthLink"]]) {
-      await p.click("#at-company");
-      await p.key("company");
+      await p.key("company"); // The company's part is still open.
       await p.key(key);
       await p.waitForFunction((x) => (state.isp.name ? state.isp.name.en : null) === x, name);
       assert.deepEqual(await last(), { do: "isp", id: said });
     }
+    await p.key("close");
     assert.equal(await p.locator('#panel [data-k="company"]').count(), 1, "after forgetting it asks once more");
     await p.key("company");
     await p.key("second-company-other");
@@ -549,11 +633,11 @@ const TESTS = {
     for (const isp of [null, {}]) {
       const q = await open({ scenario: "light", checked: true, answers: { light: "red" }, isp });
       await q.click("#at-company");
-      assert.equal(await q.locator('dialog [data-k="company"]').count(), isp ? 1 : 0);
+      assert.equal(await q.locator('#panel [data-k="company"]').count(), isp ? 1 : 0);
       if (isp) {
-        assert.equal(await q.innerText('dialog [data-k="company"] b'), "Internet company");
+        assert.equal(await q.innerText('#panel [data-k="company"] b'), "Internet company");
       }
-      await q.key("text-Close");
+      await q.key("close");
       await q.key("second-message");
       assert((await q.textContent(".letter")).startsWith("Hello, "));
       assert.deepEqual(q.wrong, []);
@@ -605,7 +689,7 @@ const TESTS = {
   async "the page can start in the middle of a job"() {
     const p = await open({ scenario: "nowifi", checked: true });
     await p.evaluate(() => { const s = { type: "state", busy: true, settings: { lang: "en" }, report: null, map: null, history: [], features: {}, now: { type: "check", stage: "router" } }; window.receive(s); });
-    await p.says("asks your router");
+    await p.says("Asking your router");
     await p.evaluate(() => window.receive({ type: "repair", finding_id: "x", text: { en: "Clear the remembered addresses...", ar: "" } }));
     await p.says("small things");
     await p.evaluate(() => window.receive({ type: "idle" }));
@@ -615,8 +699,11 @@ const TESTS = {
   async "language, look and sharing"() {
     const p = await open({ checked: true });
     await p.key("nav-more");
-    await p.key("pick-Light or dark-dark");
-    assert.equal(await p.getAttribute("html", "data-look"), "dark");
+    await p.key("pick-The picture of your network-tree");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "settings", look: "tree" }]);
+    await p.key("nav-home");
+    await p.waitForFunction(() => Math.abs(N.router.x - N.phone.x) < 2 && N.router.y < N.phone.y && N.company.y < N.router.y);
+    await p.key("nav-more");
     await p.key("pick-Language-ar");
     await p.says("المزيد");
     await p.key("share");
@@ -628,7 +715,7 @@ const TESTS = {
   },
   async "the router check: each answer, honest, and shared"() {
     for (const [router, title, unsure] of [[{}, "Your router: Tenda AC10", 0], [{ brand: "TP-Link", model: null, certain: false }, "Your router: TP-Link", 1],
-      [{ brand: null, model: null, certain: false }, "Zajil doesn't know this router yet", 0], [{ brand: null, model: "HG8245H", certain: false }, "Your router: HG8245H", 1]]) {
+      [{ brand: null, model: null, certain: false }, "The app doesn't know this router yet", 0], [{ brand: null, model: "HG8245H", certain: false }, "Your router: HG8245H", 1]]) {
       const p = await open({ checked: true, router });
       await p.key("nav-more");
       await p.key("router");
@@ -708,7 +795,7 @@ const TESTS = {
     assert.equal(await p.evaluate(() => document.activeElement.id), "router-password");
     const kept = await field.elementHandle();
     await field.press("Enter");
-    await p.says("Zajil is on it");
+    await p.says("Fixing it");
     assert.deepEqual([await kept.evaluate((n) => n.value), await secret()], ["", false], "cleared as soon as it's sent");
     assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true, password: "geheim", name: "admin", remember: true }]);
     const seen = () => p.evaluate(() => document.documentElement.outerHTML + [...document.querySelectorAll("input, textarea")].map((n) => n.value) + JSON.stringify([state, now, phone, news, outcome, errors, queue, sheet, pages]) + JSON.stringify({ ...localStorage }) + JSON.stringify(history.state) + location);
@@ -738,9 +825,9 @@ const TESTS = {
     await p.says("Restart the router now?");
     assert.deepEqual([await p.locator("dialog input").count(), await p.evaluate(() => window.demoShell.secret)], [0, false]);
     await p.click("dialog .big");
-    await p.says("Zajil is on it");
+    await p.says("Fixing it");
     assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true }]);
-    await p.says("Zajil starts at your phone");
+    await p.says("Starting at your phone");
     await p.waitForSelector("#panel .note >> text=there's still no internet");
     await p.says("No internet reaches your router");
     await p.waitForSelector("#panel .note >> text=there's still no internet");
@@ -783,7 +870,7 @@ const TESTS = {
       await p.key("big-main");
       await p.click("dialog .big");
       if (after === "not_back") { // The engine looks again by itself.
-        await p.says("Zajil starts at your phone");
+        await p.says("Starting at your phone");
         await p.waitForSelector(`#panel .note >> text=${words}`);
         await p.says("No internet reaches your router");
         await p.waitForSelector(`#panel .note >> text=${words}`);
@@ -827,7 +914,7 @@ const TESTS = {
       if (!saved) {
         await p.fill('[data-k="router-password"]', "geheim");
         await p.click("dialog .big");
-        await p.says("Zajil is on it");
+        await p.says("Fixing it");
         assert.deepEqual((await p.sent()).slice(-1), [{ do: "answer", yes: true, password: "geheim", name: "admin", remember: false }]);
       }
       assert.deepEqual(p.wrong, []);
@@ -849,7 +936,7 @@ const TESTS = {
     const p = await open({ scenario: "restart", checked: true, speed: 25, by_hand: "restart", join: true, router: { saved: true } });
     await p.key("second-restart");
     await p.click("dialog .big");
-    await p.says("Zajil is on it");
+    await p.says("Fixing it");
     await p.next();
     await p.waitForSelector("text=This takes about 3 minutes");
     await p.next();
@@ -864,7 +951,7 @@ const TESTS = {
     const q = await open({ scenario: "restart", checked: true });
     const event = { type: "repair", finding_id: "verdict", text: { en: "The router is restarting.", ar: "x" }, step: "restarting", since: 83, join: false };
     await q.evaluate((now) => window.receive({ ...state, busy: true, now }), event);
-    await q.says("Zajil is on it");
+    await q.says("Fixing it");
     await q.clock(83);
     // The question may be open too, and a state that tells it again leaves what is typed.
     const asks = { type: "question", kind: "restart", text: { en: "Restart?", ar: "x" }, yes: null, router: null, saved: false, asks_name: true };
@@ -918,7 +1005,7 @@ const TESTS = {
     const p = await open({ scenario: "provider", checked: true, calm: true });
     await p.key("big-main");
     await p.says("Look at the router");
-    assert.deepEqual(await p.evaluate(() => window.demoShell), { top: "#fffcf4", bottom: "#fffcf4", back: true, secret: false });
+    assert.deepEqual(await p.evaluate(() => window.demoShell), { top: "#000000", bottom: "#050608", back: true, secret: false });
     return p;
   },
   async "on mobile data it asks first what should be fixed"() {
@@ -993,7 +1080,7 @@ const TESTS = {
     await p.back();
     await p.says("The fibre line has no signal");
     await p.click("#panel .text >> text=What does this mean?");
-    await p.waitForSelector("text=How Zajil knows");
+    await p.waitForSelector("text=How the app knows");
     assert.equal(await p.locator(".signs li").count(), 4);
     await p.back();
     await p.key("text-Change my answer");
@@ -1180,7 +1267,7 @@ async function look(name, options) {
 for (const name of Object.keys(SCREENS)) {
   TESTS[`${name}: sizes, letters, touch, contrast`] = async () => {
     for (const lang of ["en", "ar"]) {
-      for (const dark of [false, true]) {
+      for (const dark of [false]) { // There's one look. What the phone's own look is doesn't matter: see "tells the shell its colours".
         for (const [size, font] of [[[360, 800], 100], [[320, 568], 200], [[320, 640], 130], [[800, 360], 100], [[900, 1200], 100]]) {
           await look(name, { lang, dark, size, font }).catch((e) => { throw new Error(`${lang} ${dark ? "dark" : "light"} ${size} ${font}%: ${e.message}`); });
         }
@@ -1190,7 +1277,7 @@ for (const name of Object.keys(SCREENS)) {
 }
 
 let failed = 0;
-const waiting = Object.entries(TESTS).filter(([name]) => !process.env.ONLY || name.includes(process.env.ONLY)); // A few at a time: the pretend engine doesn't wait for a computer that is too busy to look.
+const waiting = Object.entries(TESTS).filter(([name]) => !process.env.ONLY || process.env.ONLY.split("|").some((part) => name.includes(part))); // A few at a time: the pretend engine doesn't wait for a computer that is too busy to look.
 await Promise.all(Array.from({ length: 6 }, async () => {
   for (let next = waiting.shift(); next; next = waiting.shift()) {
     const [name, run] = next;

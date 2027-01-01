@@ -878,6 +878,10 @@ def fill(password, remember):
 def ask_to_restart(name, password=None, remember=True):
     """Taps the button, fills in the sheet, and says yes. Returns the question."""
     page.js("heard.length = 0")
+    # After the verdict it stands behind "Fix it", with the other ways.
+    time.sleep(2)
+    page.js("""(() => { const all = document.querySelector('[data-k="big-ways"]:enabled');
+        if (all && !document.querySelector('[data-k="second-restart"], [data-k="big-main"]')) { all.click(); } })()""")
     press("restart the router", "second-restart", "big-retype", "second-retry", "big-main")
     question = page.wait("the question about the restart", 90, "heard.find((e) => e.type === 'question' && e.kind === 'restart')")
     page.wait("the sheet", 20, "document.querySelector('dialog[open] .its')?.textContent === (question && question.router)")
@@ -1287,7 +1291,7 @@ def release(apk):
         install(apk)
         start(connect=False)
         began = time.time()
-        text = until("words on the screen", 60, lambda: (t := screen_text()) and re.search("Zajil|زاجل|العربية", t) and t, every=2)
+        text = until("words on the screen", 60, lambda: (t := screen_text()) and re.search("Your network, in light|شبكتك، مرسومة بالضوء|العربية", t) and t, every=2)
         say(True, "the release build shows its page", text[:120])
         time.sleep(max(0.0, 30 * patience - (time.time() - began)))
         say(pid() != "" and server.asked == [], "the release build asks no pretend server", server.asked)
