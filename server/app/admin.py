@@ -631,7 +631,8 @@ def read_card(form: Form, words: dict, old: dict) -> dict:
     # A sign that this server doesn't know (any more) can't be ticked, so it goes.
     roles = {r: in_order({s for s in signs if form.text(f"sign {s}") == r}, old[r], signs) for r in ROLES}
     both = lambda key: {"en": form.text(f"{key} en"), "ar": form.text(f"{key} ar")}
-    steps = [both(f"step {i}") for i in range(1, STEPS_MOST + 1)]
+    drawings = [one_of(f"step {i} picture", words["pictures"]) for i in range(1, STEPS_MOST + 1)]
+    steps = [{**both(f"step {i}"), **({"picture": name} if name else {})} for i, name in enumerate(drawings, 1)]
     text = {"title": both("title"), "meaning": both("meaning"), "steps": [s for s in steps if s["en"] or s["ar"]]}
     empty = not any([*text["title"].values(), *text["meaning"].values(), *text["steps"]])
     card = {

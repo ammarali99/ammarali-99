@@ -801,8 +801,11 @@ const TESTS = {
     assert.equal(await company(), "bad");
     await p.key("big-main");
     await p.says("Unplug");
-    await p.key("big-main");
-    await p.says("Send the ready message");
+    for (const step of ["Plug it back in", "Wait 2 minutes", "Send the ready message"]) {
+      await p.key("big-main");
+      await p.says(step);
+    }
+    assert.deepEqual(await drawn(p, ".stage svg"), ["do-call"]);
     await p.key("second-message");
     await p.says("Message for the company");
     return p;
@@ -975,7 +978,7 @@ for (const name of Object.keys(SCREENS)) {
 }
 
 let failed = 0;
-const waiting = Object.entries(TESTS); // A few at a time: the pretend engine doesn't wait for a computer that is too busy to look.
+const waiting = Object.entries(TESTS).filter(([name]) => !process.env.ONLY || name.includes(process.env.ONLY)); // A few at a time: the pretend engine doesn't wait for a computer that is too busy to look.
 await Promise.all(Array.from({ length: 6 }, async () => {
   for (let next = waiting.shift(); next; next = waiting.shift()) {
     const [name, run] = next;

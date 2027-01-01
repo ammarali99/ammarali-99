@@ -320,8 +320,9 @@ async function everyWord(p, lang) {
     for (let i = 0; i < steps.length; i += 1) {
       await p.evaluate(([x, n]) => { pages = []; go("guide", { id: x, i: n }); }, [id, i]);
       await look(`${rule_id}, step ${i + 1}`);
-      const drawn = await p.evaluate(([x, n]) => drawingFor(problem(x).steps[n], problem(x)), [id, i]);
-      assert.equal(drawn, steps[i].picture ?? (button?.kind === "visit" ? "settings" : "wait"));
+      assert(steps[i].picture, `no drawing: ${steps[i].en}`);
+      assert.equal(await p.getAttribute(".stage use", "href"), `#do-${steps[i].picture}`);
+      assert(await p.evaluate((x) => document.querySelector(x)?.localName === "symbol", `#do-${steps[i].picture}`), steps[i].picture);
     }
   }
   await p.evaluate(() => { goHome(); draw(); });
@@ -437,8 +438,7 @@ const TESTS = {
     assert.equal(panel.split("لم تُحل").length, 2, panel);
     await p.key("big-main");
     await p.says("اضغط المفتاح");
-    await p.key("big-main"); // The step "come back" has nothing to open.
-    assert.equal(await p.locator('[data-k="second-there"]').count(), 0);
+    assert.equal(await p.locator('[data-k="second-there"]').count(), 1);
     // The next time from the front it asks as usual.
     await p.evaluate(() => { goHome(); draw(); });
     await p.key("text-إغلاق");

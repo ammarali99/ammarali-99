@@ -31,7 +31,7 @@ class Rules:
         self.case_words = _run(a7_sync, "--words")
         try:
             self.format = int(self.words["format"])
-            missing = {"signs", "problems", "brands", "families", "who", "sure", "places", "questions", "tell"} - self.words.keys()
+            missing = {"signs", "problems", "brands", "families", "who", "sure", "places", "questions", "tell", "pictures"} - self.words.keys()
             missing |= {"brands", "models", "tried", "ends", "results", "solved_by", "helper_sure", "ai_models",
                         "picks"} - self.case_words.keys()
         except (KeyError, TypeError, ValueError, AttributeError) as e:

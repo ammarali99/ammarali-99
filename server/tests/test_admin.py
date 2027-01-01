@@ -310,12 +310,13 @@ def test_saving_a_card_untouched_changes_nothing(app, db, owner):
 def test_changing_a_card(app, db, owner):
     owner.open("/cards/ask_light")
     owner.send("/cards/ask_light", "save", **{
-        "title en": "  A new\r\n title ", "step 3 en": "Third", "step 3 ar": "ثالث", "sign wan_up": "none", "sign internet_down": "any", "who": "line",
+        "title en": "  A new\r\n title ", "step 3 en": "Third", "step 3 ar": "ثالث", "step 3 picture": "lights", "step 2 picture": "", "sign wan_up": "none", "sign internet_down": "any", "who": "line",
         "sure": "probably", "tell": "", "restart": [], "place": "1", "finding": ["dns_not_resolving", "internet_unreachable"]})
     assert "Saved." in owner.text
     cards = one(db, "SELECT body FROM draft")["cards"]
     card = cards[0]
-    assert (card["id"], card["text"]["title"]["en"], len(card["text"]["steps"])) == ("ask_light", "A new title", 3)
+    assert (card["id"], card["text"]["title"]["en"], len(card["text"]["steps"])) == ("ask_light", "A new title", 4)
+    assert card["text"]["steps"][2] == {"en": "Third", "ar": "ثالث", "picture": "lights"} and "picture" not in card["text"]["steps"][1]
     assert (card["all"], card["any"], card["none"]) == (["router_answers"], ["internet_down"], ["wan_up"])
     assert (card["who"], card["sure"], card["tell"], "restart" in card) == ("line", "probably", None, False)
     assert card["finding"] == ["internet_unreachable", "dns_not_resolving"]  # The first one counts, so it stays first.
@@ -326,7 +327,7 @@ def test_changing_a_card(app, db, owner):
 def test_only_what_the_page_offers_is_taken(owner):
     owner.open("/cards/ask_light")
     good = owner.form("/cards/ask_light", "save")["fields"]
-    for name, value in [("who", "me"), ("sure", ""), ("severity", "huge"), ("question", "password"), ("place", ""), ("place", "x"), ("title en", "a\0b")]:
+    for name, value in [("who", "me"), ("sure", ""), ("severity", "huge"), ("question", "password"), ("place", ""), ("place", "x"), ("title en", "a\0b"), ("step 1 picture", "dragon")]:
         assert owner.client.post("/cards/ask_light", data={**good, "what": "save", name: value}, headers={"Origin": owner.address}).status_code == 400, name
 
 
