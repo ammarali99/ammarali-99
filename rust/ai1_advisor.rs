@@ -201,6 +201,16 @@ pub fn advise(s: &Situation) -> Option<Advice> {
     over.then(|| Advice { pick: NONE.into(), sure: Sure::High, tell: whom_to_call(s) })
 }
 
+/// What a model picked from `choices`, in place of the rule's own pick. It's only surer than a guess if the
+/// rule says the same.
+pub fn instead(s: &Situation, rule: &Advice, pick: String) -> Advice {
+    if pick == rule.pick {
+        return rule.clone();
+    }
+    let card = pick.strip_prefix("card:").and_then(|id| s.nearly.iter().find(|card| card["id"] == id));
+    Advice { tell: card.and_then(|card| tell_for(&card["who"])), pick, sure: Sure::Medium }
+}
+
 fn tell_for(who: &Value) -> Option<&'static str> {
     match who.as_str()? {
         "line" | "company" => Some("company"),
@@ -408,6 +418,26 @@ pub fn read_letter(answer: &str, choices: &[String]) -> Option<String> {
     let (Some(letter), None) = (letters.next(), letters.next()) else { return None };
     let place = ('A'..='Z').position(|its| its == letter)?;
     choices.get(place).cloned()
+}
+
+/// Two questions to see whether a model works on this phone, with their choices. They are about the
+/// line, at home.
+pub fn trial() -> [(String, Vec<String>); 2] {
+    let signs = ["internet_down", "on_wifi", "router_answers", "told_no_light", "wifi_strong"].map(String::from);
+    let s = Situation {
+        signs: &signs,
+        verdict: &json!({"card": "line_or_company", "sure": "unsure"}),
+        offers: &[],
+        nearly: &[],
+        tried: &[json!({"what": "restart_router", "end": "no-help"})],
+        quick: true,
+        picked: &[],
+        again: false,
+    };
+    let choices = alone(&s);
+    let mut other_way = choices.clone();
+    other_way.reverse();
+    [choices, other_way].map(|choices| (letter(&s, "huawei", "fibre_box", &choices, true), choices))
 }
 
 /// Asks a model: {"library","model","cache","text"}. The library is the path of liblitert-lm.so, the
