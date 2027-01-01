@@ -4308,7 +4308,53 @@ mod tests {
         instead: Option<(&'static str, &'static str)>,
         /// Answers every login like this, whatever the password.
         login_says: Option<&'static str>,
+        /// How things are inside it.
+        home: Home,
     }
+
+    /// The line and the DHCP server of a pretend router.
+    #[derive(Clone)]
+    struct Home {
+        /// "dhcp", "pppoe" or "static".
+        kind: &'static str,
+        /// "up", "cable", "refused", "silent", "private", or "sim".
+        line: &'static str,
+        dhcp: bool,
+        /// The two that it hands out. Empty is its own.
+        dns: [String; 2],
+        /// A setting that it doesn't show.
+        hides: Option<&'static str>,
+        /// What it does with a new DNS.
+        takes: Takes,
+        /// Doesn't answer when the line is to be started.
+        deaf: bool,
+        /// Says no to everything that changes something.
+        says_no: bool,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Takes {
+        All,
+        /// Says yes, and forgets it.
+        Nothing,
+        /// Makes something else of the first one, whatever it is, the first time.
+        Oddly,
+        /// The same, and from then on it can't be asked any more.
+        Breaks,
+        /// Keeps the old one if the new one is empty.
+        NotEmpty,
+    }
+
+    impl Default for Home {
+        fn default() -> Home {
+            let (kind, line, dns) = ("dhcp", "up", [String::new(), String::new()]);
+            Home { kind, line, dhcp: true, dns, hides: None, takes: Takes::All, deaf: false, says_no: false }
+        }
+    }
+
+    /// What stands in the replies of every pretend router and may not get any further.
+    const SECRETS: [&str; 6] =
+        ["isp-user-77", "isp-geheim-99", "C8:3A:35:12:34:56", "wlan-geheim-88", "Umm Ali", "SN99887766"];
 
     /// What happened in a pretend router.
     #[derive(Default)]
@@ -4320,6 +4366,11 @@ mod tests {
         logouts: usize,
         connections: usize,
         lines: Vec<String>,
+        /// Times that the line was ended and started.
+        ends: usize,
+        starts: usize,
+        /// Times that settings were sent.
+        writes: usize,
     }
 
     /// One of a family. Written from the notes about the routers, not from the driver.
@@ -4495,10 +4546,8 @@ mod tests {
                     );
                     Some(self.login(right, yes, to("/login.html?1")))
                 }
-                "GET /goform/GetRouterStatus" if is_in => {
-                    Some(ok("{\"wanInfo\": [], \"lanMAC\": \"C8:3A:35:00:00:01\"}"))
-                }
-                "GET /goform/GetRouterStatus" => Some(to("/login.html")),
+                _ if is_in && !q.what.contains("SysToolReboot") => self.tenda_ac_inside(q),
+                _ if q.what.starts_with("GET /goform/") => Some(to("/login.html")),
                 "POST /goform/SysToolReboot" if is_in && q.body == "action=0" => {
                     self.restart(to("/main.html"), http("403 Forbidden", "", ""))
                 }
@@ -4537,7 +4586,10 @@ mod tests {
                     self.restart(ok("{\"errCode\": \"100\"}"), ok("{\"errCode\": \"1\"}"))
                 }
                 "POST /goform/loginOut" if q.body == "action=loginout" => self.logout(),
-                _ => None,
+                _ => {
+                    referer("/index.html");
+                    self.tenda_n_inside(q)
+                }
             }
         }
 
@@ -4550,6 +4602,11 @@ mod tests {
                 let yes = json!({"errCode": 0, "stok": STOK, "sign": SIGN}).to_string();
                 let yes = http("200 OK", "Set-Cookie: _:USERNAME:_=a1b2; path=/\r\n", &yes);
                 return Some(self.login(right, yes, ok("{\"errCode\": 4}")));
+            }
+            if q.what == format!("GET /;stok={STOK}/goform/getModules?modules=ipConfig,lanCfg&rand=0.5") {
+                let all = json!({"ipConfig": {"wanIp": self.wan_ip()}, "lanCfg": {
+                    "lanMac": SECRETS[2], "dhcpEn": self.plan.home.dhcp, "lanDns1": "", "lanDns2": ""}});
+                return Some(ok(&json!({"data": sealed(&lock, &all.to_string())}).to_string()));
             }
             let path = format!("POST /;stok={STOK}/goform/setModules?modules=systemReboot");
             if q.what != path || q.header("Cookie") != "_:USERNAME:_=a1b2" {
@@ -4575,7 +4632,10 @@ mod tests {
                     self.restart(ok("<html>Restarting"), http("403 Forbidden", "", ""))
                 }
                 "GET /ABCDEFGHIJKLMNOP/userRpm/LogoutRpm.htm" => self.logout(),
-                _ => None,
+                _ => {
+                    assert!(right);
+                    self.rpm_inside(q)
+                }
             }
         }
 
@@ -4593,7 +4653,11 @@ mod tests {
                 }
                 ("POST /cgi?7", CGI_REBOOT) => self.restart(ok("[error]0"), ok("[error]7001")),
                 ("POST /cgi?8", CGI_LOGOUT) => self.logout(),
-                _ => None,
+                (_, block) => {
+                    let kind = q.what.strip_prefix("POST /cgi?")?.parse().unwrap();
+                    assert!(right);
+                    Some(self.blocks(kind, block).map_or_else(String::new, |text| ok(&text)))
+                }
             }
         }
 
@@ -4647,8 +4711,12 @@ mod tests {
                 };
                 return self.restart(ok(&self.say("[error]0")), odd(self.say("[error]9005")));
             }
-            assert_eq!(text, format!("8\r\n{CGI_LOGOUT}"));
-            self.logout()
+            if text == format!("8\r\n{CGI_LOGOUT}") {
+                return self.logout();
+            }
+            let (kind, block) = text.split_once("\r\n").unwrap();
+            let told = self.blocks(kind.parse().unwrap(), block);
+            Some(told.map_or_else(String::new, |text| ok(&self.say(&text))))
         }
 
         fn mr(&mut self, q: &Asked) -> Option<String> {
@@ -4678,7 +4746,10 @@ mod tests {
             match (q.what.as_str(), q.body.as_str()) {
                 ("POST /cgi?7", CGI_REBOOT) => self.restart(ok("[error]0"), ok("[error]7001")),
                 ("POST /cgi?8", CGI_LOGOUT) => self.logout(),
-                _ => None,
+                (what, block) => {
+                    let kind = what.strip_prefix("POST /cgi?")?.parse().unwrap();
+                    Some(self.blocks(kind, block).map_or_else(String::new, |text| ok(&text)))
+                }
             }
         }
 
@@ -4784,7 +4855,12 @@ mod tests {
                     "admin/device?form=system",
                     "{\"operation\":\"reboot\",\"params\":{\"mac_list\":[{\"mac\":\"AA-BB-CC-00-00-01\"},{\"mac\":\"AA-BB-CC-00-00-02\"}]}}",
                 ) => self.restart(ok(&good(json!({}))), ok(&bad(json!({})))),
-                _ => None,
+                _ if deco => self.deco_inside(form, &text).map(|told| ok(&good(told))),
+                _ => match self.luci_inside(form, &text)? {
+                    Ok(told) => Some(ok(&good(told))),
+                    Err(true) => Some(ok(&bad(json!({})))),
+                    Err(false) => Some(String::new()),
+                },
             }
         }
 
@@ -4821,13 +4897,417 @@ mod tests {
                         "",
                         ["k", "i"],
                     )?;
-                    assert_eq!(text, "0|1,0,0");
-                    Some(ok(&self.say("00000\r\nmodelName Archer C80\r\n")))
+                    let told = if text == C80_NAME {
+                        "00000\r\nmodelName Archer C80\r\n".to_string()
+                    } else {
+                        self.c80_inside(&text)?
+                    };
+                    Some(ok(&self.say(&told)))
+                }
+                "POST /?code=0&asyn=0" => {
+                    let (sign, data) = q.body.split_once("\r\n")?;
+                    let (sign, data) = (sign.strip_prefix("sign=")?, data.strip_prefix("data=")?);
+                    let (text, _) = self.unpack(sign, data, Padding::Pkcs1, "", ["k", "i"])?;
+                    let on = match text.as_str() {
+                        "wan -linkDown" => false,
+                        "wan -linkUp" => true,
+                        _ => panic!("{text}"),
+                    };
+                    Some(match self.turn(on) {
+                        Some(true) => ok(&self.say("00000\r\n")),
+                        Some(false) => ok(&self.say("00005\r\n")),
+                        None => String::new(),
+                    })
                 }
                 "POST /?code=6&asyn=1" => self.restart(ok("00000\r\n"), http("403 Forbidden", "", "")),
                 "POST /?code=11&asyn=0" => self.logout(),
                 _ => None,
             }
+        }
+    }
+
+    /// Inside, each as its notes say it.
+    impl Fake {
+        fn wan_ip(&self) -> &'static str {
+            match self.plan.home.line {
+                "up" => "85.10.20.30",
+                "private" => "100.64.3.4",
+                _ => "0.0.0.0",
+            }
+        }
+
+        fn is_up(&self) -> bool {
+            self.wan_ip() != "0.0.0.0"
+        }
+
+        /// Ends or starts the line. None: no answer.
+        fn turn(&mut self, on: bool) -> Option<bool> {
+            assert!(self.seen.is_in, "without a login");
+            if self.plan.home.says_no {
+                return Some(false);
+            }
+            if on {
+                assert!(self.seen.ends > 0, "started before it was ended");
+                self.seen.starts += 1;
+                return (!self.plan.home.deaf).then_some(true);
+            }
+            self.seen.ends += 1;
+            Some(true)
+        }
+
+        /// Takes a new DNS, or does what the plan says. False: a clear no.
+        fn take(&mut self, dns: [&str; 2]) -> bool {
+            assert!(self.seen.is_in && self.plan.home.dhcp, "without a login, or with the DHCP server off");
+            if self.plan.home.says_no {
+                return false;
+            }
+            self.seen.writes += 1;
+            let home = &mut self.plan.home;
+            match home.takes {
+                Takes::Nothing => {}
+                Takes::NotEmpty if dns[0].is_empty() => {}
+                Takes::Oddly | Takes::Breaks if self.seen.writes == 1 => {
+                    home.dns = ["9.9.9.9".into(), String::new()];
+                    if home.takes == Takes::Breaks {
+                        home.hides = Some("all");
+                    }
+                }
+                _ => home.dns = dns.map(String::from),
+            }
+            true
+        }
+
+        /// Removes what the router doesn't show.
+        fn hide(&self, mut told: Value) -> Value {
+            if let Some(hidden) = self.plan.home.hides {
+                if hidden == "all" {
+                    return json!({});
+                }
+                told.as_object_mut().unwrap().remove(hidden).unwrap_or_else(|| panic!("{hidden} isn't in it"));
+            }
+            told
+        }
+
+        fn tenda_ac_inside(&mut self, q: &Asked) -> Option<String> {
+            let home = self.plan.home.clone();
+            let kind = ["dhcp", "static", "pppoe"].iter().position(|kind| *kind == home.kind).unwrap();
+            let code = match (home.line, home.kind) {
+                ("up" | "private", "pppoe") => "1310209".to_string(),
+                ("up" | "private", _) => format!("1310{kind}07"),
+                ("cable", _) => format!("0100{kind}01"),
+                ("refused", _) => "0100205".to_string(),
+                ("silent", "pppoe") => "0100206".to_string(),
+                _ => "0100008".to_string(),
+            };
+            Some(ok(&match q.what.as_str() {
+                "GET /goform/GetRouterStatus" => json!({"lanMAC": SECRETS[2], "wl24gName": SECRETS[4], "wl24gEn": "1",
+                    "wl5gEn": "0", "clientNum": 3,
+                    "wanInfo": [{"wanStatus": code, "wanIp": self.wan_ip(), "adslPwd": SECRETS[1]}]}),
+                "GET /goform/GetSystemStatus" => json!({"adv_wrl_ssid": SECRETS[4], "wanInfo": [{
+                    "adv_connect_type": kind.to_string(), "adv_connect_status": "3", "adv_connect_time": "3600",
+                    "adv_ip": self.wan_ip(), "adv_dns1": "10.1.1.1", "adv_dns2": "10.1.1.2", "adv_mac": SECRETS[2]}]}),
+                "GET /goform/AdvGetLanIp" => self.hide(json!({"lanMac": SECRETS[2], "lanIp": "192.168.0.1",
+                    "lanMask": "255.255.255.0", "dhcpEn": u8::from(home.dhcp).to_string(), "startIp": "192.168.0.100",
+                    "endIp": "192.168.0.200", "leaseTime": "86400",
+                    "lanDnsAuto": if home.dns[0].is_empty() { "1" } else { "0" },
+                    "lanDns1": home.dns[0], "lanDns2": home.dns[1]})),
+                "POST /goform/AdvSetLanip" => {
+                    let text = q.body.strip_prefix(
+                        "lanIp=192.168.0.1&lanMask=255.255.255.0&dhcpEn=1&startIp=192.168.0.100&endIp=192.168.0.200&leaseTime=86400&",
+                    );
+                    let dns = re!(r"^lanDnsAuto=([01])&lanDns1=([\d.]*)&lanDns2=([\d.]*)$").captures(text.unwrap()).unwrap();
+                    assert_eq!(&dns[1] == "1", dns[2].is_empty());
+                    let taken = self.take([&dns[2], &dns[3]]);
+                    json!({"errCode": if taken { "0" } else { "1" }})
+                }
+                _ => return None,
+            }
+            .to_string()))
+        }
+
+        fn tenda_n_inside(&mut self, q: &Asked) -> Option<String> {
+            let home = self.plan.home.clone();
+            let kind = ["static", "dhcp", "pppoe"].iter().position(|kind| *kind == home.kind).unwrap() + 1;
+            let code = match home.line {
+                "up" | "private" => format!("1310{kind}06"),
+                "cable" => format!("0100{kind}01"),
+                "refused" => "0100307".to_string(),
+                _ => format!("0100{kind}08"),
+            };
+            let lan = self.hide(json!({"lanIP": "192.168.0.1", "lanMask": "255.255.255.0",
+                "dhcpEn": home.dhcp.to_string(), "lanDhcpStartIP": "192.168.0.100", "lanDhcpEndIP": "192.168.0.200",
+                "lanDns1": home.dns[0], "lanDns2": home.dns[1]}));
+            Some(ok(&match q.what.as_str() {
+                "GET /goform/getStatus?modules=internetStatus,systemInfo,deviceStatistics" => {
+                    json!({"internetStatus": {"wanConnectStatus": code}, "systemInfo": {"wanType": home.kind,
+                        "statusWanIP": self.wan_ip(), "statusWanGaterway": "85.10.20.1", "statusWanDns1": "10.1.1.1",
+                        "statusWanDns2": "10.1.1.2", "wanConnectTime": "3600", "statusWanMAC": SECRETS[2]},
+                        "deviceStastics": {"statusOnlineNumber": "3"}})
+                }
+                "GET /goform/getSysTools?modules=lanCfg" => json!({"lanCfg": lan}),
+                "POST /goform/setSysTools" => {
+                    let text = q.body.strip_prefix(
+                        "module1=lanCfg&lanIP=192.168.0.1&lanMask=255.255.255.0&dhcpEn=true&\
+                        lanDhcpStartIP=192.168.0.100&lanDhcpEndIP=192.168.0.200&",
+                    );
+                    let dns = re!(r"^lanDns1=([\d.]*)&lanDns2=([\d.]*)$").captures(text.unwrap()).unwrap();
+                    json!({"errCode": if self.take([&dns[1], &dns[2]]) { "0" } else { "1" }})
+                }
+                _ => return None,
+            }
+            .to_string()))
+        }
+
+        fn rpm_inside(&mut self, q: &Asked) -> Option<String> {
+            let home = self.plan.home.clone();
+            let (page, query) = q
+                .what
+                .strip_prefix("GET /ABCDEFGHIJKLMNOP/userRpm/")?
+                .split_once('?')
+                .unwrap_or((q.what.rsplit('/').next()?, ""));
+            assert!(
+                q.header("Referer").ends_with(&format!("/ABCDEFGHIJKLMNOP/userRpm/{page}")),
+                "{}",
+                q.header("Referer")
+            );
+            let kind = ["", "dhcp", "static", "pppoe"].iter().position(|kind| *kind == home.kind).unwrap();
+            let on = match (home.kind, query) {
+                (_, "") => None,
+                ("dhcp", "ReleaseIp=Release&wan=1") | ("pppoe", "Disconnect=Disconnect&wan=1") => Some(false),
+                ("dhcp", "RenewIp=Renew&wan=1") | ("pppoe", "Connect=Connect&wan=1") => Some(true),
+                _ if page == "LanDhcpServerRpm.htm" => None,
+                _ => panic!("{query}"),
+            };
+            match on.map(|on| self.turn(on)) {
+                Some(None) => return Some(String::new()),
+                Some(Some(false)) => return Some(http("403 Forbidden", "", "")),
+                _ => {}
+            }
+            Some(ok(&match page {
+                "StatusRpm.htm" => format!(
+                    "<script>var statusPara = new Array(1, 1, 16, 1, 3600, \"3.16.9\", 0,0 );\nvar wlanPara = new Array(\n1, \"{}\", 6,0 );\n\
+                     var wanPara = new Array(4, \"{}\", \"{}\", {kind}, \"255.255.255.0\", 0, 0, \"85.10.20.1\", 1, 1, {}, \"10.1.1.1 , 10.1.1.2\", \"\", {}, 0,0 );</script>",
+                    SECRETS[4],
+                    SECRETS[2],
+                    self.wan_ip(),
+                    match home.line {
+                        "cable" if home.kind == "dhcp" => 2,
+                        "silent" => 1,
+                        _ => 0,
+                    },
+                    match home.line {
+                        _ if home.kind != "pppoe" => 0,
+                        "up" | "private" => 1,
+                        "refused" => 2,
+                        _ => 0,
+                    },
+                ),
+                "WanDynamicIpCfgRpm.htm" => format!("var dhcpInf = new Array({}0, 0,0 );", "1, ".repeat(18) + "1, "),
+                "LanDhcpServerRpm.htm" => {
+                    if !query.is_empty() {
+                        let text = query.strip_prefix("dhcpserver=1&ip1=192.168.0.100&ip2=192.168.0.199&Lease=120&gateway=192.168.0.1&domain=&").unwrap();
+                        let dns = re!(r"^dnsserver=([\d.]*)&dnsserver2=([\d.]*)&Save=Save$").captures(text).unwrap();
+                        if !self.take([&dns[1], &dns[2]]) {
+                            return Some(http("403 Forbidden", "", ""));
+                        }
+                    }
+                    if self.plan.home.hides.is_some() {
+                        return Some(ok("var DHCPPara = new Array(1, 2,0 );"));
+                    }
+                    let [one, two] = &self.plan.home.dns;
+                    format!(
+                        "var DHCPPara = new Array({}, \"192.168.0.100\", \"192.168.0.199\", 120, \"192.168.0.1\", \"\", \"{one}\", \"{two}\", 0, 0,0 );",
+                        u8::from(home.dhcp)
+                    )
+                }
+                "SystemLogRpm.htm" => {
+                    let last = match home.line {
+                        "refused" => "PPP\\tCHAP authentication failed for isp-user-77",
+                        "cable" => "WAN\\tWAN port is unplugged",
+                        "silent" => "PPP\\tLCP: timeout sending Config-Requests",
+                        _ => "nothing",
+                    };
+                    format!(
+                        "var logList = new Array(\n\"1\\tCHAP authentication failed\",\n\"2\\tPPPoE connected\",\n\"3\\t{last}\",\n0,0 );"
+                    )
+                }
+                _ => return None,
+            }))
+        }
+
+        /// The blocks of the "cgi" families. None: no answer.
+        fn blocks(&mut self, kind: u8, block: &str) -> Option<String> {
+            let home = self.plan.home.clone();
+            let (head, lines) = block.split_once("\r\n").unwrap();
+            let head = re!(r"^\[(\w+)#([\d,]+)#0,0,0,0,0,0\]0,(\d+)$").captures(head).unwrap();
+            let lines: Vec<&str> = lines.split_terminator("\r\n").collect();
+            assert_eq!(head[3].parse::<usize>().unwrap(), lines.len());
+            let line = match home.line {
+                "up" | "private" => ("Connected", "ERROR_NONE"),
+                "refused" => ("Connecting", "ERROR_AUTHENTICATION_FAILURE"),
+                "silent" if home.kind == "pppoe" => ("Disconnected", "ERROR_ISP_TIME_OUT"),
+                "cable" if home.kind == "pppoe" => ("Disconnected", "ERROR_ISP_TIME_OUT"),
+                _ => ("Disconnected", "ERROR_NONE"),
+            };
+            let sim = home.line == "sim";
+            let mut dns = home.dns.join(",");
+            if dns == "," {
+                dns = "0.0.0.0,0.0.0.0".into();
+            }
+            // All that the router has, and it answers only what was asked.
+            let mut its: Vec<(&str, Vec<(&str, String)>)> = vec![];
+            let wan = |on: bool| {
+                vec![
+                    ("enable", u8::from(on).to_string()),
+                    ("connectionStatus", if on { line.0 } else { "Disconnected" }.into()),
+                    ("lastConnectionError", line.1.into()),
+                    ("externalIPAddress", if on { self.wan_ip() } else { "0.0.0.0" }.into()),
+                    ("DNSServers", "10.1.1.1,10.1.1.2".into()),
+                    ("DNSOverrideAllowed", "0".into()),
+                    ("uptime", "3600".into()),
+                    ("X_TP_IfName", "eth0.2".into()),
+                    ("addressingType", if home.kind == "static" { "Static" } else { "DHCP" }.into()),
+                    ("transportType", "PPPoE".into()),
+                    ("username", SECRETS[0].into()),
+                    ("password", SECRETS[1].into()),
+                    ("MACAddress", SECRETS[2].into()),
+                ]
+            };
+            let pppoe = home.kind == "pppoe";
+            match (kind, &head[1], &head[2]) {
+                (5, "WAN_IP_CONN", "0,0,0,0,0,0") => its.push(("1,1,2,0,0,0", wan(!pppoe && !sim))),
+                (5, "WAN_PPP_CONN", "0,0,0,0,0,0") => its.push(("1,1,1,0,0,0", wan(pppoe && !sim))),
+                (5, "WAN_ETH_INTF", "0,0,0,0,0,0") => its
+                    .push(("1,0,0,0,0,0", vec![("status", if home.line == "cable" { "NoLink" } else { "Up" }.into())])),
+                (1, "WAN_LTE_LINK_CFG", "2,1,0,0,0,0") => {
+                    assert_eq!(self.family, "tplink_mr");
+                    its.push((
+                        "2,1,0,0,0,0",
+                        vec![("enable", u8::from(sim).to_string()), ("connectStatus", "4".into())],
+                    ));
+                }
+                (1, "LAN_HOST_CFG", "1,0,0,0,0,0") if home.hides != Some("all") => {
+                    let mut all: Vec<(&str, String)> = vec![
+                        ("DHCPServerEnable", u8::from(home.dhcp).to_string()),
+                        ("minAddress", "192.168.0.100".into()),
+                        ("maxAddress", "192.168.0.199".into()),
+                        ("IPRouters", "192.168.0.1".into()),
+                        ("DHCPLeaseTime", "7200".into()),
+                        ("domainName", "".into()),
+                        ("DNSServers", dns),
+                        ("DHCPRelay", "0".into()),
+                        ("X_TP_DhcpRelayServer", "0.0.0.0".into()),
+                    ];
+                    all.retain(|(name, _)| Some(*name) != home.hides);
+                    its.push(("1,0,0,0,0,0", all));
+                }
+                (2, "LAN_HOST_CFG", "1,0,0,0,0,0") => {
+                    let all = "DHCPServerEnable=1|minAddress=192.168.0.100|maxAddress=192.168.0.199|IPRouters=192.168.0.1|DHCPLeaseTime=7200|domainName=|DNSServers=*|DHCPRelay=0|X_TP_DhcpRelayServer=0.0.0.0";
+                    let sent = lines[6].strip_prefix("DNSServers=").unwrap();
+                    assert_eq!(lines.join("|"), all.replace('*', sent));
+                    let dns = sent.split_once(',').unwrap();
+                    let empty = |ip: &str| if ip == "0.0.0.0" { String::new() } else { ip.to_string() };
+                    let (one, two) = (empty(dns.0), empty(dns.1));
+                    return Some(if self.take([&one, &two]) { "[error]0" } else { "[error]9003" }.into());
+                }
+                (7, act, place) => {
+                    let on = match (act, place, pppoe) {
+                        ("ACT_DHCP_RELEASE", "1,1,2,0,0,0", false) | ("ACT_PPP_DISCONN", "1,1,1,0,0,0", true) => false,
+                        ("ACT_DHCP_RENEW", "1,1,2,0,0,0", false) | ("ACT_PPP_CONN", "1,1,1,0,0,0", true) => true,
+                        _ => panic!("{block}"),
+                    };
+                    return self.turn(on).map(|yes| if yes { "[error]0" } else { "[error]9003" }.into());
+                }
+                (1 | 5, ..) => return Some("[error]1002".into()),
+                _ => panic!("{kind} {block}"),
+            }
+            let mut text = String::new();
+            for (place, all) in its {
+                text += &format!("[{place}]0\n");
+                for asked in &lines {
+                    assert!(!["username", "password", "MACAddress"].contains(asked), "{asked}");
+                    text.extend(
+                        all.iter().filter(|(name, _)| name == asked).map(|(name, value)| format!("{name}={value}\n")),
+                    );
+                }
+            }
+            Some(text + "[error]0")
+        }
+
+        /// Err: a clear no (true) or no answer.
+        fn luci_inside(&mut self, form: &str, text: &str) -> Option<Result<Value, bool>> {
+            let home = self.plan.home.clone();
+            let (form, operation) = form.split_once("&operation=").unwrap();
+            let rest = text.strip_prefix("operation=").unwrap().strip_prefix(operation).unwrap();
+            let on = match (form, operation) {
+                ("admin/network?form=wan_ipv4_dynamic", "release") if home.kind == "dhcp" => Some(false),
+                ("admin/network?form=wan_ipv4_dynamic", "renew") if home.kind == "dhcp" => Some(true),
+                ("admin/network?form=wan_ipv4_pppoe", "disconnect") if home.kind == "pppoe" => Some(false),
+                ("admin/network?form=wan_ipv4_pppoe", "connect") if home.kind == "pppoe" => Some(true),
+                _ => None,
+            };
+            if let Some(on) = on {
+                assert_eq!(rest, "");
+                return Some(match self.turn(on) {
+                    Some(true) => Ok(json!({})),
+                    Some(false) => Err(true),
+                    None => Err(false),
+                });
+            }
+            Some(match (form, operation) {
+                ("admin/network?form=status_ipv4", "read") => Ok(json!({"wan_ipv4_conntype": home.kind,
+                    "wan_ipv4_ipaddr": self.wan_ip(), "wan_ipv4_pridns": "10.1.1.1", "wan_ipv4_snddns": "10.1.1.2",
+                    "wan_ipv4_uptime": 3600, "lan_ipv4_dhcp_enable": if home.dhcp { "On" } else { "Off" }.to_lowercase(),
+                    "wan_macaddr": SECRETS[2]})),
+                ("admin/status?form=internet", "read") => {
+                    Ok(json!({"internet_status": if home.line == "cable" { "unplugged" } else { "connected" }}))
+                }
+                ("admin/dhcps?form=setting", "read") => Ok(self.hide(json!({
+                    "enable": if home.dhcp { "on" } else { "off" }, "leasetime": "120", "pri_dns": home.dns[0],
+                    "snd_dns": home.dns[1], "gateway": "192.168.0.1", "ipaddr_start": "192.168.0.100",
+                    "ipaddr_end": "192.168.0.199", "domain": ""}))),
+                ("admin/dhcps?form=setting", "write") => {
+                    let dns = re!(
+                        r"^&enable=on&leasetime=120&pri_dns=([\d.]*)&snd_dns=([\d.]*)&gateway=192\.168\.0\.1&ipaddr_start=192\.168\.0\.100&ipaddr_end=192\.168\.0\.199$"
+                    );
+                    let dns = dns.captures(rest).unwrap();
+                    if self.take([&dns[1], &dns[2]]) { Ok(json!({})) } else { Err(true) }
+                }
+                _ => return None,
+            })
+        }
+
+        fn deco_inside(&mut self, form: &str, text: &str) -> Option<Value> {
+            let home = &self.plan.home;
+            Some(match (form, text) {
+                ("admin/network?form=internet", "{\"operation\":\"read\"}") => {
+                    json!({"link_status": if home.line == "cable" { "down" } else { "up" },
+                        "ipv4": {"dial_status": if self.is_up() { "connected" } else { "disconnected" }, "error_code": 7}})
+                }
+                ("admin/network?form=wan_ipv4", "{\"operation\":\"read\",\"params\":{\"device_mac\":\"default\"}}") => {
+                    json!({"wan": {"dial_type": if home.kind == "dhcp" { "dynamic_ip" } else { home.kind },
+                        "enable_auto_dns": true, "user_info": {"username": SECRETS[0], "password": SECRETS[1]},
+                        "ip_info": {"ip": self.wan_ip(), "dns1": "10.1.1.1", "dns2": "10.1.1.2", "mac": SECRETS[2]}}})
+                }
+                _ => return None,
+            })
+        }
+
+        fn c80_inside(&mut self, text: &str) -> Option<String> {
+            let home = &self.plan.home;
+            Some(match text {
+                "22|1,0,0" => {
+                    let kind = ["dhcp", "static", "pppoe"].iter().position(|kind| *kind == home.kind).unwrap();
+                    format!("00000\r\nid 22|1,0,0\r\nenable 1\r\nlinkType {kind}\r\n")
+                }
+                "23|1,0,0" => format!(
+                    "00000\r\nid 23|1,0,0\r\nip {}\r\ndns 0 10.1.1.1\r\ndns 1 10.1.1.2\r\nstatus {}\r\nupTime 360000\r\ncode 1\r\n",
+                    self.wan_ip(),
+                    u8::from(self.is_up())
+                ),
+                "8|1,0,0" => format!("00000\r\nid 8|1,0,0\r\nenable {}\r\ndns 0 0.0.0.0\r\n", u8::from(home.dhcp)),
+                _ => return None,
+            })
         }
     }
 
@@ -5510,12 +5990,24 @@ mod tests {
             "/cgi?7",
             "/cgi-bin/luci/;stok={stok}/admin/system?form={form}",
             "/cgi-bin/luci/;stok={stok}/{form}",
-            "/?code=6&asyn=1&id={token}",
+            "/?code=6&asyn=1&id={}",
             // The way out.
             "/goform/loginOut",
             "/{session}/userRpm/LogoutRpm.htm",
             "/cgi?8",
             "/?code=11&asyn=0&id={token}",
+            // Inside it: to look.
+            "/goform/GetSystemStatus",
+            "/goform/AdvGetLanIp",
+            "/goform/getStatus?modules=internetStatus,systemInfo,deviceStatistics",
+            "/goform/getSysTools?modules=lanCfg",
+            "/;stok={stok}/goform/getModules?modules=ipConfig,lanCfg&rand=0.5",
+            "/{session}/userRpm",
+            "/cgi?{kind}",
+            "/?code={code}&asyn={asyn}&id={}",
+            // To change the DNS that it hands out.
+            "/goform/AdvSetLanip",
+            "/goform/setSysTools",
         ]);
         assert_eq!(found, expected);
         for word in ["println", "eprintln", "dbg!", "panic!", "File::", "Command", ".unwrap()", ".expect("] {
