@@ -1,0 +1,154 @@
+{"format": 1, "routers": [
+ {"id": "huawei_eg8245w5", "maker": "Huawei", "models": ["EG8245W5", "EG8245W5-6T"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": null, "good": "stays on", "bad": "blinks quickly", "means": "signing in to the company"},
+   {"is": "los", "label": "LOS", "colour": null, "good": "off", "bad": "blinks slowly", "means": "no light, or no fibre"}],
+  "starts_s": null, "faults": [
+   {"lights": "PON blinks slowly and LOS blinks slowly", "means": "fault in the box"},
+   {"lights": "PON off and LOS off", "means": "blocked by the company"}],
+  "sources": ["https://support.huawei.com/enterprise/en/doc/EDOC1100119395/1c92c623/indicator-description"], "read": "2027-01-01"},
+ {"id": "huawei_eg8145x6", "maker": "Huawei", "models": ["EG8145X6"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": null, "good": "stays on", "bad": "blinks quickly", "means": "signing in to the company"},
+   {"is": "los", "label": "LOS", "colour": null, "good": "off", "bad": "blinks slowly", "means": "no light, or no fibre"}],
+  "starts_s": null, "faults": [
+   {"lights": "PON blinks slowly and LOS blinks slowly", "means": "fault in the box"},
+   {"lights": "PON off and LOS off", "means": "blocked by the company"}],
+  "sources": ["https://support.huawei.com/enterprise/en/doc/EDOC1100147187/c858f945/indicator-description"], "read": "2027-01-01"},
+ {"id": "huawei_hg8245w5", "maker": "Huawei", "models": ["HG8245W5"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": null, "good": "stays on", "bad": "blinks quickly", "means": "signing in to the company"},
+   {"is": "los", "label": "LOS", "colour": null, "good": "off", "bad": "blinks slowly", "means": "no light, or no fibre"}],
+  "starts_s": null, "faults": [
+   {"lights": "PON blinks slowly and LOS blinks slowly", "means": "fault in the box"},
+   {"lights": "PON off and LOS off", "means": "blocked by the company"}],
+  "sources": ["https://www.orange.sk/fileadmin/orange/user_uploads/pages/5818/pdf/huawei-hg8245w5-detail-quick-start.pdf"], "read": "2027-01-01"},
+ {"id": "huawei_hg8010h", "maker": "Huawei", "models": ["HG8010H", "HG8012H", "HG8040H"], "kind": "fibre_box",
+  "lights": [
+   {"is": "pon", "label": "PON", "colour": null, "good": "stays on", "bad": "blinks quickly", "means": "signing in to the company"},
+   {"is": "los", "label": "LOS", "colour": null, "good": "off", "bad": "blinks slowly", "means": "no light, too weak or no fibre"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://manualslib.com/manual/2046496/Huawei-Echolife-Hg8040h.html?page=16"], "read": "2027-01-01"},
+ {"id": "zte_f660", "maker": "ZTE", "models": ["F660"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "blinks", "means": "signing in to the company"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, or too weak"}],
+  "starts_s": null, "faults": [
+   {"lights": "LOS stays on", "means": "cannot send light"}],
+  "sources": ["https://www.manualslib.com/manual/1319017/Zte-Zxhnf660.html?page=5"], "read": "2027-01-01"},
+ {"id": "zte_f680", "maker": "ZTE", "models": ["F680"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "blinks", "means": "signing in to the company"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, or too weak"},
+   {"is": "internet", "label": "Internet", "colour": "green", "good": "stays on or blinks", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "LOS stays on", "means": "cannot send light"}],
+  "sources": ["https://www.manualslib.com/manual/1308535/Zte-Zxhn-F680.html?page=5"], "read": "2027-01-01"},
+ {"id": "fiberhome_an5506_01a", "maker": "FiberHome", "models": ["AN5506-01-A"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "not signed in to the company"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, or no fibre"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.lojamundi.com.br/download/AN5506-01-A-GPON/AN5506-01-A-GPON-Optical-Network-Unit-User-Manual-Version-A.pdf"], "read": "2027-01-01"},
+ {"id": "nokia_g240gf", "maker": "Nokia", "models": ["G-240G-F"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": null, "good": "stays on green", "bad": "stays on red", "means": "fault in the box"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "no light, or no fibre"},
+   {"is": "auth", "label": "AUTH", "colour": "green", "good": "stays on", "bad": "off", "means": "no light, or no fibre"},
+   {"is": "internet", "label": "INTERNET", "colour": "green", "good": "stays on", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.nokia.com/asset/f/214057"], "read": "2027-01-01"},
+ {"id": "nokia_g240gh", "maker": "Nokia", "models": ["G-240G-H"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on green", "bad": "stays on red", "means": "fault in the box"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "no light, or no fibre"},
+   {"is": "auth", "label": "AUTH", "colour": "green", "good": "stays on", "bad": "off", "means": "not signed in to the company"},
+   {"is": "internet", "label": "INTERNET", "colour": "green", "good": "stays on", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.nokia.com/asset/i/215240/"], "read": "2027-01-01"},
+ {"id": "nokia_g240wg", "maker": "Nokia", "models": ["G-240W-G"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on green", "bad": "stays on red", "means": "fault in the box"},
+   {"is": "pon", "label": "Link", "colour": "green", "good": "stays on", "bad": "off", "means": "no light, or no fibre"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.manualslib.com/manual/1498485/Nokia-7368.html?page=48"], "read": "2027-01-01"},
+ {"id": "nokia_g010gr", "maker": "Nokia", "models": ["G-010G-R"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "los", "label": "ALARM", "colour": "red", "good": "off", "bad": "stays on", "means": "no light, or no fibre"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "no light, or no fibre"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.nokia.com/asset/f/210820"], "read": "2027-01-01"},
+ {"id": "nokia_g0126ga", "maker": "Nokia", "models": ["G-0126G-A"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": "green", "good": "stays on", "bad": "blinks slowly", "means": "fault in the box"},
+   {"is": "pon", "label": "LINK", "colour": "green", "good": "stays on", "bad": "off", "means": "no light, or no fibre"},
+   {"is": "internet", "label": "INTERNET", "colour": "green", "good": "stays on", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "LINK blinks slowly", "means": "blocked by the company"}],
+  "sources": ["https://www.nokia.com/asset/f/214977"], "read": "2027-01-01"},
+ {"id": "tplink_xr500v", "maker": "TP-Link", "models": ["Archer XR500v", "TX-6610", "TX-W6961N"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "not signed in to the company"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, or too weak"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on green or blinks green", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "LOS stays on", "means": "cannot send light"}],
+  "sources": ["https://www.tp-link.com/en/support/faq/3327/"], "read": "2027-01-01"},
+ {"id": "tenda_hg9", "maker": "Tenda", "models": ["HG9"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "INET", "colour": "green", "good": "stays on or blinks", "bad": "off", "means": "no internet"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "no light, too weak or no fibre"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, or too weak"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/HG9/HG9%20Quick%20Installation%20Guide.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_hg6", "maker": "Tenda", "models": ["HG6"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "PWR", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "blinks", "means": "signing in to the company"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, too weak or no fibre"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/HG6/HG6V2.0%20Quick%20Installation%20Guide.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_hg10", "maker": "Tenda", "models": ["HG10", "HG15"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "PWR", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "INET", "colour": "green", "good": "stays on or blinks", "bad": "off", "means": "no internet"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "not signed in to the company"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, or too weak"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/HG10/HG%20series%20HGU%20products%20User%20Guide.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_hg1", "maker": "Tenda", "models": ["HG1"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "PWR", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "not signed in to the company"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, or too weak"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/HG1/HG1%20Installation%20Guide%20.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_hg7c", "maker": "Tenda", "models": ["HG7c"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "PWR", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "no light, too weak or no fibre"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, too weak or no fibre"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/HG7c/HG7cV1.0%20Quick%20Installation%20Guide.pdf"], "read": "2027-01-01"},
+ {"id": "cdata_fd612h", "maker": "C-Data", "models": ["FD612H", "FD212H"], "kind": "fibre_box",
+  "lights": [
+   {"is": "los", "label": "LOS", "colour": null, "bad": "stays on", "means": "no light, or too weak"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.manualslib.com/manual/1245804/C-Data-Fd612h.html?page=4"], "read": "2027-01-01"},
+ {"id": "cdata_fd704gw", "maker": "C-Data", "models": ["FD704GW"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "PWR", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": null, "good": "stays on", "bad": "off", "means": "not signed in to the company"},
+   {"is": "los", "label": "LOS", "colour": null, "good": "off", "bad": "stays on", "means": "no light, or too weak"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://manualmachine.com/cdata/fd704gw/21759143-user-manual"], "read": "2027-01-01"}
+]}
