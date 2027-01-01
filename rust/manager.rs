@@ -806,7 +806,7 @@ impl Manager {
         let id = &finding["finding_id"];
         let say = |progress: Progress| self.say(id, progress);
         let computer = self.machine.computer();
-        let report = Engine { pc: computer.as_ref(), cache, ask, say: &say }.fix(finding)?;
+        let report = Engine { pc: computer.as_ref(), cache, ask, say: &say, stop: &|| false }.fix(finding)?;
         let result = json!({
             "status": report.status.name(),
             "text": self.describe(report.status),
@@ -833,7 +833,7 @@ impl Manager {
         let finding = finding.ok_or_else(|| format!("the latest check has no problem {finding_id}"))?;
         if again {
             let computer = self.machine.computer();
-            Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {} }.try_again(finding_id)?;
+            Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {}, stop: &|| false }.try_again(finding_id)?;
         }
         let rule = finding["rule_id"].as_str().unwrap_or_default();
         let mut action = "";
@@ -927,7 +927,7 @@ impl Manager {
         };
         let say = |progress: Progress| self.say(id, progress);
         let computer = self.machine.computer();
-        let engine = Engine { pc: computer.as_ref(), cache, ask: &|_| false, say: &say };
+        let engine = Engine { pc: computer.as_ref(), cache, ask: &|_| false, say: &say, stop: &|| false };
         let (status, reason) = engine.restart_router(finding, found, &login, &accepted)?;
         if !is_typed && reason == router::Trouble::WrongPassword.name() {
             self.save_router_login(found, None)?;
@@ -986,7 +986,7 @@ impl Manager {
                 let cache = manager.cache()?;
                 let computer = manager.machine.computer();
                 let say = |progress: Progress| manager.say(&id, progress);
-                let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &say };
+                let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &say, stop: &|| false };
                 let (status, reason) = engine.resume_restart(&fix);
                 manager.after_restart(&cache, &id, &fix.details["gateway"], status, reason, lock)?;
                 Ok(true)
@@ -1052,7 +1052,7 @@ impl Manager {
         let _lock = self.start_changing()?;
         let cache = self.cache()?;
         let computer = self.machine.computer();
-        let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {} };
+        let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
         let undone = engine.undo_if(Some(fix_id), sure).map_err(|technical| Problem {
             plain: text("This couldn't be undone.", "تعذر التراجع عن هذا."),
             technical,
@@ -1120,7 +1120,7 @@ impl Manager {
         let mut result = self.machine.compare(a4_rollback::baseline(&cache, Some(scan_id))?);
         if put_back {
             let computer = self.machine.computer();
-            let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {} };
+            let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
             let status = engine.restore(scan_id, &mut result.differences)?;
             *locked(&self.results) = json!({});
             self.report_again(&cache)?;

@@ -673,6 +673,10 @@ impl Computer for PhoneComputer {
         }
     }
 
+    fn another(&self) -> Option<Box<dyn Computer + Send>> {
+        Some(Box::new(PhoneComputer(self.0.clone())))
+    }
+
     // The rest is about changing settings, which no app may do on a phone.
     fn connection(&self) -> Connection {
         Connection::Nothing
