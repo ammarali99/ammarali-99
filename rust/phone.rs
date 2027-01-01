@@ -21,9 +21,12 @@
 //! If the app was built with the address of our server, a person can agree to share finished
 //! faults, and newer advice comes from there (`a7_sync.rs`). Nothing else ever leaves the phone.
 //!
-//! VERSION: 0.4.2
+//! VERSION: 0.5.0
 //!
 //! CHANGELOG
+//! 0.5.0 -- A drawing for every step (`data/drawings.svg`), for who can't read well, and a clock
+//!          for the 30 seconds and the 2 minutes. The page names the internet company and asks
+//!          once whether that's right; another one can be picked or typed.
 //! 0.4.2 -- Only in that app for our tests: the emulator's router can also say which one it is.
 //! 0.4.1 -- Only in the app for our tests on an emulator: the emulator's own Wi-Fi, which has no
 //!          password, can count as one that has. Without that the restart can't be tried there.
@@ -77,7 +80,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.4.2";
+pub const VERSION: &str = "0.5.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// The drawings for what a person does by hand. They go where the page has its other ones.
@@ -2973,5 +2976,9 @@ mod tests {
         let page = page("abc123==");
         assert!(page.contains("nonce=\"abc123==\"") && !page.contains("NONCE"));
         assert!(!super::page("\"><script>").contains("\"><script>\""));
+        assert!(!page.contains("DRAWINGS"));
+        for name in a2_rules::PICTURES {
+            assert_eq!(page.matches(&format!("id=\"do-{name}\"")).count(), 1, "{name}");
+        }
     }
 }

@@ -8,9 +8,13 @@
 //! rollbacks (A4) from A6, and saves the report there. It never talks to the
 //! other engines, and uses no internet: every text is a template in this file.
 //!
-//! VERSION: 0.6.0
+//! VERSION: 0.7.0
 //!
 //! CHANGELOG
+//! 0.7.0 -- Every step of a phone's report has the name of its drawing (`draw`): the card's own,
+//!          else one found from the words. The router without power is three steps. "Come back
+//!          to this app" and "Check again" are none any more: the page says and has that. The
+//!          ready message greets the internet company by its name, if that's known.
 //! 0.6.0 -- Words for a finished fault that a person can share (`describe_case`): each field
 //!          in a sentence, so that it can be read before anything is sent. And the question
 //!          what helped. On a phone: the words for what AI1 suggests to try next, and for
@@ -48,7 +52,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.6.0";
+pub const VERSION: &str = "0.7.0";
 
 /// The same text in both languages.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -4109,7 +4109,8 @@ mod tests {
             let state = self.m.state().unwrap();
             ["en", "ar"].map(|lang| {
                 let message = first(&state)["verdict"]["message"][lang].as_str().unwrap().to_string();
-                message.split([',', '\u{60c}']).next().unwrap().to_string()
+                // Without the signs that keep a name in its own direction.
+                message.split([',', '\u{60c}']).next().unwrap().replace(['\u{2068}', '\u{2069}'], "")
             })
         }
 
@@ -4236,6 +4237,7 @@ mod tests {
         let help = h.help();
         assert!(help["newest_raw"].is_string() && !help.to_string().contains("Marker"), "{help}");
         h.says(json!({"do": "share", "yes": true}));
+        h.check(true);
         h.later(2);
         h.m.sync().unwrap();
         let got = web.got();

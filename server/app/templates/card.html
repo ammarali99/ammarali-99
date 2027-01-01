@@ -42,7 +42,7 @@
 {{ both("title", "Title", card.text.title if card.text else empty, false) }}
 {{ both("meaning", "Meaning", card.text.meaning if card.text else empty) }}
 {% set steps = card.text.steps if card.text else [] %}
-{% macro step(i, value) %}{{ both("step " ~ i, "Step " ~ i, value) }}{{ choose("step " ~ i ~ " picture", "Drawing of step " ~ i, words.pictures, plain.PICTURES, value.picture) }}{% endmacro %}
+{% macro step(i, value) %}{{ both("step " ~ i, "Step " ~ i, value) }}{{ choose("step " ~ i ~ " picture", "Drawing of step " ~ i, words.pictures, plain.PICTURES, value.picture | default(none)) }}{% endmacro %}
 {% for value in steps %}{{ step(loop.index, value) }}{% endfor %}
 {% if steps | length < steps_most %}<details><summary>Add a step</summary>
 {% for i in range(steps | length + 1, steps_most + 1) %}{{ step(i, empty) }}{% endfor %}</details>{% endif %}
