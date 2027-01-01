@@ -7458,11 +7458,16 @@ mod tests {
             m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin"}));
             let (mut seen, mut stopped) = (0, None);
             let said = loop {
-                let event = events.recv_timeout(Duration::from_secs(20)).unwrap();
-                if event["type"] == "state" && event["busy"] == false {
-                    break event;
+                // In the middle of a slow look, not after the dozen of them that can come before the next word.
+                let slow = seen == at && at % 3 == 2 && stopped.is_none();
+                match events.recv_timeout(if slow { Duration::from_millis(300) } else { Duration::from_secs(20) }) {
+                    Ok(event) if event["type"] == "state" && event["busy"] == false => break event,
+                    Ok(event) => {
+                        seen += usize::from(["run", "repair", "check"].iter().any(|kind| event["type"] == *kind));
+                    }
+                    Err(RecvTimeoutError::Timeout) if slow => seen += 1,
+                    Err(e) => panic!("{at}: {e}"),
                 }
-                seen += usize::from(["run", "repair", "check"].iter().any(|kind| event["type"] == *kind));
                 if seen == at && stopped.is_none() {
                     // A look at the network takes long now, and nobody waits for it.
                     *home.slow.lock().unwrap() = Duration::from_millis(if at % 3 == 2 { 1500 } else { 0 });
