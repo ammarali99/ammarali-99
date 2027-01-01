@@ -383,6 +383,7 @@
     close_notice() { options.notice = null; emit(state()); },
     save_report() { emit({ type: "saved", path: "network-report-2026-12-30.html" }); },
     async ask_permission({ what }) { await wait(900); phone.permissions[what] = "granted"; emit({ type: "phone", ...phone }); },
+    auto() {}, auto_stop() {}, // The tests say themselves what a run does.
     share_report() {}, share_router_check() {}, share_message() {}, open() {},
   };
   if (options.checked) {

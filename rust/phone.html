@@ -291,6 +291,16 @@ dialog[open] { animation: rise .26s cubic-bezier(.2, .8, .3, 1); }
 @keyframes rise { from { transform: translateY(40%); opacity: 0; } }
 .band { display: block; width: 100%; height: 1rem; }
 .sheet-steps li { display: flex; gap: .75rem; padding: .375rem 0; align-items: baseline; }
+.run { display: flex; flex-direction: column; gap: .75rem; }
+/* The auto fix is the button to press then, and the rest is what the person can do. */
+.run.offers ~ .big, .run.offers ~ .next .big { background: transparent; color: var(--ink); box-shadow: none; border: 2px solid var(--ink); min-height: 52px; margin-bottom: 0; }
+.run-steps > li, .run-steps ol > li { align-items: flex-start; }
+.run-steps li > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.run-steps small { display: block; color: var(--soft); font-size: 1rem; line-height: 1.45; }
+.run-steps ol { list-style: none; margin: .25rem 0 0; padding: 0; }
+.run-steps li > .sign { width: 1.875rem; height: 1.875rem; }
+.run-steps li > b.waiting, .run-steps li > b.skipped { background: transparent; color: var(--ink); border: 2px solid var(--line); line-height: 1.625rem; }
+.run-steps li > b.now { background: var(--action); color: var(--on-action); }
 .sheet-steps li > b { flex: none; width: 1.875rem; height: 1.875rem; line-height: 1.875rem; text-align: center; background: var(--ink); color: var(--paper); border-radius: 50%; }
 #toast { position: fixed; pointer-events: none; inset-inline: 1rem; bottom: 5.5rem; margin: auto; width: fit-content; max-width: calc(100% - 2rem); background: var(--ink); color: var(--paper);
   padding: .75rem 1.125rem; border-radius: 12px; font-weight: 600; z-index: 5; }
@@ -653,6 +663,8 @@ let told = -Infinity;
 let news = null;
 /** The fields of the open sheet that asks for the router's password. They are made once, so that drawing again never touches what is typed. */
 let login = null;
+/** An auto fix is going on, and somebody has tapped "Stop". */
+let runs = false, stopping = false;
 /** When the page heard how long the router has been restarting. */
 let heardAt = 0, forgot = false;
 let look = "auto";
@@ -687,6 +699,7 @@ const EVENTS = {
       toast(t("rs_forgotten"));
       forgot = false;
     }
+    runs = runs || Boolean(e.run && e.run.running);
     if (e.now && !now) {
       EVENTS[e.now.type](e.now);
     }
@@ -707,7 +720,7 @@ const EVENTS = {
     now = e;
   },
   repair(e) {
-    if (job === "check") { // One of the small repairs a check does by itself.
+    if (job === "check" && !runs) { // One of the small repairs a check does by itself.
       now = { type: "check", stage: "repairs", text: e.text };
       return;
     }
@@ -735,14 +748,14 @@ const EVENTS = {
       send({ do: "answer", yes: true });
       return;
     }
-    if (e.text && e.kind === "restart" && login) {
+    if (e.text && asksKey(e) && login) {
       return; // The same question, told again.
     }
-    question = e.text ? e : null;
+    question = e.text ? { ...e.restart, ...e } : null;
     wipe();
     if (question) {
       sheet = null;
-      login = e.kind === "restart" ? loginFields(e) : null;
+      login = asksKey(question) ? loginFields(question) : null;
     }
   },
   phone(e) {
@@ -768,8 +781,10 @@ function begin() {
 }
 function finish(before) {
   let still = null;
-  const p = fixing && problem(fixing), checked = job === "check";
-  if (outcome && outcome.more) {
+  const p = fixing && problem(fixing), checked = job === "check", ended = runs && state && state.run && state.run.end;
+  if (ended) { // The run tells how it ended, not the steps in it.
+    afterRun(ended);
+  } else if (outcome && outcome.more) {
     outcome.more = false;
   } else if (p && p.verdict && (p.verdict.question || p.advice) && p.result && p.result.status === "not-yet") {
     goHome(); // The question, or what to try next, is the next step.
@@ -790,12 +805,12 @@ function finish(before) {
   if (state && state.report) {
     wasBroken = state.report.status !== "good";
   }
-  if (!checked || state && state.report && state.report.status === "good") {
+  if (!ended && (!checked || state && state.report && state.report.status === "good")) {
     news = null;
   }
   news = still || news;
   now = job = fixing = undoing = null;
-  waiting = false;
+  waiting = runs = stopping = false;
   agreed = null;
   question = null;
   wipe();
@@ -854,9 +869,10 @@ function tell(question, answer) {
 }
 /** `action`: another one than the first that the engine offers for this problem. */
 const fix = (p, action) => start({ do: "fix", finding_id: p.finding_id, again: Boolean(p.result && p.result.status === "stopped"), ...(action ? { action } : {}) });
-function answer(yes) {
+/** `without`: the auto fix may run, but without the restart of the router. */
+function answer(yes, without = false) {
   if (question) {
-    const typed = yes && login && !question.saved ? { password: login.password.value, name: login.name.value, remember: question.can_remember === true && login.remember.checked } : {};
+    const typed = without ? { without } : yes && login && !question.saved ? { password: login.password.value, name: login.name.value, remember: question.can_remember === true && login.remember.checked } : {};
     question = null;
     wipe();
     send({ do: "answer", yes, ...typed });
@@ -1045,7 +1061,7 @@ function tellShell(name) {
     top = top.map((v, i) => v * .35 + [10, 18, 48][i] * .65);
   }
   const hex = (c) => `#${c.slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}`;
-  window.ipc.drawn(hex(top), hex(paper), canClose(), Boolean(question && question.kind === "restart" && !question.saved));
+  window.ipc.drawn(hex(top), hex(paper), canClose(), Boolean(question && asksKey(question) && !question.saved));
 }
 
 /* ---- Drawing ---- */
@@ -1271,7 +1287,7 @@ function drawPanel() {
   box.replaceChildren(...nodes.filter(Boolean));
   if (said) {
     // Also why something ended: the heading alone is only "The app stopped here".
-    const more = now ? now.text && say(now.text) : news ? say(news) : outcome && said.nextElementSibling && said.nextElementSibling.tagName === "P" && said.nextElementSibling.textContent;
+    const more = runs ? runNow() : now ? now.text && say(now.text) : news ? say(news) : outcome && said.nextElementSibling && said.nextElementSibling.tagName === "P" && said.nextElementSibling.textContent;
     speak(said.textContent + (more ? `. ${more}` : ""));
   }
 }
@@ -1315,6 +1331,9 @@ function panel() {
   }
   if (outcome && outcome.more) {
     return [heading(t("solved")), para(say(outcome.text)), para(t("one_more"), "soft")];
+  }
+  if (runs && state.run) {
+    return runningPanel();
   }
   if (now && now.type === "check") {
     const [title, text] = t("stage")[now.stage] || t("stage").rules;
@@ -1375,11 +1394,11 @@ function verdictPanel(p, text) {
   const back = v.answered && v.answered !== "goal" && link(t("change_answer"), () => tell(v.answered, null));
   const restarts = button && a.kind === "restart", guide = () => go("guide", { id: p.finding_id, i: 0 });
   if (nextStep(p)) {
-    return [blame(p), para(text), any && fold(t("why_so"), "why", signs(p)), blocked(p), runPanel(p), advice(p), button && !(restarts && nextStep(p).action === "restart_router") && second(a.label, a.click, { icon: a.icon, k: a.kind, disabled: isBusy() }),
+    return [blame(p), para(text), runPanel(p), any && fold(t("why_so"), "why", signs(p)), blocked(p), advice(p), button && !(restarts && nextStep(p).action === "restart_router") && second(a.label, a.click, { icon: a.icon, k: a.kind, disabled: isBusy() }),
       p.steps.length > 0 && link(t("guide"), guide), !isEnd(p) && messageButton(p), back];
   }
   if (!q) {
-    return [blame(p), para(text), any && signs(p, 3), blocked(p), runPanel(p), button && nextLine(p), actionButton(p), restarts && p.steps.length > 0 && second(t("guide"), guide, { k: "guide" }), messageButton(p), back];
+    return [blame(p), para(text), runPanel(p), any && signs(p, 3), blocked(p), button && nextLine(p), actionButton(p), restarts && p.steps.length > 0 && second(t("guide"), guide, { k: "guide" }), messageButton(p), back];
   }
   const allow = q.id === "home_seen" && phone && (phone.permissions || {}).wifi_name === "ask" && link(t("look_itself"), () => send({ do: "ask_permission", what: "wifi_name" }));
   return [blame(p), para(text), runPanel(p), nextLine(p), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), !restarts && button,
@@ -1713,14 +1732,14 @@ function restartSheet(q) {
     asks && [el("label", { for: "router-password" }, t("rs_password")), el("div", { class: "typed" }, login.password, login.peek), el("p", { class: "soft", id: "router-help" }, t("rs_help")),
       q.asks_name === true && fold(t("rs_name"), "router-name", login.name),
       q.can_remember === true && el("label", { class: "check" }, login.remember, t("rs_remember")), el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("rs_safe")))],
-    big(say(q.yes) || t("yes"), () => answer(true), { disabled: asks && !login.password.value }), asks && second(t("rs_unknown"), unknown, { k: "unknown" }), (asks ? link : second)(t("later"), () => answer(false))].flat();
+    big(say(q.yes) || t("yes"), () => answer(true), { disabled: asks && !login.password.value }), q.without ? second(say(q.without), () => answer(true, true), { k: "without" }) : asks && second(t("rs_unknown"), unknown, { k: "unknown" }), (asks || q.without ? link : second)(t("later"), () => answer(false))].flat();
 }
 function questionSheet() {
-  if (question.kind === "restart") {
+  if (asksKey(question)) {
     return restartSheet(question);
   }
   const q = question, kind = q.kind || (q.undo ? "undo" : "change"), p = fixing && problem(fixing);
-  return [el("p", { class: "count" }, t({ visit: "ask_visit", undo: "ask_undo" }[kind] || "ask")), heading(say(q.text)), kind !== "undo" && p && para(say(p.meaning)),
+  return [el("p", { class: "count" }, t({ visit: "ask_visit", undo: "ask_undo" }[kind] || "ask")), heading(say(q.text)), kind !== "undo" && p && para(say(p.meaning)), para(say(q.about)),
     kind === "visit" && q.steps && q.steps.length > 0 && el("h2", { class: "group" }, t("there")),
     kind === "visit" && q.steps && el("ol", { class: "sheet-steps" }, q.steps.map((s, i) => el("li", {}, el("b", { "aria-hidden": "true" }, String(i + 1)), el("span", {}, say(s))))),
     kind === "change" && el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("ask_why"))),
@@ -1854,11 +1873,49 @@ function advice(p) {
 }
 
 /* ---- The auto fix run. The steps and the words come from the engine. ---- */
-Object.assign(WORDS.en, {});
-Object.assign(WORDS.ar, {});
-/** Part of the verdict: the button that starts a run, its steps, and how it ended. Nothing until the engine has a run. */
-const runPanel = () => null;
-EVENTS.run = (e) => { if (state) { state.run = e.run; } };
+Object.assign(WORDS.en, { run_start: "Start auto fix", run_on: "The auto fix is running", run_stop: "Stop", run_stopping: "Stopping…", run_did: "What the auto fix did", run_open: "Keep the app open." });
+Object.assign(WORDS.ar, { run_start: "ابدأ الإصلاح التلقائي", run_on: "الإصلاح التلقائي يعمل", run_stop: "أوقفه", run_stopping: "جارٍ الإيقاف…", run_did: "ما فعله الإصلاح التلقائي", run_open: "اترك التطبيق مفتوحاً." });
+/** Whether a question is also about the router's restart, and so perhaps about its password. */
+const asksKey = (q) => q.kind === "restart" || Boolean(q.restart);
+EVENTS.run = (e) => {
+  if (state) {
+    state.run = e.run;
+    runs = runs || e.run.running === true;
+  }
+};
+/** What goes on right now: the step itself, or the one that was picked. */
+function runNow() {
+  const step = ((state.run && state.run.steps) || []).find((s) => s.state === "now"), picked = step && (step.picked || []).find((s) => s.state === "now");
+  return step ? say((picked || step).now) : "";
+}
+/** The mark of a step that is over, otherwise its number. What was picked has no number. */
+const runMark = (s, number) => (["yes", "no"].includes(s.state) ? sign(s.state === "yes" ? "good" : "bad") : el("b", { class: s.state, "aria-hidden": "true" }, number));
+const runRow = (s, number = "") => el("li", { "data-step": s.id, "data-state": s.state }, runMark(s, number), el("div", {}, el("b", {}, say(s.text)), el("small", {}, say(s.said || (s.state === "now" && !(s.picked || []).length ? s.now : s.about))),
+  (s.picked || []).length > 0 && el("ol", {}, s.picked.map((x) => runRow(x)))));
+const runList = (run) => el("ol", { class: "sheet-steps run-steps" }, run.steps.map((s, i) => runRow(s, String(i + 1))));
+function runningPanel() {
+  const join = now && now.join === true, counts = now && now.step && now.step !== "signing_in";
+  return [...notes(), heading(t(join ? "waiting" : "run_on")), join && para(say(now.text)), join && big(t("open_wifi"), () => send({ do: "open", what: "wifi" }), { icon: "i-out", k: "wifi" }), runList(state.run),
+    counts && el("div", { class: "clock" }, el("b", { id: "since", "aria-hidden": "true" }, sinceText()), el("span", { "aria-hidden": "true" }, t("so_far"))), para(t("run_open"), "soft"),
+    state.run.running && second(t(stopping ? "run_stopping" : "run_stop"), () => { stopping = true; send({ do: "auto_stop" }); draw(); }, { k: "run-stop", disabled: stopping })];
+}
+function afterRun(end) {
+  const top = unsolved()[0];
+  news = null;
+  if (end.kind === "solved") {
+    outcome = { status: "fixed", text: end.text };
+    cheer = true;
+    goHome();
+  } else if (!top || !top.verdict || isOld()) { // There's no verdict on the screen that says it.
+    news = end.text;
+  }
+}
+/** Part of the verdict: how the last run ended, what it did, and the button that starts one. The steps for the person come below it. */
+function runPanel(p) {
+  const run = state.run, end = run && run.end;
+  return run && (end || run.can) && el("section", { class: run.can ? "run offers" : "run" }, end && say(news) !== say(end.text) && para(say(end.text)), end && fold(t("run_did"), "run", runList(run)),
+    run.can && big(t("run_start"), () => start({ do: "auto", finding_id: p.finding_id }), { k: "auto", disabled: isBusy() }));
+}
 
 /* ---- The internet company: its name, and "Is this your company?" ---- */
 Object.assign(WORDS.en, {});
