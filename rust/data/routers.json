@@ -410,6 +410,30 @@
    {"is": "internet", "label": "INT", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"}],
   "starts_s": null, "faults": [],
   "sources": ["https://pt.cdatatec.com/uploads/file/c-data-fd612xw-r460.pdf"], "read": "2027-01-01"},
+ {"id": "huawei_hg8145v5", "maker": "Huawei", "models": ["HG8145V5"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "blinks quickly", "means": "signing in to the company"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks slowly", "means": "no light, or no fibre"}],
+  "starts_s": null, "faults": [
+   {"lights": "PON blinks slowly and LOS blinks slowly", "means": "fault in the box"},
+   {"lights": "PON off and LOS off", "means": "blocked by the company"}],
+  "sources": ["https://www.manualslib.tech/guide/1015377/huawei-optixstar-hg8145v5-manual.html"], "read": "2027-01-01"},
+ {"id": "huawei_hg8546m", "maker": "Huawei", "models": ["HG8546M"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": null, "good": "stays on green", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": null, "good": "stays on", "bad": "blinks quickly", "means": "signing in to the company"},
+   {"is": "los", "label": "LOS", "colour": null, "good": "off", "bad": "blinks", "means": "no light, or too weak"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://idc.md/upload/iblock/d90/hg8546M.pdf"], "read": "2027-01-01"},
+ {"id": "cdata_fd512", "maker": "C-Data", "models": ["FD511G-X-F371", "FD512XW-R470", "FD512GD-R550", "FD514GS1-R550"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "PWR", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": null, "good": "stays on", "bad": "off", "means": "not signed in to the company, or no light"},
+   {"is": "los", "label": "LOS", "colour": null, "good": "off", "bad": "stays on", "means": "no light, or too weak"},
+   {"is": "internet", "label": "INT", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://cdatatec.com/uploads/file/cdata-xpon-onu-fd511g-x-f371-1ge.pdf", "https://cdatatec.com/uploads/file/fd512g-r360.pdf", "https://www.cdatatec.com/uploads/file/c-data-fd512gd-r550.pdf", "https://cdatatec.com/uploads/file/c-data-fd514gs1-r550.pdf"], "read": "2027-01-01"},
  {"id": "zte_h6645p", "maker": "ZTE", "models": ["H6645P"], "kind": "router",
   "lights": [
    {"is": "power", "label": "POWER", "colour": null, "good": "stays on green", "bad": "off", "means": "no power"},
