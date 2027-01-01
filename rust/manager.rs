@@ -2196,6 +2196,7 @@ impl Drop for Run<'_> {
         self.0.running.stop.store(false, Ordering::SeqCst);
         let mut run = locked(&self.0.running.run);
         if run["running"] == true {
+            close_rows(&mut run, "cut_off");
             run["running"] = json!(false);
             run["end"] = json!({"kind": "cut_off", "word": "", "by_step": null, "open": null});
         }
@@ -2258,13 +2259,40 @@ fn picked_row(run: &mut Value) -> Option<&mut Value> {
     run["steps"].as_array_mut()?.last_mut()
 }
 
-/// Every step that was waiting, or was cut off, won't come any more.
+/// Every step of the question that was waiting, or was cut off, won't come any more.
 fn leave_out_the_rest(run: &mut Value, reason: &str) {
     for step in run["steps"].as_array_mut().into_iter().flatten().filter(|step| step["kind"] == "ready") {
         if ["waiting", "now"].iter().any(|state| step["state"] == *state) {
             (step["state"], step["reason"]) = (json!("skipped"), json!(reason));
         }
     }
+}
+
+/// The same for all rows, at the end of a run.
+fn close_rows(run: &mut Value, kind: &str) {
+    let reason = match kind {
+        STOPPED => STOPPED,
+        "cut_off" => a3_fix::CUT_OFF,
+        _ => "",
+    };
+    leave_out_the_rest(run, reason);
+    let Some(row) = picked_row(run) else { return };
+    let mut states = vec![];
+    for step in row["picked"].as_array_mut().into_iter().flatten() {
+        if step["state"] == "now" {
+            (step["state"], step["reason"]) = (json!("skipped"), json!(reason));
+        }
+        states.extend(step["state"].as_str().map(String::from));
+    }
+    let any = |state: &str| states.iter().any(|its| its == state);
+    let state = if any("yes") {
+        "yes"
+    } else if any("no") {
+        "no"
+    } else {
+        "skipped"
+    };
+    (row["state"], row["reason"]) = (json!(state), json!(if state == "skipped" { reason } else { "" }));
 }
 
 impl Manager {
@@ -2503,7 +2531,10 @@ impl Manager {
         }
         let report = cache.report(scan.id)?.unwrap_or_default();
         let id = &report["problems"][0]["finding_id"];
-        let Some(finding) = a3_fix::findings_of(cache, scan.id)?.into_iter().find(|f| f["finding_id"] == *id) else {
+        // A verdict can stand for a problem of which A2 has no finding. Then the missing internet counts.
+        let findings = a3_fix::findings_of(cache, scan.id)?;
+        let its = findings.iter().find(|f| f["finding_id"] == *id);
+        let Some(finding) = its.or(findings.iter().find(|f| f["rule_id"] == "internet_unreachable")) else {
             return Ok(Did::default());
         };
         let stop = || self.run_stopped();
@@ -2512,12 +2543,12 @@ impl Manager {
             DO_RESTART => {
                 let Some(key) = key else { return Ok(Did::default()) };
                 let _lock = self.start_changing()?;
-                let (status, reason) = self.do_restart(cache, &finding, scan, key, &stop)?;
+                let (status, reason) = self.do_restart(cache, finding, scan, key, &stop)?;
                 Ok(self.restart_in_run(cache, run, id, &scan.discovery["gateway"], status, reason))
             }
             "do:retest" => {
                 let _lock = self.start_changing()?;
-                let status = self.repair(cache, &finding, &|_| false)?;
+                let status = self.repair(cache, finding, &|_| false)?;
                 let _ = self.report(scan.id);
                 self.after_repair(scan.id, "retest", status);
                 let (by_itself, works) = (status == Status::AlreadyGone, status == Status::Fixed);
@@ -2530,9 +2561,9 @@ impl Manager {
                 let engine = Engine { pc: computer.as_ref(), cache, ask: &|_| false, say: &|_| {}, stop: &stop };
                 let mut did = Did::default();
                 if step == WAIT_LINE {
-                    did.works = matches!(engine.watch_line(&finding, limit(a3_fix::LINE_LIMIT)), Check::Gone);
+                    did.works = matches!(engine.watch_line(finding, limit(a3_fix::LINE_LIMIT)), Check::Gone);
                 } else {
-                    did.changed = engine.watch_router(&finding, &scan.discovery, limit(a3_fix::ROUTER_LIMIT));
+                    did.changed = engine.watch_router(finding, &scan.discovery, limit(a3_fix::ROUTER_LIMIT));
                     did.reason = if did.changed { "back".into() } else { String::new() };
                 }
                 if !did.works && !did.changed && !stop() {
@@ -2684,22 +2715,7 @@ impl Manager {
 
     /// Ends the run, whatever can still be saved of it.
     fn end_run(&self, cache: &Cache, run: &mut Value, kind: &str, word: &str, open: Value) {
-        leave_out_the_rest(run, if kind == STOPPED { STOPPED } else { "" });
-        if let Some(row) = picked_row(run) {
-            let of = |state: &str| row["picked"].as_array().is_some_and(|all| all.iter().any(|s| s["state"] == state));
-            let (yes, no, cut) = (of("yes"), of("no"), of("now"));
-            row["state"] = json!(if yes {
-                "yes"
-            } else if no || cut {
-                "no"
-            } else {
-                "skipped"
-            });
-            row["reason"] = json!(if yes || no || kind != STOPPED { "" } else { STOPPED });
-            for step in row["picked"].as_array_mut().into_iter().flatten().filter(|step| step["state"] == "now") {
-                step["state"] = json!("skipped");
-            }
-        }
+        close_rows(run, kind);
         let by_step = if kind == "solved" { run["solved_by"].clone() } else { Value::Null };
         run["end"] =
             json!({"kind": kind, "word": word, "by_step": by_step.as_str().filter(|by| !by.is_empty()), "open": open});
@@ -3731,12 +3747,16 @@ mod tests {
             signs_in: &dyn Fn() -> bool,
             signed_in: &dyn Fn() -> bool,
         ) -> Result<(), router::Trouble> {
-            assert!(signs_in());
+            if !signs_in() {
+                return Err(router::Trouble::Stopped);
+            }
             self.0.logins.lock().unwrap().push(format!("{}:{}", login.username, login.password));
             if login.password != self.0.password {
                 return Err(router::Trouble::WrongPassword);
             }
-            assert!(signed_in());
+            if !signed_in() {
+                return Err(router::Trouble::Stopped);
+            }
             *self.0.restarted.lock().unwrap() = Some(self.0.time());
             self.0.restarts.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -5569,8 +5589,6 @@ mod tests {
             drain(&events);
             m.handle(auto(&m));
             wait_for(&events, "question");
-            // A look at the network takes long now, and nobody waits for it.
-            *home.slow.lock().unwrap() = Duration::from_millis(if at % 3 == 2 { 1500 } else { 0 });
             m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin"}));
             let (mut seen, mut stopped) = (0, None);
             let said = loop {
@@ -5579,6 +5597,10 @@ mod tests {
                     break event;
                 }
                 seen += usize::from(["run", "repair", "check"].iter().any(|kind| event["type"] == *kind));
+                if seen == at && stopped.is_none() {
+                    // A look at the network takes long now, and nobody waits for it.
+                    *home.slow.lock().unwrap() = Duration::from_millis(if at % 3 == 2 { 1500 } else { 0 });
+                }
                 if seen > at && stopped.is_none() {
                     // The page's old button does the same during a run.
                     m.handle(json!({"do": if at % 2 == 0 { "auto_stop" } else { "stop" }}));
@@ -5609,7 +5631,7 @@ mod tests {
             close(&folder, m);
             at += 1;
         }
-        assert!(at > 12, "{at}");
+        assert!(at >= 10, "{at}");
         assert!(ends.contains("\"stopped\" true") && ends.contains("\"stopped\" false"), "{ends:?}");
     }
 

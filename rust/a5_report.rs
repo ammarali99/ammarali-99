@@ -1948,6 +1948,7 @@ pub fn describe_run_said(step: &str, state: &str, reason: &str) -> Option<Text> 
     Some(match (state, reason) {
         ("skipped", "without") => t("Left out, as you wanted.", "تُركت كما أردت."),
         ("skipped", "not_sent") => t("The app was closed before this.", "أُغلق التطبيق قبل هذه الخطوة."),
+        ("skipped", "cut_off") => t("It was interrupted.", "انقطعت."),
         ("skipped", "stopped") => t("You stopped it.", "أوقفتها أنت."),
         ("skipped", _) => t("This wasn't needed.", "لم تكن هناك حاجة إليها."),
         ("no", "still_restarting") => t(
@@ -2990,7 +2991,9 @@ mod tests {
                 assert_eq!(named, by_model && step == "ai", "only a model is called AI");
             }
             for state in ["yes", "no", "skipped"] {
-                for reason in ["", "without", "not_sent", "stopped", "still_restarting", "back", "no_internet"] {
+                for reason in
+                    ["", "without", "not_sent", "stopped", "cut_off", "still_restarting", "back", "no_internet"]
+                {
                     for_a_phone(&json!(describe_run_said(step, state, reason)), step);
                 }
             }
