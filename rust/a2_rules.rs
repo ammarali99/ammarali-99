@@ -16,9 +16,14 @@
 //! whose signs are all there. A card is only data. What a sign means, and which
 //! signs exist, is decided here.
 //!
-//! VERSION: 0.18.0
+//! VERSION: 0.19.0
 //!
 //! CHANGELOG
+//! 0.19.0 -- 40 more cards, for faults that had no steps of their own: slow or cut-out internet,
+//!          a device that can't join, a whole quarter without internet, a subscription that ended,
+//!          a dish on the roof, a router with a SIM card, a router that was reset, and others.
+//!          Four more questions (`trouble`, `join`, `others`, `paid`), two more answers about the
+//!          light, and 43 more signs. A new rule for a crowded Wi-Fi channel.
 //! 0.18.0 -- What the router says about its line when the app has signed in to it
 //!           (`seen_inside`): six new signs, which weigh more than what it says over UPnP.
 //!           Five new cards say whether the fault is the router or above it.
@@ -73,7 +78,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
-pub const VERSION: &str = "0.18.0";
+pub const VERSION: &str = "0.19.0";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";

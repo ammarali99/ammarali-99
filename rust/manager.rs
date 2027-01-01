@@ -24,9 +24,12 @@
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.8.0
+//! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.9.0 -- Three signs from earlier checks: the router has moved, was reset, or its line cuts out often.
+//!          What a person said about others and about the bill counts for the next check too. The auto
+//!          fix can change the Wi-Fi channel, under the same yes.
 //! 0.8.0 -- The auto fix run first signs in to the router and looks whether the fault is there or
 //!          after it. What the router says counts as signs until the next check that is for a
 //!          person, and the line is connected again or the DNS changed only if it fits them.
@@ -117,7 +120,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.8.0";
+pub const VERSION: &str = "0.9.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -8034,7 +8037,10 @@ mod tests {
         };
         assert_eq!(by_rule["by"], ai1_advisor::PICKER);
         let same = |run: &Value| {
-            assert_eq!((rows(run), &run["by"], &run["end"]), (rows(&by_rule), &json!(ai1_advisor::PICKER), &by_rule["end"]));
+            assert_eq!(
+                (rows(run), &run["by"], &run["end"]),
+                (rows(&by_rule), &json!(ai1_advisor::PICKER), &by_rule["end"])
+            );
         };
         type Way = Box<dyn Fn(&Brain)>;
         let ways: [(&str, Way); 5] = [

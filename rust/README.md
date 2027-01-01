@@ -175,7 +175,7 @@ honestly how it ended. Nothing is ever sent twice. If Android ends the app meanw
 
 ### In the router
 
-In an [auto fix](#auto-fix) the app signs in to the router with the password that the person typed or saved, and does up to four
+In an [auto fix](#auto-fix) the app signs in to the router with the password that the person typed or saved, and does up to five
 things there. **All of it has only been tried with pretend routers, never with a real one.** There is no lock for that: Ammar
 wants it for every router whose family the app is certain about.
 
@@ -190,6 +190,7 @@ wants it for every router whose family the app is certain about.
 | `tenda_stok` | only its address and DHCP | no | no | yes |
 
 A "no" means that we don't know for sure how that family wants it, and a guess that changes a setting isn't tried.
+Another Wi-Fi channel: only `tenda_ac`, `tenda_n_old`, `tplink_cgi` and `tplink_gdpr`.
 
 - **Look** (`look:router`) is always first. It changes nothing, and reads only fixed things: whether the line is up, whether
   something is plugged in, whether the company refused the login or didn't answer, the kind of the address, the DNS servers,
@@ -205,6 +206,8 @@ A "no" means that we don't know for sure how that family wants it, and a guess t
   earlier values are noted in A6 before the change. What was read goes back with only the DNS changed, and is read again. The
   router then restarts, so that all devices get it. If it didn't help, the app puts the earlier one back by itself. If it
   helped, "Undo" in the history does that later, unless somebody else has changed it since.
+- **Another Wi-Fi channel**, only if the phone is on a crowded one of 2.4 GHz and its Wi-Fi suffers from it. Of 1, 6 and 11 it takes
+  the emptiest. The Wi-Fi is measured before and after, and unless it's clearly better the earlier channel comes back.
 - **If the router answers strangely after a change**, the app tries once to put the earlier DNS back. If it can't tell what is
   in it now, it says so, and the history offers the way back.
 - **Each of these is a sign-in of its own**, with all rules of the [restart](#restarting-the-router): one try, never a second guess
@@ -216,7 +219,7 @@ A "no" means that we don't know for sure how that family wants it, and a guess t
 "Start auto fix" does, after one yes, everything that the app can do by itself for the fault on the screen, one step after
 the other, until the internet works or nothing is left. Then it says what it did, and what the person or the company must do.
 
-- **The steps**, and only those that fit: look inside the router, let it connect again, give it another DNS, restart it, wait for a
+- **The steps**, and only those that fit: look inside the router, let it connect again, give it another DNS or Wi-Fi channel, restart it, wait for a
   router that is starting (4 minutes at most), let Android test the Wi-Fi again, check everything, and watch whether the line comes
   back (2 minutes). If the router says that its cable is out or that the company refuses it, nothing more is done in it. For a
   router that the app can't sign in to only the last ones are left, so there it mostly looks and waits.
@@ -238,13 +241,20 @@ It's `auto_fix` in `manager.rs`. Which step is next comes from `ai1_advisor.rs` 
 After a check on a phone, the first thing people read is whose fault it is: the phone, the router, the line to the
 house, the internet company, the signal, the data bundle or the mobile company, and what to do about it. No AI is
 involved. A2 turns the scan and the person's answers into signs ("the router answers", "nothing behind it does", "the
-LOS light is red"), goes down the 44 cards in `data/cards.json`, and takes the first whose signs are all there.
+LOS light is red"), goes down the 84 cards in `data/cards.json`, and takes the first whose signs are all there.
 
 - **Certain, probably, or not clear.** Only a direct sign makes it certain, such as a red LOS light or airplane mode. If
   two causes fit, the app blames nobody and asks one question. The picture then shows a cut wire, and the company as
   unknown.
-- **Four questions**, one at a time: what should work (the Wi-Fi at home or mobile data), are you at home, do you see
-  your Wi-Fi's name in the phone's list, and what the LOS light does. Answers can be taken back.
+- **Questions with one tap**, one at a time and only if the answer decides something: what should work (the Wi-Fi at home or mobile
+  data), are you at home, do you see your Wi-Fi's name in the phone's list, what the LOS light does, what happens when you join the
+  Wi-Fi, do others near you have internet, and is the subscription paid. Answers can be taken back.
+- **"Something is still wrong"** is for who has trouble although the check finds internet: it's slow, it cuts out, only some apps
+  fail, only this phone, only one place in the house, or a device can't join.
+- **Earlier checks count too**: the router has another address than before, looks as new (somebody reset it), or its line cut out at
+  least three times in a day. All of that stays on the phone.
+- **On mornings in the months of the school exams** the app says that the internet may be off in the whole country then, and that
+  waiting helps. Only the phone's clock says so, and it stays "not clear".
 - **A ready message** for the internet company or the mobile company, with what was tested. The person sends it, the app
   doesn't. It holds no addresses or Wi-Fi names.
 - **A silent router gets up to 90 seconds** in a whole check, because most need 1 to 2 minutes to start after the power
@@ -257,7 +267,7 @@ LOS light is red"), goes down the 44 cards in `data/cards.json`, and takes the f
 
 ### A drawing for every step
 
-Not everybody reads well, so each step of a guide has a line drawing: 18 of them in `data/drawings.svg`, in the order of
+Not everybody reads well, so each step of a guide has a line drawing: 25 of them in `data/drawings.svg`, in the order of
 `PICTURES` in `a2_rules.rs`. A step in `data/cards.json` names its own (format 4). For all other steps A5 finds one from the
 English words. A new one: draw it at 160 x 120 in the same lines, add its name to `PICTURES`, and look at all of them with
 `node tests/phone/drawings.mjs PICTURE.png`.
@@ -286,15 +296,15 @@ of what's possible (`choices`) and picks one (`pick`). It works on every phone, 
 - It only sees A2's signs, in fixed words, and can only pick from its own list. Names and router texts never reach it.
 - Nothing is suggested twice for one fault, for 24 hours. If nothing is left, it says so, and whom to call.
 - **Why rules and no language model:** two trials on GitHub had Gemma 4 E2B and E4B pick from the same lists. On 20 situations that
-  nobody had tuned anything for, the rules picked well in 17, E2B in 15 at best (and once something forbidden), E4B in 12. A model would
+  nobody had tuned anything for, the rules picked well in 17 (18 by now), E2B in 15 at best (and once something forbidden), E4B in 12. A model would
   also be a download of 2.6 GB. `tests/ai/try_model.py` compares any other one. Only in an auto fix may [a model](#a-model-on-the-phone) pick.
 - **For training a smaller one**, `ai1_advisor --prompt -` turns situations into the very text that a model gets on the phone.
-  `tests/ai/prompts.jsonl` has 26 of them. With `--model` and `--library` it asks a model file too, as the phone does.
+  `tests/ai/prompts.jsonl` has 29 of them. With `--model` and `--library` it asks a model file too, as the phone does.
 - **The training** is in `tests/ai/train/`: `simulate.py` invents faults in homes, and `train.py` trains FunctionGemma 270M with
   them and makes the phone's file. The workflow `AI training` does all of it when it is started by hand, or by a change of `run.txt` there, and says whether the model passed. All the
-  chances in `simulate.py` are our guesses, so a model learns no more than those. By the 20 held-out situations, even the
-  simulator itself picks well in only 13, where the rule has 17. Since `look:router` and the signs from inside the router, a model that was
-  trained earlier doesn't know everything that it's asked: train it anew before it's used. `e2b_colab.ipynb` does the same for the large model.
+  chances in `simulate.py` are our guesses, so a model learns no more than those. By itself the
+  simulator picks worse than the rule, which was checked by hand. So a model is taught the rule's own step, unless another one is better
+  by more than the simulator's guesses differ among themselves. New signs or steps need a new training. `e2b_colab.ipynb` does the same for the large model.
 
 ### A model on the phone
 
@@ -336,7 +346,7 @@ built without the variables `A7_SERVER` and `A7_KEYS` shows none of this and nev
 
 **Tests**, none of which need Android except the last:
 
-    cargo test --lib --no-default-features --features phone  # 114 situations and their verdicts, and a pretend Android
+    cargo test --lib --no-default-features --features phone  # 244 situations and their verdicts, and a pretend Android
     node tests/phone/page.mjs                 # the page with a pretend engine (needs Playwright)
     node tests/phone/seam.mjs                 # the page with the real engine, on a pretend phone
     tests/phone/engine.sh                     # the library as Java loads it (needs a JDK)

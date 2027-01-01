@@ -317,7 +317,7 @@ def test_changing_a_card(app, db, owner):
     card = cards[0]
     assert (card["id"], card["text"]["title"]["en"], len(card["text"]["steps"])) == ("ask_light", "A new title", 4)
     assert card["text"]["steps"][2] == {"en": "Third", "ar": "ثالث", "picture": "lights"} and "picture" not in card["text"]["steps"][1]
-    assert (card["all"], card["any"], card["none"]) == (["router_answers"], ["internet_down"], ["wan_up"])
+    assert (card["all"], card["any"], card["none"]) == (["router_answers"], ["internet_down"], ["sim_router", "wan_up"])
     assert (card["who"], card["sure"], card["tell"], "restart" in card) == ("line", "probably", None, False)
     assert card["finding"] == ["internet_unreachable", "dns_not_resolving"]  # The first one counts, so it stays first.
     # The rest of the page says what the check thinks of it.

@@ -4,9 +4,11 @@
 //! the same keys in the same order, so A2 reads either version's export.
 //! It finds and reports; deciding what's wrong is A2's job.
 //!
-//! VERSION: 0.22.1
+//! VERSION: 0.22.2
 //!
 //! CHANGELOG
+//! 0.22.2 -- A clock that stands before the day on which the app was made is wrong, also without internet
+//!           to compare it with. Knows the internet company by its addresses (isp.rs).
 //! 0.22.1 -- Only in the app for our tests on an emulator: the question who speaks UPnP can also
 //!           go straight to the emulator's router, because an emulator passes on none to everybody.
 //! 0.22.0 -- Recognises the router without a password (`router`, see router.rs), and
@@ -64,7 +66,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use util::{Errors, Os};
 
-pub const VERSION: &str = "0.22.1";
+pub const VERSION: &str = "0.22.2";
 
 /// Which optional steps to leave out.
 #[derive(Default, Clone, Copy)]

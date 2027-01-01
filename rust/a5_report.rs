@@ -8,9 +8,11 @@
 //! rollbacks (A4) from A6, and saves the report there. It never talks to the
 //! other engines, and uses no internet: every text is a template in this file.
 //!
-//! VERSION: 0.8.0
+//! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.9.0 -- Words for the new questions, answers and signs, and for another Wi-Fi channel.
+//!          Seven more drawings.
 //! 0.8.0 -- The words for looking inside the router, for letting it connect again and for
 //!          another DNS in it: questions, ends, history, and what the router says about its
 //!          line. The question of the auto fix run says what is read there and what may change.
@@ -57,7 +59,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.8.0";
+pub const VERSION: &str = "0.9.0";
 
 /// The same text in both languages.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

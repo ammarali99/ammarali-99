@@ -22,9 +22,11 @@
 //! It also loads the file of a model for AI1 (`model`), from a public address and not from our
 //! server, and only after the person's yes for that.
 //!
-//! VERSION: 0.2.0
+//! VERSION: 0.3.0
 //!
 //! CHANGELOG
+//! 0.3.0 -- The new signs, questions and steps as fixed words of a case. Cases of older apps, with
+//!          the rule "rules-1", still count.
 //! 0.2.0 -- Can load a model for AI1, in parts of 4 MB that go on where they stopped. data/models.json
 //!          says which ones there are. None is offered to customers yet.
 //! 0.1.2 -- Six signs from inside the router, and two more things that can be tried there.
@@ -52,7 +54,7 @@ use std::process::ExitCode;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 /// To connect, and for one request with its answer.
 const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });

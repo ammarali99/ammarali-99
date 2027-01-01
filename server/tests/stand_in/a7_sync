@@ -1,16 +1,7 @@
 #!/usr/bin/env python3
-"""Stands in for the real `a7_sync --words` where that isn't built. For the tests only."""
+"""Stands in for the real `a7_sync --words` where that isn't built. For the tests only. words.json is saved from the real one."""
 
 import json
+from pathlib import Path
 
-TP_LINK = r"(?:Archer [A-Z]{1,3}\d{1,4}[A-Z]{0,3}|TL-[A-Z]{1,4}\d{2,5}[A-Z]{0,3}|Deco [A-Z]{1,2}\d{1,3})(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?"
-print(json.dumps({
-    "format": 1,
-    "brands": "Tenda TP-Link Mercusys Huawei ZTE FiberHome Nokia D-Link MikroTik Xiaomi ASUS TOTOLINK Netis VSOL C-Data Linksys Cudy other".split(),
-    "models": {"Tenda": r"(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[A-Z]{1,3}| Pro)?(?:\s?[vV]\d{1,2}(?:\.\d{1,2})?)?", "TP-Link": TP_LINK,
-               "Huawei": r"(HG|HS|EG|DG|WS|AX)\d{1,4}[A-Z]?\d{0,2}[A-Z]{0,2}", "ZTE": r"(ZXHN )?[FH]\d{3,4}[A-Z]{0,2}\d?",
-               "Mercusys": r"(MW|AC|MR)\d{2,4}[A-Z]{0,3}"},
-    "tried": "retest restart_router reconnect_line router_dns visit_wifi_panel visit_wifi visit_airplane visit_vpn visit_network visit_date visit_data_usage visit_mobile visit_app".split(),
-    "ends": ["fixed", "already-gone", "not-yet", "no-help", "unconfirmed", "failed"], "results": ["solved", "unsolved", "unknown"],
-    "solved_by": "app restart phone_restart cable power company paid settings router_changed itself other".split(),
-    "helper_sure": ["high", "medium"], "ai_models": ["gemma-4-e2b-1"], "picks": ["ask:light", "ask:at_home", "ask:home_seen", "check:full", "none"]}))
+print(json.dumps(json.loads((Path(__file__).parent / "words.json").read_text(encoding="utf-8"))["a7_sync"]))

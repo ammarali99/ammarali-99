@@ -23,9 +23,12 @@
 //! If a person wants a model for the auto fix, its file is fetched with a plain request that says
 //! nothing about them. It runs on the phone, in a process of its own (`AiService.java`).
 //!
-//! VERSION: 0.6.0
+//! VERSION: 0.7.0
 //!
 //! CHANGELOG
+//! 0.7.0 -- "Something is still wrong" for who has trouble though the internet works, and the new
+//!          questions on the page. Android also tells whether battery saver or roaming is on, how much the
+//!          phone is loading, whether its mobile data works, and the time of day.
 //! 0.6.0 -- The app can also look inside the router, let it connect again and give it another DNS,
 //!          with the same checks before the password is sent as for a restart. Another DNS can be
 //!          put back from the history, also with a typed password.
@@ -92,7 +95,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.6.0";
+pub const VERSION: &str = "0.7.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// The drawings for what a person does by hand. They go where the page has its other ones.

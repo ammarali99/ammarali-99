@@ -146,19 +146,18 @@ running anywhere yet. The app is in `rust/`, one file per engine, the server in
 
 | File | Version | What it is |
 |---|---|---|
-| `a1_discovery.rs` | 0.22.1 | A1 |
-| `router.rs` | 0.5.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Knows the lights of over 120 kinds of routers from their manuals (`data/routers.json`). For A3 on a phone, with its password: looks inside, lets it connect again, changes its DNS and puts it back, restarts it. Only tried with pretend routers |
-| `a2_rules.rs` | 0.18.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 44 cards in `data/cards.json` |
-| `a3_fix.rs` | 0.8.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and does four things in the router |
+| `a1_discovery.rs` | 0.22.2 | A1 |
+| `router.rs` | 0.6.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Knows the lights of over 120 kinds of routers from their manuals (`data/routers.json`). For A3 on a phone, with its password: looks inside, lets it connect again, changes its DNS or Wi-Fi channel and puts it back, restarts it. Only tried with pretend routers |
+| `a2_rules.rs` | 0.19.0 | A2, 27 rules, and 12 more that only a phone needs. On a phone also the verdict: who is at fault, from the 84 cards in `data/cards.json` |
+| `a3_fix.rs` | 0.9.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and does five things in the router |
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
-| `a5_report.rs` | 0.8.0 | A5, English and Arabic |
+| `a5_report.rs` | 0.9.0 | A5, English and Arabic |
 | `a6_cache.rs` | 0.10.0 | A6 |
-| `a7_sync.rs` | 0.2.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address. Also loads a model's file (`data/models.json`) |
-| `ai1_advisor.rs` | 0.4.0 | AI1, only on a phone: picks the next step to try, by rules. Can ask a model for it during an auto fix |
-| `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them in the router |
+| `a7_sync.rs` | 0.3.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address. Also loads a model's file (`data/models.json`) |
+| `ai1_advisor.rs` | 0.5.0 | AI1, only on a phone: picks the next step to try, by rules. Can ask a model for it during an auto fix |
 | `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them in the router |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
-| `phone.rs` + `phone.html` | 0.6.0 | The Android app: the same engines as one library, and the page the customer sees |
+| `phone.rs` + `phone.html` | 0.7.0 | The Android app: the same engines as one library, and the page the customer sees |
 
 **Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
 app is a small Java shell in `android/` around `phone.rs`. Its look is new: a
@@ -179,7 +178,8 @@ install it outside the Play Store.
 line, the internet company, the signal, the bundle or the mobile company, with
 how sure that is, the signs, one question if it isn't clear (such as the colour
 of the LOS light), and a ready message for the company. It is plain rules in A2,
-no AI, and works offline. If two causes fit it blames nobody. Tried with pretend
+no AI, and works offline. Ammar (2027-01-01) wants "as much as possible scenarios": 113 faults are covered, also slow
+internet, a device that can't join, and the exam mornings. Each has tested steps or says whom to call. If two causes fit it blames nobody. Tried with pretend
 routers and emulators only.
 
 **The phone can restart the router (step 2, 2026-12-31).** Many Tenda and TP-Link
@@ -194,7 +194,7 @@ in `rust/README.md`.
 it, also for routers nobody has tried it on).** An auto fix signs in and first looks
 whether the fault is in the router or above it: the cable, the company refusing the
 login, the company not answering, the router's DNS or the company's. Then only what
-fits: let the router connect again, give it another DNS, or restart it. The earlier
+fits: let the router connect again, give it another DNS or a quieter Wi-Fi channel, or restart it. The earlier
 DNS is saved first, put back by itself if it didn't help, and with "Undo" in the
 history later. Names, passwords and serial numbers in the router's answers are
 dropped at once. Which of the 11 families can do what is a table in `rust/README.md`

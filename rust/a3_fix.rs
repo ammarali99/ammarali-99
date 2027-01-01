@@ -28,9 +28,11 @@
 //! screen where the person can do it, waits for them to come back, and checks
 //! again. Nothing is changed by A3 itself, so there's nothing to undo.
 //!
-//! VERSION: 0.8.0
+//! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.9.0 -- Can give the router's 2.4 GHz Wi-Fi a quieter channel, only if the phone's own one is
+//!          crowded and its Wi-Fi suffers. The earlier one comes back unless it's clearly better then.
 //! 0.8.0 -- Three more things in the router, on a phone: looking how its line is, ending and
 //!          starting the line, and another DNS server, with the way back. All four share the
 //!          limit for sign-ins and are noted in A6 before they're sent. After the app was
@@ -88,7 +90,7 @@ use std::process::ExitCode;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.8.0";
+pub const VERSION: &str = "0.9.0";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;

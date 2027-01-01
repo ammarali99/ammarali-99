@@ -5,27 +5,9 @@ The tests take the real one if A2_RULES says where it is (see conftest.py). It f
 import json
 import re
 import sys
+from pathlib import Path
 
-WORDS = {
-    "format": 3,
-    "signs": """on_wifi off_wifi hotspot goal_home goal_mobile goal_open wifi_off home_visible others_visible home_missing sky_empty
-        told_home_seen told_home_unseen told_at_home told_away told_red told_no_red told_no_light told_restarted sim_absent sim_locked
-        data_off signal_none signal_weak signal_fine internet_down portal router_answers router_silent router_absent waited just_started
-        wifi_weak wifi_strong link_down link_up wan_up wan_down line_cable_out line_login_refused line_no_answer
-        router_dns_bad company_dns_bad router_dhcp_off android_happy""".split(),
-    "problems": """phone_airplane_mode phone_not_connected phone_on_mobile_data phone_mobile_data_off wifi_radio_software_off
-        gateway_not_found gateway_unreachable gateway_packet_loss gateway_high_latency phone_fixed_address phone_vpn_lock phone_app_blocked
-        internet_unreachable ip_pool_near_exhaustion upnp_sanity_note telnet_open wifi_channel_recommendation dns_not_configured
-        phone_private_dns_broken dns_not_resolving proxy_configured vpn_active pmtu_blackhole captive_portal wifi_weak_signal wps_enabled
-        clock_not_synced gateway_high_jitter throughput_critically_low phone_android_unsure phone_data_saver phone_wifi_open""".split(),
-    "brands": ["tenda", "tp-link", "mercusys", "huawei", "zte"],
-    "families": """tenda_ac tenda_n tenda_n_old tenda_stok tplink_rpm tplink_cgi tplink_gdpr tplink_luci tplink_c80 tplink_mr
-        tplink_deco""".split(),
-    "who": ["phone", "router", "line", "company", "signal", "bundle", "mobile"], "sure": ["certain", "probably", "unsure"],
-    "places": ["phone", "link", "router", "internet", "websites"],
-    "questions": {"goal": ["home", "mobile"], "at_home": ["yes", "no", "other"], "home_seen": ["yes", "no"], "light": ["red", "fine", "none"]},
-    "tell": ["company", "mobile"], "pictures": ["plug_out", "plug_in", "wait", "lights", "los_light", "fibre_wire", "cable_ends", "box_power", "wifi_button",
-                                            "wifi_list", "switch", "airplane", "sim", "phone_restart", "open_place", "browser", "call", "closer"], "restart_helps": ["internet_unreachable", "dns_not_resolving"]}
+WORDS = json.loads((Path(__file__).parent / "words.json").read_text(encoding="utf-8"))["a2_rules"]  # Saved from the real one.
 KEYS = {"id", "all", "any", "none", "finding", "who", "sure", "place", "severity", "show", "button", "question", "tell", "text"}
 SIGNS = {*WORDS["signs"], *(f"{k}:{p}" for k in ("problem", "note") for p in WORDS["problems"]),
          *(f"brand:{b}" for b in WORDS["brands"]), *(f"family:{f}" for f in WORDS["families"])}

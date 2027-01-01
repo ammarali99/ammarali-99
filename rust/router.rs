@@ -40,9 +40,12 @@
 //! How these routers are spoken to comes from notes, not from real routers. What's a
 //! guess is marked with "Guess".
 //!
-//! VERSION: 0.5.0
+//! VERSION: 0.6.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- Another Wi-Fi channel for four families, and back. The look inside also tells a missing SIM
+//!          card, the same addresses on both sides, a Wi-Fi that sleeps at set hours and a list of devices.
+//!          Only tried with pretend routers.
 //! 0.5.0 -- Signs in to look how the line is, to reconnect it, and to change the DNS that the
 //!          router hands out and put it back. Only tried with pretend routers.
 //! 0.4.0 -- `facts` says what the makers' manuals say about a model: what it is, its lights
@@ -74,7 +77,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 
 /// For recognising it. A frozen router must not hold up a check.
 const TIME: Duration = Duration::from_secs(10);

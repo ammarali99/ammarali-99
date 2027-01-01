@@ -123,8 +123,8 @@ def prepared(lines, tokenizer):
     ready = []
     for line in lines:
         values = [line["value"][step] for step in line["choices"]]
-        top = max(values)
-        parts = [math.exp((value - top) / SOFTNESS) for value in values]
+        aims = [line.get("aim", line["value"])[step] for step in line["choices"]]
+        parts = [math.exp((aim - max(aims)) / SOFTNESS) for aim in aims]
         ready.append(
             (tokenizer.encode(turn(line["text"]), add_special_tokens=False), [p / sum(parts) for p in parts], values)
         )

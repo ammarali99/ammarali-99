@@ -82,6 +82,13 @@ def test_every_word_has_plain_english(rules):
                          (w["questions"], plain.QUESTIONS), (w["tell"], plain.TELL), (rules.case_words["tried"], plain.TRIED),
                          (rules.case_words["ends"], plain.ENDS), (rules.case_words["results"], plain.RESULTS), (rules.case_words["solved_by"], plain.HELPED)]:
         assert set(words) <= names.keys()
+    assert set(w["pictures"]) <= plain.PICTURES.keys()
+
+
+def test_the_stand_ins_know_the_real_words(rules):
+    """If this fails after a new word: save what `a2_rules --words` and `a7_sync --words` print in stand_in/words.json."""
+    saved = json.loads((HERE / "stand_in/words.json").read_text(encoding="utf-8"))
+    assert (saved["a2_rules"], saved["a7_sync"]) == (rules.words, rules.case_words)
 
 
 # ---- setup.py ----
