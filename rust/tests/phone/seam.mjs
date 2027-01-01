@@ -471,7 +471,7 @@ const TESTS = {
     await p.click("dialog .big");
     await p.says("لم يحل ذلك المشكلة");
     await p.key("big-main");
-    await p.waitForSelector("text=الخطوة 1 من 3");
+    await p.waitForSelector("text=الخطوة 1 من 2");
     return p;
   },
   async "stopped in the middle, then again"() {
@@ -656,6 +656,36 @@ const TESTS = {
     await p.waitForSelector("text=المشكلة التالية");
     await p.key("big-main");
     await p.says("الراوتر متوقف عن الاستجابة على الأغلب");
+    return p;
+  },
+  async "the internet company: from the address, asked once, and in the message"() {
+    const home = phone({}, { nat_type: { public_ip: "37.236.5.6" } }), p = await checked(home);
+    assert.equal(await p.innerText('#panel [data-k="company"]').then((x) => x.replace(/\s+/g, " ")), "ايرثلنك هل هذه شركتك؟");
+    await p.key("company");
+    await p.says("هل هذه شركتك؟");
+    let from = p.engine.events.length;
+    await p.key("big-company-yes");
+    await p.engine.until((e) => e.type === "state" && e.isp.from === "person", from);
+    await p.waitForFunction(() => !document.querySelector('#panel [data-k="company"]'));
+    // The internet goes, and with it the address.
+    from = p.engine.events.length;
+    p.engine.away(phone({ validated: false }, DOWN));
+    await sleep(300);
+    await p.key("big-check");
+    await p.engine.until((e) => e.type === "check", from);
+    await p.engine.done(from);
+    await p.key("answer-light-fine");
+    await p.says(COMPANY);
+    const greeting = () => p.textContent(".letter").then((x) => x.replace(/[\u2068\u2069]/g, "").split("،")[0]);
+    await p.key("second-message");
+    assert.equal(await greeting(), "مرحباً ايرثلنك");
+    // Another one, typed, while the message is open.
+    await p.key("company");
+    await p.fill('[data-k="company-name"]', "شبكة الحي");
+    await p.key("company-save");
+    await p.waitForFunction(() => document.querySelector(".letter").textContent.includes("شبكة الحي"));
+    assert.equal(await greeting(), "مرحباً شبكة الحي");
+    assert.equal(p.engine.events.filter((e) => e.type === "error").length, 0);
     return p;
   },
   async "the light on the fibre box: every answer, the picture, and the message"() {
@@ -995,7 +1025,7 @@ const TESTS = {
     const { newest, waiting, ask } = await help(p);
     assert.deepEqual([newest, waiting, ask], [null, [], false], "and the case is gone");
     await worksAgain(p, server, 24);
-    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=3"]]);
+    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=4"]]);
     return p;
   },
   async "helping: each answer, and one case taken out again"() {
