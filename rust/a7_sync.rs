@@ -19,9 +19,14 @@
 //! It loads A6 for itself, as A5 does, and knows nothing about A2: the manager passes on
 //! how a library is checked.
 //!
-//! VERSION: 0.1.1
+//! It also loads the file of a model for AI1 (`model`), from a public address and not from our
+//! server, and only after the person's yes for that.
+//!
+//! VERSION: 0.2.0
 //!
 //! CHANGELOG
+//! 0.2.0 -- Can load a model for AI1, in parts of 4 MB that go on where they stopped. data/models.json
+//!          says which ones there are. None is offered to customers yet.
 //! 0.1.1 -- Four more makers of routers, and how seventeen of them write their models.
 //! 0.1.0 -- First version: the life of a case, sending it, and fetching cards.
 
@@ -45,7 +50,7 @@ use std::process::ExitCode;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub const VERSION: &str = "0.1.1";
+pub const VERSION: &str = "0.2.0";
 
 /// To connect, and for one request with its answer.
 const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
@@ -891,7 +896,7 @@ pub mod cases {
                 || pick.strip_prefix("do:").is_some_and(|what| TRIED.contains(&what))
                 || pick.strip_prefix("card:").is_some_and(is_card)
         });
-        let known = ai["model"] == RULE || ai["model"] == model::Model::built_in().id;
+        let known = ai["model"] == RULE || model::built_in().iter().any(|model| ai["model"] == model.id);
         pick && known && is_one_of(&ai["sure"], &HELPER_SURE)
     }
 
@@ -982,9 +987,10 @@ pub mod cases {
     pub fn words() -> Value {
         let models: serde_json::Map<String, Value> =
             MODELS.iter().map(|(maker, models)| (maker.to_string(), json!(models))).collect();
+        let ai_models: Vec<&str> = [RULE].into_iter().chain(model::built_in().iter().map(|model| &*model.id)).collect();
         json!({
             "format": FORMAT, "brands": BRANDS, "tried": TRIED, "ends": ENDS, "helper_sure": HELPER_SURE,
-            "results": RESULTS, "solved_by": SOLVED_BY, "models": models, "ai_models": [RULE, &model::Model::built_in().id],
+            "results": RESULTS, "solved_by": SOLVED_BY, "models": models, "ai_models": ai_models,
             "picks": PICKS,
         })
     }
@@ -1023,12 +1029,17 @@ pub(crate) mod tests {
 
     #[test]
     fn the_models_facts_can_be_read() {
-        let model = model::Model::built_in();
-        assert!(model.urls.iter().all(|url| url.starts_with("https://") && url.ends_with(&model.file)));
-        assert!(model.sha256.len() == 64 && model.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
-        assert!(!model.file.contains(['/', '\\']) && !model.urls.is_empty() && model.size > 0);
-        // Only once it has shown that it's good enough.
-        assert!(!model.offer);
+        let all = model::built_in();
+        let ids: Vec<&str> = all.iter().map(|model| &*model.id).collect();
+        assert_eq!(ids, ["functiongemma-270m-net-1", "gemma-4-e2b-1"]);
+        for model in all {
+            assert!(model.urls.iter().all(|url| url.starts_with("https://") && url.ends_with(&model.file)));
+            assert!(model.is_complete() || model.shown == model::Shown::Nobody, "{}: it has no file yet", model.id);
+            assert_eq!((&*model.runtime, &*model.speaks), (model::RUNTIME, model::SPEAKS));
+            // Only once it has shown that it's good enough.
+            assert!(model.shown != model::Shown::Everybody);
+        }
+        assert!(!all[0].is_complete() && all[1].is_complete());
     }
 
     // ---- A folder, a server and keys for a test ----
@@ -2082,57 +2093,346 @@ pub(crate) mod tests {
     }
 }
 
-// ---- The smart helper's model (owner C) ----
+// ---- The model for AI1 ----
 
-/// Loads the one large file of the smart helper, over a Wi-Fi that costs nothing.
-#[allow(unused_variables)] // Until the bodies are there.
+/// Loads the one large file of a model, after the person's yes. Nothing of the app needs it. What
+/// goes out is a plain request for a file at an address that is in the app, like a browser's, and nothing
+/// about the phone or the person. Only the file's SHA-256 decides whether it's the right one.
 pub mod model {
-    use super::Trouble;
+    use super::{CONNECT, Trouble, USER_AGENT};
+    use aws_lc_rs::digest;
     use serde::Deserialize;
+    use serde_json::Value;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{ErrorKind, Read, Write};
     use std::path::{Path, PathBuf};
+    use std::sync::LazyLock;
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    use std::time::{Duration, Instant};
 
-    /// data/model.json.
+    /// LiteRT-LM's version, for which android.yml has the hash. Each file was made for and tried with it.
+    pub const RUNTIME: &str = "0.21.0";
+    /// The form of the question that AI1 writes, `ai1_advisor::SPEAKS`. manager.rs compares the two.
+    pub const SPEAKS: &str = "letter-1";
+    /// So much is asked for at once.
+    pub const PART: u64 = 4 * 1024 * 1024;
+    /// Without a single byte for so long the connection is dead.
+    const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+    /// Its folder in the app's folder.
+    pub const FOLDER: &str = "model";
+    /// Shorter than this it isn't a licence. (The texts of Google's own terms aren't here yet.)
+    const SHORTEST_LICENCE: usize = 3000;
+
+    #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum Shown {
+        Nobody,
+        /// Only in an app that was built with the feature `testers`.
+        Testers,
+        Everybody,
+    }
+
+    #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+    pub enum Licence {
+        #[serde(rename = "apache-2.0")]
+        Apache,
+        /// Google's own terms, which also say what nobody may do with the model.
+        #[serde(rename = "gemma")]
+        Gemma,
+    }
+
+    impl Licence {
+        /// What the person can read in the app, also offline: a title and the text, as their makers published it.
+        pub fn texts(self) -> &'static [(&'static str, &'static str)] {
+            match self {
+                Licence::Apache => &[("Apache License 2.0", include_str!("data/apache-2.0.txt"))],
+                Licence::Gemma => &[
+                    ("Gemma Terms of Use", include_str!("data/gemma-terms.txt")),
+                    ("Gemma Prohibited Use Policy", include_str!("data/gemma-prohibited-use.txt")),
+                ],
+            }
+        }
+    }
+
+    /// One of data/models.json.
     #[derive(Deserialize, Clone, Debug)]
     #[serde(deny_unknown_fields)]
     pub struct Model {
-        /// The word for it in a case and in an advice.
+        /// The word for it in a case, in an advice and in a run.
         pub id: String,
+        /// What its maker calls it.
+        pub name: String,
         pub file: String,
         pub size: u64,
         pub sha256: String,
+        /// The second one only if the first doesn't answer.
         pub urls: Vec<String>,
-        /// The version of liblitert-lm.so that it was tried with.
         pub runtime: String,
+        pub speaks: String,
         /// The least memory and the oldest Android.
         pub ram_mb: u64,
         pub api: i64,
-        /// Whether customers get to see it.
-        pub offer: bool,
+        /// So much memory has to be free to load it, and so much storage to stay free.
+        pub free_ram_mb: u64,
+        pub spare_mb: u64,
+        /// Seconds. What takes longer doesn't help anybody.
+        pub load_s: u64,
+        pub answer_s: u64,
+        pub licence: Licence,
+        pub shown: Shown,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct List {
+        format: u32,
+        models: Vec<Model>,
+    }
+
+    /// The models that the app knows, whether it offers them or not.
+    pub fn built_in() -> &'static [Model] {
+        static ALL: LazyLock<Vec<Model>> = LazyLock::new(|| {
+            let list: List = serde_json::from_str(include_str!("data/models.json")).expect("a test reads the app's own file");
+            assert_eq!(list.format, 1);
+            list.models
+        });
+        &ALL
+    }
+
+    /// The models for this app. An app for tests can have others, from a file in its folder.
+    #[allow(unused_variables)]
+    pub fn all(folder: &Path) -> Vec<Model> {
+        #[cfg(any(test, feature = "test-server"))]
+        // check_apk.sh looks for this name, so that no customer gets such an app.
+        if let Ok(text) = fs::read(folder.join(std::hint::black_box("test-models.json"))) {
+            return serde_json::from_slice::<List>(&text).expect("a test's models").models;
+        }
+        built_in().to_vec()
+    }
+
+    /// Whether this app is one for testers.
+    fn for_testers() -> bool {
+        #[cfg(feature = "testers")]
+        return !std::hint::black_box("build-for-testers").is_empty(); // check_apk.sh looks for these words too.
+        #[cfg(not(feature = "testers"))]
+        false
+    }
+
+    fn is_allowed(url: &str) -> bool {
+        let near = ["http://127.0.0.1:", "http://10.0.2.2:"].iter().any(|start| url.starts_with(start));
+        url.starts_with("https://") || cfg!(any(test, feature = "test-server")) && near
     }
 
     impl Model {
-        pub fn built_in() -> Model {
-            serde_json::from_str(include_str!("data/model.json")).expect("a test reads the app's own file")
+        /// Whether it can be loaded and used at all. One without its final file, or whose terms the app
+        /// doesn't have, is never offered, whatever `shown` says.
+        pub fn is_complete(&self) -> bool {
+            let hex = self.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            let plain = |word: &str| {
+                word.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            };
+            self.size > 0
+                && (self.sha256.len(), hex) == (64, true)
+                && plain(&self.file)
+                && !self.urls.is_empty()
+                && self.urls.iter().all(|url| is_allowed(url))
+                && (self.runtime.as_str(), self.speaks.as_str()) == (RUNTIME, SPEAKS)
+                && self.licence.texts().iter().all(|(_, text)| text.len() > SHORTEST_LICENCE)
         }
+
+        pub fn is_shown(&self) -> bool {
+            match self.shown {
+                Shown::Nobody => false,
+                Shown::Testers => for_testers(),
+                Shown::Everybody => true,
+            }
+        }
+
+        /// Whether this phone is strong enough. `strength` is what Android says, see `Machine::strength`.
+        pub fn fits(&self, strength: &Value) -> bool {
+            let number = |key: &str| strength[key].as_i64().unwrap_or(0);
+            strength["library"].is_string()
+                && strength["low_ram"] != true
+                && number("ram_mb") >= self.ram_mb as i64
+                && number("api") >= self.api
+        }
+
+        /// Whether there's storage for what is still missing of it.
+        pub fn has_room(&self, strength: &Value, have: u64) -> bool {
+            strength["free_mb"].as_u64().is_some_and(|free| free >= self.size.saturating_sub(have) / 1_000_000 + self.spare_mb)
+        }
+    }
+
+    /// The model for this phone: the largest that it can carry, and for which it has room. If there's room
+    /// for none, the smallest, so that the page can say how much is missing.
+    pub fn best_for<'a>(strength: &Value, models: &'a [Model]) -> Option<&'a Model> {
+        let fine = |m: &&Model| m.is_complete() && m.is_shown() && m.fits(strength);
+        let with_room = models.iter().filter(fine).filter(|m| m.has_room(strength, 0)).max_by_key(|m| m.size);
+        with_room.or_else(|| models.iter().filter(fine).min_by_key(|m| m.size))
+    }
+
+    /// Where the whole file is once it was checked.
+    pub fn path(folder: &Path, m: &Model) -> PathBuf {
+        folder.join(FOLDER).join(&m.file)
+    }
+
+    fn part_path(folder: &Path, m: &Model) -> PathBuf {
+        folder.join(FOLDER).join(format!("{}.part", m.file))
+    }
+
+    fn length(path: &Path) -> Option<u64> {
+        fs::metadata(path).ok().filter(fs::Metadata::is_file).map(|about| about.len())
+    }
+
+    /// Whether it's all there, and was checked.
+    pub fn is_ready(folder: &Path, m: &Model) -> bool {
+        length(&path(folder, m)) == Some(m.size)
     }
 
     /// How many bytes are there already.
     pub fn have(folder: &Path, m: &Model) -> u64 {
-        0
+        if is_ready(folder, m) { m.size } else { length(&part_path(folder, m)).unwrap_or(0) }
     }
 
-    /// Loads one more part. Returns how many bytes are there now.
-    pub fn next_part(folder: &Path, m: &Model, stop: &dyn Fn() -> bool) -> Result<u64, Trouble> {
-        Err(Trouble::Stopped)
+    /// The connection for one download. Between two parts it stays open.
+    pub struct Loader {
+        agent: ureq::Agent,
     }
 
-    /// Checks the whole file and gives it its name.
+    impl Loader {
+        /// `proxy`: the one that the phone's network asks for, as in A1.
+        pub fn new(proxy: Option<&str>) -> Loader {
+            use ureq::tls::{RootCerts, TlsConfig};
+            // As for our server.
+            let roots = if cfg!(target_os = "android") { RootCerts::WebPki } else { RootCerts::PlatformVerifier };
+            let agent = ureq::Agent::config_builder()
+                .timeout_connect(Some(CONNECT))
+                .timeout_recv_response(Some(SILENCE))
+                .timeout_per_read(Some(SILENCE))
+                .proxy(proxy.and_then(|proxy| ureq::Proxy::new(proxy).ok()))
+                .user_agent(USER_AGENT)
+                .http_status_as_error(false)
+                .max_redirects(5)
+                .https_only(!cfg!(any(test, feature = "test-server")))
+                .tls_config(TlsConfig::builder().root_certs(roots).build())
+                .build()
+                .new_agent();
+            Loader { agent }
+        }
+
+        /// Loads one more part from the address with this number. Returns how many bytes are there now. What
+        /// arrived before a break stays. `stop` is looked at ten times a second, also while nothing arrives.
+        pub fn next_part(&self, folder: &Path, m: &Model, which: usize, stop: &dyn Fn() -> bool) -> Result<u64, Trouble> {
+            let have = have(folder, m);
+            if have > m.size {
+                let _ = fs::remove_file(part_path(folder, m)); // Not ours.
+                return Err(Trouble::NotGenuine);
+            }
+            if have == m.size {
+                return Ok(have);
+            }
+            let url = m.urls.get(which % m.urls.len().max(1)).ok_or(Trouble::Refused)?.clone();
+            let want = PART.min(m.size - have);
+            let (agent, range) = (self.agent.clone(), format!("bytes={have}-{}", have + want - 1));
+            let its_range = format!("bytes {have}-{}/{}", have + want - 1, m.size);
+            // The network has a thread of its own, which ends by itself when nobody listens any more. So a
+            // check never waits for a dead connection, and nothing is written after this function has returned.
+            let (send, arrives) = sync_channel::<Result<Vec<u8>, Trouble>>(8);
+            std::thread::spawn(move || {
+                let work = || -> Result<(), Trouble> {
+                    let request = agent.get(&url).header("Range", &range).header("Accept-Encoding", "identity");
+                    let mut answer = request.call().map_err(|_| Trouble::Offline)?;
+                    let says = answer.headers().get("content-range").and_then(|its| its.to_str().ok());
+                    // Somebody's sign-in page, or a server that only gives everything at once.
+                    if answer.status().as_u16() != 206 || says != Some(its_range.as_str()) {
+                        return Err(Trouble::Refused);
+                    }
+                    let mut body = answer.body_mut().as_reader();
+                    let mut left = want;
+                    while left > 0 {
+                        let mut piece = vec![0; 64 * 1024];
+                        let many = match body.read(&mut piece) {
+                            Ok(0) => return Err(Trouble::Offline),
+                            Ok(many) => (many as u64).min(left),
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => return Err(Trouble::Offline),
+                        };
+                        piece.truncate(many as usize);
+                        left -= many;
+                        if send.send(Ok(piece)).is_err() {
+                            return Ok(()); // Nobody wants it any more.
+                        }
+                    }
+                    // Only a body that was read to its end leaves the connection open for the next part.
+                    let _ = body.read(&mut [0]);
+                    Ok(())
+                };
+                if let Err(trouble) = work() {
+                    let _ = send.send(Err(trouble));
+                }
+            });
+
+            let disk = |_| Trouble::DiskFull;
+            fs::create_dir_all(folder.join(FOLDER)).map_err(disk)?;
+            let mut file = OpenOptions::new().create(true).append(true).open(part_path(folder, m)).map_err(disk)?;
+            let (mut there, mut heard) = (have, Instant::now());
+            while there < have + want {
+                if stop() {
+                    return Err(Trouble::Stopped);
+                }
+                match arrives.recv_timeout(Duration::from_millis(100)) {
+                    Ok(piece) => {
+                        let piece = piece?;
+                        file.write_all(&piece).map_err(disk)?;
+                        (there, heard) = (there + piece.len() as u64, Instant::now());
+                    }
+                    Err(RecvTimeoutError::Timeout) if heard.elapsed() < SILENCE => {}
+                    Err(_) => return Err(Trouble::Offline),
+                }
+            }
+            file.sync_data().map_err(disk)?;
+            Ok(there)
+        }
+    }
+
+    /// Checks the whole file and gives it its name. A wrong one is deleted.
     pub fn finish(folder: &Path, m: &Model, stop: &dyn Fn() -> bool) -> Result<PathBuf, Trouble> {
-        Err(Trouble::Stopped)
+        let (part, whole) = (part_path(folder, m), path(folder, m));
+        if is_ready(folder, m) {
+            return Ok(whole);
+        }
+        let broken = |_| Trouble::DiskFull;
+        let mut file = File::open(&part).map_err(broken)?;
+        let (mut sum, mut piece, mut size) = (digest::Context::new(&digest::SHA256), vec![0; 1024 * 1024], 0);
+        loop {
+            if stop() {
+                return Err(Trouble::Stopped);
+            }
+            match file.read(&mut piece) {
+                Ok(0) => break,
+                Ok(many) => {
+                    sum.update(&piece[..many]);
+                    size += many as u64;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(broken(e)),
+            }
+        }
+        let its: String = sum.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+        if size != m.size || its != m.sha256 {
+            fs::remove_file(&part).map_err(broken)?;
+            return Err(Trouble::NotGenuine);
+        }
+        fs::rename(&part, &whole).map_err(broken)?;
+        Ok(whole)
     }
 
-    /// Deletes everything of it, also half a file.
+    /// Deletes everything of every model, also half a file, and what the library kept to start quicker.
     pub fn remove(folder: &Path) -> Result<(), String> {
-        Ok(())
+        match fs::remove_dir_all(folder.join(FOLDER)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("the model can't be deleted: {e}")),
+            _ => Ok(()),
+        }
     }
 }
