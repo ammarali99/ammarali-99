@@ -45,6 +45,13 @@ FILES = {
 }
 # The user's turn in the model's own form, as LiteRT-LM writes it. `--same-tokens` compares the two.
 TURN = "<bos><start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n"
+
+
+def turn(text):
+    """LiteRT-LM drops the empty end of a message, so training does too."""
+    return TURN.format(text.strip())
+
+
 LETTERS = "ABCDEFGHIJKL"
 SOFTNESS = 1.5  # Points. A choice that's so much worse is still a third as good a target.
 BATCH, RATE, WARM_UP, SEED = 8, 4e-5, 40, 1
@@ -100,10 +107,10 @@ def load(folder):
 
 def letters_of(tokenizer):
     """The number of each letter. Each must be a single token after the model's turn begins."""
-    start = tokenizer.encode(TURN.format("x"), add_special_tokens=False)
+    start = tokenizer.encode(turn("x"), add_special_tokens=False)
     numbers = []
     for letter in LETTERS:
-        its = tokenizer.encode(TURN.format("x") + letter, add_special_tokens=False)
+        its = tokenizer.encode(turn("x") + letter, add_special_tokens=False)
         if its[:-1] != start:
             sys.exit(f"{letter} isn't a token of its own")
         numbers.append(its[-1])
@@ -118,7 +125,7 @@ def prepared(lines, tokenizer):
         top = max(values)
         parts = [math.exp((value - top) / SOFTNESS) for value in values]
         ready.append(
-            (tokenizer.encode(TURN.format(line["text"]), add_special_tokens=False), [p / sum(parts) for p in parts], values)
+            (tokenizer.encode(turn(line["text"]), add_special_tokens=False), [p / sum(parts) for p in parts], values)
         )
     return ready
 
@@ -312,13 +319,13 @@ def same_tokens(folder, file, data):
         for text in texts:
             with engine.create_conversation() as conversation:
                 shown = conversation.render_message_to_string({"role": "user", "content": [{"type": "text", "text": text}]})
-            ours = tokenizer.encode(TURN.format(text), add_special_tokens=False)
+            ours = tokenizer.encode(turn(text), add_special_tokens=False)
             theirs = list(engine.tokenize(shown))
             # The first token is put before it by the engine itself.
             if theirs[:1] != ours[:1]:
                 theirs = [engine.bos_token_id, *theirs]
             if theirs != ours:
-                sys.exit(f"LiteRT-LM reads another text:\n{shown!r}\n{theirs}\nTraining had:\n{TURN.format(text)!r}\n{ours}")
+                sys.exit(f"LiteRT-LM reads another text:\n{shown!r}\n{theirs}\nTraining had:\n{turn(text)!r}\n{ours}")
     say(f"The same tokens in {len(texts)} texts")
 
 

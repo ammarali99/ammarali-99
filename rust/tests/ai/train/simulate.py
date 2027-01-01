@@ -904,6 +904,10 @@ def write(path, lines):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def read(path):
     return [json.loads(text) for text in path.read_text(encoding="utf-8").splitlines()]
 
@@ -946,7 +950,7 @@ def leaks(out):
     """What's wrong with the two sets. An empty list is good."""
     training, held_out, wrong = read(out / "train.jsonl"), read(out / "held_out.jsonl"), []
     made = json.loads((out / "made.json").read_text(encoding="utf-8"))
-    if hashlib.sha256((out / "held_out.jsonl").read_bytes()).hexdigest() != made["held_out"]["sha256"]:
+    if sha256(out / "held_out.jsonl") != made["held_out"]["sha256"]:
         wrong.append("held_out.jsonl isn't the one whose hash was noted")
     back = kept_back()
     if many := sum(signs_and_router(t["situation"]["signs"], t["situation"]["router"]["maker"]) in back for t in training):
