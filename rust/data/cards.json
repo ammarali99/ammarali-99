@@ -836,12 +836,12 @@
        {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
      ]}},
   {"id": "line_drops",
-   "all": ["on_wifi", "told_drops"], "any": ["line_just_back", "drops_often"], "none": ["internet_down", "portal", "wifi_weak"],
+   "all": ["on_wifi", "told_drops"], "any": ["drops_often"], "none": ["internet_down", "portal", "wifi_weak"],
    "finding": [], "who": null, "sure": "unsure", "place": "internet", "severity": "warning",
    "show": ["told_drops", "line_just_back", "drops_often", "wifi_strong", "router_answers"], "button": false, "question": null, "tell": "company",
    "text": {
      "title": {"en": "The line to your house comes and goes", "ar": "الخط الواصل إلى بيتك يأتي ويذهب"},
-     "meaning": {"en": "The app saw that the connection to the company is new, or was cut several times today. The Wi-Fi itself isn't the reason.", "ar": "لاحظ التطبيق أن الاتصال بالشركة جديد أو انقطع اليوم عدة مرات. الواي فاي نفسه ليس السبب."},
+     "meaning": {"en": "The app saw that the connection to the company was cut several times today. The Wi-Fi itself isn't the reason.", "ar": "لاحظ التطبيق أن الاتصال بالشركة انقطع اليوم عدة مرات. الواي فاي نفسه ليس السبب."},
      "steps": [
        {"en": "Push both ends of the wire from the router to the fibre box in firmly.", "ar": "ثبّت طرفي السلك بين الراوتر وجهاز الفايبر جيداً.", "picture": "cable_ends"},
        {"en": "Push the router's power plug in firmly, and try another socket in the wall.", "ar": "ثبّت محول كهرباء الراوتر جيداً، وجرّب مقبساً آخر في الحائط.", "picture": "adapter"},
@@ -913,7 +913,7 @@
   {"id": "drops_any",
    "all": ["told_drops"], "any": [], "none": ["internet_down", "portal"],
    "finding": [], "who": null, "sure": "unsure", "place": null, "severity": "warning",
-   "show": ["told_drops", "wifi_strong", "router_answers"], "button": false, "question": null, "tell": null,
+   "show": ["told_drops", "line_just_back", "wifi_strong", "router_answers"], "button": false, "question": null, "tell": null,
    "text": {
      "title": {"en": "It works now, but it cuts out", "ar": "يعمل الآن لكنه ينقطع أحياناً"},
      "meaning": {"en": "The app saw no cut during this check. Check at the moment when it cuts out: then the app sees where.", "ar": "لم يرَ التطبيق انقطاعاً في هذا الفحص. افحص لحظة الانقطاع حتى يعرف التطبيق مكانه."},

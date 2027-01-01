@@ -1515,12 +1515,13 @@ pub fn seen_inside(look: &Value, names_down: bool, its_dns: Option<bool>) -> Vec
     seen.extend(line.map(|line| (LINE_INSIDE, line)));
     if names_down && look["line"] == "up" {
         // Servers that answer the phone answer the router too, so then it's the router that
-        // doesn't pass it on. And dead ones that a person typed in aren't the company's.
+        // doesn't pass it on. And dead ones that a person typed in aren't the company's. Many
+        // routers don't say whose they are: then nobody is blamed.
         let bad = match its_dns {
             Some(true) => Some("router_bad"),
             Some(false) if look["dns_by_hand"] == true => Some("router_bad"),
-            Some(false) => Some("company_bad"),
-            None => None,
+            Some(false) if look["dns_by_hand"] == false => Some("company_bad"),
+            _ => None,
         };
         seen.extend(bad.map(|bad| (NAMES_INSIDE, bad)));
     }
@@ -3140,7 +3141,11 @@ mod tests {
         let up = json!({"line": "up", "kind": "pppoe", "address": "private", "dns": ["10.0.0.1"], "lan_dhcp": true});
         assert_eq!(seen_inside(&up, false, None), [("router_line", "up")]);
         assert_eq!(seen_inside(&up, true, Some(true)), [("router_line", "up"), ("router_names", "router_bad")]);
-        assert_eq!(seen_inside(&up, true, Some(false)), [("router_line", "up"), ("router_names", "company_bad")]);
+        assert_eq!(seen_inside(&up, true, Some(false)), [("router_line", "up")], "it doesn't say whose they are");
+        let mut from_company = up.clone();
+        from_company["dns_by_hand"] = json!(false);
+        let bad = [("router_line", "up"), ("router_names", "company_bad")];
+        assert_eq!(seen_inside(&from_company, true, Some(false)), bad);
         assert_eq!(seen_inside(&up, true, None), [("router_line", "up")], "its servers weren't asked");
         let by_hand = json!({"line": "up", "kind": "dhcp", "address": "private", "dns_by_hand": true});
         let bad = [("router_line", "up_private"), ("router_names", "router_bad")];
@@ -3439,7 +3444,9 @@ mod tests {
     /// `--check-library`, as the server uses it.
     #[test]
     fn a_library_is_tried_on_situations() {
-        let folder = std::env::temp_dir().join(format!("a2_library_{}", std::process::id()));
+        // This file is part of the phone's library twice, so its tests run side by side.
+        let copy = module_path!().replace("::", "-");
+        let folder = std::env::temp_dir().join(format!("a2_library_{}_{copy}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let (cards, situations) = (folder.join("cards.json"), folder.join("situations.json"));
         std::fs::write(&cards, BUILT_IN).unwrap();

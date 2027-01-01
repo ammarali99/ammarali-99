@@ -1116,6 +1116,24 @@ pub fn describe_in_router(action: &str) -> Restart {
 /// How something in the router ended, or why nothing was done. `reason` is a word of `Trouble`,
 /// or one of `RESTART_ENDS` or `ROUTER_ENDS` in A3.
 pub fn describe_router_end(action: &str, reason: &str) -> Text {
+    let end = describe_end_inside(action, reason);
+    // Nobody saw how it went, but the change may be in the router.
+    let unseen = ["not_back", "other_network", "vpn_on", "cut_off"].contains(&reason);
+    let way_back = match action {
+        "router_dns" if unseen => t(
+            "If the router has another DNS now, you can put the earlier one back in History.",
+            "إذا أصبح في الراوتر DNS آخر، يمكنك إعادة السابق من السجل.",
+        ),
+        "wifi_channel" if unseen => t(
+            "If the Wi-Fi is on another channel now, you can put the earlier one back in History.",
+            "إذا أصبحت الشبكة على قناة أخرى، يمكنك إعادة السابقة من السجل.",
+        ),
+        _ => return end,
+    };
+    t(format!("{} {}", end.en, way_back.en), format!("{} {}", end.ar, way_back.ar))
+}
+
+fn describe_end_inside(action: &str, reason: &str) -> Text {
     match (action, reason) {
         ("restart_router", reason) => describe_restart_end(reason),
         ("router_dns", "solved") => t(
@@ -3351,6 +3369,11 @@ mod tests {
             }
             // Nothing is claimed that wasn't done.
             assert!(describe_router_done(action, "wrong_password").en.starts_with("Tried to "), "{action}");
+        }
+        // Nobody saw the end, so the way back is named.
+        for (action, reason) in [("router_dns", "cut_off"), ("router_dns", "not_back"), ("wifi_channel", "vpn_on")] {
+            let text = describe_router_end(action, reason);
+            assert!(text.en.ends_with("in History.") && text.ar.ends_with("من السجل."), "{action} {reason}: {text:?}");
         }
         for word in a2_words_of_a_look() {
             let text = describe_look(word);

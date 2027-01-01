@@ -1568,6 +1568,8 @@ impl Engine<'_> {
             let start = self.pc.now().0;
             self.watch_restart(try_it.id, finding, &try_it.known, &mut try_it.details, start, Duration::ZERO, false)
         } else {
+            try_it.details["restarted"] = json!(false);
+            let _ = self.cache.note_fix(try_it.id, &try_it.details);
             // A phone asks for the DNS only when it joins, and only a person can do that.
             self.rejoined(finding, &try_it.known)
         };
@@ -2557,9 +2559,15 @@ pub fn can_put_back(fix: &Fix, scan: &Value) -> bool {
     is_left(fix) && scan["phone"]["checked"] == "wifi" && is_about(fix, scan)
 }
 
-/// Whether the router was told to restart by it.
+/// Whether the router was told to restart by it, or may have been: some restart for another DNS,
+/// and the app can be closed before it has noted that.
 pub fn has_restarted(fix: &Fix) -> bool {
-    fix.action == RESTART_ROUTER || is_in_router(fix) && fix.details["restarted"] == true
+    let its = &fix.details;
+    let cut_off = its["reason"].is_null() || its["reason"] == CUT_OFF;
+    let may_have = fix.action == ROUTER_DNS && its["sent_at"].is_string() && its["restarted"].is_null() && cut_off;
+    fix.action == RESTART_ROUTER
+        || is_in_router(fix)
+            && (its["restarted"] == true || its["gone"] == true && fix.action == ROUTER_DNS || may_have)
 }
 
 /// Whether this check is the first one that sees a router again that the app has just
@@ -3815,6 +3823,31 @@ mod tests {
             let (end, log) = job(&pc, cache, ROUTER_DNS);
             assert_eq!((end, &*log[1]), ((Status::Fixed, SOLVED), "first 8.8.8.8"));
         });
+    }
+
+    #[test]
+    fn a_cut_off_change_of_the_dns_counts_as_a_restart() {
+        let fix = |action: &str, details: Value| Fix {
+            id: 1,
+            started_at: String::new(),
+            finished_at: None,
+            finding_id: String::new(),
+            rule_id: String::new(),
+            action: action.into(),
+            status: String::new(),
+            details,
+        };
+        for (details, counts) in [
+            (json!({"sent_at": "x"}), true),
+            (json!({"sent_at": "x", "reason": "cut_off"}), true),
+            (json!({"sent_at": "x", "reason": "solved", "gone": true}), true),
+            (json!({"sent_at": "x", "reason": "cut_off", "restarted": false}), false),
+            (json!({"sent_at": "x", "reason": "refused"}), false),
+            (json!({"reason": "cut_off"}), false),
+        ] {
+            assert_eq!(has_restarted(&fix(ROUTER_DNS, details.clone())), counts, "{details}");
+        }
+        assert!(!has_restarted(&fix(WIFI_CHANNEL, json!({"sent_at": "x", "gone": true}))));
     }
 
     #[test]

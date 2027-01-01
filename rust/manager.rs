@@ -2543,7 +2543,19 @@ impl Drop for Run<'_> {
 /// What tells this home from another one, as far as the check knows it.
 fn home_of(scan: &Value) -> Value {
     json!({"gateway": scan["gateway"], "ssid": scan["wifi_connection"]["ssid"], "id": scan["router"]["id"],
-           "brand": scan["router"]["brand"]})
+           "brand": scan["router"]["brand"], "network": scan["phone"]["network"],
+           "key": router::key(scan["gateway"].as_str().unwrap_or_default(), &scan["router"])})
+}
+
+/// Whether this check's router is the one that the person gave the password for, as far as it can
+/// be known. One that says which one it is proves it. If it never did, the phone must still be on
+/// the same Wi-Fi: another router of this model can have the same address.
+fn is_its_router(home: &Value, scan: &Value) -> bool {
+    let here = home_of(scan);
+    let [then, now] = [home, &here].map(|its| its["key"].as_str().unwrap_or_default());
+    let known = |key: &str| home[key].is_string() && home[key] == here[key];
+    let same_wifi = || known("network") || known("ssid");
+    router::is_same(then, now) && if router::has_id(then) { router::has_id(now) } else { same_wifi() }
 }
 
 /// Whether this check was surely about another network. A router doesn't always say everything.
@@ -2836,9 +2848,10 @@ impl Manager {
                 return Ok(());
             }
             let scan = cache.scans(1)?.pop().ok_or("there is no check any more".to_string())?;
-            let Some(step) = self.next_in_run(cache, run, &scan, key.is_some())? else {
+            let has_key = key.is_some() && is_its_router(&run["home"], &scan.discovery);
+            let Some(step) = self.next_in_run(cache, run, &scan, has_key)? else {
                 // Before the last word: after a job in the router its line may say something else.
-                if run["sent"] == true && key.is_some() && self.age_of(run) < RUN_LIMIT {
+                if run["sent"] == true && has_key && self.age_of(run) < RUN_LIMIT {
                     run["sent"] = json!(false);
                     self.look_inside(cache, run, &scan, &mut key)?;
                     continue;
@@ -2926,7 +2939,8 @@ impl Manager {
         let stop = || self.run_stopped();
         let limit = |most: Duration| most.min((RUN_LIMIT - self.age_of(run)).to_std().unwrap_or_default());
         if let Some(action) = router_action(step) {
-            let Some(key) = key else { return Ok(Did::default()) };
+            let its = is_its_router(&run["home"], &scan.discovery);
+            let Some(key) = key.as_ref().filter(|_| its) else { return Ok(Did::default()) };
             let _lock = self.start_changing()?;
             let (status, reason) = self.do_in_router(cache, finding, scan, action, key, &stop)?;
             return Ok(self.router_in_run(cache, run, id, &scan.discovery["gateway"], action, status, reason));
@@ -2976,7 +2990,8 @@ impl Manager {
         // After a restart the verdict offers no other, but the router can still be asked.
         let may = router::can_look(&found["router"])
             && [None, Some("twice")].contains(&a3_fix::blocked(cache, found)?)
-            && away_in(&run["home"], found).is_none();
+            && away_in(&run["home"], found).is_none()
+            && is_its_router(&run["home"], found);
         let (Some(login), Some((_, finding)), true) = (key.as_ref(), first_finding(cache, scan)?, may) else {
             self.report(scan.id)?;
             return Ok(Did::default());
@@ -7072,6 +7087,28 @@ mod tests {
         drain(&events);
         drop(cache);
         close(&folder, m);
+    }
+
+    /// Another router of the same model can have the same address: it never gets the password.
+    #[test]
+    fn a_password_is_only_for_its_router() {
+        let at = |id: Value, ssid: Value, network: Value| {
+            json!({"gateway": "192.168.1.1", "wifi_connection": {"ssid": ssid}, "phone": {"network": network},
+                   "router": {"brand": "Tenda", "family": "tenda_ac", "model": "AC10", "id": id}})
+        };
+        let none = Value::Null;
+        for (then, now, its) in [
+            (at(json!("a"), none.clone(), json!("1")), at(json!("a"), none.clone(), json!("2")), true),
+            (at(json!("a"), json!("Home"), json!("1")), at(json!("b"), json!("Home"), json!("1")), false),
+            (at(json!("a"), json!("Home"), json!("1")), at(none.clone(), json!("Home"), json!("1")), false),
+            (at(none.clone(), none.clone(), json!("1")), at(none.clone(), none.clone(), json!("1")), true),
+            (at(none.clone(), none.clone(), json!("1")), at(none.clone(), none.clone(), json!("2")), false),
+            (at(none.clone(), json!("Home"), json!("1")), at(json!("a"), json!("Home"), json!("2")), true),
+            (at(none.clone(), none.clone(), none.clone()), at(none.clone(), none.clone(), none.clone()), false),
+        ] {
+            assert_eq!(is_its_router(&home_of(&then), &now), its, "{then} {now}");
+        }
+        assert!(!is_its_router(&json!({}), &at(none.clone(), none.clone(), none)));
     }
 
     /// The internet comes and goes while the router answers: the last check knows it.

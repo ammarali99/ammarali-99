@@ -2779,14 +2779,18 @@ impl Inside {
             return Err(Trouble::Stopped);
         }
         self.take_time();
-        if self.write_radio(&place, &wanted) == Said::Unsent {
+        let said = self.write_radio(&place, &wanted);
+        if said == Said::Unsent {
             return Err(Trouble::NoAnswer);
         }
         match self.radio(radio, None) {
             Ok((_, now)) if radio.same(&now, &wanted) => Ok(ChangeEnd::Done { restarts: false }),
             Ok((_, now)) if radio.same(&now, &before) => Err(Trouble::Refused),
-            // The Wi-Fi is gone while the router changes it.
-            Err(Trouble::NoAnswer) => Ok(ChangeEnd::Done { restarts: false }),
+            // The Wi-Fi is gone while the router changes it. The way back counts as gone only once
+            // it's certain, so without a yes it stays open.
+            Err(Trouble::NoAnswer) if said == Said::Yes || matches!(channel, Channel::Use { .. }) => {
+                Ok(ChangeEnd::Done { restarts: false })
+            }
             _ if matches!(channel, Channel::Back { .. }) => Ok(ChangeEnd::Unknown),
             _ => {
                 self.take_time();
@@ -6480,6 +6484,9 @@ mod tests {
                 let router = Running::with(story, Home { gone: true, ..home(Takes::All) });
                 assert_eq!(router.set_channel(&value, &NEW, &note), done, "{what}");
                 assert_eq!((router.done(), router.channel()), ([1, 0, 0, 1, 0], "11"), "{what}");
+                // On the way back that isn't enough: it stays open, so that it can be tried again.
+                let router = Running::with(story, Home { channel: "11", gone: true, ..home(Takes::All) });
+                assert_eq!(router.set_channel(&value, &back, &nothing), Ok(ChangeEnd::Unknown), "{what}");
             }
             // Off, joined to another one, without that channel, or a gap: nothing is written.
             let radio = |radio: &'static str| Home { radio, ..Default::default() };
