@@ -452,6 +452,48 @@ fn wifi_channel(scan: &Value) -> Findings {
         .collect()
 }
 
+/// A phone on 2.4 GHz whose channel is full of neighbours, another channel is much better, and the
+/// connection really suffers.
+fn wifi_crowded(scan: &Value) -> Findings {
+    let (wifi, latency) = (&scan["wifi_connection"], &scan["gateway_latency"]);
+    let advice = &scan["channel_recommendation"]["2.4ghz"];
+    let on_it = phone(scan).is_some_and(|p| checked(p) == "wifi" && p["look"] == "fresh") && wifi["band"] == "2.4 GHz";
+    let (Some(ours), Some(best), true) = (wifi["channel"].as_i64(), advice["recommended_channel"].as_i64(), on_it)
+    else {
+        return vec![];
+    };
+    let near = |n: &&Value| {
+        n["band"] == "2.4 GHz"
+            && !(n["ssid"] == wifi["ssid"] && n["channel"] == wifi["channel"])
+            && n["signal"].as_i64().is_some_and(|dbm| dbm > -80)
+            && n["channel"].as_i64().is_some_and(|channel| channel.abs_diff(ours) <= 2)
+    };
+    let neighbours = list(&scan["wifi_networks"]).iter().filter(near).count();
+    // Only 1, 6 and 11 have a number. A channel between two of them hears both.
+    let scores = advice["congestion_by_channel"].as_object().into_iter().flatten();
+    let scores: Vec<(i64, f64)> = scores.filter_map(|(c, score)| Some((c.parse().ok()?, score.as_f64()?))).collect();
+    let nearest = scores.iter().filter(|(c, _)| c.abs_diff(ours) <= 3).map(|(_, score)| *score).reduce(f64::max);
+    let of_best = scores.iter().find(|(c, _)| *c == best).map(|(_, score)| *score);
+    let better = nearest.zip(of_best).is_some_and(|(ours, best)| best <= ours / 2.0);
+    let suffers = latency["loss_percent"].as_f64().is_some_and(|l| (10.0..100.0).contains(&l))
+        || latency["jitter_ms"].as_f64().is_some_and(|j| j > 30.0)
+        || scan["throughput"]["mbps"].as_f64().is_some_and(|m| m < 5.0);
+    let strong = wifi["signal_dbm"].as_i64().is_some_and(|dbm| dbm > -67);
+    if !(strong && neighbours >= 4 && better && suffers) {
+        return vec![];
+    }
+    vec![finding(
+        "wifi_crowded",
+        "wifi",
+        WARNING,
+        "wifi",
+        format!("{neighbours} other networks share Wi-Fi channel {ours}. Channel {best} is much quieter."),
+        advice,
+        FIX_NONE,
+        json!({"channel": ours, "best_channel": best, "neighbours": neighbours, "gateway_latency": latency}),
+    )]
+}
+
 fn dns_missing(scan: &Value) -> Findings {
     if !list(&scan["dns_servers"]).is_empty() || phone(scan).is_some_and(|p| checked(p) == "none") {
         return vec![];
@@ -1127,7 +1169,7 @@ fn for_a_phone(findings: &mut Findings, phone: &Value) {
     // One cause is one problem. What only follows from it is left out: who gave no
     // address gave no DNS servers either, and without those no name is found.
     const NO_ANSWER: &[&str] = &["gateway_not_found", "gateway_unreachable", "internet_unreachable"];
-    let causes: [(&str, &[&str]); 8] = [
+    let causes: [(&str, &[&str]); 9] = [
         ("phone_vpn_lock", NO_ANSWER),
         ("phone_app_blocked", NO_ANSWER),
         ("phone_fixed_address", &["phone_vpn_lock", "phone_app_blocked"]),
@@ -1136,6 +1178,7 @@ fn for_a_phone(findings: &mut Findings, phone: &Value) {
         ("captive_portal", &["internet_unreachable"]),
         ("gateway_not_found", &["internet_unreachable", "dns_not_configured"]),
         ("gateway_unreachable", &["internet_unreachable"]),
+        ("wifi_crowded", &["wifi_channel_recommendation"]),
     ];
     for (cause, follows) in causes.into_iter().chain([("dns_not_configured", &["dns_not_resolving"][..])]) {
         if there(findings, cause) {
@@ -1174,7 +1217,7 @@ fn for_a_phone(findings: &mut Findings, phone: &Value) {
 }
 
 /// Every rule, in the order findings are reported.
-const RULES: [fn(&Value) -> Findings; 35] = [
+const RULES: [fn(&Value) -> Findings; 36] = [
     phone_not_on_wifi,
     phone_mobile_data,
     wifi_radio_off,
@@ -1188,6 +1231,7 @@ const RULES: [fn(&Value) -> Findings; 35] = [
     upnp_notes,
     telnet_open,
     wifi_channel,
+    wifi_crowded,
     dns_missing,
     interface_dns_missing,
     phone_private_dns,
@@ -1277,7 +1321,7 @@ const WEAK_WIFI: f64 = -75.0;
 /// Every sign that a card can ask for, besides four kinds with a word behind them:
 /// `problem:` and a rule means that this problem was found and is more than a note, `note:`
 /// that it's only a note. `brand:` and `family:` say which router it is.
-pub const SIGNS: [&str; 45] = [
+pub const SIGNS: [&str; 88] = [
     "on_wifi",
     "off_wifi",
     "hotspot",
@@ -1323,11 +1367,54 @@ pub const SIGNS: [&str; 45] = [
     "company_dns_bad",
     "router_dhcp_off",
     "android_happy",
+    "told_dark",
+    "told_dish",
+    "told_slow",
+    "told_drops",
+    "told_some",
+    "told_this_phone",
+    "told_one_place",
+    "told_cant_join",
+    "told_password",
+    "told_no_ip",
+    "told_join_other",
+    "told_others_out",
+    "told_only_mine",
+    "told_others_unknown",
+    "told_ended",
+    "told_paid",
+    "told_paid_unknown",
+    "on_mobile",
+    "on_5ghz",
+    "on_24ghz",
+    "other_band_near",
+    "stronger_near",
+    "line_slow",
+    "far_slow",
+    "router_slow",
+    "many_devices",
+    "sim_router",
+    "dhcp_other",
+    "line_just_back",
+    "phone_busy",
+    "battery_saver",
+    "roaming",
+    "mobile_dead",
+    "mobile_works",
+    "exam_hours",
+    "known_home",
+    "router_moved",
+    "router_reset",
+    "drops_often",
+    "router_no_sim",
+    "lan_clash",
+    "wifi_schedule",
+    "wifi_filter",
 ];
 
 /// Every problem (`rule_id`) that a phone can have. The others are about things that no
 /// app can see there.
-pub const PROBLEMS: [&str; 32] = [
+pub const PROBLEMS: [&str; 33] = [
     "phone_airplane_mode",
     "phone_not_connected",
     "phone_on_mobile_data",
@@ -1345,6 +1432,7 @@ pub const PROBLEMS: [&str; 32] = [
     "upnp_sanity_note",
     "telnet_open",
     "wifi_channel_recommendation",
+    "wifi_crowded",
     "dns_not_configured",
     "phone_private_dns_broken",
     "dns_not_resolving",
@@ -1362,8 +1450,8 @@ pub const PROBLEMS: [&str; 32] = [
     "phone_wifi_open",
 ];
 
-/// The questions that a card can ask.
-const QUESTIONS: [&str; 4] = ["goal", "at_home", "home_seen", "light"];
+/// The questions that a card can ask, and `trouble`, which the page asks when nothing was found.
+const QUESTIONS: [&str; 8] = ["goal", "at_home", "home_seen", "light", "trouble", "join", "others", "paid"];
 
 /// What a person can answer to a question of the app. Empty for a question that
 /// doesn't exist.
@@ -1372,11 +1460,18 @@ pub fn allowed_answers(question: &str) -> &'static [&'static str] {
         "goal" => &["home", "mobile"],
         "at_home" => &["yes", "no", "other"],
         "home_seen" => &["yes", "no"],
-        "light" => &["red", "fine", "none"],
+        "light" => &["red", "fine", "none", "dark", "dish"],
+        "trouble" => &["slow", "drops", "some", "phone", "place", "join"],
+        "join" => &["password", "no_ip", "other"],
+        "others" => &["no", "yes", "unknown"],
+        "paid" => &["ended", "yes", "unknown"],
         RESTARTED => &["yes"],
         LINE_INSIDE => &["up", "up_private", "down", "cable_out", "login_refused", "no_answer"],
         NAMES_INSIDE => &["router_bad", "company_bad"],
         DHCP_INSIDE => &["off"],
+        MORE_INSIDE => &["no_sim", "clash", "timer", "filter"],
+        ROUTER_HISTORY => &["home", "moved", "reset"],
+        LINE_HISTORY => &["drops"],
         _ => &[],
     }
 }
@@ -1387,10 +1482,14 @@ pub const RESTARTED: &str = "restarted";
 pub const LINE_INSIDE: &str = "router_line";
 pub const NAMES_INSIDE: &str = "router_names";
 pub const DHCP_INSIDE: &str = "router_dhcp";
+pub const MORE_INSIDE: &str = "router_more";
+/// What the app knows from earlier checks of the same Wi-Fi.
+pub const ROUTER_HISTORY: &str = "router_history";
+pub const LINE_HISTORY: &str = "line_history";
 
 /// Whether the app writes this answer down, and no person.
 pub fn is_own_answer(question: &str) -> bool {
-    [RESTARTED, LINE_INSIDE, NAMES_INSIDE, DHCP_INSIDE].contains(&question)
+    [RESTARTED, LINE_INSIDE, NAMES_INSIDE, DHCP_INSIDE, MORE_INSIDE, ROUTER_HISTORY, LINE_HISTORY].contains(&question)
 }
 
 /// What a look inside the router (`router::look_inside`) says, as answers: fixed words without
@@ -1423,6 +1522,13 @@ pub fn seen_inside(look: &Value, names_down: bool, its_dns: Option<bool>) -> Vec
     if look["lan_dhcp"] == false {
         seen.push((DHCP_INSIDE, "off"));
     }
+    let more = [
+        (look["why"] == "no_sim", "no_sim"),
+        (look["why"] == "same_addresses", "clash"),
+        (look["wifi_timer"] == true, "timer"),
+        (look["filter_on"] == true, "filter"),
+    ];
+    seen.extend(more.iter().find(|(is_so, _)| *is_so).map(|(_, word)| (MORE_INSIDE, *word)));
     seen
 }
 
@@ -1593,21 +1699,144 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
     mark(wan_up, "wan_up");
     mark(!link_down && wan_down, "wan_down");
     mark(inside == Some("cable_out"), "line_cable_out");
-    mark(inside == Some("login_refused"), "line_login_refused");
+    // Some routers also say it over UPnP. An old refusal stays there, so not while the line is up.
+    let refused = router && upnp["last_connection_error"] == "ERROR_AUTHENTICATION_FAILURE" && !connected && !real;
+    mark(inside == Some("login_refused") || inside.is_none() && refused, "line_login_refused");
     mark(inside == Some("no_answer"), "line_no_answer");
     mark(on_wifi && told("router_names=router_bad"), "router_dns_bad");
     mark(on_wifi && told("router_names=company_bad"), "company_dns_bad");
     mark(on_wifi && told("router_dhcp=off"), "router_dhcp_off");
     mark(phone["validated"] == true && down, "android_happy");
+
+    mark(told("light=dark"), "told_dark");
+    mark(told("light=dish"), "told_dish");
+    mark(told("trouble=slow"), "told_slow");
+    mark(told("trouble=drops"), "told_drops");
+    mark(told("trouble=some"), "told_some");
+    mark(told("trouble=phone"), "told_this_phone");
+    mark(told("trouble=place"), "told_one_place");
+    mark(told("trouble=join"), "told_cant_join");
+    mark(told("join=password"), "told_password");
+    mark(told("join=no_ip"), "told_no_ip");
+    mark(told("join=other"), "told_join_other");
+    mark(told("others=no"), "told_others_out");
+    mark(told("others=yes"), "told_only_mine");
+    mark(told("others=unknown"), "told_others_unknown");
+    mark(told("paid=ended"), "told_ended");
+    mark(told("paid=yes"), "told_paid");
+    mark(told("paid=unknown"), "told_paid_unknown");
+
+    mark(checked(phone) == "mobile", "on_mobile");
+    let wifi = &scan["wifi_connection"];
+    let band = text(&wifi["band"]).filter(|_| checked(phone) == "wifi");
+    mark(band == Some("5 GHz"), "on_5ghz");
+    mark(band == Some("2.4 GHz"), "on_24ghz");
+    let name = text(&wifi["ssid"]);
+    let other_band = |n: &Value| match (band, text(&n["band"]), n["signal"].as_i64()) {
+        (Some("2.4 GHz"), Some("5 GHz"), Some(dbm)) => dbm >= -65,
+        (Some("5 GHz"), Some("2.4 GHz"), Some(dbm)) => dbm >= -70,
+        _ => false,
+    };
+    let second_name = |n: &Value| {
+        let (Some(name), Some(its)) = (name, text(&n["ssid"])) else { return false };
+        its != name && family(its) == family(name)
+    };
+    mark(fresh && list(&scan["wifi_networks"]).iter().any(|n| other_band(n) && second_name(n)), "other_band_near");
+    let stronger = |n: &Value| {
+        let elsewhere = n["channel"] != wifi["channel"] || n["band"] != wifi["band"];
+        let much = n["signal"].as_f64().zip(signal).is_some_and(|(its, ours)| ours < -65.0 && its >= ours + 15.0);
+        name.is_some() && text(&n["ssid"]) == name && elsewhere && much
+    };
+    mark(fresh && list(&scan["wifi_networks"]).iter().any(stronger), "stronger_near");
+    let mbps = scan["throughput"]["mbps"].as_f64();
+    mark(mbps.is_some_and(|m| m < 5.0), "line_slow");
+    let (to_router, jitter) = (latency["avg_ms"].as_f64(), latency["jitter_ms"].as_f64());
+    let reached: Vec<&Value> = list(&scan["internet"]["checks"]).iter().filter(|c| c["reachable"] == true).collect();
+    let late = !reached.is_empty() && reached.iter().all(|c| c["latency_ms"].as_f64().is_some_and(|ms| ms > 250.0));
+    mark(router && late && to_router.is_some_and(|ms| ms < 30.0), "far_slow");
+    let slow_router = to_router.is_some_and(|ms| ms > 100.0) || jitter.is_some_and(|ms| ms > 30.0);
+    mark(router && signal.is_some_and(|dbm| dbm > WEAK_WIFI) && slow_router, "router_slow");
+    mark(router && list(&scan["devices"]).len() >= 15, "many_devices");
+    mark(router && works_with_a_sim(&scan["router"]), "sim_router");
+    let gave_address = text(&phone["link"]["dhcp_server"]).filter(|_| checked(phone) == "wifi" && router);
+    mark(gave_address.is_some_and(|server| text(&scan["gateway"]) != Some(server)), "dhcp_other");
+    let uptime = &upnp["uptime_seconds"];
+    let uptime = uptime.as_u64().or_else(|| uptime.as_str()?.trim().parse().ok());
+    let just_back = connected && uptime.is_some_and(|s| (1..600).contains(&s));
+    mark(router && just_back && !told("restarted=yes"), "line_just_back");
+    let busy = phone["busy_mbps"].as_f64().unwrap_or(0.0);
+    mark(busy >= 3.0 || busy > 1.0 && mbps.is_some_and(|all| busy >= all / 2.0), "phone_busy");
+    mark(phone["saver"] == true, "battery_saver");
+    mark(phone["roaming"] == true, "roaming");
+    mark(on_wifi && down && phone["other_mobile"] == "dead", "mobile_dead");
+    mark(on_wifi && down && phone["other_mobile"] == "works", "mobile_works");
+    mark(is_exam_time(&phone["clock"]) && scan["clock_drift"]["synchronized"] != false, "exam_hours");
+    mark(on_wifi && told("router_history=home"), "known_home");
+    mark(on_wifi && told("router_history=moved"), "router_moved");
+    mark(on_wifi && told("router_history=reset"), "router_reset");
+    mark(on_wifi && told("line_history=drops"), "drops_often");
+
+    mark(on_wifi && told("router_more=no_sim"), "router_no_sim");
+    mark(on_wifi && told("router_more=clash"), "lan_clash");
+    mark(on_wifi && told("router_more=timer"), "wifi_schedule");
+    mark(on_wifi && told("router_more=filter"), "wifi_filter");
     signs
 }
 
-const WHO: [&str; 7] = ["phone", "router", "line", "company", "signal", "bundle", "mobile"];
+/// The time of day when the whole country can be offline because of school exams, which are from
+/// May to September. The dates change every year. `clock`: the phone's own time.
+fn is_exam_time(clock: &Value) -> bool {
+    let number = |key: &str| clock[key].as_i64();
+    let (Some(month), Some(day), Some(hour), Some(minute)) =
+        (number("month"), number("day"), number("hour"), number("minute"))
+    else {
+        return false;
+    };
+    clock["zone"] == "Asia/Baghdad"
+        && (515..=920).contains(&(month * 100 + day))
+        && (545..=830).contains(&(hour * 100 + minute))
+}
+
+/// Whether this router takes the internet from a SIM card: a model that data/routers.json knows
+/// as one, or one with a login that only those have. It has no LOS light.
+fn works_with_a_sim(router: &Value) -> bool {
+    static MODELS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+        let file: Value = serde_json::from_str(include_str!("data/routers.json")).unwrap_or_default();
+        let its = |e: &Value| {
+            let maker = text_or(&e["maker"], "").to_string();
+            list(&e["models"]).iter().filter_map(text).map(|m| (maker.clone(), plain(m))).collect::<Vec<_>>()
+        };
+        list(&file["routers"]).iter().filter(|e| e["kind"] == "sim_router").flat_map(its).collect()
+    });
+    // "MF283+ V1.0" and "mf 283+" are the same.
+    fn plain(model: &str) -> String {
+        let model = model.to_uppercase();
+        let end = model.rfind(" V").filter(|at| model[at + 2..].starts_with(|c: char| c.is_ascii_digit()));
+        model[..end.unwrap_or(model.len())].replace([' ', '-', '_'], "")
+    }
+    let maker = text(&router["maker"]).or(text(&router["brand"]));
+    let model = text(&router["model"]).map(plain);
+    router["family"] == "tplink_mr"
+        || maker.zip(model).is_some_and(|(maker, model)| MODELS.iter().any(|its| its.0 == maker && its.1 == model))
+}
+
+const WHO: [&str; 8] = ["phone", "router", "line", "company", "signal", "bundle", "mobile", "subscription"];
 const SURE: [&str; 3] = ["certain", "probably", "unsure"];
 /// Signs that something is wrong, and not only how things are. So is every `problem:`. A router
 /// that answers nothing or says strange things about its line isn't one, as long as the internet works.
-/// `goal_home`: the person wants the internet at home, and the phone isn't on its Wi-Fi.
-const FAULTS: [&str; 3] = ["internet_down", "portal", "goal_home"];
+/// `goal_home`: the person wants the internet at home, and the phone isn't on its Wi-Fi. The last
+/// ones are what the person says is wrong although the app found nothing.
+const FAULTS: [&str; 9] = [
+    "internet_down",
+    "portal",
+    "goal_home",
+    "told_slow",
+    "told_drops",
+    "told_some",
+    "told_this_phone",
+    "told_one_place",
+    "told_cant_join",
+];
 const PLACES: [&str; 5] = ["phone", "link", "router", "internet", "websites"];
 const TELL: [&str; 2] = ["company", "mobile"];
 /// The routers that a card can be about, as `brand:` and `family:`. A test compares the
@@ -1641,7 +1870,13 @@ const COVERED: [&str; 8] = [
 ];
 
 /// The problems that a restart of the router can solve.
-const RESTART_HELPS: [&str; 2] = ["internet_unreachable", "dns_not_resolving"];
+const RESTART_HELPS: [&str; 5] = [
+    "internet_unreachable",
+    "dns_not_resolving",
+    "throughput_critically_low",
+    "gateway_high_latency",
+    "wifi_crowded",
+];
 
 /// A text in both languages.
 #[derive(Deserialize)]
@@ -1714,7 +1949,7 @@ pub const BUILT_IN: &str = include_str!("data/cards.json");
 const FORMAT: u32 = 4;
 const OLDEST_FORMAT: u32 = 3;
 /// The drawings for the steps, which data/drawings.svg holds for the phone's page.
-pub const PICTURES: [&str; 18] = [
+pub const PICTURES: [&str; 25] = [
     "plug_out",
     "plug_in",
     "wait",
@@ -1733,6 +1968,13 @@ pub const PICTURES: [&str; 18] = [
     "browser",
     "call",
     "closer",
+    "adapter",
+    "forget",
+    "two_names",
+    "two_phones",
+    "place_router",
+    "other_device",
+    "pay",
 ];
 /// A case has room for no more (`a7_sync::cases`), and a huge number would lock out every later library.
 const HIGHEST_VERSION: u32 = 99_999;
@@ -1861,7 +2103,7 @@ fn was_found(signs: &[String], rule: &str) -> bool {
 }
 
 /// Signs that can't be there together: the first of each list with any of the others.
-const OPPOSITES: [&[&str]; 17] = [
+const OPPOSITES: [&[&str]; 22] = [
     // Only on a Wi-Fi is there a router to look at. So no card about a router while the phone
     // is off it, and none about mobile data while it's on it.
     &[
@@ -1879,8 +2121,27 @@ const OPPOSITES: [&[&str]; 17] = [
         "link_down",
         "wan_up",
         "wan_down",
+        "on_5ghz",
+        "on_24ghz",
+        "router_slow",
+        "many_devices",
+        "sim_router",
+        "dhcp_other",
+        "line_just_back",
+        "mobile_dead",
+        "mobile_works",
+        "known_home",
+        "router_moved",
+        "router_reset",
+        "drops_often",
     ],
-    &["on_wifi", "goal_home", "goal_mobile", "goal_open", "wifi_off"],
+    &["on_wifi", "goal_home", "goal_mobile", "goal_open", "wifi_off", "on_mobile"],
+    &["exam_hours", "mobile_works"],
+    &["on_5ghz", "on_24ghz"],
+    &["told_others_out", "told_only_mine"],
+    &["told_ended", "told_paid"],
+    // Of the fibre box no light can be seen, or there's none.
+    &["told_dark", "link_up", "wan_up"],
     &["router_answers", "router_silent", "router_absent", "waited"],
     // A router that says anything isn't silent.
     &["router_silent", "just_started", "link_up", "link_down", "wan_up", "wan_down"],
@@ -1921,7 +2182,7 @@ const ENOUGH: [&str; 8] = [
 
 /// Signs that every check of a phone knows for certain. If one isn't there, it isn't so, and
 /// no card may say otherwise.
-const ALWAYS_KNOWN: [&str; 16] = [
+const ALWAYS_KNOWN: [&str; 38] = [
     "on_wifi",
     "off_wifi",
     "goal_home",
@@ -1938,11 +2199,43 @@ const ALWAYS_KNOWN: [&str; 16] = [
     "data_off",
     "sim_absent",
     "sim_locked",
+    "on_mobile",
+    "on_5ghz",
+    "on_24ghz",
+    "other_band_near",
+    "stronger_near",
+    "line_slow",
+    "far_slow",
+    "router_slow",
+    "many_devices",
+    "sim_router",
+    "dhcp_other",
+    "line_just_back",
+    "phone_busy",
+    "battery_saver",
+    "roaming",
+    "mobile_dead",
+    "mobile_works",
+    "exam_hours",
+    "known_home",
+    "router_moved",
+    "router_reset",
+    "drops_often",
 ];
 
 /// What only a look inside the router tells. Without one nothing speaks for it.
-const ONLY_INSIDE: [&str; 6] =
-    ["line_cable_out", "line_login_refused", "line_no_answer", "router_dns_bad", "company_dns_bad", "router_dhcp_off"];
+const ONLY_INSIDE: [&str; 10] = [
+    "line_cable_out",
+    "line_login_refused",
+    "line_no_answer",
+    "router_dns_bad",
+    "company_dns_bad",
+    "router_dhcp_off",
+    "router_no_sim",
+    "lan_clash",
+    "wifi_schedule",
+    "wifi_filter",
+];
 
 /// Whether a sign that isn't there could still be so, because the app just couldn't see it.
 fn could_be_so(sign: &str, signs: &[String]) -> bool {
@@ -1972,7 +2265,13 @@ fn is_answered(question: &str, signs: &[String]) -> bool {
         "goal" => &["goal_home", "goal_mobile"],
         "at_home" => &["told_at_home", "told_away"],
         "home_seen" => &["told_home_seen", "told_home_unseen"],
-        "light" => &["told_red", "told_no_red", "told_no_light"],
+        "light" => &["told_red", "told_no_red", "told_no_light", "told_dark", "told_dish"],
+        "trouble" => {
+            &["told_slow", "told_drops", "told_some", "told_this_phone", "told_one_place", "told_cant_join"]
+        }
+        "join" => &["told_password", "told_no_ip", "told_join_other"],
+        "others" => &["told_others_out", "told_only_mine", "told_others_unknown"],
+        "paid" => &["told_ended", "told_paid", "told_paid_unknown"],
         _ => &[],
     };
     signs.iter().any(|sign| answers.contains(&sign.as_str()))
@@ -2123,6 +2422,8 @@ pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value
         _ if holds("goal_mobile") => Some("mobile"),
         _ => None,
     };
+    // A card can need the answers to two questions, one after the other.
+    let question = card.question.as_deref().filter(|question| !is_answered(question, &signs));
     let asks_for_a_name = card.question.as_deref() == Some("at_home") && holds("home_missing");
     Some(json!({
         "library": library.version,
@@ -2135,7 +2436,7 @@ pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value
         "finding_id": finding,
         "button": button,
         "restart": restart,
-        "question": card.question,
+        "question": question,
         "answered": answers.as_object().and_then(|a| a.iter().rfind(known)).map(|(question, _)| question),
         "wifi": usual.first().filter(|_| asks_for_a_name),
         "tell": card.tell,

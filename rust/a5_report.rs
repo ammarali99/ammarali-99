@@ -1659,6 +1659,49 @@ pub fn describe_sign(sign: &str) -> Option<Text> {
         "told_restarted" => ("The router was restarted, and it didn't help.", "أُعيد تشغيل الراوتر ولم يفد ذلك."),
         "told_no_light" => ("The LOS light couldn't be found.", "لم يُعثر على ضوء LOS."),
         "android_happy" => ("The phone itself says that the internet works.", "يقول الهاتف نفسه إن الإنترنت يعمل."),
+        "told_dark" => ("The fibre box has no light at all.", "جهاز الفايبر بلا أي ضوء."),
+        "told_dish" => ("Your internet comes from a dish on the roof.", "يأتي الإنترنت عندك من صحن على السطح."),
+        "told_slow" => ("You say: it's slow.", "تقول إنه بطيء."),
+        "told_drops" => ("You say: it cuts out.", "تقول إنه ينقطع."),
+        "told_some" => ("You say: one app or site doesn't work.", "تقول إن تطبيقاً أو موقعاً واحداً لا يعمل."),
+        "told_this_phone" => ("You say: only this phone has the problem.", "تقول إن المشكلة في هذا الهاتف فقط."),
+        "told_one_place" => ("You say: it's only bad in one room.", "تقول إن المشكلة في غرفة واحدة فقط."),
+        "told_cant_join" => ("You say: a device can't join.", "تقول إن جهازاً لا يستطيع الاتصال."),
+        "told_password" => ("The phone says that the password is wrong.", "يقول الهاتف إن كلمة المرور خاطئة."),
+        "told_no_ip" => ("The phone tries to join and gives up.", "يحاول الهاتف الاتصال ثم يتوقف."),
+        "told_join_other" => ("The phone joins and drops out again.", "يتصل الهاتف ثم ينقطع."),
+        "told_others_out" => ("You say: nobody near has internet.", "تقول إن الإنترنت مقطوع عند الجميع."),
+        "told_only_mine" => ("You say: others near you have internet.", "تقول إن الإنترنت يعمل عند غيرك."),
+        "told_others_unknown" => ("Not known whether others near you have internet.", "لا نعرف إن كان الإنترنت يعمل عند غيرك."),
+        "told_ended" => ("You say: the subscription has ended.", "تقول إن الاشتراك انتهى."),
+        "told_paid" => ("You say: the subscription is paid.", "تقول إن الاشتراك مدفوع."),
+        "told_paid_unknown" => ("Not known whether the subscription still runs.", "لا نعرف إن كان الاشتراك ما زال سارياً."),
+        "on_mobile" => ("The phone is on mobile data.", "الهاتف يستخدم بيانات الموبايل."),
+        "on_5ghz" => ("The phone is on the 5 GHz Wi-Fi.", "الهاتف على واي فاي 5 غيغا."),
+        "on_24ghz" => ("The phone is on the 2.4 GHz Wi-Fi.", "الهاتف على واي فاي 2.4 غيغا."),
+        "other_band_near" => ("Your other Wi-Fi name is strong here.", "اسم شبكتك الآخر قوي هنا."),
+        "stronger_near" => ("The same Wi-Fi is stronger from another device.", "نفس الشبكة أقوى من جهاز آخر."),
+        "line_slow" => ("The download was slow in this check.", "كان التحميل بطيئاً في هذا الفحص."),
+        "far_slow" => ("Far websites answer late.", "المواقع البعيدة ترد متأخرة."),
+        "router_slow" => ("The router answers slowly.", "الراوتر يرد ببطء."),
+        "many_devices" => ("Many devices are on this Wi-Fi.", "أجهزة كثيرة على هذه الشبكة."),
+        "sim_router" => ("This router works with a SIM card.", "يعمل هذا الراوتر بشريحة."),
+        "dhcp_other" => ("Another device than the router gave the address.", "أعطى العنوان جهاز غير الراوتر."),
+        "line_just_back" => ("The line came back only minutes ago.", "عاد الخط قبل دقائق فقط."),
+        "phone_busy" => ("This phone is loading a lot.", "هذا الهاتف يحمّل الكثير."),
+        "battery_saver" => ("Battery Saver is on.", "توفير البطارية مفعّل."),
+        "roaming" => ("The SIM card is on a foreign network.", "الشريحة على شبكة أجنبية."),
+        "mobile_dead" => ("Mobile data gets nothing through either.", "بيانات الموبايل لا تعمل أيضاً."),
+        "mobile_works" => ("Mobile data works meanwhile.", "بيانات الموبايل تعمل الآن."),
+        "exam_hours" => ("It's the time of day when exams begin.", "هذا وقت بدء الامتحانات."),
+        "known_home" => ("This is your usual Wi-Fi.", "هذه شبكتك المعتادة."),
+        "router_moved" => ("The router has another address than usual.", "للراوتر عنوان غير المعتاد."),
+        "router_reset" => ("The Wi-Fi has the factory's name again.", "عاد اسم الشبكة إلى اسم المصنع."),
+        "drops_often" => ("The internet came and went several times today.", "انقطع الإنترنت وعاد عدة مرات اليوم."),
+        "router_no_sim" => ("The router finds no SIM card that it can use.", "لا يجد الراوتر شريحة يستطيع استخدامها."),
+        "lan_clash" => ("The router and the box use the same addresses.", "الراوتر والجهاز الذي قبله لهما نفس العناوين."),
+        "wifi_schedule" => ("A timetable for the Wi-Fi is on in the router.", "جدول أوقات الواي فاي مفعّل في الراوتر."),
+        "wifi_filter" => ("A list of allowed devices is on in the router.", "قائمة الأجهزة المسموحة مفعّلة في الراوتر."),
         _ => return None,
     };
     Some(t(en, ar))
@@ -1674,6 +1717,7 @@ pub fn describe_blame(who: &str, sure: &str) -> Text {
         "signal" => t("the mobile signal here", "إشارة الموبايل هنا"),
         "bundle" => t("your data bundle", "باقة الإنترنت"),
         "mobile" => t("the mobile company", "شركة الاتصالات"),
+        "subscription" => t("the subscription", "الاشتراك"),
         _ => t("", ""),
     };
     match sure {
@@ -1714,7 +1758,52 @@ pub fn describe_question(question: &str, wifi: &Value) -> Value {
         "light" => (
             t("Is the LOS light on the fibre box red?", "هل ضوء LOS على جهاز الفايبر أحمر؟"),
             Some(t("It's red when it shines or blinks red.", "يُعد أحمر إذا كان ثابتاً أو يومض.")),
-            vec![("red", t("Yes, red", "نعم، أحمر")), ("fine", t("No", "لا")), ("none", t("I can't find it", "لا أجده"))],
+            vec![
+                ("red", t("Yes, red", "نعم، أحمر")),
+                ("fine", t("No", "لا")),
+                ("none", t("I can't find it", "لا أجده")),
+                ("dark", t("No light at all", "لا يوجد أي ضوء")),
+                ("dish", t("I have a dish on the roof", "عندي صحن على السطح")),
+            ],
+        ),
+        "trouble" => (
+            t("What's wrong?", "ما المشكلة؟"),
+            None,
+            vec![
+                ("slow", t("It's slow", "بطيء")),
+                ("drops", t("It cuts out", "ينقطع")),
+                ("some", t("One app or site", "تطبيق أو موقع واحد")),
+                ("phone", t("Only this phone", "هذا الهاتف فقط")),
+                ("place", t("Only in one room", "في غرفة واحدة فقط")),
+                ("join", t("A device can't join", "جهاز لا يستطيع الاتصال")),
+            ],
+        ),
+        "join" => (
+            t("What happens when you tap your Wi-Fi?", "ماذا يحدث عندما تضغط على شبكتك؟"),
+            None,
+            vec![
+                ("password", t("It says wrong password", "يقول كلمة المرور خاطئة")),
+                ("no_ip", t("It tries and gives up", "يحاول ثم يتوقف")),
+                ("other", t("It joins and drops", "يتصل ثم ينقطع")),
+            ],
+        ),
+        "others" => (
+            t("Do others near you have internet now?", "هل يوجد إنترنت عند غيرك قربك الآن؟"),
+            Some(t("Ask a neighbour with the same company.", "اسأل جاراً عنده نفس الشركة.")),
+            vec![
+                ("no", t("No, nobody", "لا، عند لا أحد")),
+                ("yes", t("Yes", "نعم")),
+                ("unknown", t("I don't know", "لا أعرف")),
+            ],
+        ),
+        "paid" => (
+            t("Is your subscription still running?", "هل اشتراكك ما زال سارياً؟"),
+            None,
+            vec![
+                ("ended", t("No, it ended", "لا، انتهى")),
+                ("yes", t("Yes, it's paid", "نعم، مدفوع")),
+                ("unknown", t("I don't know", "لا أعرف")),
+            ],
         ),
         _ => return Value::Null,
     };
@@ -1724,35 +1813,63 @@ pub fn describe_question(question: &str, wifi: &Value) -> Value {
 
 /// A ready message for the internet or mobile company. It holds what was seen, and
 /// nothing about who sends it: no address and no name of a network.
-/// `company` is the name of the internet company, if the app knows it.
-fn message_for(tell: &str, signs: &[Text], at: &str, company: Option<&Text>) -> Option<Text> {
+/// `company` is the name of the internet company, if the app knows it. `card` is A2's: a slow
+/// line isn't a dead one.
+fn message_for(tell: &str, card: &str, signs: &[Text], at: &str, company: Option<&Text>) -> Option<Text> {
     let at = own(&json!(local_time(at)));
     let lines = |pick: fn(&Text) -> &str| signs.iter().map(|s| format!("- {}\n", pick(s))).collect::<String>();
     let (en, ar) = (lines(|s| &s.en), lines(|s| &s.ar));
-    match tell {
-        "company" => Some(t(
+    let (what, wish) = match (tell, card) {
+        ("company", "line_slow") => {
+            (t("my home internet is very slow", "الإنترنت في بيتي بطيء جداً"), t("it will be faster", "سيصبح أسرع"))
+        }
+        ("company", "line_drops") => (
+            t("my home internet cuts out again and again", "الإنترنت في بيتي ينقطع باستمرار"),
+            t("it will stay on", "سيتوقف الانقطاع"),
+        ),
+        ("company", _) => {
+            (t("my home internet isn't working", "الإنترنت في بيتي لا يعمل"), t("it will work again", "سيعود"))
+        }
+        ("mobile", "sim_router_down") => (
+            t("the internet of my router with your SIM card isn't working", "إنترنت الراوتر الذي فيه شريحتكم لا يعمل"),
+            t("", ""),
+        ),
+        ("mobile", "mobile_slow") => {
+            (t("the mobile data on my phone is very slow", "بيانات الموبايل في هاتفي بطيئة جداً"), t("", ""))
+        }
+        ("mobile", _) => {
+            (t("the mobile data on my phone isn't working", "بيانات الموبايل في هاتفي لا تعمل"), t("", ""))
+        }
+        _ => return None,
+    };
+    Some(if tell == "company" {
+        t(
             format!(
-                "Hello{}, my home internet isn't working. I checked it with an app at {at}:\n{en}Please check my line and \
-                 tell me when it will work again.",
-                company.map(|name| format!(" {}", own(&json!(name.en)))).unwrap_or_default()
+                "Hello{}, {}. I checked it with an app at {at}:\n{en}Please check my line and tell me when {}.",
+                company.map(|name| format!(" {}", own(&json!(name.en)))).unwrap_or_default(),
+                what.en,
+                wish.en
             ),
             format!(
-                "مرحباً{}، الإنترنت في بيتي لا يعمل. فحصته بتطبيق في {at}:\n{ar}أرجو فحص الخط وإخباري متى سيعود.",
-                company.map(|name| format!(" {}", own(&json!(name.ar)))).unwrap_or_default()
+                "مرحباً{}، {}. فحصته بتطبيق في {at}:\n{ar}أرجو فحص الخط وإخباري متى {}.",
+                company.map(|name| format!(" {}", own(&json!(name.ar)))).unwrap_or_default(),
+                what.ar,
+                wish.ar
             ),
-        )),
-        "mobile" => Some(t(
+        )
+    } else {
+        t(
             format!(
-                "Hello, the mobile data on my phone isn't working. I checked it at {at}:\n{en}Please check whether I still \
-                 have data and whether there's a fault in my area."
+                "Hello, {}. I checked it at {at}:\n{en}Please check whether I still have data and whether there's a fault in \
+                 my area.",
+                what.en
             ),
             format!(
-                "مرحباً، بيانات الموبايل في هاتفي لا تعمل. فحصتها في {at}:\n{ar}أرجو التأكد من رصيد الإنترنت ومن وجود عطل \
-                 في منطقتي."
+                "مرحباً، {}. فحصتها في {at}:\n{ar}أرجو التأكد من رصيد الإنترنت ومن وجود عطل في منطقتي.",
+                what.ar
             ),
-        )),
-        _ => None,
-    }
+        )
+    })
 }
 
 /// Puts A2's verdict in the first place, instead of the problems that it explains.
@@ -1782,6 +1899,15 @@ fn apply_verdict(report: &mut Value, verdict: &Value, company: Option<&Text>) {
     if ids.contains(&"told_restarted") {
         first["steps"] = without_unplugging(&first["steps"]);
     }
+    let card_id = field(verdict, "card");
+    // How slow, for the company.
+    let mut seen = signs.clone();
+    if ["line_slow", "mobile_slow"].contains(&card_id)
+        && let Some(mbps) = report["facts"]["download_mbps"].as_f64()
+    {
+        let mbps = own(&json!(format!("{mbps:.1}")));
+        seen.push(t(format!("Measured: {mbps} Mbps."), format!("السرعة المقاسة: {mbps} ميغابت في الثانية.")));
+    }
     let card = format!("card {}, library {}: {}", field(verdict, "card"), verdict["library"], ids.join(", "));
     first["technical"] = json!(match first["technical"].as_str() {
         Some(summary) => format!("{summary} ({card})"),
@@ -1797,7 +1923,7 @@ fn apply_verdict(report: &mut Value, verdict: &Value, company: Option<&Text>) {
         "restart": verdict["restart"] == true,
         "answered": verdict["answered"],
         "question": describe_question(field(verdict, "question"), &verdict["wifi"]),
-        "message": message_for(field(verdict, "tell"), &signs, field(report, "scanned_at"), company),
+        "message": message_for(field(verdict, "tell"), card_id, &seen, field(report, "scanned_at"), company),
     });
     problems.insert(0, first);
     report["problems"] = json!(problems);
