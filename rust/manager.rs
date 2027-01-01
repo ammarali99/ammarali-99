@@ -4652,7 +4652,7 @@ mod tests {
         jobs: Mutex<Vec<&'static str>>,
         /// Only names fail, until the router has another DNS or a restart helps.
         names: bool,
-        /// What another DNS in the router leads to, and whether the earlier one could be put back.
+        /// What another DNS, or another channel, in the router leads to, and whether the earlier one could be put back.
         dns_helps: bool,
         goes_back: AtomicBool,
         /// Those of the DNS servers that answer the phone.
@@ -4773,6 +4773,14 @@ mod tests {
         fn network(&self) -> Value {
             Value::Null
         }
+        fn quality(&self, _: bool) -> Option<a3_fix::Quality> {
+            let good = self.0.dns_helps && self.channel() == Some(11);
+            let (loss, jitter_ms) = if good { (Some(0.0), Some(5.0)) } else { (Some(25.0), Some(60.0)) };
+            Some(a3_fix::Quality { channel: self.channel(), loss, jitter_ms, mbps: None })
+        }
+        fn channel(&self) -> Option<u8> {
+            Some(if self.0.jobs.lock().unwrap().last() == Some(&"channel") { 11 } else { 4 })
+        }
         fn working_dns(&self, servers: &[String]) -> Vec<String> {
             servers.iter().filter(|ip| self.0.dns_answers.contains(&ip.as_str())).cloned().collect()
         }
@@ -4840,6 +4848,10 @@ mod tests {
                     ("dns", json!({"old": {"dns": "10.0.0.1"}, "ours": {"dns": "1.1.1.1"}}))
                 }
                 Job::Dns(_) => ("dns_back", Value::Null),
+                Job::Channel(router::Channel::Use { .. }) => {
+                    ("channel", json!({"old": {"Channel": "4"}, "ours": {"Channel": "11"}}))
+                }
+                Job::Channel(_) => ("channel_back", Value::Null),
             };
             if !signed_in(&kept) {
                 return Err(router::Trouble::Stopped);
@@ -4851,6 +4863,7 @@ mod tests {
                     self.0.internet.fetch_or(self.0.line_helps, Ordering::SeqCst);
                     a3_fix::Did::Line(router::Again::Line)
                 }
+                "channel" | "channel_back" => a3_fix::Did::Channel(router::ChangeEnd::Done { restarts: false }),
                 "dns_back" if !self.0.goes_back.load(Ordering::SeqCst) => a3_fix::Did::Dns(router::ChangeEnd::Unknown),
                 _ => {
                     self.0.restarts_now();
@@ -6956,6 +6969,58 @@ mod tests {
         let state = m.state().unwrap();
         assert!(state["history"].as_array().unwrap().iter().all(|entry| entry["can_undo"] == false));
         close(&folder, m);
+    }
+
+    /// The phone's channel is crowded: another one, which goes back by itself if it doesn't help, and
+    /// with a tap in the history if it does.
+    #[test]
+    fn another_channel_and_back() {
+        for helps in [true, false] {
+            let (folder, home, m, events) = faulty(&format!("channel-{helps}"), no_names(helps), false, None);
+            let (cache, key) = (m.cache().unwrap(), |password: &str| RouterKey {
+                login: router::Login { username: "admin".into(), password: password.into(), saved_for: None },
+                typed: true,
+                remember: true,
+            });
+            let mut scan = cache.scans(1).unwrap().remove(0);
+            scan.discovery["wifi_connection"] = json!({"band": "2.4 GHz", "channel": 4});
+            scan.discovery["channel_recommendation"] = json!({"2.4ghz": {"recommended_channel": 11}});
+            let first = json!({"rule_id": "wifi_crowded", "finding_id": "crowded", "verdict": {"restart": true}});
+            let offered = || -> Vec<&str> {
+                m.offers_for(&cache, &scan, &first).unwrap().iter().map(|offer| offer.action).collect()
+            };
+            assert!(offered().contains(&a3_fix::WIFI_CHANNEL), "{:?}", offered());
+            let job = || m.do_in_router(&cache, &first, &scan, a3_fix::WIFI_CHANNEL, &key(SECRET), &|| false).unwrap();
+            let end =
+                if helps { (Status::Fixed, a3_fix::CHANNEL_BETTER) } else { (Status::NoHelp, a3_fix::CHANNEL_BACK) };
+            assert_eq!(job(), end);
+            let text = m.note_router(&cache, &first["finding_id"], a3_fix::WIFI_CHANNEL, end.0, end.1).0;
+            assert!(text.en.contains(if helps { "it's better" } else { "put the earlier one back" }), "{}", text.en);
+            let mut jobs = vec!["channel"];
+            if !helps {
+                jobs.push("channel_back");
+            }
+            assert_eq!(*home.jobs.lock().unwrap(), jobs);
+            // Not again within 7 days.
+            assert!(!offered().contains(&a3_fix::WIFI_CHANNEL), "{:?}", offered());
+            let state = m.state().unwrap();
+            let entry = state["history"].as_array().unwrap().iter().find(|entry| entry["can_undo"] == true);
+            assert_eq!(entry.is_some(), helps, "{}", state["history"]);
+            if let Some(entry) = entry {
+                assert_eq!(entry["what"]["en"], "Moved the Wi-Fi to another channel");
+                drain(&events);
+                m.handle(json!({"do": "undo", "fix_id": entry["id"]}));
+                let question = wait_for(&events, "question");
+                assert!(question["text"]["en"].as_str().unwrap().contains("earlier Wi-Fi channel back"), "{question}");
+                m.handle(json!({"do": "answer", "yes": true}));
+                until_over(&events);
+                assert_eq!(*home.jobs.lock().unwrap(), ["channel", "channel_back"]);
+                let state = m.state().unwrap();
+                assert!(state["history"].as_array().unwrap().iter().all(|entry| entry["can_undo"] == false));
+                assert_eq!(state["history"][0]["result"]["en"], "The Wi-Fi is on its earlier channel again.");
+            }
+            close(&folder, m);
+        }
     }
 
     /// A button of its own for each job in the router, with the same sheet.

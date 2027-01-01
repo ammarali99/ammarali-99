@@ -3384,6 +3384,9 @@ mod tests {
         /// The DNS servers that answer.
         dns: &'static [&'static str],
         number: Cell<&'static str>,
+        /// How good the Wi-Fi is, one time after the other, and its channel.
+        quality: RefCell<Vec<Quality>>,
+        on_channel: Cell<u8>,
     }
 
     const SECRET: &str = "Zq7!geheim";
@@ -3407,6 +3410,8 @@ mod tests {
                 does: RefCell::new(vec![]),
                 dns: &["1.1.1.1", "8.8.8.8"],
                 number: Cell::new("7"),
+                quality: RefCell::new(vec![]),
+                on_channel: Cell::new(4),
             }
         }
         fn second(&self) -> u64 {
@@ -3448,6 +3453,15 @@ mod tests {
         fn network_number(&self) -> Value {
             json!(self.number.get())
         }
+        fn quality(&self, speed: bool) -> Option<Quality> {
+            let mut all = self.quality.borrow_mut();
+            let now = (!all.is_empty()).then(|| all.remove(0))?;
+            let mbps = now.mbps.filter(|_| speed);
+            Some(Quality { channel: now.channel.or(Some(self.on_channel.get())), mbps, ..now })
+        }
+        fn channel(&self) -> Option<u8> {
+            Some(self.on_channel.get())
+        }
         fn in_router(
             &self,
             known: &Known,
@@ -3467,6 +3481,8 @@ mod tests {
                 return Err(trouble);
             }
             let kept = json!({"old": {"DNSServers": "10.0.0.1"}, "ours": {"DNSServers": "1.1.1.1,8.8.8.8"}});
+            let channels = json!({"old": {"adv_channel": "0"}, "ours": {"adv_channel": "11"}});
+            let key = if matches!(job, Job::Channel(_)) { "channel" } else { "dns" };
             let (name, kept) = match job {
                 Job::Look => ("look", Value::Null),
                 Job::Reconnect => ("line", Value::Null),
@@ -3478,18 +3494,30 @@ mod tests {
                     assert_eq!((&kept["old"], &kept["ours"]), (*old, *ours));
                     ("dns back", kept)
                 }
+                Job::Channel(Channel::Use { from, to }) => {
+                    assert_eq!((*from, *to), (4, 11));
+                    ("channel", channels)
+                }
+                Job::Channel(Channel::Back { old, ours }) => {
+                    assert_eq!((&channels["old"], &channels["ours"]), (*old, *ours));
+                    ("channel back", channels)
+                }
             };
             if !signed_in(&kept) {
                 return Err(Trouble::Stopped);
             }
             let noted = self.cache.fixes(None, 1).unwrap().remove(0);
-            assert_eq!(noted.details["dns"], kept, "A6 knows before it's sent");
+            assert_eq!(noted.details[key], kept, "A6 knows before it's sent");
             assert_eq!(noted.details["sent_at"].is_string(), name != "look");
             self.log.borrow_mut().push(name.into());
             self.die(name);
             self.sent_at.set(Some(self.passed.get()));
             if matches!(does, Ok(Did::Dns(ChangeEnd::Done { restarts: true }))) {
                 self.number.set("8"); // It joins again after the restart.
+            }
+            if does == Ok(Did::Channel(ChangeEnd::Done { restarts: false })) {
+                self.number.set(if name == "channel" { "8" } else { "9" });
+                self.on_channel.set(if name == "channel" { 11 } else { 4 });
             }
             does
         }
@@ -3572,6 +3600,14 @@ mod tests {
     /// Restarts it, and returns how it ended, how often the password was accepted, and
     /// the steps that were told: "restarting", "back join" and so on.
     fn restart(pc: &Restarting, cache: &Cache) -> (Result<(Status, &'static str), String>, usize, Vec<String>) {
+        restart_for("internet_unreachable", pc, cache)
+    }
+
+    fn restart_for(
+        rule: &str,
+        pc: &Restarting,
+        cache: &Cache,
+    ) -> (Result<(Status, &'static str), String>, usize, Vec<String>) {
         let (accepted, steps) = (Cell::new(0), RefCell::new(vec![]));
         let say = |progress: Progress| {
             if let Progress::Restart { step, join, .. } = progress {
@@ -3580,13 +3616,25 @@ mod tests {
         };
         let engine = Engine { pc, cache, ask: &|_| panic!("the manager asks"), say: &say, stop: &|| false };
         let login = Login { username: "admin".into(), password: SECRET.into(), saved_for: None };
-        let down = finding("internet_unreachable", "internet", "not-fixable");
+        let down = finding(rule, "internet", "not-fixable");
         let end = engine.restart_router(&down, &at_home(), &login, &|| accepted.set(accepted.get() + 1));
         assert_eq!(pc.count("awake"), pc.count("asleep"), "the screen may go off again");
         (end, accepted.get(), steps.into_inner())
     }
 
     use RouterState::{Away, Back, Elsewhere, Silent, Vpn};
+
+    /// At home with a crowded channel.
+    fn crowded() -> Value {
+        let mut scan = at_home();
+        scan["wifi_connection"] = json!({"band": "2.4 GHz", "channel": 4});
+        scan["channel_recommendation"] = json!({"2.4ghz": {"recommended_channel": 11}});
+        scan
+    }
+
+    fn quality(loss: f64, jitter: f64) -> Quality {
+        Quality { loss: Some(loss), jitter_ms: Some(jitter), ..Default::default() }
+    }
 
     /// Does one job in the pretend router, and returns how it ended and what was done.
     fn job(pc: &Restarting, cache: &Cache, action: &str) -> ((Status, &'static str), Vec<String>) {
@@ -3598,6 +3646,7 @@ mod tests {
         let end = match action {
             RECONNECT_LINE => engine.reconnect_line(&down, &home, &login, &yes),
             ROUTER_DNS => engine.router_dns(&down, &home, &login, &yes),
+            WIFI_CHANNEL => engine.wifi_channel(&finding("wifi_crowded", "wifi", FIX_NONE), &crowded(), &login, &yes),
             LOOK_ROUTER => engine.look_router(&down, &home, &login, &yes).map(|told| match told {
                 Ok(told) => {
                     assert_eq!(told["line"], "up");
@@ -3756,6 +3805,142 @@ mod tests {
         });
     }
 
+    #[test]
+    fn another_channel_for_the_wifi() {
+        let done = || Ok(Did::Channel(ChangeEnd::Done { restarts: false }));
+        let says = |end| Ok(Did::Channel(end));
+        let gone = |second: u64| if (3..30).contains(&second) { Away } else { Back };
+        let (bad, good) = (quality(20.0, 50.0), quality(0.0, 8.0));
+        type States = fn(u64) -> RouterState;
+        type Case = (&'static str, Vec<Result<Did, Trouble>>, Vec<Quality>, States, (Status, &'static str), bool);
+        let cases: Vec<Case> = vec![
+            ("it helps", vec![done()], vec![bad, good], gone, (Status::Fixed, CHANNEL_BETTER), true),
+            ("the Wi-Fi never went", vec![done()], vec![bad, good], |_| Back, (Status::Fixed, CHANNEL_BETTER), true),
+            ("it doesn't", vec![done(), done()], vec![bad, bad], gone, (Status::NoHelp, CHANNEL_BACK), false),
+            (
+                "a little better is chance",
+                vec![done(), done()],
+                vec![bad, quality(15.0, 45.0)],
+                gone,
+                (Status::NoHelp, CHANNEL_BACK),
+                false,
+            ),
+            (
+                "one thing better and another worse",
+                vec![done(), done()],
+                vec![quality(20.0, 10.0), quality(0.0, 60.0)],
+                gone,
+                (Status::NoHelp, CHANNEL_BACK),
+                false,
+            ),
+            (
+                "and can't be put back",
+                vec![done(), Err(Trouble::NoAnswer)],
+                vec![bad, bad],
+                gone,
+                (Status::Unconfirmed, CHANNEL_LEFT),
+                true,
+            ),
+            (
+                "and somebody else changed it",
+                vec![done(), says(ChangeEnd::Other)],
+                vec![bad, bad],
+                gone,
+                (Status::NoHelp, CHANNEL_OTHER),
+                false,
+            ),
+            (
+                "the phone comes back on another channel",
+                vec![says(ChangeEnd::Unknown), done()],
+                vec![bad],
+                gone,
+                (Status::NoHelp, CHANNEL_BACK),
+                false,
+            ),
+            (
+                "the router answers oddly",
+                vec![says(ChangeEnd::Back)],
+                vec![bad],
+                |_| Back,
+                (Status::RolledBack, CHANNEL_BACK),
+                false,
+            ),
+            (
+                "the phone doesn't come back",
+                vec![done()],
+                vec![bad],
+                |s| if s < 3 { Back } else { Away },
+                (Status::Unconfirmed, OTHER_NETWORK),
+                true,
+            ),
+            (
+                "nor does the Wi-Fi",
+                vec![done()],
+                vec![bad],
+                |s| if s < 3 { Back } else { Silent },
+                (Status::Unconfirmed, NOT_BACK),
+                true,
+            ),
+            ("refused", vec![Err(Trouble::Refused)], vec![bad], |_| Back, (Status::Failed, "refused"), false),
+        ];
+        for (n, (name, does, its, states, end, can_go_back)) in cases.into_iter().enumerate() {
+            with_cache(&format!("channel{n}"), |cache| {
+                let fake = Restarting::new(cache, states);
+                let pc = Restarting { does: RefCell::new(does), quality: RefCell::new(its), ..fake };
+                let (ended, log) = job(&pc, cache, WIFI_CHANNEL);
+                assert_eq!(ended, end, "{name}: {log:?}");
+                assert!(pc.does.borrow().is_empty() && pc.quality.borrow().is_empty(), "{name}: {log:?}");
+                assert!(pc.count("channel") <= 1 && pc.count("login") <= 2, "{name}: {log:?}");
+                let fixes = cache.fixes(None, 9).unwrap();
+                let its = fixes.iter().find(|f| f.action == WIFI_CHANNEL).unwrap();
+                assert_eq!(
+                    (can_undo(its), undoable(cache).unwrap().len()),
+                    (can_go_back, can_go_back.into()),
+                    "{name}"
+                );
+                // No restart, so it doesn't count as one. And not again so soon, unless nothing was changed.
+                assert!(!has_restarted(its));
+                assert_eq!(had_channel(cache, &crowded()).unwrap(), name != "refused", "{name}");
+                if name != "refused" {
+                    let again = Restarting::new(cache, |_| Back);
+                    assert_eq!(job(&again, cache, WIFI_CHANNEL), ((Status::Failed, "not_possible"), vec![]), "{name}");
+                }
+                if !can_go_back {
+                    return;
+                }
+                let engine = Engine { pc: &pc, cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
+                assert!(engine.undo_if(None, &|_| panic!("nothing to show")).is_err());
+                let again = Restarting { does: RefCell::new(vec![done()]), ..Restarting::new(cache, |_| Back) };
+                let (ended, log) = job(&again, cache, &its.id.to_string());
+                let expected = ((Status::Fixed, CHANNEL_BACK), vec!["login".to_string(), "channel back".into()]);
+                assert_eq!((ended, log), expected, "{name}");
+                assert!(undoable(cache).unwrap().is_empty(), "{name}");
+            });
+        }
+        with_cache("no_channel", |cache| {
+            let with =
+                |its: Vec<Quality>| Restarting { quality: RefCell::new(its), ..Restarting::new(cache, |_| Back) };
+            // Nobody signs in: it's fine now, the router answers no ping, nobody knows, or the phone
+            // is on another channel than in the check.
+            let other = Quality { channel: Some(36), ..bad };
+            for (its, end) in [
+                (vec![good], (Status::AlreadyGone, SOLVED)),
+                (vec![quality(100.0, 0.0)], (Status::Failed, "stopped")),
+                (vec![], (Status::Failed, "stopped")),
+                (vec![other], (Status::Failed, "stopped")),
+            ] {
+                assert_eq!(job(&with(its), cache, WIFI_CHANNEL), (end, vec![]));
+            }
+            assert!(cache.fixes(None, 9).unwrap().is_empty());
+        });
+        // The speed counts only if it was what was wrong.
+        let slow = |mbps| Quality { mbps: Some(mbps), ..quality(0.0, 5.0) };
+        assert!(slow(6.0).is_better_than(&slow(2.0)) && !slow(2.5).is_better_than(&slow(2.0)));
+        assert!(!quality(0.0, 5.0).is_better_than(&slow(2.0)), "nobody has measured it");
+        assert!(!Quality { mbps: Some(1.0), ..good }.is_better_than(&Quality { mbps: Some(9.0), ..bad }));
+        assert!(!quality(100.0, 0.0).is_better_than(&bad) && !Quality::default().is_better_than(&bad));
+    }
+
     /// Android ends the app right after it was sent.
     #[test]
     fn a_job_that_was_cut_off_is_never_sent_again() {
@@ -3763,6 +3948,8 @@ mod tests {
             (RECONNECT_LINE, "line", 0, Some((Status::Fixed, LINE_BACK))),
             (ROUTER_DNS, "dns", 0, Some((Status::Fixed, SOLVED))),
             (ROUTER_DNS, "dns", 9999, Some((Status::Unconfirmed, DNS_LEFT))),
+            (WIFI_CHANNEL, "channel", 0, Some((Status::Fixed, CHANNEL_BETTER))),
+            (WIFI_CHANNEL, "channel", 9999, Some((Status::Unconfirmed, CHANNEL_LEFT))),
             (LOOK_ROUTER, "look", 0, None),
         ]
         .into_iter()
@@ -3771,6 +3958,7 @@ mod tests {
             with_cache(&format!("cut{n}"), |cache| {
                 let does = vec![Ok(Did::Line(Again::Line))];
                 let pc = Restarting { dies: Some(dies), does: RefCell::new(does), ..Restarting::new(cache, ordinary) };
+                pc.quality.replace(vec![quality(20.0, 50.0)]);
                 let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&pc, cache, action)));
                 assert!(died.is_err());
                 let found = cut_off_restart(cache).unwrap().unwrap();
@@ -3781,10 +3969,11 @@ mod tests {
                 let CutOff::Watchable(fix) = found else { panic!("{action}") };
                 let later = Restarting { solved_at, ..Restarting::new(cache, ordinary) };
                 later.sent_at.set(Some(Duration::ZERO));
+                later.quality.replace(vec![quality(if solved_at == 0 { 0.0 } else { 20.0 }, 10.0)]);
                 let engine = Engine { pc: &later, cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
                 assert_eq!(engine.resume_restart(&fix), end, "{action}");
                 assert_eq!(later.count("login"), 0);
-                assert_eq!(undoable(cache).unwrap().len(), usize::from(action == ROUTER_DNS));
+                assert_eq!(undoable(cache).unwrap().len(), usize::from([ROUTER_DNS, WIFI_CHANNEL].contains(&action)));
                 assert!(cut_off_restart(cache).unwrap().is_none());
             });
         }
@@ -3824,6 +4013,27 @@ mod tests {
             assert_eq!(names(names_fail, &scan, None), [""; 0]);
             assert!(!can_look(Os::Android, &verdict, &scan, None));
         }
+        // Another channel only for a crowded one, where the phone and the router both fit.
+        let crowd = |changes: &[(&str, Value)]| {
+            let mut scan = crowded();
+            changes.iter().for_each(|(path, v)| *scan.pointer_mut(path).unwrap() = v.clone());
+            names("wifi_crowded", &scan, None)
+        };
+        assert_eq!(crowd(&[]), [RESTART_ROUTER, WIFI_CHANNEL]);
+        for rule in ["internet_unreachable", "dns_not_resolving", "throughput_critically_low", "wifi_weak_signal"] {
+            assert!(!names(rule, &crowded(), None).contains(&WIFI_CHANNEL), "{rule}");
+        }
+        for change in [
+            ("/wifi_connection/band", json!("5 GHz")),
+            ("/wifi_connection/channel", json!(11)),
+            ("/wifi_connection/channel", Value::Null),
+            ("/channel_recommendation/2.4ghz/recommended_channel", json!(13)),
+            ("/channel_recommendation/2.4ghz/recommended_channel", Value::Null),
+            ("/router/family", json!("tplink_rpm")),
+        ] {
+            assert_eq!(crowd(&[change]), [RESTART_ROUTER]);
+        }
+        assert_eq!(names("wifi_crowded", &crowded(), Some("twice")), [""; 0]);
         for (blocked, can) in [
             (None, true),
             (Some("twice"), true),
@@ -4192,6 +4402,23 @@ mod tests {
         }
     }
 
+    /// The internet works, but slowly. Each look costs megabytes, so there are only a few.
+    #[test]
+    fn a_restart_for_a_slow_connection() {
+        for (n, rule) in SLOW.into_iter().enumerate() {
+            with_cache(&format!("slow{n}"), |cache| {
+                let pc = Restarting::new(cache, ordinary);
+                assert_eq!(restart_for(rule, &pc, cache).0, Ok((Status::Fixed, SOLVED)), "{rule}");
+                let pc = Restarting { solved_at: 9999, ..Restarting::new(cache, ordinary) };
+                assert_eq!(restart_for(rule, &pc, cache).0, Ok((Status::NoHelp, STILL_SLOW)), "{rule}");
+                assert!((78..125).contains(&pc.second()), "{}", pc.second());
+                // The same limit as for every other problem.
+                assert_eq!(blocked(cache, &at_home()).unwrap(), Some("twice"));
+                assert!(offers(Os::Android, rule, &json!({"restart": true}), &at_home(), Some("twice")).is_empty());
+            });
+        }
+    }
+
     /// Whatever the router, the phone and its clock do: one restart, an end in time, and no
     /// end that says more than the last looks have shown.
     #[test]
@@ -4253,8 +4480,8 @@ mod tests {
             }
             assert_eq!(
                 ends.len(),
-                RESTART_ENDS.len() - 1,
-                "all but WORKS, which is for an app that was closed: {ends:?}"
+                RESTART_ENDS.len() - 2,
+                "all but WORKS, which is for an app that was closed, and STILL_SLOW: {ends:?}"
             );
         });
     }
