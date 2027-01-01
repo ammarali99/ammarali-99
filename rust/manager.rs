@@ -6146,6 +6146,199 @@ mod tests {
         close(&folder, m);
     }
 
+    /// What stands inside the router decides what comes next, and whether the fault is in it or above.
+    #[test]
+    fn the_look_decides() {
+        let line = |why: &str| json!({"line": "down", "kind": "pppoe", "why": why, "dns": [], "lan_dhcp": true});
+        for (why, card, who, said, end, view) in [
+            ("cable_out", "line_cable_out", json!("line"), "nothing is plugged", "only_you", "guide"),
+            ("login_refused", "line_refused", json!("company"), "the company refused", "company", "message"),
+        ] {
+            let (folder, home, m, events) = faulty(&format!("look-{why}"), quick_home(true), false, None);
+            *home.told.lock().unwrap() = line(why);
+            let said_all = run_it(&m, &events, typed()).1;
+            let run = end_of(&said_all);
+            assert_eq!(rows(&run), ["look:router=yes"], "{why}: nothing in the router can help");
+            assert!(run["steps"][0]["said"]["en"].as_str().unwrap().contains(said), "{run}");
+            assert_eq!((&run["end"]["kind"], &run["end"]["open"]["view"]), (&json!(end), &json!(view)), "{why}");
+            let state = said_all.last().unwrap();
+            let verdict = &first(state)["verdict"];
+            assert_eq!((&verdict["card"], &verdict["who"]), (&json!(card), &who));
+            assert!(verdict["message"]["en"].as_str().unwrap().contains(said), "the company hears it too");
+            assert_eq!((&state["run"]["can"], *home.jobs.lock().unwrap() == ["look"]), (&json!(false), true));
+            // The person changed something and checks again: what was seen then proves nothing now.
+            m.check(true, false).ok().unwrap();
+            let state = m.state().unwrap();
+            assert_eq!((&first(&state)["verdict"]["card"], &state["run"]["can"]), (&json!("ask_light"), &json!(true)));
+            close(&folder, m);
+        }
+        // Only the router's word, never an answer of a person.
+        let (folder, home, m, events) = faulty("look-line", quick_home(false), false, None);
+        *home.told.lock().unwrap() = line("no_answer");
+        let run = end_of(&run_it(&m, &events, typed()).1);
+        assert_eq!(rows(&run)[..2], ["look:router=yes", "do:reconnect_line=no"]);
+        let state = m.state().unwrap();
+        assert_eq!(
+            (&first(&state)["verdict"]["card"], &first(&state)["verdict"]["who"]),
+            (&json!("line_no_answer"), &Value::Null)
+        );
+        let id = state["report"]["scan_id"].as_i64().unwrap();
+        for question in ["router_line", "router_names", "router_dhcp", "restarted"] {
+            assert!(m.tell(id, question, None).is_err(), "{question}");
+        }
+        close(&folder, m);
+
+        let home = Home { line_helps: true, ..quick_home(false) };
+        let (folder, home, m, events) = faulty("look-again", home, false, None);
+        let run = end_of(&run_it(&m, &events, typed()).1);
+        assert_eq!(rows(&run), ["look:router=yes", "do:reconnect_line=yes"]);
+        assert_eq!(run["end"]["text"]["en"], "The router connected again, and the internet works.");
+        assert_eq!((home.jobs.lock().unwrap().len(), home.restarts.load(Ordering::SeqCst)), (2, 0));
+        close(&folder, m);
+    }
+
+    fn no_names(helps: bool) -> Home {
+        let told =
+            json!({"line": "up", "kind": "pppoe", "address": "private", "dns": ["10.9.9.9"], "dns_by_hand": false});
+        Home { names: true, dns_helps: helps, told: Mutex::new(told), ..quick_home(false) }
+    }
+
+    /// Only names fail: another DNS in the router, which goes back by itself if it doesn't help, and
+    /// with a tap in the history if it does.
+    #[test]
+    fn another_dns_in_a_run_and_back() {
+        let (folder, home, m, events) = faulty("dns", no_names(true), false, None);
+        let run = end_of(&run_it(&m, &events, typed()).1);
+        assert_eq!(rows(&run), ["look:router=yes", "do:router_dns=yes"]);
+        assert!(run["steps"][0]["said"]["en"].as_str().unwrap().contains("the company's DNS doesn't answer"), "{run}");
+        assert!(run["end"]["text"]["en"].as_str().unwrap().contains("another DNS now"));
+        let state = m.state().unwrap();
+        let entry = &state["history"][0];
+        assert_eq!((&entry["what"]["en"], &entry["can_undo"]), (&json!("Gave the router another DNS"), &json!(true)));
+
+        // Put back: a question, no password because it's saved, and a check after it.
+        let undo = json!({"do": "undo", "fix_id": entry["id"]});
+        for yes in [false, true] {
+            drain(&events);
+            m.handle(undo.clone());
+            let question = wait_for(&events, "question");
+            assert_eq!((&question["kind"], &question["saved"]), (&json!("restart"), &json!(true)));
+            assert!(question["text"]["en"].as_str().unwrap().contains("earlier DNS back"));
+            m.handle(json!({"do": "answer", "yes": yes}));
+            until_over(&events);
+        }
+        assert_eq!(*home.jobs.lock().unwrap(), ["look", "dns", "dns_back"]);
+        let state = m.state().unwrap();
+        assert!(state["history"].as_array().unwrap().iter().all(|entry| entry["can_undo"] == false));
+        assert_eq!(state["history"][0]["result"]["en"], "The router has its earlier DNS again.");
+        // There's nothing left to put back, and nothing else can be undone on a phone.
+        for id in [json!(1), entry["id"].clone(), json!(99)] {
+            m.handle(json!({"do": "undo", "fix_id": id}));
+            wait_for(&events, "error");
+        }
+        close(&folder, m);
+
+        // It doesn't help.
+        let (folder, home, m, events) = faulty("dns-no", no_names(false), false, None);
+        let run = end_of(&run_it(&m, &events, typed()).1);
+        assert_eq!(rows(&run)[..2], ["look:router=yes", "do:router_dns=no"]);
+        assert!(home.jobs.lock().unwrap().starts_with(&["look", "dns", "dns_back"]), "{:?}", home.jobs);
+        assert!(run["steps"][1]["picked"][0]["said"]["en"].as_str().unwrap().contains("put the earlier one back"));
+        assert!(home.restarts.load(Ordering::SeqCst) <= 2);
+        close(&folder, m);
+
+        // And it can't be put back at once.
+        let (folder, home, m, events) = faulty("dns-left", no_names(false), false, None);
+        home.goes_back.store(false, Ordering::SeqCst);
+        end_of(&run_it(&m, &events, json!({"password": SECRET, "name": "admin"})).1);
+        let state = m.state().unwrap();
+        let left = state["history"].as_array().unwrap().iter().find(|entry| entry["can_undo"] == true).unwrap();
+        assert!(left["result"]["en"].as_str().unwrap().contains("You can do that in History"), "{left}");
+        // At another router nothing is sent.
+        home.elsewhere.store(true, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        drain(&events);
+        m.handle(json!({"do": "undo", "fix_id": left["id"]}));
+        assert!(wait_for(&events, "error")["text"]["en"].as_str().unwrap().contains("Wi-Fi of that router"));
+        home.elsewhere.store(false, Ordering::SeqCst);
+        home.goes_back.store(true, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        drain(&events);
+        m.handle(json!({"do": "undo", "fix_id": left["id"]}));
+        assert_eq!(wait_for(&events, "question")["saved"], false, "it wasn't to be remembered");
+        m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin"}));
+        until_over(&events);
+        assert_eq!(home.jobs.lock().unwrap().last(), Some(&"dns_back"));
+        let state = m.state().unwrap();
+        assert!(state["history"].as_array().unwrap().iter().all(|entry| entry["can_undo"] == false));
+        close(&folder, m);
+    }
+
+    /// A button of its own for each job in the router, with the same sheet.
+    #[test]
+    fn one_job_in_the_router_by_a_button() {
+        let (folder, home, m, events) =
+            faulty("line-button", Home { line_helps: true, ..quick_home(false) }, false, None);
+        let id = first(&m.state().unwrap())["finding_id"].clone();
+        drain(&events);
+        m.handle(json!({"do": "fix", "finding_id": id, "action": "router_dns"}));
+        assert!(wait_for(&events, "error")["technical"].as_str().unwrap().contains("isn't offered"));
+        m.handle(json!({"do": "fix", "finding_id": id, "action": "reconnect_line"}));
+        let question = wait_for(&events, "question");
+        assert!(question["text"]["en"].as_str().unwrap().contains("connect to the internet again"), "{question}");
+        m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin"}));
+        let said = until_over(&events);
+        assert!(said.iter().any(|event| event["type"] == "visited" && event["status"] == "fixed"));
+        assert_eq!(*home.jobs.lock().unwrap(), ["line"]);
+        close(&folder, m);
+    }
+
+    /// Whatever stands in a router's pages: only fixed words of it go on. Here a look gives back far
+    /// more than `router::look_inside` ever does.
+    #[test]
+    fn nothing_secret_from_inside_the_router_goes_anywhere() {
+        const SECRETS: [&str; 4] = ["hussein@isp-marker", "ppp-pass-marker", "wifi-pass-marker", "SN-MARKER-77"];
+        let [user, pass, wifi, serial] = SECRETS;
+        for names in [false, true] {
+            let (folder, home, m, events) =
+                faulty(&format!("secret-{names}"), if names { no_names(true) } else { quick_home(false) }, false, None);
+            *home.told.lock().unwrap() = json!({
+                "line": if names { "up" } else { "down" }, "kind": "pppoe", "why": "login_refused", "dns": ["10.9.9.9", user],
+                "username": user, "password": pass, "wifi": {"key": wifi}, "serial": serial, "address": serial});
+            let said = run_it(&m, &events, typed()).1;
+            end_of(&said);
+            let clean = |what: &str, text: String| {
+                for secret in SECRETS {
+                    assert!(!text.contains(secret), "{what}: {secret}");
+                }
+            };
+            said.iter().for_each(|event| clean("an event", event.to_string()));
+            clean("the page", m.state().unwrap().to_string());
+            let cache = m.cache().unwrap();
+            clean("the run", cache.kept(RUN).unwrap().unwrap().to_string());
+            for fix in cache.fixes(None, 99).unwrap() {
+                clean("A6", fix.details.to_string());
+            }
+            for scan in cache.scans(9).unwrap() {
+                clean("A6", format!("{} {}", scan.discovery, cache.answers(scan.id).unwrap()));
+                // What a case and a model get are only signs, the card and what was tried.
+                let facts = m.facts_of(&cache, &scan).unwrap();
+                clean(
+                    "the signs",
+                    facts
+                        .map(|facts| format!("{:?} {:?} {}", facts.signs, facts.tried, facts.answers))
+                        .unwrap_or_default(),
+                );
+            }
+            m.handle(json!({"do": "export"}));
+            for lang in [Lang::En, Lang::Ar] {
+                clean("the report", m.export(lang, false).unwrap());
+            }
+            drop(cache);
+            close(&folder, m);
+        }
+    }
+
     /// A wrong password is no reason to give up the rest, and there's no second try.
     #[test]
     fn a_wrong_password_goes_on_without_the_restart() {

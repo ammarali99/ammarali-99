@@ -1316,7 +1316,7 @@ impl Engine<'_> {
             Err(reason) => return Ok(Err(reason)),
             Ok(_) => return Ok(Err(Trouble::NotUnderstood.name())),
         };
-        try_it.details["told"] = told.clone();
+        // What it said isn't saved here: A2 keeps its words for it.
         self.end_restart(try_it.id, &mut try_it.details, Status::Looked, LOOKED);
         Ok(Ok(told))
     }
@@ -3360,7 +3360,7 @@ mod tests {
                 assert_eq!(job(&pc, cache, action), (end, log.iter().map(|l| l.to_string()).collect()), "{end:?}");
             }
             let fixes = cache.fixes(None, 20).unwrap();
-            assert_eq!((fixes.len(), &fixes[7].details["told"]), (8, &json!({"line": "up"})));
+            assert_eq!((fixes.len(), &fixes[7].details["told"]), (8, &Value::Null), "only that it was done");
             assert!(!fixes.iter().any(can_undo));
             // One wrong password, and one restart: both count for the limits of all four.
             assert_eq!(blocked(cache, &at_home()).unwrap(), None);
