@@ -193,9 +193,9 @@ def train(args):
     letters = letters_of(tokenizer)
     data = args.data / "train.jsonl"
     lines = read(data)
+    check = min(64 if args.examples else CHECKED, len(lines) // 5)
     if args.examples:
-        lines = lines[: args.examples + CHECKED]
-    check = min(CHECKED, len(lines) // 5)
+        lines = lines[: args.examples + check]
     ready = prepared(lines, tokenizer)
     ready, to_check = ready[check:], ready[:check]
     steps_in_epoch = len(ready) // BATCH
