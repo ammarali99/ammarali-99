@@ -5525,7 +5525,7 @@ mod tests {
         // It can be tried again, until A3's own limit: no more than 3 sign-ins a day.
         for left in [true, false] {
             let state = m.state().unwrap();
-            assert_eq!(rows(&json!({"steps": state["run"]["steps"]}))[0].starts_with("restart_router"), true);
+            assert!(rows(&json!({"steps": state["run"]["steps"]}))[0].starts_with("restart_router"));
             let run = end_of(&run_it(&m, &events, wrong.clone()).1);
             assert_eq!(rows(&run), ["restart_router=no"], "{left}: only the router is left");
         }
