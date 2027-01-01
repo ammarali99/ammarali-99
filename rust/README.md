@@ -9,13 +9,13 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.22.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.3.0, which [recognises the router](#recognising-the-router) and can restart it, and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
+| A1 Discovery | `a1_discovery.rs` v0.22.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.4.0, which [recognises the router](#recognising-the-router) and can restart it, and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
 | A2 Rule Engine | `a2_rules.rs` v0.17.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
 | A3 Fix Engine | `a3_fix.rs` v0.7.0 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
 | A5 Report Generator | `a5_report.rs` v0.7.0 | New. Explains everything in plain English and Arabic |
 | A6 Encrypted Cache | `a6_cache.rs` v0.10.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers, verdicts, finished faults and newer cards |
-| A7 Sync | `a7_sync.rs` v0.1.0 | New, only on a phone. [Learning from cases](#learning-from-cases). Off until there's a server |
+| A7 Sync | `a7_sync.rs` v0.1.1 | New, only on a phone. [Learning from cases](#learning-from-cases). Off until there's a server |
 | AI1 Advisor | `ai1_advisor.rs` v0.3.0 | New, only on a phone. [What to try next](#what-to-try-next). Rules written by hand, no language model |
 | Credential Manager | `credential_manager.rs` v0.3.0 | New. Keeps router logins. Only the phone uses them, to [restart the router](#restarting-the-router) |
 | Manager | `manager.rs` v0.7.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
@@ -23,7 +23,9 @@ is also a complete program of its own, for testing:
 | Phone app | `phone.rs` + `phone.html` v0.5.0 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
-`data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `data/drawings.svg`, a drawing for each step; `data/isp.json`, the internet companies; `Cargo.toml`, which lists the libraries; and the tests. Engines that
+`data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `data/drawings.svg`, a drawing for each step;
+`data/isp.json`, the internet companies; `data/routers.json`, [what is known about routers](#what-is-known-about-a-model);
+`Cargo.toml`, which lists the libraries; and the tests. Engines that
 need another one load its file instead of copying it, so keep all the files together.
 
 The server that A7 talks to is in `../server`, with a guide of its own. It isn't running anywhere yet.
@@ -314,6 +316,16 @@ In a short check on a phone it's asked too, but never if it's silent.
 - **id** tells two routers of one model apart. It's a part of the SHA-256 of the router's UPnP name, never the name itself.
 - **The router check** is the text a tester sends. It's made from `router` alone, so it has no Wi-Fi name, passwords,
   addresses or serial numbers. It's in English for everybody, because it's for us.
+
+### What is known about a model
+
+`router::facts` gives what the maker's manuals and support pages say about the router of a check: whether it's a fibre box, a
+router or a SIM router, how its lights are called, what they do when all is well and when it isn't, and how long it takes to
+start. It's `data/routers.json`, with more than 120 entries of 17 makers. Every entry names the pages that were read and the day.
+What they don't say is `null`, never a guess. A model that isn't in the list gets nothing, also if one that is written almost
+the same is there. Many were read through a tool that describes the page, so a light of an important model is worth a second
+look. A test refuses an entry without a source, a model that is there twice, and any word that isn't fixed. Nobody wrote down
+which of them are common in Iraq, because no source says it. How a router is restarted is in `FAMILIES`, not here.
 
 **Nothing here has been tried on a real router.** It's tested with pretend ones only. These parts are guesses: the address of
 the C80 question, that a Tenda AC's page itself holds `/login/Auth` or leads to `/main.html`, that a Tenda's model name tells

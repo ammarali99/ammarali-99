@@ -28,9 +28,13 @@
 //! How these routers are spoken to comes from notes, not from real routers. What's a
 //! guess is marked with "Guess".
 //!
-//! VERSION: 0.3.0
+//! VERSION: 0.4.0
 //!
 //! CHANGELOG
+//! 0.4.0 -- `facts` says what the makers' manuals say about a model: what it is, its lights
+//!          and how long it takes to start (`data/routers.json`). Knows the makers VSOL,
+//!          C-Data, Linksys and Cudy, how 17 makers write their models, and a model that
+//!          stands only in the title of the router's page.
 //! 0.3.0 -- Says who made the router also if it isn't a Tenda or TP-Link (`maker`), in a
 //!          few fixed words. `for_case` says what a finished fault may tell about a router:
 //!          only known words, never a text that it sent.
@@ -55,7 +59,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.4.0";
 
 /// For recognising it. A frozen router must not hold up a check.
 const TIME: Duration = Duration::from_secs(10);
@@ -201,15 +205,36 @@ impl Brand {
 /// How each maker writes its models. A7 has the same list for the server, and a test in
 /// manager.rs compares them. Only groups of letters that exist, so that a serial number that
 /// stands in place of the model gets into no case.
-pub const MODELS: [(&str, &str); 5] = [
-    ("Tenda", r"(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[DEGLMRSU]| Pro)?(?:\s?[vV]\d{1,2}(?:\.\d)?)?"),
+pub const MODELS: [(&str, &str); 17] = [
+    (
+        "Tenda",
+        r"(?:(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[DEGLMRSU]| Pro)?|HG\d{1,2}[Cc]?|[45]G\d{2,3}(?: Pro)?)(?:\s?[vV]\d{1,2}(?:\.\d)?)?",
+    ),
     (
         "TP-Link",
-        r"(?:Archer (?:A|AX|AXE|BE|C|D|GE|GX|MR|NX|VR)\d{1,4}(?:HP|[UX])?|TL-(?:ER|MR|R|W|WA|WDR|WPA|WR|XDR)\d{3,4}(?:AC|HP|N|ND|RE|VPN|X)?|Deco (?:BE|E|HX|M|P|PX|S|W|X|XE)\d{1,3})(?:\s?[vV]\d{1,2}(?:\.\d)?)?",
+        r"(?:Archer (?:A|AX|AXE|BE|C|D|GE|GX|MR|NX|VR|XR)\d{1,4}(?:HP|[UXv])?|TL-(?:ER|MR|R|W|WA|WDR|WPA|WR|XDR)\d{3,4}(?:AC|HP|N|ND|RE|VPN|X)?|Deco (?:BE|E|HX|M|P|PX|S|W|X|XE)\d{1,3}|T[DX]-W?\d{4}(?:B|N|ND)?|X[CNXZ]\d{3}(?:-G\d{1,2})?v?)(?:\s?[vV]\d{1,2}(?:\.\d)?)?",
     ),
-    ("Mercusys", r"(?:MW|AC|MR)\d{2,4}(?:BE|G|HP|R|RE|X)?"),
-    ("Huawei", r"(?:(?:HG|HS|EG|DG)\d{3,4}(?:[A-Z]\d?)?|WS\d{3,4}|AX\d)"),
-    ("ZTE", r"(?:ZXHN )?[FH]\d{3,4}(?:[A-Z]|V\d)?"),
+    ("Mercusys", r"(?:MW|AC|MR|MF)\d{2,4}(?:BE|G|HP|R|RE|X)?"),
+    (
+        "Huawei",
+        r"(?:(?:HG|HS|EG|DG)\d{3,4}(?:[A-Za-z]\d?)?(?:-\d{1,2}T?)?|WS\d{3,4}|AX\d|B\d{3}[a-z]?(?:-\d{2,3})?|K\d{3}[a-z]?)",
+    ),
+    ("ZTE", r"(?:(?:ZXHN )?[FH]\d{3,4}(?:[A-Z]|V\d)?|MF\d{3}[A-Z]?)"),
+    ("FiberHome", r"(?:AN55\d{2}-\d{2}(?:-?[A-Z]{1,2}\d?)?|HG6\d{3}[A-Z]?\d?)"),
+    ("Nokia", r"(?:G|XS)-\d{3,4}[A-Z]{1,2}-[A-Z]"),
+    ("VSOL", r"(?:V28\d{2}[A-Z]{0,3}(?:-RGW)?|HG\d{3,4}[A-Z]{0,3})"),
+    ("C-Data", r"FD\d{3,4}[A-Z]{0,3}\d?(?:-[GX])?(?:-(?:F|FA|R)\d{2,3}S?)?"),
+    ("D-Link", r"(?:DIR|DWR|DSL)-X?\d{3,4}[A-Z]{0,2}"),
+    (
+        "MikroTik",
+        r"(?:hAP(?: (?:lite|mini|ac lite|ac2|ac3|ac|ax lite|ax2|ax3))?|RB\d{3,4}(?:Ui)?-(?:5ac)?2[Hn]n?D|L41G-2axD)",
+    ),
+    ("Xiaomi", r"(?:R\d[A-Z]{0,2}|R[A-D]\d{2}|AX\d{4}T?)"),
+    ("ASUS", r"(?:RT|TUF|GT)-(?:AC|AX|BE|N)\d{1,5}[A-Z]{0,2}"),
+    ("TOTOLINK", r"(?:A|LR|N|T|X)\d{1,4}[A-Z]{0,2}"),
+    ("Netis", r"(?:DL|MW|N|NC|NX|WF)\d{1,4}[A-Z]{0,2}"),
+    ("Linksys", r"(?:E|EA|LN|MR|MX|WRT)\d{3,4}[A-Z]{0,2}"),
+    ("Cudy", r"(?:AC|LT|M|P|TR|WR|X)\d{1,4}[A-Z]?"),
 ];
 
 /// "AC1200" and "N300" are speeds that also stand on the box.
@@ -218,7 +243,7 @@ const SPEEDS: [&str; 10] =
 
 /// Finds the models of this maker in a text.
 fn pattern_of(maker: &str) -> Option<&'static Regex> {
-    static PATTERNS: LazyLock<[Option<Regex>; 5]> =
+    static PATTERNS: LazyLock<[Option<Regex>; MODELS.len()]> =
         LazyLock::new(|| MODELS.map(|(_, models)| Regex::new(&format!(r"\b(?:{models})\b")).ok()));
     PATTERNS[MODELS.iter().position(|(name, _)| *name == maker)?].as_ref()
 }
@@ -230,7 +255,7 @@ pub fn makers() -> Vec<&'static str> {
 }
 
 /// The makers that a case can name besides Tenda and TP-Link, and how each is written.
-const MAKERS: [(&str, &str); 12] = [
+const MAKERS: [(&str, &str); 17] = [
     ("Mercusys", "mercusys"),
     ("Huawei", "huawei"),
     ("ZTE", "zte"),
@@ -243,6 +268,11 @@ const MAKERS: [(&str, &str); 12] = [
     ("ASUS", "asus"),
     ("TOTOLINK", "totolink"),
     ("Netis", "netis"),
+    ("VSOL", "vsol"),
+    ("VSOL", "v-sol"),
+    ("C-Data", "c-data"),
+    ("Linksys", "linksys"),
+    ("Cudy", "cudy"),
 ];
 /// Some other maker that is known.
 const OTHER: &str = "other";
@@ -272,7 +302,7 @@ enum Source {
 
 /// Whether some other maker is named, which speaks against both brands.
 fn names_another_maker(text: &str) -> bool {
-    re!(r"(?i)\b(?:huawei|zte|d-?link|netgear|asus|mikrotik|cisco|linksys|xiaomi|ubiquiti|mercusys|totolink|fiberhome|nokia|zyxel|edimax|netis|alcatel|sagemcom)")
+    re!(r"(?i)\b(?:huawei|zte|d-?link|netgear|asus|mikrotik|cisco|linksys|xiaomi|ubiquiti|mercusys|totolink|fiberhome|nokia|zyxel|edimax|netis|alcatel|sagemcom|v-?sol|c-data|cudy)")
         .is_match(text)
 }
 
@@ -997,7 +1027,21 @@ fn look(site: Site, upnp: &Value) -> Value {
     if family.is_some() && !supported {
         evidence.push("not enough is known to sign in".into());
     }
-    let maker = others.first().copied().filter(|_| others.len() == 1);
+    let mut maker = others.first().copied().filter(|_| others.len() == 1);
+    let mut model = model;
+    if brand.is_none() && model.is_none() {
+        let mut titles = pages.iter().map(|page| clean(&page.title()));
+        if let Some(models) = maker.and_then(pattern_of) {
+            let in_title = |title: String| {
+                let named = models.find_iter(&title).map(|m| m.as_str()).find(|m| !SPEEDS.contains(m));
+                named.map(String::from)
+            };
+            model = titles.find_map(in_title);
+        } else if let Some((its, named)) = titles.find_map(|title| listed(&title)).filter(|_| others.is_empty()) {
+            evidence.push(format!("its page's title is a model of {its}"));
+            (maker, model) = (Some(its), Some(named.to_string()));
+        }
+    }
     Seen { brand, maker, model, firmware, family, kind, certain, evidence, supported, id: id_in(&its) }.to_json()
 }
 
@@ -1906,19 +1950,103 @@ pub fn for_case(router: &Value) -> Value {
 
 // ---- What is known about a model ----
 
-/// What a maker's own pages say about some of its routers.
+/// The list. Every entry was read on the page or in the manual that it names. What a source
+/// doesn't say is missing, never guessed.
+pub const CATALOGUE: &str = include_str!("data/routers.json");
+
+/// What a manual or a maker's support page says about a model, or about a few with the same lights.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     /// A fixed word, such as "huawei_eg8245w5".
     pub id: String,
     pub maker: String,
+    /// As their maker writes them, without "ZXHN" and without a version.
+    pub models: Vec<String>,
     /// "fibre_box", "router" or "sim_router", as in `KINDS` of ai1_advisor.rs.
     pub kind: String,
+    pub lights: Vec<Light>,
+    /// From switching it on until it works, in seconds.
+    pub starts_s: Option<u32>,
+    /// What else the lights can say.
+    pub faults: Vec<Fault>,
+    pub sources: Vec<String>,
+    /// The day on which the sources were read.
+    pub read: String,
 }
 
-/// What is known about this check's router, by its maker and model. The list isn't there yet,
-/// so nothing is.
-pub fn facts(_router: &Value) -> Option<&'static Entry> {
-    None
+/// A light, with fixed words in English: "stays on", "blinks slowly red", "off".
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Light {
+    /// What it's about, such as "los" or "internet".
+    pub is: String,
+    /// What's written beside it. None for a router's only light, which often has no name.
+    pub label: Option<String>,
+    /// None if the source doesn't say it, or if the colour changes.
+    pub colour: Option<String>,
+    pub good: Option<String>,
+    pub bad: Option<String>,
+    /// What `bad` means.
+    pub means: Option<String>,
+}
+
+/// "PON off and LOS off" means "blocked by the company".
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fault {
+    pub lights: String,
+    pub means: String,
+}
+
+impl Entry {
+    /// What the maker calls this light, such as "LOS".
+    pub fn label(&self, is: &str) -> Option<&str> {
+        self.lights.iter().find(|light| light.is == is)?.label.as_deref()
+    }
+}
+
+fn read_catalogue(text: &str) -> Result<Vec<Entry>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        format: u32,
+        routers: Vec<Entry>,
+    }
+    let file: File = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if file.format == 1 { Ok(file.routers) } else { Err(format!("format {}", file.format)) }
+}
+
+/// Everything that's known.
+pub fn catalogue() -> &'static [Entry] {
+    static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| read_catalogue(CATALOGUE).unwrap_or_default());
+    &ENTRIES
+}
+
+/// A model as it's compared: "ZXHN F660 V6.0" is "F660", and "Archer C6" is "ARCHERC6".
+fn plain_model(model: &str) -> String {
+    let model = model.trim().to_uppercase();
+    let model = model.strip_prefix("ZXHN").unwrap_or(&model);
+    re!(r"\s+V\d{1,2}(?:\.\d+)*$").replace(model, "").replace([' ', '-', '_'], "")
+}
+
+/// What is known about this check's router, by its maker and model. None for a model that
+/// isn't in the list: one that is written almost the same can have other lights.
+pub fn facts(router: &Value) -> Option<&'static Entry> {
+    let maker = router["maker"].as_str().or(router["brand"].as_str())?;
+    let model = plain_model(router["model"].as_str()?);
+    catalogue().iter().find(|e| e.maker == maker && e.models.iter().any(|its| plain_model(its) == model))
+}
+
+/// The maker and model of a page's title that is nothing but a model of the list, such as
+/// "HG8245W5". Not if two makers have one of this name, and not a short one such as "F3". A
+/// Tenda or a TP-Link needs better signs than that.
+fn listed(title: &str) -> Option<(&'static str, &'static str)> {
+    let model = plain_model(title);
+    let same = catalogue().iter().flat_map(|e| e.models.iter().map(move |its| (e.maker.as_str(), its.as_str())));
+    let mut same = same.filter(|(_, its)| plain_model(its) == model);
+    let found = same.next().filter(|_| model.len() >= 5 && same.next().is_none())?;
+    Brand::ALL.iter().all(|brand| brand.name() != found.0).then_some(found)
 }
 
 // ---- The router check ----
@@ -2201,7 +2329,16 @@ mod tests {
         for (pages, upnp, maker, case) in [
             (welcome(), upnp("Huawei Technologies Co., Ltd", "HG8145V5"), json!("Huawei"), json!("HG8145V5")),
             (welcome(), upnp("ZTE", "ZXHN F670L"), json!("ZTE"), json!("ZXHN F670L")),
-            (welcome(), upnp("D-Link Corporation", "DIR-615"), json!("D-Link"), json!(null)),
+            (welcome(), upnp("D-Link Corporation", "DIR-615"), json!("D-Link"), json!("DIR-615")),
+            (welcome(), upnp("D-Link Corporation", "DIR-615 of Umm Ali"), json!("D-Link"), json!(null)),
+            (welcome(), upnp("V-SOL", "V2802W"), json!("VSOL"), json!("V2802W")),
+            (vec![("GET /", ok("<title>C-Data FD704GW</title>"))], json!([]), json!("C-Data"), json!("FD704GW")),
+            (vec![("GET /", ok("<title>TOTOLINK AC1200</title>"))], json!([]), json!("TOTOLINK"), json!(null)),
+            // A title that is nothing but a model of the list, and one that only holds it.
+            (vec![("GET /", ok("<title>EG8145V5</title>"))], json!([]), json!("Huawei"), json!("EG8145V5")),
+            (vec![("GET /", ok("<title>My EG8145V5</title>"))], json!([]), json!(null), json!(null)),
+            (vec![("GET /", ok("<title>AC10</title>"))], json!([]), json!(null), json!(null)),
+            (vec![("GET /", ok("<title>Archer C80</title>"))], json!([]), json!(null), json!(null)),
             (vec![("GET /", ok("<title>FiberHome</title>"))], json!([]), json!("FiberHome"), json!(null)),
             (welcome(), upnp("NETGEAR", "R7000"), json!("other"), json!(null)),
             // Not known at all isn't "other", and two makers are none.
@@ -2215,6 +2352,201 @@ mod tests {
             assert_eq!((&for_case(&found)["brand"], &for_case(&found)["model"]), (&maker, &case), "{found}");
         }
         assert_eq!(maker_in("Bazte 5"), None);
+    }
+
+    /// What's wrong with a catalogue. Only what was read somewhere, and only in fixed words,
+    /// because a small model learns from it and a report may show it.
+    fn wrong_in(text: &str) -> Result<(), String> {
+        const LIGHTS: [&str; 10] =
+            ["fault", "power", "system", "status", "pon", "los", "auth", "line", "internet", "signal"];
+        const COLOURS: [&str; 4] = ["green", "blue", "red", "white"];
+        const MEANS: [&str; 25] = [
+            "blocked by the company",
+            "cannot send light",
+            "fault in the box",
+            "new software going in",
+            "no cable to the line",
+            "no internet",
+            "no internet, or no cable to the line",
+            "no light",
+            "no light, or no fibre",
+            "no light, or too weak",
+            "no light, too weak or no fibre",
+            "no mobile network",
+            "no power",
+            "no power, or a fault in the box",
+            "no signal on the phone line",
+            "no signal, a weak one, or no SIM card",
+            "no signal, or no SIM card",
+            "not signed in to the company",
+            "not signed in to the company, or no light",
+            "signing in to the company",
+            "SIM card not read, or PIN missing",
+            "starting",
+            "starting, or no internet",
+            "weak signal",
+            "Wi-Fi is off",
+        ];
+        let state = r"(?:off|(?:stays on|blinks|blinks slowly|blinks quickly)(?: (?:green|blue|red|white|orange|yellow|purple|cyan))?)";
+        let states = Regex::new(&format!("^{state}(?: or {state})*$")).unwrap();
+        let sign = Regex::new(&format!("^(.+?) {state}$")).unwrap();
+        let entries = read_catalogue(text)?;
+        let (mut ids, mut models) = (BTreeSet::new(), BTreeSet::new());
+        for e in &entries {
+            let wrong = |what: &str| Err(format!("{}: {what}", e.id));
+            if !re!(r"^[a-z0-9]+(?:_[a-z0-9]+)+$").is_match(&e.id) || !ids.insert(e.id.clone()) {
+                return wrong("its id");
+            }
+            if e.sources.is_empty() || !e.sources.iter().all(|s| re!(r"^https://[a-z0-9.-]+\.[a-z]+/\S+$").is_match(s))
+            {
+                return wrong("no source");
+            }
+            if !re!(r"^20\d\d-[01]\d-[0-3]\d$").is_match(&e.read) {
+                return wrong("the day it was read");
+            }
+            if !["fibre_box", "router", "sim_router"].contains(&e.kind.as_str()) {
+                return wrong("its kind");
+            }
+            let Some(pattern) = pattern_of(&e.maker) else { return wrong("its maker") };
+            if e.models.is_empty() {
+                return wrong("no model");
+            }
+            for model in &e.models {
+                if pattern.find(model).is_none_or(|m| m.as_str() != model) {
+                    return wrong(&format!("{model} isn't in MODELS"));
+                }
+                if !models.insert((e.maker.clone(), plain_model(model))) {
+                    return wrong(&format!("{model} is there twice"));
+                }
+            }
+            if e.starts_s.is_some_and(|s| !(10..=600).contains(&s)) {
+                return wrong("its start");
+            }
+            let mut seen = BTreeSet::new();
+            for light in &e.lights {
+                if !LIGHTS.contains(&light.is.as_str()) || !seen.insert(&light.is) || light.label.as_deref() == Some("")
+                {
+                    return wrong("a light");
+                }
+                if light.colour.as_deref().is_some_and(|c| !COLOURS.contains(&c)) {
+                    return wrong("a colour");
+                }
+                let both = [&light.good, &light.bad];
+                if both.iter().any(|s| s.as_deref().is_some_and(|s| !states.is_match(s))) {
+                    return wrong("a light's state");
+                }
+                if light.bad.is_some() != light.means.is_some() || light.good.is_some() && light.good == light.bad {
+                    return wrong("good and bad");
+                }
+            }
+            for fault in &e.faults {
+                for one in fault.lights.split(" and ") {
+                    let named = sign.captures(one).map(|c| c[1].to_string());
+                    let is = |l: &Light| named.as_deref() == Some(l.label.as_deref().unwrap_or("light"));
+                    if !e.lights.iter().any(is) {
+                        return wrong("a fault of a light that it doesn't have");
+                    }
+                }
+            }
+            let mut means = e.lights.iter().filter_map(|l| l.means.as_ref()).chain(e.faults.iter().map(|f| &f.means));
+            if let Some(unknown) = means.find(|m| !MEANS.contains(&m.as_str())) {
+                return wrong(unknown);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_entry_has_a_source_and_only_known_words() {
+        assert_eq!(wrong_in(CATALOGUE), Ok(()));
+        assert!(catalogue().len() >= 100, "{}", catalogue().len());
+        for maker in makers() {
+            assert!(maker == OTHER || catalogue().iter().any(|e| e.maker == maker), "{maker}");
+            assert_eq!(pattern_of(maker).is_some(), maker != OTHER, "{maker}");
+        }
+
+        let good = json!({"format": 1, "routers": [
+            {"id": "zte_f660", "maker": "ZTE", "models": ["F660"], "kind": "fibre_box",
+             "lights": [{"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light"}],
+             "starts_s": null, "faults": [{"lights": "LOS stays on", "means": "cannot send light"}],
+             "sources": ["https://www.example.com/f660"], "read": "2027-01-01"}]});
+        assert_eq!(wrong_in(&good.to_string()), Ok(()));
+        for (place, bad) in [
+            ("/format", json!(2)),
+            ("/routers/0/id", json!("ZTE F660")),
+            ("/routers/0/maker", json!("Umm Ali")),
+            ("/routers/0/maker", json!("other")),
+            ("/routers/0/models", json!([])),
+            ("/routers/0/models", json!(["F660", "ZXHN F660 V6.0"])),
+            ("/routers/0/models", json!(["My F660"])),
+            ("/routers/0/kind", json!("box")),
+            ("/routers/0/kind", json!("unknown")),
+            ("/routers/0/starts_s", json!(5)),
+            ("/routers/0/sources", json!([])),
+            ("/routers/0/sources", json!(["somebody said so"])),
+            ("/routers/0/sources", json!(["http://www.example.com/f660"])),
+            ("/routers/0/read", json!("today")),
+            ("/routers/0/lights/0/is", json!("lamp")),
+            ("/routers/0/lights/0/label", json!("")),
+            ("/routers/0/lights/0/colour", json!("reddish")),
+            ("/routers/0/lights/0/good", json!("fine")),
+            ("/routers/0/lights/0/good", json!("blinks")),
+            ("/routers/0/lights/0/bad", json!(null)),
+            ("/routers/0/lights/0/means", json!("it's broken")),
+            ("/routers/0/faults/0/lights", json!("PON stays on")),
+            ("/routers/0/faults/0/lights", json!("LOS is funny")),
+            ("/routers/0/faults/0/means", json!("no idea")),
+        ] {
+            let mut file = good.clone();
+            *file.pointer_mut(place).unwrap() = bad.clone();
+            assert!(wrong_in(&file.to_string()).is_err(), "{place} {bad}");
+        }
+        for (two, why) in [("zte_f660", "one id twice"), ("zte_f660_b", "one model twice")] {
+            let mut file = good.clone();
+            let mut again = file["routers"][0].clone();
+            again["id"] = json!(two);
+            file["routers"].as_array_mut().unwrap().push(again);
+            assert!(wrong_in(&file.to_string()).is_err(), "{why}");
+        }
+        let mut more = good.clone();
+        more["routers"][0]["common_in_iraq"] = json!(true);
+        assert!(wrong_in(&more.to_string()).is_err(), "a field that nobody knows");
+    }
+
+    #[test]
+    fn what_is_known_about_a_model() {
+        let of = |maker: &str, model: &str| facts(&json!({"brand": null, "maker": maker, "model": model}));
+        let box_ = of("Huawei", "EG8145V5").unwrap();
+        assert_eq!(
+            (box_.id.as_str(), box_.kind.as_str(), box_.label("los")),
+            ("huawei_eg8145v5", "fibre_box", Some("LOS"))
+        );
+        assert_eq!(box_.label("signal"), None);
+        for (maker, model, id) in [
+            ("ZTE", "ZXHN F660 V6.0", "zte_f660"),
+            ("ZTE", "f660", "zte_f660"),
+            ("TP-Link", "Archer C6 v2", "tplink_archer_c6"),
+            ("TP-Link", "TL-WR840N", "tplink_wr840n"),
+            ("Nokia", "G-010G-R", "nokia_g010gr"),
+            ("Tenda", "AC10 V3.0", "tenda_ac10"),
+            ("Mercusys", "AC10", "mercusys_wan"),
+        ] {
+            assert_eq!(of(maker, model).map(|e| e.id.as_str()), Some(id), "{maker} {model}");
+        }
+        // Another maker, a model that is only alike, and what isn't a model at all.
+        for (maker, model) in
+            [("Nokia", "F660"), ("Tenda", "AC10U"), ("TP-Link", "Archer C60"), ("Huawei", ""), ("other", "F660")]
+        {
+            assert!(of(maker, model).is_none(), "{maker} {model}");
+        }
+        for nothing in [json!(null), json!({"maker": "ZTE", "model": null}), json!({"maker": null, "model": "F660"})] {
+            assert!(facts(&nothing).is_none());
+        }
+        // The brand, if an older check has no maker.
+        assert!(facts(&json!({"brand": "Tenda", "model": "AC10"})).is_some());
+        // One that talks about its own start, and one whose only light has no name.
+        assert_eq!(of("D-Link", "DIR-615").unwrap().starts_s, Some(30));
+        assert_eq!(of("Huawei", "AX3").unwrap().label("status"), None);
     }
 
     /// Whatever stands where the model should be: only a model as its maker writes them gets out.
@@ -2245,7 +2577,22 @@ mod tests {
             ),
             ("Mercusys", vec!["MW305R", "AC12G", "MR70X", "MR47BE", "MW330HP"]),
             ("Huawei", vec!["HG8145V5", "HG8245H", "EG8145V5", "HG532", "WS5200", "AX3", "HG8145X6", "DG8045"]),
-            ("ZTE", vec!["ZXHN F670L", "F660", "H168N", "ZXHN H108N", "F609V3", "ZXHN H3601"]),
+            ("ZTE", vec!["ZXHN F670L", "F660", "H168N", "ZXHN H108N", "F609V3", "ZXHN H3601", "MF286C"]),
+            ("Tenda", vec!["HG9", "HG7c", "4G05", "4G03 Pro", "5G03"]),
+            ("TP-Link", vec!["XC220-G3v", "XN020-G3", "XX530v", "TX-6610", "Archer XR500v", "TD-W9970"]),
+            ("Huawei", vec!["EG8245W5-6T", "B535-232", "HG532d", "K562"]),
+            ("FiberHome", vec!["AN5506-04-FA", "AN5506-02B", "HG6145D2", "HG6245N"]),
+            ("Nokia", vec!["G-240W-A", "G-1425G-B", "XS-240X-A"]),
+            ("VSOL", vec!["V2802DAC", "V2804REW-RGW", "HG3221D"]),
+            ("C-Data", vec!["FD511G", "FD514GD-R460", "FD511G-FA10", "FD511G-X-F371"]),
+            ("D-Link", vec!["DIR-615", "DIR-X1560", "DIR-850L", "DWR-921"]),
+            ("MikroTik", vec!["hAP ac lite", "hAP ax2", "RB941-2nD", "RB952Ui-5ac2nD", "L41G-2axD"]),
+            ("Xiaomi", vec!["R4AC", "RB02", "AX3000T"]),
+            ("ASUS", vec!["RT-N12", "RT-AC68U", "RT-AX53U"]),
+            ("TOTOLINK", vec!["N300RT", "A3002RU", "X5000R"]),
+            ("Netis", vec!["WF2419E", "N4", "MW5360"]),
+            ("Linksys", vec!["EA6350", "E9450", "MR7350"]),
+            ("Cudy", vec!["WR1300", "WR3000E", "LT500"]),
         ] {
             for text in good {
                 assert_eq!(model(brand, json!(text)), text, "{brand}");
@@ -2258,6 +2605,10 @@ mod tests {
                 json!("AC10 a4:2b:b0:11:22:33"),
                 json!("F660 07701234567"),
                 json!("AC1200"),
+                json!("HWTC48213ABC"),
+                json!("ZTEGC4821Q93"),
+                json!("G-4821Q93XZ"),
+                json!("DIR-48213ABCD"),
                 json!("TL-QXZK48213ABC v17.93"),
                 json!("TL-WR48213ABC"),
                 json!("AC10U V17.93"),

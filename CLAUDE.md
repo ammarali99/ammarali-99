@@ -144,13 +144,13 @@ running anywhere yet. The app is in `rust/`, one file per engine, the server in
 | File | Version | What it is |
 |---|---|---|
 | `a1_discovery.rs` | 0.22.1 | A1 |
-| `router.rs` | 0.3.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Also restarts it, with its password, for A3 on a phone. Only tried with pretend routers |
+| `router.rs` | 0.4.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Knows the lights of over 120 kinds of routers from their manuals (`data/routers.json`). Also restarts it, with its password, for A3 on a phone. Only tried with pretend routers |
 | `a2_rules.rs` | 0.16.0 | A2, 27 rules, and 11 more that only a phone needs. On a phone also the verdict: who is at fault, from the 39 cards in `data/cards.json` |
 | `a3_fix.rs` | 0.6.1 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and can restart the router |
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
 | `a5_report.rs` | 0.6.0 | A5, English and Arabic |
 | `a6_cache.rs` | 0.10.0 | A6 |
-| `a7_sync.rs` | 0.1.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address |
+| `a7_sync.rs` | 0.1.1 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address |
 | `ai1_advisor.rs` | 0.2.0 | AI1, only on a phone: picks the next step to try. Rules, no language model |
 | `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them to restart the router |
 | `manager.rs` | 0.6.0 | Starts each engine in order |

@@ -19,9 +19,10 @@
 //! It loads A6 for itself, as A5 does, and knows nothing about A2: the manager passes on
 //! how a library is checked.
 //!
-//! VERSION: 0.1.0
+//! VERSION: 0.1.1
 //!
 //! CHANGELOG
+//! 0.1.1 -- Four more makers of routers, and how seventeen of them write their models.
 //! 0.1.0 -- First version: the life of a case, sending it, and fetching cards.
 
 // Other parts of the app load this file too, and none of them uses all of it.
@@ -44,7 +45,7 @@ use std::process::ExitCode;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.1.1";
 
 /// To connect, and for one request with its answer.
 const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
@@ -380,7 +381,7 @@ pub mod cases {
 
     pub const FORMAT: u32 = 1;
     /// The makers of routers. Any other is "other".
-    pub const BRANDS: [&str; 14] = [
+    pub const BRANDS: [&str; 18] = [
         "Tenda",
         "TP-Link",
         "Mercusys",
@@ -394,6 +395,10 @@ pub mod cases {
         "ASUS",
         "TOTOLINK",
         "Netis",
+        "VSOL",
+        "C-Data",
+        "Linksys",
+        "Cudy",
         "other",
     ];
     /// What A3 can do on a phone, and how it can end.
@@ -538,15 +543,36 @@ pub mod cases {
     pub const SURE: [&str; 3] = ["certain", "probably", "unsure"];
     /// How each maker writes its models, as in router.rs. Anything else isn't a model. Only
     /// groups of letters that exist, so that a serial number doesn't pass as one.
-    pub const MODELS: [(&str, &str); 5] = [
-        ("Tenda", r"(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[DEGLMRSU]| Pro)?(?:\s?[vV]\d{1,2}(?:\.\d)?)?"),
+    pub const MODELS: [(&str, &str); 17] = [
+        (
+            "Tenda",
+            r"(?:(?:AC|RX|TX|FH|F|N|W)\d{1,4}(?:[DEGLMRSU]| Pro)?|HG\d{1,2}[Cc]?|[45]G\d{2,3}(?: Pro)?)(?:\s?[vV]\d{1,2}(?:\.\d)?)?",
+        ),
         (
             "TP-Link",
-            r"(?:Archer (?:A|AX|AXE|BE|C|D|GE|GX|MR|NX|VR)\d{1,4}(?:HP|[UX])?|TL-(?:ER|MR|R|W|WA|WDR|WPA|WR|XDR)\d{3,4}(?:AC|HP|N|ND|RE|VPN|X)?|Deco (?:BE|E|HX|M|P|PX|S|W|X|XE)\d{1,3})(?:\s?[vV]\d{1,2}(?:\.\d)?)?",
+            r"(?:Archer (?:A|AX|AXE|BE|C|D|GE|GX|MR|NX|VR|XR)\d{1,4}(?:HP|[UXv])?|TL-(?:ER|MR|R|W|WA|WDR|WPA|WR|XDR)\d{3,4}(?:AC|HP|N|ND|RE|VPN|X)?|Deco (?:BE|E|HX|M|P|PX|S|W|X|XE)\d{1,3}|T[DX]-W?\d{4}(?:B|N|ND)?|X[CNXZ]\d{3}(?:-G\d{1,2})?v?)(?:\s?[vV]\d{1,2}(?:\.\d)?)?",
         ),
-        ("Mercusys", r"(?:MW|AC|MR)\d{2,4}(?:BE|G|HP|R|RE|X)?"),
-        ("Huawei", r"(?:(?:HG|HS|EG|DG)\d{3,4}(?:[A-Z]\d?)?|WS\d{3,4}|AX\d)"),
-        ("ZTE", r"(?:ZXHN )?[FH]\d{3,4}(?:[A-Z]|V\d)?"),
+        ("Mercusys", r"(?:MW|AC|MR|MF)\d{2,4}(?:BE|G|HP|R|RE|X)?"),
+        (
+            "Huawei",
+            r"(?:(?:HG|HS|EG|DG)\d{3,4}(?:[A-Za-z]\d?)?(?:-\d{1,2}T?)?|WS\d{3,4}|AX\d|B\d{3}[a-z]?(?:-\d{2,3})?|K\d{3}[a-z]?)",
+        ),
+        ("ZTE", r"(?:(?:ZXHN )?[FH]\d{3,4}(?:[A-Z]|V\d)?|MF\d{3}[A-Z]?)"),
+        ("FiberHome", r"(?:AN55\d{2}-\d{2}(?:-?[A-Z]{1,2}\d?)?|HG6\d{3}[A-Z]?\d?)"),
+        ("Nokia", r"(?:G|XS)-\d{3,4}[A-Z]{1,2}-[A-Z]"),
+        ("VSOL", r"(?:V28\d{2}[A-Z]{0,3}(?:-RGW)?|HG\d{3,4}[A-Z]{0,3})"),
+        ("C-Data", r"FD\d{3,4}[A-Z]{0,3}\d?(?:-[GX])?(?:-(?:F|FA|R)\d{2,3}S?)?"),
+        ("D-Link", r"(?:DIR|DWR|DSL)-X?\d{3,4}[A-Z]{0,2}"),
+        (
+            "MikroTik",
+            r"(?:hAP(?: (?:lite|mini|ac lite|ac2|ac3|ac|ax lite|ax2|ax3))?|RB\d{3,4}(?:Ui)?-(?:5ac)?2[Hn]n?D|L41G-2axD)",
+        ),
+        ("Xiaomi", r"(?:R\d[A-Z]{0,2}|R[A-D]\d{2}|AX\d{4}T?)"),
+        ("ASUS", r"(?:RT|TUF|GT)-(?:AC|AX|BE|N)\d{1,5}[A-Z]{0,2}"),
+        ("TOTOLINK", r"(?:A|LR|N|T|X)\d{1,4}[A-Z]{0,2}"),
+        ("Netis", r"(?:DL|MW|N|NC|NX|WF)\d{1,4}[A-Z]{0,2}"),
+        ("Linksys", r"(?:E|EA|LN|MR|MX|WRT)\d{3,4}[A-Z]{0,2}"),
+        ("Cudy", r"(?:AC|LT|M|P|TR|WR|X)\d{1,4}[A-Z]?"),
     ];
 
     /// The questions that the smart helper can suggest, and its other fixed ids. Besides
@@ -1307,6 +1333,14 @@ pub(crate) mod tests {
             ("Tenda", "٣", false),
             ("Nokia", "HG8145V5", false),
             ("other", "AC10", false),
+            ("VSOL", "V2802DAC", true),
+            ("D-Link", "DIR-615", true),
+            ("TP-Link", "XC220-G3v", true),
+            ("Nokia", "G-240W-A", true),
+            ("Nokia", "ALCLB3F4821Q", false),
+            ("VSOL", "GPON0048213A", false),
+            ("FiberHome", "FHTT4821Q93X", false),
+            ("TOTOLINK", "A48213ABC", false),
             // Long enough for a serial number.
             ("TP-Link", "TL-QXZK48213ABC v17.93", false),
             ("TP-Link", "TL-WR48213ABC", false),
