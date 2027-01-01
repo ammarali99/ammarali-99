@@ -601,5 +601,168 @@
  {"id": "mikrotik_hap_ax_lite", "maker": "MikroTik", "models": ["L41G-2axD"], "kind": "router",
   "lights": [],
   "starts_s": null, "faults": [],
-  "sources": ["https://manual.mikrotik.com/hardware/hap-ax-lite"], "read": "2027-01-01"}
+  "sources": ["https://manual.mikrotik.com/hardware/hap-ax-lite"], "read": "2027-01-01"},
+ {"id": "huawei_ax3", "maker": "Huawei", "models": ["AX3"], "kind": "router",
+  "lights": [
+   {"is": "status", "label": "", "colour": null, "good": "stays on green", "bad": "stays on red", "means": "starting, or no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "light blinks quickly green", "means": "new software going in"}],
+  "sources": ["https://consumer.huawei.com/nz/support/content/en-us15904504"], "read": "2027-01-01"},
+ {"id": "huawei_eg8145v5", "maker": "Huawei", "models": ["EG8145V5"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": null},
+   {"is": "los", "label": "LOS", "colour": null}],
+  "starts_s": null, "faults": [
+   {"lights": "PON off and LOS off", "means": "blocked by the company"}],
+  "sources": ["https://manuals.plus/m/303567e39c5e26e439f4450d343be2733b205dea475220decafc6782c788d123"], "read": "2027-01-01"},
+ {"id": "tenda_4g05", "maker": "Tenda", "models": ["4G05", "4G03 Pro"], "kind": "sim_router",
+  "lights": [
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "blinks", "means": "no internet"},
+   {"is": "signal", "label": "Signal strength", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/20240326/4G05%20User%20Manual.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_4g09", "maker": "Tenda", "models": ["4G03", "4G06", "4G07", "4G09"], "kind": "sim_router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"},
+   {"is": "signal", "label": "Signal", "colour": null, "good": "stays on", "bad": "off", "means": "no mobile network"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://static.tenda.com.cn/other/qrcoder/4G09V2.0&4G07V2.0&4G06V3.0&4G03V3.0%20User%20Guide.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_4g180", "maker": "Tenda", "models": ["4G180"], "kind": "sim_router",
+  "lights": [
+   {"is": "signal", "label": "Signal", "colour": null, "good": "stays on green", "bad": "stays on red", "means": "no mobile network"}],
+  "starts_s": null, "faults": [
+   {"lights": "Signal blinks green", "means": "no internet"}],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/4G180/4G180V3.0%20Quick%20Installation%20Guide.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_fh456", "maker": "Tenda", "models": ["FH456"], "kind": "router",
+  "lights": [
+   {"is": "system", "label": "SYS", "colour": null, "good": "blinks", "bad": "off", "means": "no power, or a fault in the box"},
+   {"is": "line", "label": "WAN", "colour": null, "good": "stays on or blinks", "bad": "off", "means": "no cable to the line"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.manualslib.com/manual/1598205/Tenda-Fh456.html?page=7"], "read": "2027-01-01"},
+ {"id": "tenda_ac21", "maker": "Tenda", "models": ["AC19", "AC21", "AC23"], "kind": "router",
+  "lights": [
+   {"is": "system", "label": "SYS", "colour": null, "good": "blinks", "bad": "off", "means": "fault in the box"},
+   {"is": "line", "label": "WAN", "colour": null, "good": "stays on or blinks", "bad": "off", "means": "no cable to the line"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/AC21/AC21_User%20Guide.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_rx12", "maker": "Tenda", "models": ["RX12", "TX12", "RX12 Pro", "TX12 Pro", "RX27 Pro", "TX27 Pro"], "kind": "router",
+  "lights": [
+   {"is": "status", "label": "", "colour": null, "good": "stays on green", "bad": "blinks slowly red", "means": "no internet"}],
+  "starts_s": 40, "faults": [],
+  "sources": ["https://static.tenda.com.cn/tdeweb/download/TX12/TX12%20Quick%20Installation%20Guide.pdf"], "read": "2027-01-01"},
+ {"id": "tenda_ac15", "maker": "Tenda", "models": ["AC15"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power, or a fault in the box"},
+   {"is": "line", "label": "Internet", "colour": null, "good": "stays on or blinks", "bad": "off", "means": "no cable to the line"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.manualslib.com/manual/1827453/Tenda-Ac15.html?page=6"], "read": "2027-01-01"},
+ {"id": "tplink_archer_c7", "maker": "TP-Link", "models": ["Archer C7"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on green", "bad": "stays on orange", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "Internet off", "means": "no cable to the line"},
+   {"lights": "Power blinks", "means": "starting"}],
+  "sources": ["https://www.tp-link.com/us/user-guides/Archer-C7/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
+ {"id": "tplink_archer_c50", "maker": "TP-Link", "models": ["Archer C50"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on green", "bad": "stays on orange", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "Internet off", "means": "no cable to the line"},
+   {"lights": "Power blinks", "means": "starting"}],
+  "sources": ["https://www.tp-link.com/us/user-guides/archer-c50_v5/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
+ {"id": "tplink_archer_a10", "maker": "TP-Link", "models": ["Archer A10"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on blue", "bad": "stays on orange", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "Internet off", "means": "no cable to the line"},
+   {"lights": "Power blinks", "means": "starting"}],
+  "sources": ["https://tp-link.com/us/user-guides/archer-a10_v1/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
+ {"id": "tplink_archer_ax72", "maker": "TP-Link", "models": ["Archer AX72"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on green", "bad": "stays on orange", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "Internet off", "means": "no cable to the line"},
+   {"lights": "Power blinks", "means": "starting"}],
+  "sources": ["https://tp-link.com/us/user-guides/archer-ax72_v1/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
+ {"id": "tplink_archer_c58hp", "maker": "TP-Link", "models": ["Archer C58HP"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on white", "bad": "stays on orange", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "Internet off", "means": "no cable to the line"},
+   {"lights": "Power blinks", "means": "starting"}],
+  "sources": ["https://tp-link.com/us/user-guides/archer-c58hp_v1/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
+ {"id": "tplink_archer_ax3200", "maker": "TP-Link", "models": ["Archer AX3200"], "kind": "router",
+  "lights": [
+   {"is": "status", "label": "", "colour": null, "good": "stays on blue", "bad": "stays on red", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "light blinks orange", "means": "starting"},
+   {"lights": "light stays on orange", "means": "Wi-Fi is off"}],
+  "sources": ["https://tp-link.com/us/user-guides/archer-ax3200_v1/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
+ {"id": "tplink_wr802n", "maker": "TP-Link", "models": ["TL-WR802N"], "kind": "router",
+  "lights": [
+   {"is": "status", "label": "", "colour": null, "good": "stays on", "bad": "blinks", "means": "no internet"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://tp-link.com/us/user-guides/tl-wr802n_v4/chapter-1-get-to-know-about-your-router"], "read": "2027-01-01"},
+ {"id": "tplink_archer_vr300", "maker": "TP-Link", "models": ["Archer VR300"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "line", "label": "DSL", "colour": null, "good": "stays on", "bad": "off", "means": "no signal on the phone line"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "Power blinks", "means": "starting"}],
+  "sources": ["https://tp-link.com/us/user-guides/Archer-VR300_V1.2/chapter-1-get-to-know-about-your-modem-router"], "read": "2027-01-01"},
+ {"id": "tplink_w9960", "maker": "TP-Link", "models": ["TD-W9960"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "line", "label": "DSL", "colour": null, "good": "stays on", "bad": "off", "means": "no signal on the phone line"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "Power blinks", "means": "starting"}],
+  "sources": ["https://www.tp-link.com/en/user-guides/TD-W9960_V1.2/chapter-1-get-to-know-about-your-modem-router"], "read": "2027-01-01"},
+ {"id": "mercusys_mf01g", "maker": "Mercusys", "models": ["MF01G"], "kind": "fibre_box",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "pon", "label": "PON", "colour": "green", "good": "stays on", "bad": "off", "means": "not signed in to the company"},
+   {"is": "los", "label": "LOS", "colour": "red", "good": "off", "bad": "blinks", "means": "no light, or too weak"}],
+  "starts_s": null, "faults": [
+   {"lights": "LOS stays on", "means": "cannot send light"}],
+  "sources": ["https://www.mercusys.com/cl/faq-1360/"], "read": "2027-01-01"},
+ {"id": "mercusys_mr70x", "maker": "Mercusys", "models": ["MR70X"], "kind": "router",
+  "lights": [
+   {"is": "status", "label": "System", "colour": null, "good": "stays on green", "bad": "off", "means": "no power"},
+   {"is": "line", "label": "WAN", "colour": null, "good": "stays on", "bad": "off", "means": "no cable to the line"}],
+  "starts_s": null, "faults": [
+   {"lights": "System blinks slowly green", "means": "starting"},
+   {"lights": "System stays on orange", "means": "Wi-Fi is off"}],
+  "sources": ["https://manuals.online/mercusys/wireless-router/mr70x/user-manual/1ckov"], "read": "2027-01-01"},
+ {"id": "mercusys_wan", "maker": "Mercusys", "models": ["MR47BE", "MR37BE", "MR27BE", "MR25BE", "MR90X", "MR85X", "MR80X", "MR60X", "MR62X", "MR50G", "MR30G", "AC12G", "AC12", "AC10", "MW301R", "MW302R", "MW306R", "MW325R", "MW330HP", "MR20"], "kind": "router",
+  "lights": [
+   {"is": "line", "label": "WAN", "colour": null, "good": "stays on", "bad": "off", "means": "no cable to the line"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.mercusys.com/faq-1275/"], "read": "2027-01-01"},
+ {"id": "totolink_n300rt", "maker": "TOTOLINK", "models": ["N300RT"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": "blue", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "system", "label": "CPU", "colour": "blue", "good": "blinks"},
+   {"is": "line", "label": "WAN", "colour": "blue", "good": "stays on or blinks", "bad": "off", "means": "no cable to the line"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.notice-facile.com/en/manual/1289249/totolink+n300rt"], "read": "2027-01-01"},
+ {"id": "totolink_a702r", "maker": "TOTOLINK", "models": ["A702R"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "POWER", "colour": null, "good": "stays on"},
+   {"is": "system", "label": "CPU", "colour": null, "good": "blinks"},
+   {"is": "line", "label": "WAN", "colour": null, "good": "blinks"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://helptechco.com/files/pdf_files/A702R_PDF.pdf"], "read": "2027-01-01"},
+ {"id": "netis_wf2780", "maker": "Netis", "models": ["WF2471", "WF2471D", "WF2710", "WF2710D", "WF2722", "WF2722D", "WF2780", "WF2780D", "WF2891", "WF2891D"], "kind": "router",
+  "lights": [],
+  "starts_s": 60, "faults": [],
+  "sources": ["https://manualmachine.com/netis/wf2471/20666001-quick-installation-manual"], "read": "2027-01-01"}
 ]}
