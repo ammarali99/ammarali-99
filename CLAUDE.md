@@ -110,6 +110,9 @@ WAN path, DNS, and now the deeper quality/interception picture are up.
 That's a decided, repeatedly-revisited carve-out rather than an unnoticed
 rule break. No other module gets this exception.
 
+A7 has its own two ways out, each only after the person's yes and never needed for a fix:
+sharing finished cases and fetching cards, and loading the file of a model.
+
 **Credential Manager** lives locally inside the Core Engine (not the cloud) —
 device/router login credentials, encrypted at rest, never leave the device.
 Feeds A3 so fixes on managed devices still work during an outage. Built
@@ -150,12 +153,12 @@ running anywhere yet. The app is in `rust/`, one file per engine, the server in
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
 | `a5_report.rs` | 0.6.0 | A5, English and Arabic |
 | `a6_cache.rs` | 0.10.0 | A6 |
-| `a7_sync.rs` | 0.1.1 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address |
-| `ai1_advisor.rs` | 0.2.0 | AI1, only on a phone: picks the next step to try. Rules, no language model |
+| `a7_sync.rs` | 0.2.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address. Also loads a model's file (`data/models.json`) |
+| `ai1_advisor.rs` | 0.4.0 | AI1, only on a phone: picks the next step to try, by rules. Can ask a model for it during an auto fix |
 | `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them to restart the router |
-| `manager.rs` | 0.6.0 | Starts each engine in order |
+| `manager.rs` | 0.8.0 | Starts each engine in order, and on a phone the auto fix run |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
-| `phone.rs` + `phone.html` | 0.4.2 | The Android app: the same engines as one library, and the page the customer sees |
+| `phone.rs` + `phone.html` | 0.6.0 | The Android app: the same engines as one library, and the page the customer sees |
 
 **Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
 app is a small Java shell in `android/` around `phone.rs`. Its look is new: a
@@ -198,8 +201,15 @@ running; that needs Ammar's word.** Until then A7 is invisible and silent.
 **AI1 (step 4, 2026-12-31).** If the verdict isn't sure or a repair didn't help, the
 phone suggests one next step at a time from a safe list, and says whom to call when
 nothing is left. Ammar chose rules written by hand over Gemma 4, which picked worse in
-two trials (`rust/tests/ai/try_model.py`). A better model could replace one function,
-`pick`. The computer's window shows neither A7, AI1 nor the verdict yet.
+two trials (`rust/tests/ai/try_model.py`). The computer's window shows neither A7, AI1 nor
+the verdict yet.
+
+**A model on the phone.** The app can load a language model after a yes: FunctionGemma 270M,
+which we train, or Gemma 4 E2B on strong phones. It only picks the next step of an auto fix
+from the rules' own list; any other answer, or none, and the rule picks. **No customer is
+offered one yet**: the 270M has no final file and Google's terms aren't in the app, and E2B
+shows only in the test app. Tried with a tiny stand-in, never on a real phone. See
+"A model on the phone" in `rust/README.md`.
 
 `rust/README.md` says how to run, build and test them, which problem gets which
 fix, what differs from Python and why, and the known gaps. The Python files stay

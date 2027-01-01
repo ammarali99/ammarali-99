@@ -15,17 +15,17 @@ is also a complete program of its own, for testing:
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
 | A5 Report Generator | `a5_report.rs` v0.7.0 | New. Explains everything in plain English and Arabic |
 | A6 Encrypted Cache | `a6_cache.rs` v0.10.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers, verdicts, finished faults and newer cards |
-| A7 Sync | `a7_sync.rs` v0.1.1 | New, only on a phone. [Learning from cases](#learning-from-cases). Off until there's a server |
-| AI1 Advisor | `ai1_advisor.rs` v0.3.0 | New, only on a phone. [What to try next](#what-to-try-next). Rules written by hand, no language model |
+| A7 Sync | `a7_sync.rs` v0.2.0 | New, only on a phone. [Learning from cases](#learning-from-cases), off until there's a server. It also loads the file of [a model](#a-model-on-the-phone) |
+| AI1 Advisor | `ai1_advisor.rs` v0.4.0 | New, only on a phone. [What to try next](#what-to-try-next), by rules written by hand. During an auto fix [a model](#a-model-on-the-phone) can pick |
 | Credential Manager | `credential_manager.rs` v0.3.0 | New. Keeps router logins. Only the phone uses them, to [restart the router](#restarting-the-router) |
-| Manager | `manager.rs` v0.7.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
+| Manager | `manager.rs` v0.8.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
-| Phone app | `phone.rs` + `phone.html` v0.5.0 | New. The same on Android |
+| Phone app | `phone.rs` + `phone.html` v0.6.0 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `data/drawings.svg`, a drawing for each step;
 `data/isp.json`, the internet companies; `data/routers.json`, [what is known about routers](#what-is-known-about-a-model);
-`Cargo.toml`, which lists the libraries; and the tests. Engines that
+`data/models.json` and the licence texts, for [a model](#a-model-on-the-phone); `Cargo.toml`, which lists the libraries; and the tests. Engines that
 need another one load its file instead of copying it, so keep all the files together.
 
 The server that A7 talks to is in `../server`, with a guide of its own. It isn't running anywhere yet.
@@ -190,7 +190,8 @@ the other, until the internet works or nothing is left. Then it says what it did
   It only works while the app is open.
 - It isn't offered where only a person can help: a setting of the phone, a red light, mobile data, somebody else's network.
 
-It's `auto_fix` in `manager.rs`. Which step is next comes from `ai1_advisor.rs` (`alone`, `pick_alone`), by rules.
+It's `auto_fix` in `manager.rs`. Which step is next comes from `ai1_advisor.rs` (`alone`, `pick_alone`), by rules, or from
+[a model](#a-model-on-the-phone) if the person has one. The list of steps is the same for both.
 **Only tried with pretend routers.**
 
 ### Who is at fault
@@ -245,15 +246,39 @@ of what's possible (`choices`) and picks one (`pick`). It works on every phone, 
 - It never repairs anything and never says who's to blame. A repair still needs a yes, with all of A3's limits.
 - It only sees A2's signs, in fixed words, and can only pick from its own list. Names and router texts never reach it.
 - Nothing is suggested twice for one fault, for 24 hours. If nothing is left, it says so, and whom to call.
-- **Why no language model:** two trials on GitHub had Gemma 4 E2B and E4B pick from the same lists. On 20 situations that
+- **Why rules and no language model:** two trials on GitHub had Gemma 4 E2B and E4B pick from the same lists. On 20 situations that
   nobody had tuned anything for, the rules picked well in 17, E2B in 15 at best (and once something forbidden), E4B in 12. A model would
-  also be a download of 2.6 GB. `tests/ai/try_model.py` compares any other one, and only `pick` would be replaced.
+  also be a download of 2.6 GB. `tests/ai/try_model.py` compares any other one. Only in an auto fix may [a model](#a-model-on-the-phone) pick.
 - **For training a smaller one**, `ai1_advisor --prompt -` turns situations into the very text that a model gets on the phone.
-  `tests/ai/prompts.jsonl` has 22 of them. Nothing in the app uses it yet.
+  `tests/ai/prompts.jsonl` has 22 of them. With `--model` and `--library` it asks a model file too, as the phone does.
 - **The training** is in `tests/ai/train/`: `simulate.py` invents faults in homes, and `train.py` trains FunctionGemma 270M with
   them and makes the phone's file. The workflow `AI training` does all of it when it is started by hand, or by a change of `run.txt` there, and says whether the model passed. All the
   chances in `simulate.py` are our guesses, so a model learns no more than those. By the 20 held-out situations, even the
   simulator itself picks well in only 13, where the rule has 17. `e2b_colab.ipynb` does the same for the large model.
+
+### A model on the phone
+
+A person can load a small language model in the app (More > Smart helper). During an [auto fix](#auto-fix) it picks the next step in
+place of the rule. **No customer is offered one yet**, and where none is offered the page says nothing about it.
+
+- **It only picks.** It gets the text of `ai1_advisor --prompt` (fixed words, no names) and answers with one letter of the rules' own
+  list. Anything else, no answer, or one that comes too late: the rule picks. After three of those in a row it's switched off.
+- **Which one:** `data/models.json` has the facts. `best_for` takes the largest that the phone can carry. FunctionGemma 270M, trained
+  by us, has no final file, so the app refuses it. Gemma 4 E2B is only shown in the test app (feature `testers`).
+  Nobody sees either until it says `everybody` there.
+- **Loading it is the app's second way into the internet besides the checks, and only after the person's yes.** Nothing needs it.
+  It's a plain request for one file, from a fixed https address, in parts of 4 MB: no name, number or cookie. The website that keeps the
+  file sees the phone's internet address, as every website does. It waits for a Wi-Fi that costs nothing and has no VPN, or for a second
+  yes that names the size. It stops for every check and repair, goes on where it was cut, and is used only if its SHA-256 is right.
+- **Running it:** Google's LiteRT-LM 0.21.0, one file (`liblitert-lm.so`, 20 MB, 9 MB in the APK) that `tests/phone/litert.sh` takes from
+  the package on PyPI by its hash. It runs in a process of its own (`AiService.java`), so its crash isn't the app's. First comes a
+  trial of two questions. Too slow: it's never used there. After each run the process ends and its memory is free.
+- **Only phones with 64-bit ARM** have the library. The signed app gets it once there's a model for everybody (`android-release.yml`).
+- **The terms** can be read in the app, offline. Those of Gemma aren't in `data/gemma-terms.txt` and
+  `data/gemma-prohibited-use.txt` yet, and without them the app offers no model that needs them.
+- **Guesses:** how much memory and storage a phone needs and the seconds that it may take (`data/models.json`). Only the 270M's memory was
+  measured, on a computer: 820 MB. Neither model has run on a real phone. `tests/ai/tiny.litertlm`, which always says "B", stands for
+  one in the tests.
 
 ### Learning from cases
 
@@ -275,6 +300,7 @@ built without the variables `A7_SERVER` and `A7_KEYS` shows none of this and nev
     node tests/phone/page.mjs                 # the page with a pretend engine (needs Playwright)
     node tests/phone/seam.mjs                 # the page with the real engine, on a pretend phone
     tests/phone/engine.sh                     # the library as Java loads it (needs a JDK)
+    tests/phone/litert.sh linux /tmp/litert   # Google's library for a model, for engine.sh and ai1_advisor --model
     tests/phone/emulator.py                   # the whole app on an emulator, with real faults. GitHub runs it
 
 The emulator test really cuts the network (airplane mode, a dead line, a silent router, dead mobile data, a firewall for
@@ -463,4 +489,5 @@ into the program, so there is still nothing to install: `clap` (options), `serde
 `roxmltree` (UPnP replies), `ureq` (HTTP), `socket2` and `dns-lookup` (network sockets and names), `mac_address`,
 `getrandom`, `sha2` (finding ids), `aes`, `base64`, `cbc`, `hmac`, `md-5`, `rsa` and `sha1` (only for the logins of routers, whose
 own pages want these; the app's files are locked by `fernet`), `aws-lc-rs` (the signature of new cards; `rustls` brings it anyway), `chrono` (times), `rusqlite` with `fernet` (the encrypted cache), and on Windows
-`winreg` and `windows-sys` (settings that have no command). The window uses `wry` and `tao`, and `rfd` for the save dialog.
+`winreg` and `windows-sys` (settings that have no command). The Android app can also hold Google's LiteRT-LM (Apache License 2.0),
+a finished library that isn't compiled in but opened when [a model](#a-model-on-the-phone) is asked. The window uses `wry` and `tao`, and `rfd` for the save dialog.
