@@ -1762,7 +1762,7 @@ mod tests {
         let router = json!({"brand": "TP-Link", "model": "TL-WR840N", "firmware": null, "family": "tplink_gdpr",
                             "kind": "pkcs1", "certain": true, "evidence": ["x"], "supported": true, "id": "x"});
         let not_arabic = regex::Regex::new("[A-Za-z]{2,}").unwrap();
-        let on_devices = ["LOS", "VPN", "DNS", "PIN", "SIM", "IP"];
+        let on_devices = ["LOS", "VPN", "DNS", "PIN", "SIM", "IP", "WAN"];
         let latin = |text: &str| not_arabic.find_iter(text).any(|word| !on_devices.contains(&word.as_str()));
         let (mut seen, mut kinds) = (0, std::collections::BTreeMap::new());
 

@@ -4744,10 +4744,7 @@ mod tests {
         assert_eq!(ai1_advisor::PICKER, a7_sync::cases::RULE);
         assert!(a7_sync::cases::PICKS.contains(&ai1_advisor::NONE));
         let done: Vec<&str> = ai1_advisor::ALONE.iter().filter_map(|step| step.strip_prefix("do:")).collect();
-        // A3 doesn't offer these yet. Once it does, a case has to know them too.
-        let (later, now): (Vec<&str>, Vec<&str>) =
-            done.into_iter().partition(|action| ["reconnect_line", "router_dns"].contains(action));
-        assert!(later.len() == 2 && now.len() == 2 && now.iter().all(|did| a7_sync::cases::TRIED.contains(did)));
+        assert!(done.iter().all(|did| a7_sync::cases::TRIED.contains(did)));
     }
 
     // ---- Helping others (A7) ----

@@ -1,6 +1,6 @@
 {
 "format": 4,
-"version": 4,
+"version": 5,
 "cards": [
   {"id": "airplane",
    "all": ["problem:phone_airplane_mode"], "any": [], "none": [],
@@ -287,6 +287,39 @@
        {"en": "See that the thin fibre wire is plugged in and not bent. Don't look into its end.", "ar": "تأكد أن سلك الفايبر الرفيع موصول وغير مثني. لا تنظر إلى طرفه.", "picture": "fibre_wire"},
        {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
      ]}},
+  {"id": "line_cable_out",
+   "all": ["router_answers", "internet_down", "line_cable_out"], "any": [], "none": [],
+   "finding": ["internet_unreachable"], "who": "line", "sure": "probably", "place": "internet", "severity": "critical",
+   "show": ["line_cable_out", "on_wifi", "internet_down"], "button": false, "question": null, "tell": "company",
+   "text": {
+     "title": {"en": "The wire to your router is probably out", "ar": "السلك الواصل إلى الراوتر مفصول على الأغلب"},
+     "meaning": {"en": "Your router says that nothing is plugged into its internet port, or that the box behind it is off. Its settings aren't the cause.", "ar": "يقول الراوتر إن منفذ الإنترنت فيه غير موصول، أو إن الجهاز الذي بعده مطفأ. إعدادات الراوتر ليست السبب."},
+     "steps": [
+      {"en": "Plug the wire from the fibre box firmly into the router's internet port, which is often blue or has the word WAN.", "ar": "ثبّت السلك القادم من جهاز الفايبر في منفذ الإنترنت بالراوتر، وهو غالباً أزرق أو عليه كلمة WAN.", "picture": "cable_ends"},
+       {"en": "See that the fibre box has power.", "ar": "تأكد أن جهاز الفايبر موصول بالكهرباء.", "picture": "box_power"},
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}]}},
+  {"id": "line_refused",
+   "all": ["router_answers", "internet_down", "line_login_refused"], "any": [], "none": [],
+   "finding": ["internet_unreachable"], "who": "company", "sure": "probably", "place": "internet", "severity": "critical",
+   "show": ["line_login_refused", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
+   "text": {
+     "title": {"en": "The internet company probably refuses your line", "ar": "شركة الإنترنت ترفض خطك على الأغلب"},
+     "meaning": {"en": "Your router says: the company refused the line's name or password. Often the subscription has ended or isn't paid. The router itself works.", "ar": "يقول الراوتر: رفضت الشركة اسم الخط أو كلمة مروره. غالباً انتهى الاشتراك أو لم يُدفع. الراوتر نفسه يعمل."},
+     "steps": [
+       {"en": "Check that your subscription is paid.", "ar": "تأكد أن اشتراكك مدفوع.", "picture": "call"},
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}]}},
+  {"id": "line_no_answer",
+   "all": ["router_answers", "internet_down", "line_no_answer"], "any": [], "none": ["told_no_red", "told_no_light"],
+   "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
+   "show": ["told_restarted", "line_no_answer", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": "light", "tell": "company",
+   "text": {
+     "title": {"en": "The fault is after your router, not in it", "ar": "العطل بعد الراوتر وليس فيه"},
+     "meaning": {"en": "Your router asks the internet company for a connection and gets no answer. One look at the fibre box tells more.", "ar": "الراوتر يطلب الاتصال من شركة الإنترنت ولا يصله رد. نظرة واحدة إلى جهاز الفايبر توضح أكثر."},
+     "steps": [
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}]}},
   {"id": "wire_loose",
    "all": ["router_answers", "internet_down", "link_down"], "any": ["told_no_red", "told_no_light"], "none": [],
    "finding": ["internet_unreachable"], "who": "line", "sure": "probably", "place": "internet", "severity": "critical",
@@ -374,6 +407,29 @@
    "finding": ["phone_private_dns_broken"], "who": "phone", "sure": "probably", "place": null, "severity": "critical",
    "show": [], "button": true, "question": null, "tell": null,
    "text": null},
+  {"id": "router_names",
+   "all": ["on_wifi", "problem:dns_not_resolving", "router_dns_bad"], "any": [], "none": [],
+   "finding": ["dns_not_resolving"], "who": "router", "sure": "probably", "place": "router", "severity": "critical",
+   "show": ["told_restarted", "router_dns_bad", "router_dhcp_off", "on_wifi"], "button": true, "restart": true, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The router probably doesn't find the websites", "ar": "الراوتر على الأغلب لا يجد المواقع"},
+     "meaning": {"en": "The line works. But the router's DNS, which finds websites by their name, doesn't. The fault is in the router, not at the company.", "ar": "الخط يعمل، لكن خدمة DNS في الراوتر، التي تجد المواقع بأسمائها، لا تعمل. العطل في الراوتر وليس عند الشركة."},
+     "steps": [
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"}]}},
+  {"id": "company_names",
+   "all": ["on_wifi", "problem:dns_not_resolving", "company_dns_bad"], "any": [], "none": [],
+   "finding": ["dns_not_resolving"], "who": "company", "sure": "probably", "place": "internet", "severity": "critical",
+   "show": ["told_restarted", "company_dns_bad", "router_dhcp_off", "on_wifi"], "button": true, "restart": true, "question": null, "tell": "company",
+   "text": {
+     "title": {"en": "The company's DNS probably doesn't work", "ar": "خدمة DNS لدى الشركة لا تعمل على الأغلب"},
+     "meaning": {"en": "The line works. But the company's DNS, which finds websites by their name, doesn't answer. Another DNS in the router often helps.", "ar": "الخط يعمل، لكن خدمة DNS لدى الشركة، التي تجد المواقع بأسمائها، لا ترد. غالباً يفيد وضع DNS آخر في الراوتر."},
+     "steps": [
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}]}},
   {"id": "names",
    "all": ["on_wifi"], "any": ["problem:dns_not_resolving", "problem:dns_not_configured"], "none": [],
    "finding": ["dns_not_resolving", "dns_not_configured"], "who": null, "sure": "unsure", "place": null, "severity": "critical",

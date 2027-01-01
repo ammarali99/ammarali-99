@@ -11,7 +11,8 @@ WORDS = {
     "signs": """on_wifi off_wifi hotspot goal_home goal_mobile goal_open wifi_off home_visible others_visible home_missing sky_empty
         told_home_seen told_home_unseen told_at_home told_away told_red told_no_red told_no_light told_restarted sim_absent sim_locked
         data_off signal_none signal_weak signal_fine internet_down portal router_answers router_silent router_absent waited just_started
-        wifi_weak wifi_strong link_down link_up wan_up wan_down android_happy""".split(),
+        wifi_weak wifi_strong link_down link_up wan_up wan_down line_cable_out line_login_refused line_no_answer
+        router_dns_bad company_dns_bad router_dhcp_off android_happy""".split(),
     "problems": """phone_airplane_mode phone_not_connected phone_on_mobile_data phone_mobile_data_off wifi_radio_software_off
         gateway_not_found gateway_unreachable gateway_packet_loss gateway_high_latency phone_fixed_address phone_vpn_lock phone_app_blocked
         internet_unreachable ip_pool_near_exhaustion upnp_sanity_note telnet_open wifi_channel_recommendation dns_not_configured

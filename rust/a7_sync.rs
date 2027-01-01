@@ -19,9 +19,11 @@
 //! It loads A6 for itself, as A5 does, and knows nothing about A2: the manager passes on
 //! how a library is checked.
 //!
-//! VERSION: 0.1.1
+//! VERSION: 0.1.2
 //!
 //! CHANGELOG
+//! 0.1.2 -- Six signs from inside the router, and two more things that can be tried there.
+//!           Never what stands there: no name, password, number or address.
 //! 0.1.1 -- Four more makers of routers, and how seventeen of them write their models.
 //! 0.1.0 -- First version: the life of a case, sending it, and fetching cards.
 
@@ -45,7 +47,7 @@ use std::process::ExitCode;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub const VERSION: &str = "0.1.1";
+pub const VERSION: &str = "0.1.2";
 
 /// To connect, and for one request with its answer.
 const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
@@ -402,9 +404,11 @@ pub mod cases {
         "other",
     ];
     /// What A3 can do on a phone, and how it can end.
-    pub const TRIED: [&str; 11] = [
+    pub const TRIED: [&str; 13] = [
         "retest",
         "restart_router",
+        "reconnect_line",
+        "router_dns",
         "visit_wifi_panel",
         "visit_wifi",
         "visit_airplane",
@@ -451,7 +455,7 @@ pub mod cases {
     ];
     /// The words that A2 has too. This file doesn't load A2, and what may leave the phone
     /// should stand in one place. A test in manager.rs compares them.
-    pub const SIGNS: [&str; 39] = [
+    pub const SIGNS: [&str; 45] = [
         "on_wifi",
         "off_wifi",
         "hotspot",
@@ -490,6 +494,12 @@ pub mod cases {
         "link_up",
         "wan_up",
         "wan_down",
+        "line_cable_out",
+        "line_login_refused",
+        "line_no_answer",
+        "router_dns_bad",
+        "company_dns_bad",
+        "router_dhcp_off",
         "android_happy",
     ];
     pub const PROBLEMS: [&str; 32] = [

@@ -1506,6 +1506,28 @@ pub fn describe_sign(sign: &str) -> Option<Text> {
             "The router says it has no connection to the internet company.",
             "يقول الراوتر إنه غير متصل بشركة الإنترنت.",
         ),
+        "line_cable_out" => (
+            "Your router says: nothing is plugged into the internet port.",
+            "يقول الراوتر: لا شيء موصول في منفذ الإنترنت.",
+        ),
+        "line_login_refused" => (
+            "Your router says: the company refused the line's name or password.",
+            "يقول الراوتر: رفضت الشركة اسم الخط أو كلمة مروره.",
+        ),
+        "line_no_answer" => (
+            "Your router says: it asks the company for a connection, and nobody answers.",
+            "يقول الراوتر: يطلب الاتصال من الشركة ولا أحد يرد.",
+        ),
+        "router_dns_bad" => (
+            "The line works, but the router's DNS doesn't find the websites.",
+            "الخط يعمل، لكن خدمة DNS في الراوتر لا تجد المواقع.",
+        ),
+        "company_dns_bad" => {
+            ("The line works, but the company's DNS doesn't answer.", "الخط يعمل، لكن خدمة DNS لدى الشركة لا ترد.")
+        }
+        "router_dhcp_off" => {
+            ("The router gives out no addresses (DHCP is off).", "الراوتر لا يوزع العناوين (خدمة DHCP مطفأة).")
+        }
         "told_red" => ("The LOS light is red.", "ضوء LOS أحمر."),
         "told_no_red" => ("The LOS light isn't red.", "ضوء LOS ليس أحمر."),
         "told_restarted" => ("The router was restarted, and it didn't help.", "أُعيد تشغيل الراوتر ولم يفد ذلك."),

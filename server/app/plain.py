@@ -20,7 +20,12 @@ SIGNS = {
     "waited": "The app waited and asked the router again", "just_started": "The router began to answer during the check",
     "wifi_weak": "Weak Wi-Fi signal", "wifi_strong": "Strong Wi-Fi signal", "link_down": "Router: my internet side isn't plugged in",
     "link_up": "Router: my internet side is plugged in", "wan_up": "Router: I'm connected to the company",
-    "wan_down": "Router: I have no connection to the company", "android_happy": "The phone itself says the internet works",
+    "wan_down": "Router: I have no connection to the company",
+    "line_cable_out": "Inside the router: nothing in its internet port",
+    "line_login_refused": "Inside the router: the company refused the line's name or password",
+    "line_no_answer": "Inside the router: the company doesn't answer",
+    "router_dns_bad": "Inside the router: its DNS doesn't work", "company_dns_bad": "Inside the router: the company's DNS doesn't work",
+    "router_dhcp_off": "Inside the router: it gives out no addresses", "android_happy": "The phone itself says the internet works",
 }
 
 PROBLEMS = {
@@ -61,7 +66,9 @@ HELPED = {"app": "The app's repair", "restart": "Restarted the router", "phone_r
           "paid": "Paid or renewed", "settings": "Changed a setting", "router_changed": "New router or router setting",
           "itself": "Came back by itself", "other": "Something else", None: "No answer"}
 RESULTS = {"solved": "Solved", "unsolved": "Not solved", "unknown": "Not known"}
-TRIED = {"retest": "Checked again", "restart_router": "Restarted the router with the app", "visit_wifi_panel": "Opened the Wi-Fi list",
+TRIED = {"retest": "Checked again", "restart_router": "Restarted the router with the app",
+         "reconnect_line": "Made the router connect again", "router_dns": "Gave the router another DNS",
+         "visit_wifi_panel": "Opened the Wi-Fi list",
          "visit_wifi": "Opened Wi-Fi settings", "visit_airplane": "Opened airplane mode", "visit_vpn": "Opened VPN settings",
          "visit_network": "Opened network settings", "visit_date": "Opened date settings",
          "visit_data_usage": "Opened data usage", "visit_mobile": "Opened mobile data settings", "visit_app": "Opened app settings"}
