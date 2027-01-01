@@ -2073,8 +2073,11 @@ impl CardText {
         let both = |b: &Both| json!({"en": b.en, "ar": b.ar});
         let drawn = |s: &Step| json!({"en": s.en, "ar": s.ar, "picture": s.picture});
         let plain = |s: &Step| json!({"en": s.en, "ar": s.ar});
-        let steps: Vec<Value> =
-            if format == OLDEST_FORMAT { self.steps.iter().map(plain).collect() } else { self.steps.iter().map(drawn).collect() };
+        let steps: Vec<Value> = if format == OLDEST_FORMAT {
+            self.steps.iter().map(plain).collect()
+        } else {
+            self.steps.iter().map(drawn).collect()
+        };
         json!({"title": both(&self.title), "meaning": both(&self.meaning), "steps": steps})
     }
 }

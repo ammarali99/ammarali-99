@@ -77,6 +77,7 @@ pub mod credential_manager;
 
 use a3_fix::a4_rollback::Comparison;
 use a3_fix::a4_rollback::a1_discovery::a6_cache::{Cache, Fix, Scan};
+use a3_fix::a4_rollback::a1_discovery::isp;
 use a3_fix::a4_rollback::a1_discovery::router;
 use a3_fix::a4_rollback::a1_discovery::util::Os;
 use a3_fix::a4_rollback::a1_discovery::{self, Skip};
@@ -1984,7 +1985,8 @@ impl Manager {
         };
         let card = (kind == "card").then_some(id).and_then(a2_rules::card_text).unwrap_or_default();
         let rule = first["rule_id"].as_str().unwrap_or_default();
-        let mut said = a5_report::describe_advice(&advice, &card, &verdict, rule, &scan.scanned_at);
+        let company = a5_report::company_of(cache.kept("isp_name")?, scan_id);
+        let mut said = a5_report::describe_advice(&advice, &card, &verdict, rule, &scan.scanned_at, company.as_ref());
         if said.is_object() {
             (said["pick"], said["own"]) = (json!(pick), json!(own));
             said["action"] = json!((kind == "do").then_some(id));
@@ -2040,16 +2042,19 @@ impl Manager {
             && !hotspot
             && scan["internet"]["reachable"] == true
             && scan["captive_portal"]["portal_detected"] != true;
-        let public = |value: &Value| {
-            value.as_str().and_then(|ip| ip.parse().ok()).filter(|ip| isp::is_public(*ip))
-        };
+        let public = |value: &Value| value.as_str().and_then(|ip| ip.parse().ok()).filter(|ip| isp::is_public(*ip));
         // The router's own word can be wrong, so it only counts if nobody else says anything.
         let address = public(&scan["nat_type"]["public_ip"]).or_else(|| public(&scan["upnp_gateway"]["external_ip"]));
         if let (true, Some(address), Some(place)) = (at_home, address, self.company_place(cache, scan_id)?) {
             let mut all = cache.kept("isp")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
             let id = isp::name_of(address).map(|company| company.id.as_str());
             let said = all[&place]["said"].clone();
-            keep_company(cache, &mut all, place, json!({"id": id, "said": said, "at": self.machine.now().to_rfc3339()}))?;
+            keep_company(
+                cache,
+                &mut all,
+                place,
+                json!({"id": id, "said": said, "at": self.machine.now().to_rfc3339()}),
+            )?;
         }
         self.name_for_report(cache, scan_id)
     }
@@ -2077,9 +2082,7 @@ impl Manager {
                 Some(name) => json!({"name": name}),
                 None => return Err(Problem::from("the name has no letters".to_string())),
             },
-            (Value::String(id), Value::Null)
-                if id == ANOTHER_COMPANY || isp::company(id).is_some() =>
-            {
+            (Value::String(id), Value::Null) if id == ANOTHER_COMPANY || isp::company(id).is_some() => {
                 json!({"id": id})
             }
             _ => return Err(Problem::from("no such company".to_string())),
@@ -2094,7 +2097,9 @@ impl Manager {
         keep_company(&cache, &mut all, place, json!({"id": id, "said": said, "at": self.machine.now().to_rfc3339()}))?;
         self.name_for_report(&cache, scan_id)?;
         // A check that's going on writes its own report.
-        if !self.busy.load(Ordering::SeqCst) { self.report_again(&cache)? }
+        if !self.busy.load(Ordering::SeqCst) {
+            self.report_again(&cache)?
+        }
         Ok(())
     }
 
@@ -2658,6 +2663,7 @@ mod tests {
             rollbacks: vec![],
             verdict,
             goal: None,
+            company: None,
         };
         let report = a5_report::build(input);
         for lang in [Lang::En, Lang::Ar] {

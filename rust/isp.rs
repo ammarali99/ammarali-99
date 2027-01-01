@@ -106,7 +106,13 @@ fn mask(length: u32) -> u32 {
 pub fn is_public(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     let shared = a == 100 && b & 0xC0 == 64;
-    !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || shared || a == 0 || a >= 224 || ip.is_documentation())
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || shared
+        || a == 0
+        || a >= 224
+        || ip.is_documentation())
 }
 
 /// All companies of the table, for a person to choose from.
@@ -189,7 +195,18 @@ mod tests {
 
     #[test]
     fn addresses_that_arent_on_the_internet_have_no_name() {
-        for address in ["192.168.1.1", "10.0.0.1", "172.16.0.1", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.1.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+        for address in [
+            "192.168.1.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
             assert!(!is_public(ip(address)) && name_of(ip(address)).is_none(), "{address}");
         }
         assert!(is_public(ip("100.63.255.255")) && is_public(ip("100.128.0.0")));

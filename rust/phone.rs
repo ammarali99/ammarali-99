@@ -80,6 +80,8 @@ use std::time::{Duration, Instant};
 pub const VERSION: &str = "0.4.2";
 
 const PAGE: &str = include_str!("phone.html");
+/// The drawings for what a person does by hand. They go where the page has its other ones.
+const DRAWINGS: &str = include_str!("data/drawings.svg");
 /// A longer command can't come from our page.
 const LONGEST_COMMAND: usize = 64 * 1024;
 /// How long the person may stay in the settings.
@@ -831,7 +833,7 @@ impl App {
 /// page as code, only the script with this one-time word may run.
 pub fn page(nonce: &str) -> String {
     let safe: String = nonce.chars().filter(|c| c.is_ascii_alphanumeric() || "+/=-_".contains(*c)).collect();
-    PAGE.replace("NONCE", &safe)
+    PAGE.replace("NONCE", &safe).replace("<!-- DRAWINGS -->", DRAWINGS)
 }
 
 /// What Engine.java calls. A crash never gets through to Java, which would end
@@ -1771,8 +1773,14 @@ mod tests {
                         let stored = json!({"pick": pick, "tell": advice.tell, "restarted": restarted,
                                             "known": ai1_advisor::is_true(&pick, &signs)});
                         let text = if kind == "card" { a2_rules::card_text(id).unwrap() } else { Value::Null };
-                        let said =
-                            a5_report::describe_advice(&stored, &text, &verdict, rule, "2026-12-30T10:00:00+00:00");
+                        let said = a5_report::describe_advice(
+                            &stored,
+                            &text,
+                            &verdict,
+                            rule,
+                            "2026-12-30T10:00:00+00:00",
+                            None,
+                        );
                         assert!(said["title"].is_object() && said["steps"].is_array(), "{name}: {said}");
                         let steps = said["steps"].to_string();
                         assert!(!restarted || !steps.contains("Unplug"), "{name}: that was just done");

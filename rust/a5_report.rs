@@ -43,7 +43,7 @@ mod a6_cache;
 
 use a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix, Snapshot};
 use clap::{Parser, ValueEnum};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -51,7 +51,7 @@ use std::process::ExitCode;
 pub const VERSION: &str = "0.6.0";
 
 /// The same text in both languages.
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Text {
     pub en: String,
     pub ar: String,
@@ -644,13 +644,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "Your phone has switched off every connection, so nothing can reach the internet.",
                 "أوقف هاتفك كل الاتصالات، لذلك لا يصل أي شيء إلى الإنترنت.",
             ),
-            vec![
-                draw(
-                    "airplane",
-                    "Tap the switch next to Airplane mode, so that it's off.",
-                    "اضغط المفتاح بجانب وضع الطيران حتى ينطفئ.",
-                ),
-            ],
+            vec![draw(
+                "airplane",
+                "Tap the switch next to Airplane mode, so that it's off.",
+                "اضغط المفتاح بجانب وضع الطيران حتى ينطفئ.",
+            )],
         ),
         "wifi_radio_software_off" => (
             t("Wi-Fi is switched off", "الواي فاي مطفأ"),
@@ -700,9 +698,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "It isn't on a Wi-Fi now. That's fine, but your Wi-Fi and router weren't checked.",
                 "الهاتف ليس على شبكة واي فاي الآن. لا بأس بذلك، لكن لم يتم فحص الواي فاي والراوتر.",
             ),
-            vec![
-                draw("wifi_list", "To check your Wi-Fi, tap the name of your network.", "لفحص الواي فاي، اضغط على اسم شبكتك."),
-            ],
+            vec![draw(
+                "wifi_list",
+                "To check your Wi-Fi, tap the name of your network.",
+                "لفحص الواي فاي، اضغط على اسم شبكتك.",
+            )],
         ),
         "phone_mobile_data_off" => (
             t("Mobile data is off", "بيانات الموبايل مطفأة"),
@@ -789,13 +789,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                 "Apps get no data while they're closed, so messages may come late. It's a choice, not a fault.",
                 "لا تحصل التطبيقات المغلقة على بيانات، لذلك قد تتأخر الرسائل. هذا اختيار وليس عطلاً.",
             ),
-            vec![
-                draw(
-                    "switch",
-                    "If you don't want it, tap Data Saver and turn it off.",
-                    "إذا كنت لا تريده، اضغط على «توفير البيانات» وأطفئه.",
-                ),
-            ],
+            vec![draw(
+                "switch",
+                "If you don't want it, tap Data Saver and turn it off.",
+                "إذا كنت لا تريده، اضغط على «توفير البيانات» وأطفئه.",
+            )],
         ),
         "phone_wifi_open" => (
             t("This Wi-Fi isn't protected", "شبكة الواي فاي هذه غير محمية"),
@@ -937,9 +935,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                  your router can't be checked.",
                 "يمر كل شيء عبر VPN ولا يوجد إنترنت. ابدأ بإطفاء الـ VPN، فلا يمكن فحص الراوتر وهو يعمل.",
             ),
-            vec![
-                draw("switch", "Turn the VPN off, here or in the VPN's own app.", "أطفئ الـ VPN من هنا أو من تطبيقه الخاص."),
-            ],
+            vec![draw(
+                "switch",
+                "Turn the VPN off, here or in the VPN's own app.",
+                "أطفئ الـ VPN من هنا أو من تطبيقه الخاص.",
+            )],
         ),
         "vpn_active" => (
             t("A VPN is on", "يوجد VPN يعمل"),
@@ -948,9 +948,11 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                  the VPN may be the reason.",
                 "يمر اتصالك عبر VPN، لذلك لم يتم فحص الواي فاي والراوتر. إذا لم تفتح المواقع فقد يكون هو السبب.",
             ),
-            vec![
-                draw("switch", "Turn the VPN off, here or in the VPN's own app.", "أطفئ الـ VPN من هنا أو من تطبيقه الخاص."),
-            ],
+            vec![draw(
+                "switch",
+                "Turn the VPN off, here or in the VPN's own app.",
+                "أطفئ الـ VPN من هنا أو من تطبيقه الخاص.",
+            )],
         ),
         "captive_portal" => (
             explain_for_all(finding).title,
@@ -1600,7 +1602,7 @@ fn message_for(tell: &str, signs: &[Text], at: &str, company: Option<&Text>) -> 
 }
 
 /// Puts A2's verdict in the first place, instead of the problems that it explains.
-fn apply_verdict(report: &mut Value, verdict: &Value) {
+fn apply_verdict(report: &mut Value, verdict: &Value, company: Option<&Text>) {
     let is_own = |p: &Value| p["finding_id"].is_string() && p["finding_id"] == verdict["finding_id"];
     let mut problems = report["problems"].as_array().cloned().unwrap_or_default();
     let own = problems.iter().find(|p| is_own(p)).cloned();
@@ -1641,7 +1643,7 @@ fn apply_verdict(report: &mut Value, verdict: &Value) {
         "restart": verdict["restart"] == true,
         "answered": verdict["answered"],
         "question": describe_question(field(verdict, "question"), &verdict["wifi"]),
-        "message": message_for(field(verdict, "tell"), &signs, field(report, "scanned_at")),
+        "message": message_for(field(verdict, "tell"), &signs, field(report, "scanned_at"), company),
     });
     problems.insert(0, first);
     report["problems"] = json!(problems);
@@ -1856,9 +1858,17 @@ pub fn describe_case_question(kind: &str, answers: &[&str]) -> Value {
 /// `advice` is as A6 has it, with `restarted` if that was just done, and `known` if what the
 /// card says was really seen. `card` is
 /// `a2_rules::card_text` of the card that it picked, or null. `verdict` is A2's, `rule` the
-/// problem that a repair is for, and `at` the time of the check. The words never say who is
+/// problem that a repair is for, `at` the time of the check, and `company` the internet
+/// company's name, if it's known. The words never say who is
 /// to blame: above a card stands "Perhaps".
-pub fn describe_advice(advice: &Value, card: &Value, verdict: &Value, rule: &str, at: &str) -> Value {
+pub fn describe_advice(
+    advice: &Value,
+    card: &Value,
+    verdict: &Value,
+    rule: &str,
+    at: &str,
+    company: Option<&Text>,
+) -> Value {
     let next = t("What to try next", "الخطوة التالية");
     let (kind, id) = field(advice, "pick").split_once(':').unwrap_or(("end", ""));
     let tell = field(advice, "tell");
@@ -1917,7 +1927,8 @@ pub fn describe_advice(advice: &Value, card: &Value, verdict: &Value, rule: &str
         _ => return Value::Null,
     };
     let signs: Vec<Text> = list(&verdict["signs"]).iter().filter_map(|s| describe_sign(s.as_str()?)).collect();
-    let message = message_for(field(verdict, "tell"), &signs, at).or_else(|| message_for(tell, &signs, at));
+    let message =
+        message_for(field(verdict, "tell"), &signs, at, company).or_else(|| message_for(tell, &signs, at, company));
     (said["kind"], said["message"]) = (json!(kind), json!(message));
     for (key, nothing) in
         [("steps", json!([])), ("text", Value::Null), ("question", Value::Null), ("button", Value::Null)]
@@ -1945,6 +1956,8 @@ pub struct Input<'a> {
     pub verdict: Option<Value>,
     /// What the person wants to fix while the phone isn't on a Wi-Fi: "home" or "mobile".
     pub goal: Option<String>,
+    /// The name of the internet company, if it's known.
+    pub company: Option<Text>,
 }
 
 const SEVERITIES: [&str; 3] = ["critical", "warning", "info"];
@@ -1994,7 +2007,7 @@ pub fn build(mut input: Input) -> Value {
         }
     }
     if let Some(verdict) = &input.verdict {
-        apply_verdict(&mut report, verdict);
+        apply_verdict(&mut report, verdict, input.company.as_ref());
     }
     judge(&mut report);
     report
@@ -2167,6 +2180,13 @@ fn rollback(event: &Snapshot) -> Value {
     })
 }
 
+/// The internet company's name for the message about this check. The manager writes it
+/// down in A6 as "isp_name": from the home's address, or as the person said it.
+pub fn company_of(kept: Option<Value>, scan_id: i64) -> Option<Text> {
+    let kept = kept.filter(|kept| kept["scan_id"] == scan_id)?;
+    serde_json::from_value(kept["name"].clone()).ok()
+}
+
 /// Makes the report on a scan, or on the latest one, and saves it in A6.
 /// Returns it with the scan's number. `gone` are the findings that weren't there
 /// any more when somebody wanted to repair them: nothing in A6 says so.
@@ -2197,6 +2217,7 @@ pub fn make(db: &Path, key: &Path, scan_id: Option<i64>, gone: &[String]) -> Res
         Some(goal) => Some(goal.to_string()),
         None => cache.answers(scan.id)?["goal"].as_str().filter(|_| off_wifi).map(str::to_string),
     };
+    let company = company_of(cache.kept("isp_name")?, scan.id);
     let mut report = build(Input {
         scan_id: scan.id,
         scanned_at: &scan.scanned_at,
@@ -2206,6 +2227,7 @@ pub fn make(db: &Path, key: &Path, scan_id: Option<i64>, gone: &[String]) -> Res
         rollbacks,
         verdict,
         goal,
+        company,
     });
     for p in report["problems"].as_array_mut().into_iter().flatten() {
         if gone.iter().any(|id| p["finding_id"] == **id) {
@@ -2443,6 +2465,7 @@ mod tests {
             rollbacks: vec![],
             verdict: None,
             goal: None,
+            company: None,
         })
     }
 
@@ -2790,6 +2813,7 @@ mod tests {
             rollbacks: vec![event],
             verdict: None,
             goal: None,
+            company: None,
         });
         assert_eq!(r["changes"][0]["kind"], "rollback", "the newest comes first");
         assert_eq!(r["problems"][0]["solved"], false, "the adapter is off again");
@@ -2916,7 +2940,7 @@ mod tests {
     fn every_suggestion_has_words() {
         let at = "2026-12-30T10:00:00+00:00";
         let verdict = json!({"card": "router_frozen", "tell": null, "signs": ["router_silent"], "wifi": null});
-        let say = |advice: Value, card: &Value, rule: &str| describe_advice(&advice, card, &verdict, rule, at);
+        let say = |advice: Value, card: &Value, rule: &str| describe_advice(&advice, card, &verdict, rule, at, None);
         let check = |said: &Value, what: &str| {
             for key in ["head", "title", "text", "button"] {
                 if !said[key].is_null() {
@@ -2966,7 +2990,7 @@ mod tests {
             }
         }
         let hotspot = json!({"card": "hotspot", "signs": []});
-        let said = describe_advice(&json!({"pick": "none", "tell": "owner"}), &Value::Null, &hotspot, "", at);
+        let said = describe_advice(&json!({"pick": "none", "tell": "owner"}), &Value::Null, &hotspot, "", at, None);
         assert!(field(&said["text"], "en").contains("other phone"));
         for odd in [Value::Null, json!({"pick": "card:gone"}), json!({"pick": "dance:now"})] {
             let said = say(odd.clone(), &Value::Null, "");
@@ -3027,6 +3051,7 @@ mod tests {
                 rollbacks: vec![],
                 verdict,
                 goal: None,
+                company: None,
             })
         };
         let rules =
