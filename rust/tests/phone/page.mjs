@@ -602,7 +602,7 @@ const TESTS = {
     await p.key("big-main");
     await p.says("Restart the router now?");
     assert.equal(await p.textContent("dialog .its bdi"), "TP-Link <b>Archer</b> C6");
-    for (const words of ["offline for about 3 minutes", "signs in to your router and restarts it once", "sticker under the router", "The app sends it only to your router", "someone else on this Wi-Fi might be able to read it", "Remember it on this phone"]) {
+    for (const words of ["offline for about 3 minutes", "For this, the app signs in to your router", "sticker under the router", "The app sends it only to your router", "someone else on this Wi-Fi might be able to read it", "Remember it on this phone"]) {
       assert.equal(await p.locator(`dialog >> text=${words}`).count(), 1, words);
     }
     const secret = () => p.evaluate(() => window.demoShell.secret);
