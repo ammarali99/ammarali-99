@@ -1359,13 +1359,14 @@ const TESTS = {
     await p.end();
 
     // Another day, the same phone: a fault. The rule would check everything first.
-    const q = await checked(phone({ ...STRONG, validated: false }, DOWN, ROUTER), { folder });
+    const q = await checked(merge(stuck({}, false), STRONG), { folder });
     await q.key("answer-light-fine");
     await q.waitForSelector('[data-k="big-auto"]:enabled');
     const from = q.engine.events.length;
     await q.key("big-auto");
     await q.says("هل تريد بدء الإصلاح التلقائي؟");
-    await q.key("second-without");
+    await q.fill('[data-k="router-password"]', SECRET);
+    await q.click("dialog .big");
     const { run } = await q.engine.until((e) => e.type === "run" && e.run.end, from);
     await q.engine.done(from);
     assert.deepEqual([run.by, run.steps[1].text.en, run.steps[1].picked.map((s) => s.id).slice(0, 2)], ["test-1", "AI fix", ["wait:line", "check:full"]]);
@@ -1386,13 +1387,14 @@ const TESTS = {
     await p.key("big-ai-get");
     await p.waitForSelector("text=سيساعد في الإصلاح التلقائي القادم");
     await p.end();
-    const q = await checked(phone({ ...STRONG, thinks: null, validated: false }, DOWN, ROUTER), { folder });
+    const q = await checked(merge(stuck({}, false), { ...STRONG, thinks: null }), { folder });
     await q.key("answer-light-fine");
     await q.waitForSelector('[data-k="big-auto"]:enabled');
     const from = q.engine.events.length;
     await q.key("big-auto");
     await q.says("هل تريد بدء الإصلاح التلقائي؟");
-    await q.key("second-without");
+    await q.fill('[data-k="router-password"]', SECRET);
+    await q.click("dialog .big");
     const { run } = await q.engine.until((e) => e.type === "run" && e.run.end, from);
     await q.engine.done(from);
     assert.deepEqual([run.by, run.steps[1].text.en, run.steps[1].picked.map((s) => s.id).slice(0, 2)], ["rules-1", "Smart fix", ["check:full", "wait:line"]]);
@@ -1458,7 +1460,7 @@ for (const lang of ["ar", "en"]) {
 }
 
 let failed = 0;
-const waiting = Object.entries(TESTS);
+const waiting = Object.entries(TESTS).filter(([name]) => !process.env.ONLY || name.includes(process.env.ONLY));
 await Promise.all(Array.from({ length: 8 }, async () => {
   for (let next = waiting.shift(); next; next = waiting.shift()) {
     const [name, run] = next;
