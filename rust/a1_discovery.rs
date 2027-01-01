@@ -3606,6 +3606,17 @@ pub mod probes {
         latency_of(router, &pings)
     }
 
+    /// Twenty pings that say how good the phone's Wi-Fi is, after two that only wake it.
+    pub fn wifi_latency(router: &str) -> Value {
+        let ping = |_| {
+            std::thread::sleep(Duration::from_millis(100));
+            ping_once(Os::Android, router)
+        };
+        let awake: Vec<_> = (0..2).map(ping).collect();
+        let pings: Vec<_> = (0..20).map(ping).take(if awake.iter().all(Option::is_none) { 4 } else { 20 }).collect();
+        latency_of(router, &pings)
+    }
+
     fn latency_of(gateway: &str, pings: &[Option<Pong>]) -> Value {
         let rtts: Vec<f64> = pings.iter().flatten().filter_map(|p| p.0).collect();
         let received = pings.iter().flatten().count();
@@ -5755,8 +5766,16 @@ pub mod phone {
 
     /// How far off the phone's clock is from the time in the test page's answer.
     pub(super) fn clock_drift(right: Option<DateTime<FixedOffset>>) -> Value {
-        let offset = right.map(|right| Utc::now().signed_duration_since(right).num_seconds());
-        json!({"synchronized": offset.map(|o| o.abs() <= CLOCK_LIMIT), "offset_seconds": offset})
+        drift_at(Utc::now(), right)
+    }
+
+    /// Nobody has to be asked about a clock that stands before the day on which this app was made. A day
+    /// less: the computer that made it may be a little wrong too.
+    fn drift_at(now: DateTime<Utc>, right: Option<DateTime<FixedOffset>>) -> Value {
+        let offset = right.map(|right| now.signed_duration_since(right).num_seconds());
+        let built = env!("BUILT_AT").parse::<i64>().unwrap_or_default();
+        let too_early = (now.timestamp() < built - 24 * 3600).then_some(false);
+        json!({"synchronized": offset.map(|o| o.abs() <= CLOCK_LIMIT).or(too_early), "offset_seconds": offset})
     }
 
     pub fn band(mhz: i64) -> Option<&'static str> {
@@ -6086,6 +6105,9 @@ pub mod phone {
             assert_eq!(at(290)["synchronized"], true);
             assert_eq!((&at(7200)["synchronized"], &at(-7200)["synchronized"]), (&json!(false), &json!(false)));
             assert!(clock_drift(None)["synchronized"].is_null());
+            let on = |day: &str| drift_at(format!("{day}T12:00:00Z").parse().unwrap(), None)["synchronized"].clone();
+            assert_eq!((on("2010-01-01"), on("2024-12-31")), (json!(false), json!(false)), "without any internet");
+            assert!(on("2999-01-01").is_null(), "that could be true one day");
         }
 
         /// Everything that needs no network, from what a phone really says.

@@ -81,7 +81,7 @@ use manager::a3_fix::a4_rollback::a1_discovery::util::Os;
 use manager::a3_fix::a4_rollback::a1_discovery::{self, Skip};
 use manager::a3_fix::a4_rollback::diff::Difference;
 use manager::a3_fix::{
-    Check, Computer, Connection, Did, Job, Known, OneOff, RouterState, Screen, a2_rules, wifi_has_password,
+    Check, Computer, Connection, Did, Job, Known, OneOff, Quality, RouterState, Screen, a2_rules, wifi_has_password,
 };
 use manager::a7_sync;
 use manager::credential_manager::KeyLock;
@@ -462,6 +462,7 @@ mod driver {
             Job::Look => router::look_inside(gateway, its, login, &in_now).map(Did::Told),
             Job::Reconnect => router::reconnect(gateway, its, login, &in_now).map(Did::Line),
             Job::Dns(dns) => router::set_dns(gateway, its, login, dns, signed_in).map(Did::Dns),
+            Job::Channel(channel) => router::set_channel(gateway, its, login, channel, signed_in).map(Did::Channel),
         }
     }
     /// Those of the servers that answer over the network that is bound.
@@ -472,6 +473,11 @@ mod driver {
     }
     pub fn answers(_: &Phone, gateway: Ipv4Addr, its: &Value) -> bool {
         router::answers(gateway, its)
+    }
+    /// The pings to the router, and a download if it's wanted, as in a scan.
+    pub fn quality(_: &Phone, gateway: &str, proxy: Option<&Value>) -> (Value, Value) {
+        let latency = a1_discovery::probes::wifi_latency(gateway);
+        (latency, proxy.map(a1_discovery::probes::throughput).unwrap_or_default())
     }
 }
 
@@ -501,6 +507,11 @@ fn key_now(found: &Value, known: &Known) -> String {
 fn is_the_one(found: &Value, known: &Known) -> bool {
     let (now, then) = (key_now(found, known), known.router["key"].as_str().unwrap_or_default());
     found["supported"] == true && router::is_same(&now, then) && (router::has_id(&now) || !router::has_id(then))
+}
+
+/// The channel of the Wi-Fi where the phone is.
+fn channel_of(scan: &Value) -> Option<u8> {
+    scan["wifi_connection"]["channel"].as_u64().and_then(|channel| u8::try_from(channel).ok())
 }
 
 /// What A3 needs from the phone.
@@ -539,6 +550,9 @@ fn undecided(rule: &str, scan: &Value) -> Option<&'static str> {
             Some("the phone isn't connected right now")
         }
         "phone_data_saver" if scan["phone"]["data_saver"] == true => Some("Data Saver is still on"),
+        // That it isn't slow has to be measured.
+        "gateway_high_latency" if null("gateway_latency", "avg_ms") => Some("the router didn't answer"),
+        "throughput_critically_low" if null("throughput", "mbps") => Some("the speed couldn't be measured"),
         "phone_app_blocked" | "phone_vpn_lock" if scan["internet"]["reachable"] != true => {
             Some("the app still can't reach the internet")
         }
@@ -606,6 +620,14 @@ impl Computer for PhoneComputer {
 
     fn check(&self, finding: &Value) -> Check {
         let rule = finding["rule_id"].as_str().unwrap_or_default();
+        if rule == "wifi_crowded" {
+            // The neighbours don't go away. Whether it still suffers from them is what counts.
+            return match self.quality(true).and_then(|now| now.suffers()) {
+                Some(true) => Check::Still(vec![finding.clone()]),
+                Some(false) => Check::Gone,
+                None => Check::Unknown("nobody knows how good the Wi-Fi is now".into()),
+            };
+        }
         // For these Android's own words are enough, and for the first ones no
         // connection has to be waited for.
         let switches = [
@@ -628,7 +650,7 @@ impl Computer for PhoneComputer {
             traceroute: true,
             pmtu: true,
             captive_portal: false,
-            throughput: true,
+            throughput: rule != "throughput_critically_low",
             nat_type: true,
             wait: true,
             router: true,
@@ -709,6 +731,25 @@ impl Computer for PhoneComputer {
     fn working_dns(&self, servers: &[String]) -> Vec<String> {
         let Ok(_bound) = self.0.bind() else { return vec![] };
         driver::working_dns(&self.0, servers)
+    }
+
+    fn quality(&self, speed: bool) -> Option<Quality> {
+        let phone = &*self.0;
+        let facts = phone.facts(false).filter(|facts| facts["checked"] == "wifi" && facts["vpn"] != true)?;
+        let scan = a1_discovery::phone::from_facts(&facts);
+        let (gateway, _bound) = (scan["gateway"].as_str()?, phone.bind_to(facts["network"].as_str()?).ok()?);
+        let proxy = speed.then_some(&scan["system_proxy_config"]);
+        let (latency, load) = driver::quality(phone, gateway, proxy);
+        Some(Quality {
+            channel: channel_of(&scan),
+            loss: latency["loss_percent"].as_f64(),
+            jitter_ms: latency["jitter_ms"].as_f64(),
+            mbps: load["mbps"].as_f64(),
+        })
+    }
+
+    fn channel(&self) -> Option<u8> {
+        channel_of(&a1_discovery::phone::from_facts(&self.0.facts(false)?))
     }
 
     fn network_number(&self) -> Value {
@@ -1171,6 +1212,7 @@ mod tests {
     use super::*;
     use manager::a3_fix::a2_rules::{CRITICAL, INFO, WARNING};
     use manager::credential_manager::search;
+    use router::{ChangeEnd, Channel};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, channel};
@@ -1188,7 +1230,8 @@ mod tests {
                      "standard": "802.11ac", "open": false},
             "networks": [{"ssid": "MyHome", "frequency": 5180, "rssi": -61, "capabilities": "[WPA2-PSK-CCMP][ESS][WPS]"},
                          {"ssid": "Next door", "frequency": 5745, "rssi": -80, "capabilities": "[WPA2-PSK-CCMP][ESS]"}],
-            "location": "granted",
+            "location": "granted", "saver": false, "busy_mbps": 0.2, "roaming": false, "other_mobile": "works",
+            "clock": {"zone": "Asia/Baghdad", "month": 6, "day": 15, "hour": 13, "minute": 5},
         })
     }
 
@@ -2716,6 +2759,72 @@ mod tests {
         assert!(locked(&shell.router.log).is_empty(), "nothing was sent");
     }
 
+    /// On a crowded channel, where pings get lost until the router moves.
+    fn on_a_crowded_channel() -> Value {
+        let bad = json!({"loss_percent": 20.0, "jitter_ms": 45.0, "mbps": 2.0});
+        let good = json!({"loss_percent": 0.0, "jitter_ms": 4.0, "mbps": 18.0});
+        with(
+            at_home_without_internet(),
+            json!({"wifi": {"frequency": 2437}, "router_plays": {
+                "quality": bad, "channel_then": {"wifi": {"frequency": 2412}, "router_plays": {"quality": good}},
+                "channel_back_then": {"wifi": {"frequency": 2437}}}}),
+        )
+    }
+
+    /// The channel goes the same way as every password: to that router, over that Wi-Fi.
+    #[test]
+    fn the_channel_through_the_phone() {
+        let computer = |facts: Value| {
+            let shell = Arc::new(Pretend { facts: Mutex::new(facts), ..Default::default() });
+            (PhoneComputer(Arc::new(Phone::new(shell.clone()))), shell)
+        };
+        let finding = json!({"rule_id": "wifi_crowded", "finding_id": "x"});
+        let (phone, shell) = computer(on_a_crowded_channel());
+        let before = phone.quality(true).unwrap();
+        assert_eq!((before.channel, before.loss, before.mbps), (Some(6), Some(20.0), Some(2.0)));
+        assert_eq!(phone.quality(false).unwrap().mbps, None, "no download that nobody asked for");
+        assert!(matches!(phone.check(&finding), Check::Still(_)));
+
+        let noted = Mutex::new(Value::Null);
+        let note = |kept: &Value| {
+            *locked(&noted) = kept.clone();
+            true
+        };
+        let job = Job::Channel(Channel::Use { from: 6, to: 1 });
+        let did = phone.in_router(&known(), &typed(), &job, &|| true, &note);
+        assert!(matches!(did, Ok(Did::Channel(ChangeEnd::Done { restarts: false }))));
+        assert_eq!((phone.channel(), phone.quality(true).unwrap().suffers()), (Some(1), Some(false)));
+        assert!(matches!(phone.check(&finding), Check::Gone));
+        let noted = locked(&noted).clone();
+        let job = Job::Channel(Channel::Back { old: &noted["old"], ours: &noted["ours"] });
+        phone.in_router(&known(), &typed(), &job, &|| true, &|_| true).unwrap();
+        assert_eq!(phone.channel(), Some(6));
+        assert_eq!(*locked(&shell.router.log), ["login admin", "channel", "login admin", "channel_back"]);
+        assert_eq!(shell.bound.load(Ordering::SeqCst), 0);
+
+        // Another Wi-Fi now: nothing is sent.
+        let (phone, shell) = computer(with(on_a_crowded_channel(), json!({"network": "8"})));
+        let job = Job::Channel(Channel::Use { from: 6, to: 1 });
+        assert!(phone.in_router(&known(), &typed(), &job, &|| true, &|_| true).is_err());
+        assert!(locked(&shell.router.log).is_empty());
+        // Nobody knows how good a Wi-Fi is that the phone isn't on.
+        for away in [json!({"checked": "mobile"}), json!({"vpn": true}), json!({"refuses": "begin"})] {
+            let (phone, _) = computer(with(on_a_crowded_channel(), away.clone()));
+            assert!(phone.quality(true).is_none() && matches!(phone.check(&finding), Check::Unknown(_)), "{away}");
+        }
+    }
+
+    /// What Android tells by itself is in the scan, for A2, and no name of a Wi-Fi with it.
+    #[test]
+    fn what_the_phone_tells_by_itself_is_in_the_scan() {
+        let scan = a1_discovery::phone::from_facts(&at_home());
+        for key in ["saver", "busy_mbps", "roaming", "other_mobile", "clock"] {
+            assert!(!scan["phone"][key].is_null(), "{key}");
+            assert_eq!(scan["phone"][key], at_home()[key], "{key}");
+        }
+        assert!(!scan["phone"].to_string().contains("MyHome"));
+    }
+
     /// What A3 knows of the router in that check.
     fn known() -> Known {
         let router = json!({"brand": "TP-Link", "model": "TL-WR840N", "family": "tplink_gdpr", "kind": "pkcs1", "id": THIS_ONE,
@@ -3171,6 +3280,13 @@ mod tests {
         assert!(undecided("phone_mobile_data_off", &on("none", airplane.clone())).is_some());
         assert!(undecided("wifi_radio_software_off", &on("wifi", airplane)).is_none());
         assert!(undecided("phone_vpn_lock", &on("wifi", json!({"internet": {"reachable": false}}))).is_some());
+        // Nobody may call a slow Wi-Fi fast that wasn't measured.
+        for (rule, key, field) in
+            [("gateway_high_latency", "gateway_latency", "avg_ms"), ("throughput_critically_low", "throughput", "mbps")]
+        {
+            assert!(undecided(rule, &on("wifi", json!({key: {field: null}}))).is_some(), "{rule}");
+            assert!(undecided(rule, &on("wifi", json!({key: {field: 20.0}}))).is_none(), "{rule}");
+        }
         // The two that a restart of the router can solve.
         for rule in ["internet_unreachable", "dns_not_resolving"] {
             let works =

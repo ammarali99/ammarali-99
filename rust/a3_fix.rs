@@ -22,7 +22,7 @@
 //! gone while they happen: a look at how the router's line is, which changes nothing, a restart
 //! and a reconnect of the line, which change no setting, and another DNS server in the router.
 //! Only the last one changes a setting. What was there is saved in A6 first, and it's put back
-//! by itself if it doesn't help, or later when the person wants that (`put_back_dns`).
+//! by itself if it doesn't help, or later when the person wants that (`put_back_in_router`).
 //!
 //! On a phone, Android lets no app change a setting. There A3 opens the settings
 //! screen where the person can do it, waits for them to come back, and checks
@@ -75,7 +75,7 @@ pub mod a2_rules;
 
 use a2_rules::{FIX_AUTO, FIX_NONE, INFO, SEVERITIES};
 use a4_rollback::a1_discovery::a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY, FindingFilter, Fix, now_utc};
-use a4_rollback::a1_discovery::router::{self, Again, Dns, DnsEnd, Login, Trouble};
+use a4_rollback::a1_discovery::router::{self, Again, ChangeEnd, Channel, Dns, Login, Trouble};
 use a4_rollback::a1_discovery::util::Os;
 use a4_rollback::diff::Difference;
 use a4_rollback::{Outcome, actions, same};
@@ -134,6 +134,13 @@ const LINE_AGAIN: Duration = seconds(90);
 /// The servers that a router hands out instead of ones that don't answer.
 pub const PUBLIC_DNS: [std::net::Ipv4Addr; 2] =
     [std::net::Ipv4Addr::new(1, 1, 1, 1), std::net::Ipv4Addr::new(8, 8, 8, 8)];
+/// A Wi-Fi that changes its channel is gone for some seconds, and then the phone joins it again.
+const CHANNEL_SETTLES: Duration = seconds(8);
+const CHANNEL_LIMIT: Duration = seconds(90);
+/// How long one router keeps the channel that the app gave it, or a worse one is left alone.
+const CHANNEL_REST: Duration = Duration::from_secs(7 * 24 * 3600);
+/// How long to look whether a slow connection is faster after a restart. Each look costs 2 MB.
+const SLOW_LIMIT: Duration = seconds(30);
 /// So often in 24 hours the app restarts one router.
 const MAX_RESTARTS: usize = 2;
 /// So often in 24 hours it signs in without getting in. Some routers lock after 5.
@@ -249,6 +256,7 @@ pub enum Job<'a> {
     Look,
     Reconnect,
     Dns(router::Dns<'a>),
+    Channel(router::Channel<'a>),
 }
 
 /// What became of it.
@@ -257,7 +265,52 @@ pub enum Did {
     /// How the line is, as `router::look_inside` says it.
     Told(Value),
     Line(Again),
-    Dns(DnsEnd),
+    Dns(ChangeEnd),
+    Channel(ChangeEnd),
+}
+
+/// How good the phone's Wi-Fi is right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Quality {
+    pub channel: Option<u8>,
+    /// Of some pings to the router, in percent.
+    pub loss: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    /// None if nobody asked for it.
+    pub mbps: Option<f64>,
+}
+
+impl Quality {
+    /// Slow or dropping, with the numbers of A2's rule `wifi_crowded`. None if the router doesn't
+    /// answer to a ping at all: then nobody knows.
+    pub fn suffers(&self) -> Option<bool> {
+        self.loss.filter(|loss| *loss < 100.0)?;
+        Some(self.drops() || self.stumbles() || self.crawls())
+    }
+    fn drops(&self) -> bool {
+        self.loss.is_some_and(|loss| loss >= 10.0)
+    }
+    fn stumbles(&self) -> bool {
+        self.jitter_ms.is_some_and(|jitter| jitter > 30.0)
+    }
+    fn crawls(&self) -> bool {
+        self.mbps.is_some_and(|mbps| mbps < 5.0)
+    }
+
+    /// Whether what was bad before is at least a third better now, and nothing is worse. A little
+    /// more or less is only chance.
+    fn is_better_than(&self, before: &Quality) -> bool {
+        let pair = |one: fn(&Quality) -> Option<f64>| one(self).zip(one(before));
+        let (loss, jitter, speed) = (pair(|q| q.loss), pair(|q| q.jitter_ms), pair(|q| q.mbps));
+        let less = |both: Option<(f64, f64)>| both.is_some_and(|(now, then)| now <= then * 2.0 / 3.0);
+        let helped = before.drops() && less(loss)
+            || before.stumbles() && less(jitter)
+            || before.crawls() && less(speed.map(|(now, then)| (then, now)));
+        let worse = loss.is_none_or(|(now, then)| now > then + 5.0)
+            || jitter.is_some_and(|(now, then)| now > then + (then / 3.0).max(10.0))
+            || speed.is_some_and(|(now, then)| now < then * 2.0 / 3.0);
+        helped && !worse
+    }
 }
 
 /// Everything A3 reads from or does to the computer. Separate from the engine,
@@ -305,6 +358,14 @@ pub trait Computer {
     /// One look at whether that router is there.
     fn router_state(&self, _: &Known) -> RouterState {
         RouterState::Away
+    }
+    /// How good the Wi-Fi is. `speed`: also load something from the internet.
+    fn quality(&self, _speed: bool) -> Option<Quality> {
+        None
+    }
+    /// The channel of the Wi-Fi where the phone is now.
+    fn channel(&self) -> Option<u8> {
+        None
     }
     /// The number of the network where this is now, as `Known` has it.
     fn network_number(&self) -> Value {
@@ -635,8 +696,46 @@ pub const RECONNECT_LINE: &str = "reconnect_line";
 pub const ROUTER_DNS: &str = "router_dns";
 /// Puts the router's earlier DNS back.
 pub const ROUTER_DNS_BACK: &str = "router_dns_back";
+/// Another channel for the router's 2.4 GHz Wi-Fi, and the earlier one again.
+pub const WIFI_CHANNEL: &str = "wifi_channel";
+pub const WIFI_CHANNEL_BACK: &str = "wifi_channel_back";
 /// All that signs in to the router.
-pub const IN_ROUTER: [&str; 5] = [RESTART_ROUTER, LOOK_ROUTER, RECONNECT_LINE, ROUTER_DNS, ROUTER_DNS_BACK];
+pub const IN_ROUTER: [&str; 7] =
+    [RESTART_ROUTER, LOOK_ROUTER, RECONNECT_LINE, ROUTER_DNS, ROUTER_DNS_BACK, WIFI_CHANNEL, WIFI_CHANNEL_BACK];
+
+/// A setting of the router that the app can change, and how it goes back.
+struct Setting {
+    action: &'static str,
+    back: &'static str,
+    /// Where the details of the fix keep the old value and ours.
+    key: &'static str,
+    /// The step that puts it back, for A6.
+    what: &'static str,
+    /// How that can end: it's back, somebody else changed it, nobody knows.
+    ends: [&'static str; 3],
+}
+
+const SETTINGS: [Setting; 2] = [
+    Setting {
+        action: ROUTER_DNS,
+        back: ROUTER_DNS_BACK,
+        key: "dns",
+        what: "Put the earlier DNS servers back in the router",
+        ends: [DNS_BACK, DNS_OTHER, DNS_UNKNOWN],
+    },
+    Setting {
+        action: WIFI_CHANNEL,
+        back: WIFI_CHANNEL_BACK,
+        key: "channel",
+        what: "Put the earlier Wi-Fi channel back in the router",
+        ends: [CHANNEL_BACK, CHANNEL_OTHER, CHANNEL_UNKNOWN],
+    },
+];
+
+/// The action that puts back what this one changed in the router.
+pub fn way_back(action: &str) -> Option<&'static str> {
+    SETTINGS.iter().find(|setting| setting.action == action).map(|setting| setting.back)
+}
 
 fn is_in_router(fix: &Fix) -> bool {
     IN_ROUTER.contains(&fix.action.as_str())
@@ -646,6 +745,8 @@ fn is_in_router(fix: &Fix) -> bool {
 const RESTART_SECONDS: u32 = 180;
 /// And a reconnect.
 const LINE_SECONDS: u32 = 60;
+/// And another channel: only the Wi-Fi itself is gone.
+const CHANNEL_SECONDS: u32 = 30;
 
 /// One thing that A3 may do about a problem now.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -676,6 +777,7 @@ pub fn offers(os: Os, rule: &str, verdict: &Value, scan: &Value, blocked: Option
     let others = [
         (RECONNECT_LINE, LINE_SECONDS, can_reconnect(rule, scan) && blocked.is_none()),
         (ROUTER_DNS, RESTART_SECONDS, can_set_dns(rule, scan) && blocked.is_none()),
+        (WIFI_CHANNEL, CHANNEL_SECONDS, can_set_channel(rule, scan) && blocked.is_none()),
     ];
     let others = others.into_iter().filter(|(.., can)| allowed && *can).map(|(action, offline_s, _)| Offer {
         action,
@@ -701,17 +803,55 @@ fn can_set_dns(rule: &str, scan: &Value) -> bool {
         && router::can_set_dns(&scan["router"])
 }
 
+/// Whether another channel can help: the phone's own one is crowded, and its Wi-Fi suffers. Never
+/// a try for anything else. `had_channel` says whether it's too soon.
+fn can_set_channel(rule: &str, scan: &Value) -> bool {
+    rule == "wifi_crowded" && channels(scan).is_some() && router::can_set_channel(&scan["router"])
+}
+
+/// The channel that the phone is on, and the quieter one of 1, 6 and 11.
+fn channels(scan: &Value) -> Option<(u8, u8)> {
+    let wifi = &scan["wifi_connection"];
+    let number = |value: &Value| value.as_u64().and_then(|n| u8::try_from(n).ok());
+    let best = number(&scan["channel_recommendation"]["2.4ghz"]["recommended_channel"])?;
+    let ours = number(&wifi["channel"]).filter(|n| wifi["band"] == "2.4 GHz" && (1..=14).contains(n))?;
+    (router::CHANNELS.contains(&best) && best != ours).then_some((ours, best))
+}
+
+/// Whether the app has changed the channel of this check's router in the last 7 days.
+pub fn had_channel(cache: &Cache, scan: &Value) -> Result<bool, String> {
+    let now = SystemTime::now();
+    let nothing_happened =
+        |f: &Fix| [Trouble::Refused, Trouble::Stopped].iter().any(|t| f.details["reason"] == t.name());
+    Ok(cache.fixes(None, 200)?.iter().any(|f| {
+        f.action == WIFI_CHANNEL
+            && age(text(&f.details, "sent_at"), now).is_some_and(|age| age < CHANNEL_REST)
+            && !nothing_happened(f)
+            && is_about(f, scan)
+    }))
+}
+
+/// A2's cards for which a restart helps nothing, but what stands in the router can say why.
+const LOOK_FOR: [&str; 2] = ["device_cant_join", "drops_any"];
+
 /// Whether the app may sign in to this router to look how its line is. `blocked` as in `offers`.
 pub fn can_look(os: Os, verdict: &Value, scan: &Value, blocked: Option<&str>) -> bool {
-    can_restart(os, verdict, scan) && [None, Some("twice")].contains(&blocked) && router::can_look(&scan["router"])
+    (verdict["restart"] == true || LOOK_FOR.iter().any(|card| verdict["card"] == *card))
+        && may_enter(os, scan)
+        && [None, Some("twice")].contains(&blocked)
+        && router::can_look(&scan["router"])
 }
 
 /// Whether the app may restart this router for this problem: on the person's own Wi-Fi,
 /// that has a password, and a router that it knows. Says nothing about the limits.
 pub fn can_restart(os: Os, verdict: &Value, scan: &Value) -> bool {
+    verdict["restart"] == true && may_enter(os, scan)
+}
+
+/// Whether a password may be sent to this router from here.
+fn may_enter(os: Os, scan: &Value) -> bool {
     let phone = &scan["phone"];
     os == Os::Android
-        && verdict["restart"] == true
         && scan["router"]["supported"] == true
         && phone["checked"] == "wifi"
         && wifi_has_password(phone) != Some(false)
@@ -1090,10 +1230,13 @@ pub enum RestartStep {
     SigningIn,
     Restarting,
     Back,
+    /// No restart: its Wi-Fi goes to another channel.
+    Moving,
 }
 
 impl RestartStep {
-    pub const ALL: [RestartStep; 3] = [RestartStep::SigningIn, RestartStep::Restarting, RestartStep::Back];
+    pub const ALL: [RestartStep; 4] =
+        [RestartStep::SigningIn, RestartStep::Restarting, RestartStep::Back, RestartStep::Moving];
 
     /// For the page.
     pub fn name(self) -> &'static str {
@@ -1101,15 +1244,30 @@ impl RestartStep {
             RestartStep::SigningIn => "signing_in",
             RestartStep::Restarting => "restarting",
             RestartStep::Back => "back",
+            RestartStep::Moving => "moving",
         }
     }
 }
 
 /// How a restart can end that was sent, in the words that A6 keeps and A5 explains. One
 /// that wasn't sent ends with a word of `Trouble`, or with `CUT_OFF` too.
-pub const RESTART_ENDS: [&str; 8] = [SOLVED, WORKS, NO_INTERNET, NOT_BACK, OTHER_NETWORK, VPN_ON, STILL_ON, CUT_OFF];
+pub const RESTART_ENDS: [&str; 9] =
+    [SOLVED, WORKS, NO_INTERNET, STILL_SLOW, NOT_BACK, OTHER_NETWORK, VPN_ON, STILL_ON, CUT_OFF];
 /// The same for the other things in the router, besides those.
-pub const ROUTER_ENDS: [&str; 7] = [LOOKED, LINE_BACK, LINE_STILL_DOWN, DNS_BACK, DNS_LEFT, DNS_UNKNOWN, DNS_OTHER];
+pub const ROUTER_ENDS: [&str; 12] = [
+    LOOKED,
+    LINE_BACK,
+    LINE_STILL_DOWN,
+    DNS_BACK,
+    DNS_LEFT,
+    DNS_UNKNOWN,
+    DNS_OTHER,
+    CHANNEL_BETTER,
+    CHANNEL_BACK,
+    CHANNEL_LEFT,
+    CHANNEL_UNKNOWN,
+    CHANNEL_OTHER,
+];
 pub const LOOKED: &str = "looked";
 /// The line was ended and started, and the internet is back.
 pub const LINE_BACK: &str = "line_back";
@@ -1122,10 +1280,23 @@ pub const DNS_LEFT: &str = "dns_left";
 pub const DNS_UNKNOWN: &str = "dns_unknown";
 /// Somebody changed it again since, so it was left alone.
 pub const DNS_OTHER: &str = "dns_other";
+/// The Wi-Fi is better on the other channel.
+pub const CHANNEL_BETTER: &str = "channel_better";
+/// It isn't, and the earlier channel is back.
+pub const CHANNEL_BACK: &str = "channel_back";
+/// It isn't, or nobody knows, and the router still has the other channel.
+pub const CHANNEL_LEFT: &str = "channel_left";
+/// The router didn't say which one it has now.
+pub const CHANNEL_UNKNOWN: &str = "channel_unknown";
+pub const CHANNEL_OTHER: &str = "channel_other";
 pub const SOLVED: &str = "solved";
 /// It works again, but nobody knows whether the router was restarted at all.
 pub const WORKS: &str = "works";
 pub const NO_INTERNET: &str = "no_internet";
+/// The same for a problem that was never "no internet".
+pub const STILL_SLOW: &str = "still_slow";
+/// Those problems.
+const SLOW: [&str; 3] = ["throughput_critically_low", "gateway_high_latency", "wifi_crowded"];
 pub const NOT_BACK: &str = "not_back";
 pub const OTHER_NETWORK: &str = "other_network";
 pub const VPN_ON: &str = "vpn_on";
@@ -1378,8 +1549,8 @@ impl Engine<'_> {
         let mut try_it = self.sign_in(ROUTER_DNS, what, finding, known(scan), login, job, accepted)?;
         let end = match &try_it.did {
             Err(reason) => return Ok((Status::Failed, reason)),
-            Ok(Did::Dns(DnsEnd::Done { restarts })) => *restarts,
-            Ok(Did::Dns(DnsEnd::Back)) => {
+            Ok(Did::Dns(ChangeEnd::Done { restarts })) => *restarts,
+            Ok(Did::Dns(ChangeEnd::Back)) => {
                 self.end_restart(try_it.id, &mut try_it.details, Status::RolledBack, DNS_BACK);
                 return Ok((Status::RolledBack, DNS_BACK));
             }
@@ -1415,9 +1586,121 @@ impl Engine<'_> {
         })
     }
 
-    /// Puts the router's earlier DNS back, which a fix changed. Returns how that went:
-    /// `Fixed` if it's back.
-    pub fn put_back_dns(
+    /// Moves the router's 2.4 GHz Wi-Fi to the quieter channel of 1, 6 and 11, after a yes. Keeps it
+    /// only if the Wi-Fi is clearly better there. What was there is noted in A6 before
+    /// anything is sent.
+    pub fn wifi_channel(
+        &self,
+        finding: &Value,
+        scan: &Value,
+        login: &Login,
+        accepted: &dyn Fn(),
+    ) -> Result<(Status, &'static str), String> {
+        let Some((from, to)) = channels(scan).filter(|_| !had_channel(self.cache, scan).unwrap_or(true)) else {
+            return Ok((Status::Failed, Trouble::NotPossible.name()));
+        };
+        let _awake = Awake::new(self.pc);
+        (self.say)(Progress::Checking);
+        // To load something costs megabytes, so only if the speed is what was wrong.
+        let before = self.quality(scan["throughput"]["mbps"].as_f64().is_some_and(|mbps| mbps < 5.0));
+        let before = match before {
+            _ if (self.stop)() => return Ok((Status::Failed, CUT_OFF)),
+            Some(now) if now.channel.is_none_or(|channel| channel == from) => now,
+            _ => return Ok((Status::Failed, Trouble::Stopped.name())),
+        };
+        match before.suffers() {
+            None => return Ok((Status::Failed, Trouble::Stopped.name())),
+            Some(false) => return Ok((Status::AlreadyGone, SOLVED)),
+            Some(true) => {}
+        }
+        let job = Some(Job::Channel(Channel::Use { from, to }));
+        let what = "Change the channel of the router's Wi-Fi";
+        let mut try_it = self.sign_in(WIFI_CHANNEL, what, finding, known(scan), login, job, accepted)?;
+        let strange = match &try_it.did {
+            Err(reason) => return Ok((Status::Failed, reason)),
+            Ok(Did::Channel(ChangeEnd::Back)) => {
+                self.end_restart(try_it.id, &mut try_it.details, Status::RolledBack, CHANNEL_BACK);
+                return Ok((Status::RolledBack, CHANNEL_BACK));
+            }
+            Ok(did) => !matches!(did, Did::Channel(ChangeEnd::Done { .. })),
+        };
+        let end = match self.wifi_returns(&try_it.known, Some(to)) {
+            Err(why) => Some((Status::Unconfirmed, why)),
+            Ok(_) if strange => None,
+            // On another channel, or in its other band: nobody can tell whether ours is better.
+            Ok(Some(channel)) if channel != to => None,
+            Ok(_) => {
+                (self.say)(Progress::CheckingAgain);
+                let now = self.quality(before.mbps.is_some());
+                let better = now.is_some_and(|now| now.is_better_than(&before));
+                better.then_some((Status::Fixed, CHANNEL_BETTER))
+            }
+        };
+        let end = end.or((self.stop)().then_some((Status::Unconfirmed, CUT_OFF)));
+        if let Some((status, reason)) = end {
+            self.end_restart(try_it.id, &mut try_it.details, status, reason);
+            return Ok((status, reason));
+        }
+        // Noted first as "still in the router", so that there's a way back whatever comes.
+        self.end_restart(try_it.id, &mut try_it.details, Status::Unconfirmed, CHANNEL_LEFT);
+        let now = known_now(&try_it.known, self.pc);
+        let (back, reason) = self.back_to(try_it.id, finding, &try_it.details, &now, login, &|| {})?;
+        if back == Status::Fixed {
+            // What comes next needs the Wi-Fi again.
+            let _ = self.wifi_returns(&now, None);
+        }
+        Ok(match back {
+            Status::Fixed => (Status::NoHelp, CHANNEL_BACK),
+            _ if reason == CHANNEL_OTHER => (Status::NoHelp, CHANNEL_OTHER),
+            _ => (Status::Unconfirmed, CHANNEL_LEFT),
+        })
+    }
+
+    fn quality(&self, speed: bool) -> Option<Quality> {
+        self.unless_stopped(move |pc| pc.quality(speed)).flatten()
+    }
+
+    /// Waits until the phone is back on the Wi-Fi that is changing its channel, and returns the
+    /// channel where it is then. The error says why nothing can be said about it.
+    fn wifi_returns(&self, known: &Known, wanted: Option<u8>) -> Result<Option<u8>, &'static str> {
+        let pc = self.pc;
+        let start = pc.now().0;
+        let passed = || pc.now().0.saturating_duration_since(start);
+        // It gets a new number when it joins again.
+        let anywhere = Known { network: Value::Null, ..known.clone() };
+        let (mut hits, mut shown) = (0, None);
+        let mut show = |join: bool| {
+            if shown != Some(join) {
+                shown = Some(join);
+                (self.say)(Progress::Restart { step: RestartStep::Moving, since: passed().as_secs(), join });
+            }
+        };
+        show(false);
+        // Right after the change it's often still there for a moment.
+        self.nap(CHANNEL_SETTLES);
+        loop {
+            let state = self.state_of(&anywhere);
+            hits = if state == RouterState::Back { hits + 1 } else { 0 };
+            let late = passed() >= CHANNEL_LIMIT;
+            if (self.stop)() {
+                return Err(CUT_OFF);
+            }
+            if hits >= 2 {
+                let channel = self.unless_stopped(|pc| pc.channel()).flatten();
+                if late || wanted.is_none() || channel.is_none() || channel == wanted {
+                    return Ok(channel);
+                }
+            }
+            if hits == 0 && late {
+                return Err(unseen(state).unwrap_or(NOT_BACK));
+            }
+            show(unseen(state).is_some() && passed() >= JOIN_AFTER);
+            self.nap(BACK_EVERY);
+        }
+    }
+
+    /// Puts back what a fix changed in the router. Returns how that went: `Fixed` if it's back.
+    pub fn put_back_in_router(
         &self,
         id: i64,
         scan: &Value,
@@ -1425,7 +1708,7 @@ impl Engine<'_> {
         accepted: &dyn Fn(),
     ) -> Result<(Status, &'static str), String> {
         let past = self.cache.fixes(None, u32::MAX)?;
-        let fix = past.iter().find(|f| f.id == id && is_dns_left(f)).ok_or("There is no DNS to put back.")?;
+        let fix = past.iter().find(|f| f.id == id && is_left(f)).ok_or("There is nothing in a router to put back.")?;
         if !is_about(fix, scan) {
             return Ok((Status::Failed, Trouble::NotUnderstood.name()));
         }
@@ -1443,18 +1726,23 @@ impl Engine<'_> {
         login: &Login,
         accepted: &dyn Fn(),
     ) -> Result<(Status, &'static str), String> {
-        let (old, ours) = (details["dns"]["old"].clone(), details["dns"]["ours"].clone());
-        let job = Some(Job::Dns(Dns::Back { old: &old, ours: &ours }));
-        let what = "Put the earlier DNS servers back in the router";
-        let mut try_it = self.sign_in(ROUTER_DNS_BACK, what, finding, known.clone(), login, job, accepted)?;
+        let its = SETTINGS.iter().find(|setting| details[setting.key]["old"].is_object());
+        let its = its.ok_or("Nobody knows what was there before.")?;
+        let (old, ours) = (details[its.key]["old"].clone(), details[its.key]["ours"].clone());
+        let job = Some(match its.action {
+            WIFI_CHANNEL => Job::Channel(Channel::Back { old: &old, ours: &ours }),
+            _ => Job::Dns(Dns::Back { old: &old, ours: &ours }),
+        });
+        let mut try_it = self.sign_in(its.back, its.what, finding, known.clone(), login, job, accepted)?;
+        let [is_back, other, unknown] = its.ends;
         let (status, reason) = match try_it.did {
             Err(reason) => return Ok((Status::Failed, reason)),
-            Ok(Did::Dns(DnsEnd::Done { .. })) => (Status::Fixed, DNS_BACK),
-            Ok(Did::Dns(DnsEnd::Other)) => (Status::Failed, DNS_OTHER),
-            Ok(_) => (Status::Failed, DNS_UNKNOWN),
+            Ok(Did::Dns(ChangeEnd::Done { .. }) | Did::Channel(ChangeEnd::Done { .. })) => (Status::Fixed, is_back),
+            Ok(Did::Dns(ChangeEnd::Other) | Did::Channel(ChangeEnd::Other)) => (Status::Failed, other),
+            Ok(_) => (Status::Failed, unknown),
         };
         self.end_restart(try_it.id, &mut try_it.details, status, reason);
-        if [DNS_BACK, DNS_OTHER].contains(&reason) {
+        if reason != unknown {
             let mut details = details.clone();
             details["reason"] = json!(reason);
             self.cache.finish_fix(id, UNDONE, &details)?;
@@ -1508,6 +1796,7 @@ impl Engine<'_> {
         // Noted first: if nothing comes back, or the app ends, it was a try all the same.
         let signs_in = || !(self.stop)() && note(&[("login_at", json!(now_utc()))]);
         let only_looks = matches!(job, Some(Job::Look));
+        let key = if matches!(job, Some(Job::Channel(_))) { "channel" } else { "dns" };
         let signed_in = |kept: &Value| {
             let_in.set(true);
             if (self.stop)() {
@@ -1518,7 +1807,7 @@ impl Engine<'_> {
                 return note(&[("let_in", json!(true))]);
             }
             let sends = [("let_in", json!(true)), ("phase", json!("sending")), ("sent_at", json!(now_utc()))];
-            let keeps = (!kept.is_null()).then(|| ("dns", kept.clone()));
+            let keeps = (!kept.is_null()).then(|| (key, kept.clone()));
             note(&sends.into_iter().chain(keeps).collect::<Vec<_>>())
         };
         let did = match &job {
@@ -1613,6 +1902,8 @@ impl Engine<'_> {
         let start = self.pc.now().0;
         let (mut status, mut reason) = if fix.action == RECONNECT_LINE && details["restarted"] != true {
             self.line_again(&finding, &known)
+        } else if fix.action == WIFI_CHANNEL {
+            self.channel_again(&known)
         } else {
             self.watch_restart(fix.id, &finding, &known, &mut details, start, since, true)
         };
@@ -1622,6 +1913,19 @@ impl Engine<'_> {
         }
         self.end_restart(fix.id, &mut details, status, reason);
         (status, reason)
+    }
+
+    /// After a change of the channel that the end of the app cut off. How it was before, nobody
+    /// knows any more, so only a Wi-Fi that's good now counts as better.
+    fn channel_again(&self, known: &Known) -> (Status, &'static str) {
+        if let Err(why) = self.wifi_returns(known, None) {
+            return (Status::Unconfirmed, why);
+        }
+        match self.quality(true).and_then(|now| now.suffers()) {
+            _ if (self.stop)() => (Status::Unconfirmed, CUT_OFF),
+            Some(false) => (Status::Fixed, CHANNEL_BETTER),
+            _ => (Status::Unconfirmed, CHANNEL_LEFT),
+        }
     }
 
     fn end_restart(&self, id: i64, details: &mut Value, status: Status, reason: &str) {
@@ -1786,7 +2090,8 @@ impl Engine<'_> {
         }
 
         // ---- And the internet ----
-        let end = passed() + INTERNET_LIMIT;
+        let slow = SLOW.contains(&text(finding, "rule_id"));
+        let end = passed() + if slow { SLOW_LIMIT } else { INTERNET_LIMIT };
         loop {
             let mut state = look(&mut watch, RestartStep::Back, &anywhere);
             let gone_now = state == RouterState::Back && matches!(self.look_at(finding), Check::Gone);
@@ -1809,7 +2114,7 @@ impl Engine<'_> {
                     Some(why) => (Status::Unconfirmed, why),
                     // Nobody saw it go, so nobody knows whether it did.
                     None if !gone => (Status::Unconfirmed, CUT_OFF),
-                    None => (Status::NoHelp, NO_INTERNET),
+                    None => (Status::NoHelp, if slow { STILL_SLOW } else { NO_INTERNET }),
                 };
             }
             self.nap(INTERNET_EVERY);
@@ -2004,8 +2309,8 @@ impl Engine<'_> {
             Some(id) => past.iter().find(|f| f.id == id).ok_or_else(|| format!("There is no fix number {id}."))?,
             None => past.iter().find(|f| can_undo(f)).ok_or("There is no fix to undo.")?,
         };
-        // What is in the router needs its password: `put_back_dns`.
-        if !can_undo(fix) || is_dns_left(fix) {
+        // What is in the router needs its password: `put_back_in_router`.
+        if !can_undo(fix) || is_left(fix) {
             return Err(format!(
                 "Fix {} left no changed settings behind ({}), so there's nothing to undo.",
                 fix.id, fix.status
@@ -2120,7 +2425,7 @@ impl Engine<'_> {
 
 /// Whether an earlier fix left settings behind that can be put back.
 pub fn can_undo(fix: &Fix) -> bool {
-    is_dns_left(fix) || IN_PLACE.contains(&fix.status.as_str()) && !changes_of(fix).is_empty()
+    is_left(fix) || IN_PLACE.contains(&fix.status.as_str()) && !changes_of(fix).is_empty()
 }
 
 /// The numbers of the fixes that can be undone, newest first.
@@ -2167,9 +2472,10 @@ fn known_now(known: &Known, pc: &dyn Computer) -> Known {
     Known { network: pc.network_number(), ..known.clone() }
 }
 
-/// Whether the app's DNS may still be in the router, and what was there before is known.
-fn is_dns_left(fix: &Fix) -> bool {
-    fix.action == ROUTER_DNS && IN_PLACE.contains(&fix.status.as_str()) && fix.details["dns"]["old"].is_object()
+/// Whether the app's setting may still be in the router, and what was there before is known.
+fn is_left(fix: &Fix) -> bool {
+    let its = SETTINGS.iter().find(|setting| setting.action == fix.action);
+    IN_PLACE.contains(&fix.status.as_str()) && its.is_some_and(|its| fix.details[its.key]["old"].is_object())
 }
 
 /// Why nothing can be said about the router from there, if so.
@@ -2243,10 +2549,10 @@ fn is_about(restart: &Fix, scan: &Value) -> bool {
     a.len() == 4 && b.len() == 4 && a[..2] == b[..2] && either(2) && either(3)
 }
 
-/// Whether another DNS that this fix left in a router can be put back now: the check `scan` was
+/// Whether the setting that this fix left in a router can be put back now: the check `scan` was
 /// about that router.
 pub fn can_put_back(fix: &Fix, scan: &Value) -> bool {
-    is_dns_left(fix) && scan["phone"]["checked"] == "wifi" && is_about(fix, scan)
+    is_left(fix) && scan["phone"]["checked"] == "wifi" && is_about(fix, scan)
 }
 
 /// Whether the router was told to restart by it.
@@ -2330,7 +2636,7 @@ pub fn cut_off_restart(cache: &Cache) -> Result<Option<CutOff>, String> {
         let sent = details["phase"] != SIGNING_IN;
         let young = age(text(&details, "sent_at"), SystemTime::now()).is_some_and(|age| age < TOO_OLD);
         // Newest first, and only one can be going on.
-        if sent && young && found.is_none() && f.action != ROUTER_DNS_BACK {
+        if sent && young && found.is_none() && !SETTINGS.iter().any(|setting| setting.back == f.action) {
             found = Some(CutOff::Watchable(Box::new(f)));
             continue;
         }
@@ -3088,6 +3394,9 @@ mod tests {
         /// The DNS servers that answer.
         dns: &'static [&'static str],
         number: Cell<&'static str>,
+        /// How good the Wi-Fi is, one time after the other, and its channel.
+        quality: RefCell<Vec<Quality>>,
+        on_channel: Cell<u8>,
     }
 
     const SECRET: &str = "Zq7!geheim";
@@ -3111,6 +3420,8 @@ mod tests {
                 does: RefCell::new(vec![]),
                 dns: &["1.1.1.1", "8.8.8.8"],
                 number: Cell::new("7"),
+                quality: RefCell::new(vec![]),
+                on_channel: Cell::new(4),
             }
         }
         fn second(&self) -> u64 {
@@ -3152,6 +3463,15 @@ mod tests {
         fn network_number(&self) -> Value {
             json!(self.number.get())
         }
+        fn quality(&self, speed: bool) -> Option<Quality> {
+            let mut all = self.quality.borrow_mut();
+            let now = (!all.is_empty()).then(|| all.remove(0))?;
+            let mbps = now.mbps.filter(|_| speed);
+            Some(Quality { channel: now.channel.or(Some(self.on_channel.get())), mbps, ..now })
+        }
+        fn channel(&self) -> Option<u8> {
+            Some(self.on_channel.get())
+        }
         fn in_router(
             &self,
             known: &Known,
@@ -3171,6 +3491,8 @@ mod tests {
                 return Err(trouble);
             }
             let kept = json!({"old": {"DNSServers": "10.0.0.1"}, "ours": {"DNSServers": "1.1.1.1,8.8.8.8"}});
+            let channels = json!({"old": {"adv_channel": "0"}, "ours": {"adv_channel": "11"}});
+            let key = if matches!(job, Job::Channel(_)) { "channel" } else { "dns" };
             let (name, kept) = match job {
                 Job::Look => ("look", Value::Null),
                 Job::Reconnect => ("line", Value::Null),
@@ -3182,18 +3504,30 @@ mod tests {
                     assert_eq!((&kept["old"], &kept["ours"]), (*old, *ours));
                     ("dns back", kept)
                 }
+                Job::Channel(Channel::Use { from, to }) => {
+                    assert_eq!((*from, *to), (4, 11));
+                    ("channel", channels)
+                }
+                Job::Channel(Channel::Back { old, ours }) => {
+                    assert_eq!((&channels["old"], &channels["ours"]), (*old, *ours));
+                    ("channel back", channels)
+                }
             };
             if !signed_in(&kept) {
                 return Err(Trouble::Stopped);
             }
             let noted = self.cache.fixes(None, 1).unwrap().remove(0);
-            assert_eq!(noted.details["dns"], kept, "A6 knows before it's sent");
+            assert_eq!(noted.details[key], kept, "A6 knows before it's sent");
             assert_eq!(noted.details["sent_at"].is_string(), name != "look");
             self.log.borrow_mut().push(name.into());
             self.die(name);
             self.sent_at.set(Some(self.passed.get()));
-            if matches!(does, Ok(Did::Dns(DnsEnd::Done { restarts: true }))) {
+            if matches!(does, Ok(Did::Dns(ChangeEnd::Done { restarts: true }))) {
                 self.number.set("8"); // It joins again after the restart.
+            }
+            if does == Ok(Did::Channel(ChangeEnd::Done { restarts: false })) {
+                self.number.set(if name == "channel" { "8" } else { "9" });
+                self.on_channel.set(if name == "channel" { 11 } else { 4 });
             }
             does
         }
@@ -3276,6 +3610,14 @@ mod tests {
     /// Restarts it, and returns how it ended, how often the password was accepted, and
     /// the steps that were told: "restarting", "back join" and so on.
     fn restart(pc: &Restarting, cache: &Cache) -> (Result<(Status, &'static str), String>, usize, Vec<String>) {
+        restart_for("internet_unreachable", pc, cache)
+    }
+
+    fn restart_for(
+        rule: &str,
+        pc: &Restarting,
+        cache: &Cache,
+    ) -> (Result<(Status, &'static str), String>, usize, Vec<String>) {
         let (accepted, steps) = (Cell::new(0), RefCell::new(vec![]));
         let say = |progress: Progress| {
             if let Progress::Restart { step, join, .. } = progress {
@@ -3284,13 +3626,25 @@ mod tests {
         };
         let engine = Engine { pc, cache, ask: &|_| panic!("the manager asks"), say: &say, stop: &|| false };
         let login = Login { username: "admin".into(), password: SECRET.into(), saved_for: None };
-        let down = finding("internet_unreachable", "internet", "not-fixable");
+        let down = finding(rule, "internet", "not-fixable");
         let end = engine.restart_router(&down, &at_home(), &login, &|| accepted.set(accepted.get() + 1));
         assert_eq!(pc.count("awake"), pc.count("asleep"), "the screen may go off again");
         (end, accepted.get(), steps.into_inner())
     }
 
     use RouterState::{Away, Back, Elsewhere, Silent, Vpn};
+
+    /// At home with a crowded channel.
+    fn crowded() -> Value {
+        let mut scan = at_home();
+        scan["wifi_connection"] = json!({"band": "2.4 GHz", "channel": 4});
+        scan["channel_recommendation"] = json!({"2.4ghz": {"recommended_channel": 11}});
+        scan
+    }
+
+    fn quality(loss: f64, jitter: f64) -> Quality {
+        Quality { loss: Some(loss), jitter_ms: Some(jitter), ..Default::default() }
+    }
 
     /// Does one job in the pretend router, and returns how it ended and what was done.
     fn job(pc: &Restarting, cache: &Cache, action: &str) -> ((Status, &'static str), Vec<String>) {
@@ -3302,6 +3656,7 @@ mod tests {
         let end = match action {
             RECONNECT_LINE => engine.reconnect_line(&down, &home, &login, &yes),
             ROUTER_DNS => engine.router_dns(&down, &home, &login, &yes),
+            WIFI_CHANNEL => engine.wifi_channel(&finding("wifi_crowded", "wifi", FIX_NONE), &crowded(), &login, &yes),
             LOOK_ROUTER => engine.look_router(&down, &home, &login, &yes).map(|told| match told {
                 Ok(told) => {
                     assert_eq!(told["line"], "up");
@@ -3309,7 +3664,7 @@ mod tests {
                 }
                 Err(why) => (Status::Failed, why),
             }),
-            id => engine.put_back_dns(id.parse().unwrap(), &home, &login, &yes),
+            id => engine.put_back_in_router(id.parse().unwrap(), &home, &login, &yes),
         };
         assert_eq!(pc.count("awake"), pc.count("asleep"), "the screen may go off again");
         let log: Vec<String> =
@@ -3373,7 +3728,7 @@ mod tests {
 
     #[test]
     fn another_dns_in_the_router() {
-        let done = |restarts| Ok(Did::Dns(DnsEnd::Done { restarts }));
+        let done = |restarts| Ok(Did::Dns(ChangeEnd::Done { restarts }));
         type Case = (&'static str, Vec<Result<Did, Trouble>>, u64, RouterState, (Status, &'static str), bool);
         let cases: Vec<Case> = vec![
             ("it helps", vec![done(true)], 100, Silent, (Status::Fixed, SOLVED), true),
@@ -3388,7 +3743,7 @@ mod tests {
             ),
             (
                 "and somebody else changed it",
-                vec![done(true), Ok(Did::Dns(DnsEnd::Other))],
+                vec![done(true), Ok(Did::Dns(ChangeEnd::Other))],
                 9999,
                 Silent,
                 (Status::NoHelp, DNS_OTHER),
@@ -3396,13 +3751,20 @@ mod tests {
             ),
             (
                 "the router answers oddly",
-                vec![Ok(Did::Dns(DnsEnd::Back))],
+                vec![Ok(Did::Dns(ChangeEnd::Back))],
                 0,
                 Back,
                 (Status::RolledBack, DNS_BACK),
                 false,
             ),
-            ("and nobody knows", vec![Ok(Did::Dns(DnsEnd::Unknown))], 0, Back, (Status::UndoFailed, DNS_UNKNOWN), true),
+            (
+                "and nobody knows",
+                vec![Ok(Did::Dns(ChangeEnd::Unknown))],
+                0,
+                Back,
+                (Status::UndoFailed, DNS_UNKNOWN),
+                true,
+            ),
             ("the phone joins again", vec![done(false)], 40, Back, (Status::Fixed, SOLVED), true),
             ("it doesn't join", vec![done(false), done(false)], 9999, Back, (Status::NoHelp, DNS_BACK), false),
             ("another Wi-Fi", vec![done(true)], 0, Elsewhere, (Status::Unconfirmed, OTHER_NETWORK), true),
@@ -3453,6 +3815,142 @@ mod tests {
         });
     }
 
+    #[test]
+    fn another_channel_for_the_wifi() {
+        let done = || Ok(Did::Channel(ChangeEnd::Done { restarts: false }));
+        let says = |end| Ok(Did::Channel(end));
+        let gone = |second: u64| if (3..30).contains(&second) { Away } else { Back };
+        let (bad, good) = (quality(20.0, 50.0), quality(0.0, 8.0));
+        type States = fn(u64) -> RouterState;
+        type Case = (&'static str, Vec<Result<Did, Trouble>>, Vec<Quality>, States, (Status, &'static str), bool);
+        let cases: Vec<Case> = vec![
+            ("it helps", vec![done()], vec![bad, good], gone, (Status::Fixed, CHANNEL_BETTER), true),
+            ("the Wi-Fi never went", vec![done()], vec![bad, good], |_| Back, (Status::Fixed, CHANNEL_BETTER), true),
+            ("it doesn't", vec![done(), done()], vec![bad, bad], gone, (Status::NoHelp, CHANNEL_BACK), false),
+            (
+                "a little better is chance",
+                vec![done(), done()],
+                vec![bad, quality(15.0, 45.0)],
+                gone,
+                (Status::NoHelp, CHANNEL_BACK),
+                false,
+            ),
+            (
+                "one thing better and another worse",
+                vec![done(), done()],
+                vec![quality(20.0, 10.0), quality(0.0, 60.0)],
+                gone,
+                (Status::NoHelp, CHANNEL_BACK),
+                false,
+            ),
+            (
+                "and can't be put back",
+                vec![done(), Err(Trouble::NoAnswer)],
+                vec![bad, bad],
+                gone,
+                (Status::Unconfirmed, CHANNEL_LEFT),
+                true,
+            ),
+            (
+                "and somebody else changed it",
+                vec![done(), says(ChangeEnd::Other)],
+                vec![bad, bad],
+                gone,
+                (Status::NoHelp, CHANNEL_OTHER),
+                false,
+            ),
+            (
+                "the phone comes back on another channel",
+                vec![says(ChangeEnd::Unknown), done()],
+                vec![bad],
+                gone,
+                (Status::NoHelp, CHANNEL_BACK),
+                false,
+            ),
+            (
+                "the router answers oddly",
+                vec![says(ChangeEnd::Back)],
+                vec![bad],
+                |_| Back,
+                (Status::RolledBack, CHANNEL_BACK),
+                false,
+            ),
+            (
+                "the phone doesn't come back",
+                vec![done()],
+                vec![bad],
+                |s| if s < 3 { Back } else { Away },
+                (Status::Unconfirmed, OTHER_NETWORK),
+                true,
+            ),
+            (
+                "nor does the Wi-Fi",
+                vec![done()],
+                vec![bad],
+                |s| if s < 3 { Back } else { Silent },
+                (Status::Unconfirmed, NOT_BACK),
+                true,
+            ),
+            ("refused", vec![Err(Trouble::Refused)], vec![bad], |_| Back, (Status::Failed, "refused"), false),
+        ];
+        for (n, (name, does, its, states, end, can_go_back)) in cases.into_iter().enumerate() {
+            with_cache(&format!("channel{n}"), |cache| {
+                let fake = Restarting::new(cache, states);
+                let pc = Restarting { does: RefCell::new(does), quality: RefCell::new(its), ..fake };
+                let (ended, log) = job(&pc, cache, WIFI_CHANNEL);
+                assert_eq!(ended, end, "{name}: {log:?}");
+                assert!(pc.does.borrow().is_empty() && pc.quality.borrow().is_empty(), "{name}: {log:?}");
+                assert!(pc.count("channel") <= 1 && pc.count("login") <= 2, "{name}: {log:?}");
+                let fixes = cache.fixes(None, 9).unwrap();
+                let its = fixes.iter().find(|f| f.action == WIFI_CHANNEL).unwrap();
+                assert_eq!(
+                    (can_undo(its), undoable(cache).unwrap().len()),
+                    (can_go_back, can_go_back.into()),
+                    "{name}"
+                );
+                // No restart, so it doesn't count as one. And not again so soon, unless nothing was changed.
+                assert!(!has_restarted(its));
+                assert_eq!(had_channel(cache, &crowded()).unwrap(), name != "refused", "{name}");
+                if name != "refused" {
+                    let again = Restarting::new(cache, |_| Back);
+                    assert_eq!(job(&again, cache, WIFI_CHANNEL), ((Status::Failed, "not_possible"), vec![]), "{name}");
+                }
+                if !can_go_back {
+                    return;
+                }
+                let engine = Engine { pc: &pc, cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
+                assert!(engine.undo_if(None, &|_| panic!("nothing to show")).is_err());
+                let again = Restarting { does: RefCell::new(vec![done()]), ..Restarting::new(cache, |_| Back) };
+                let (ended, log) = job(&again, cache, &its.id.to_string());
+                let expected = ((Status::Fixed, CHANNEL_BACK), vec!["login".to_string(), "channel back".into()]);
+                assert_eq!((ended, log), expected, "{name}");
+                assert!(undoable(cache).unwrap().is_empty(), "{name}");
+            });
+        }
+        with_cache("no_channel", |cache| {
+            let with =
+                |its: Vec<Quality>| Restarting { quality: RefCell::new(its), ..Restarting::new(cache, |_| Back) };
+            // Nobody signs in: it's fine now, the router answers no ping, nobody knows, or the phone
+            // is on another channel than in the check.
+            let other = Quality { channel: Some(36), ..bad };
+            for (its, end) in [
+                (vec![good], (Status::AlreadyGone, SOLVED)),
+                (vec![quality(100.0, 0.0)], (Status::Failed, "stopped")),
+                (vec![], (Status::Failed, "stopped")),
+                (vec![other], (Status::Failed, "stopped")),
+            ] {
+                assert_eq!(job(&with(its), cache, WIFI_CHANNEL), (end, vec![]));
+            }
+            assert!(cache.fixes(None, 9).unwrap().is_empty());
+        });
+        // The speed counts only if it was what was wrong.
+        let slow = |mbps| Quality { mbps: Some(mbps), ..quality(0.0, 5.0) };
+        assert!(slow(6.0).is_better_than(&slow(2.0)) && !slow(2.5).is_better_than(&slow(2.0)));
+        assert!(!quality(0.0, 5.0).is_better_than(&slow(2.0)), "nobody has measured it");
+        assert!(!Quality { mbps: Some(1.0), ..good }.is_better_than(&Quality { mbps: Some(9.0), ..bad }));
+        assert!(!quality(100.0, 0.0).is_better_than(&bad) && !Quality::default().is_better_than(&bad));
+    }
+
     /// Android ends the app right after it was sent.
     #[test]
     fn a_job_that_was_cut_off_is_never_sent_again() {
@@ -3460,6 +3958,8 @@ mod tests {
             (RECONNECT_LINE, "line", 0, Some((Status::Fixed, LINE_BACK))),
             (ROUTER_DNS, "dns", 0, Some((Status::Fixed, SOLVED))),
             (ROUTER_DNS, "dns", 9999, Some((Status::Unconfirmed, DNS_LEFT))),
+            (WIFI_CHANNEL, "channel", 0, Some((Status::Fixed, CHANNEL_BETTER))),
+            (WIFI_CHANNEL, "channel", 9999, Some((Status::Unconfirmed, CHANNEL_LEFT))),
             (LOOK_ROUTER, "look", 0, None),
         ]
         .into_iter()
@@ -3468,6 +3968,7 @@ mod tests {
             with_cache(&format!("cut{n}"), |cache| {
                 let does = vec![Ok(Did::Line(Again::Line))];
                 let pc = Restarting { dies: Some(dies), does: RefCell::new(does), ..Restarting::new(cache, ordinary) };
+                pc.quality.replace(vec![quality(20.0, 50.0)]);
                 let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&pc, cache, action)));
                 assert!(died.is_err());
                 let found = cut_off_restart(cache).unwrap().unwrap();
@@ -3478,10 +3979,11 @@ mod tests {
                 let CutOff::Watchable(fix) = found else { panic!("{action}") };
                 let later = Restarting { solved_at, ..Restarting::new(cache, ordinary) };
                 later.sent_at.set(Some(Duration::ZERO));
+                later.quality.replace(vec![quality(if solved_at == 0 { 0.0 } else { 20.0 }, 10.0)]);
                 let engine = Engine { pc: &later, cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
                 assert_eq!(engine.resume_restart(&fix), end, "{action}");
                 assert_eq!(later.count("login"), 0);
-                assert_eq!(undoable(cache).unwrap().len(), usize::from(action == ROUTER_DNS));
+                assert_eq!(undoable(cache).unwrap().len(), usize::from([ROUTER_DNS, WIFI_CHANNEL].contains(&action)));
                 assert!(cut_off_restart(cache).unwrap().is_none());
             });
         }
@@ -3520,6 +4022,33 @@ mod tests {
         ] {
             assert_eq!(names(names_fail, &scan, None), [""; 0]);
             assert!(!can_look(Os::Android, &verdict, &scan, None));
+        }
+        // Another channel only for a crowded one, where the phone and the router both fit.
+        let crowd = |changes: &[(&str, Value)]| {
+            let mut scan = crowded();
+            changes.iter().for_each(|(path, v)| *scan.pointer_mut(path).unwrap() = v.clone());
+            names("wifi_crowded", &scan, None)
+        };
+        assert_eq!(crowd(&[]), [RESTART_ROUTER, WIFI_CHANNEL]);
+        for rule in ["internet_unreachable", "dns_not_resolving", "throughput_critically_low", "wifi_weak_signal"] {
+            assert!(!names(rule, &crowded(), None).contains(&WIFI_CHANNEL), "{rule}");
+        }
+        for change in [
+            ("/wifi_connection/band", json!("5 GHz")),
+            ("/wifi_connection/channel", json!(11)),
+            ("/wifi_connection/channel", Value::Null),
+            ("/channel_recommendation/2.4ghz/recommended_channel", json!(13)),
+            ("/channel_recommendation/2.4ghz/recommended_channel", Value::Null),
+            ("/router/family", json!("tplink_rpm")),
+        ] {
+            assert_eq!(crowd(&[change]), [RESTART_ROUTER]);
+        }
+        assert_eq!(names("wifi_crowded", &crowded(), Some("twice")), [""; 0]);
+        for card in LOOK_FOR {
+            let verdict = json!({"card": card, "restart": false});
+            assert!(can_look(Os::Android, &verdict, &with(&[]), None), "{card}");
+            assert!(!can_look(Os::Android, &verdict, &with(&[("/phone/vpn", json!(true))]), None), "{card}");
+            assert!(offers(Os::Android, "verdict", &verdict, &with(&[]), None).is_empty(), "{card}");
         }
         for (blocked, can) in [
             (None, true),
@@ -3889,6 +4418,23 @@ mod tests {
         }
     }
 
+    /// The internet works, but slowly. Each look costs megabytes, so there are only a few.
+    #[test]
+    fn a_restart_for_a_slow_connection() {
+        for (n, rule) in SLOW.into_iter().enumerate() {
+            with_cache(&format!("slow{n}"), |cache| {
+                let pc = Restarting::new(cache, ordinary);
+                assert_eq!(restart_for(rule, &pc, cache).0, Ok((Status::Fixed, SOLVED)), "{rule}");
+                let pc = Restarting { solved_at: 9999, ..Restarting::new(cache, ordinary) };
+                assert_eq!(restart_for(rule, &pc, cache).0, Ok((Status::NoHelp, STILL_SLOW)), "{rule}");
+                assert!((78..125).contains(&pc.second()), "{}", pc.second());
+                // The same limit as for every other problem.
+                assert_eq!(blocked(cache, &at_home()).unwrap(), Some("twice"));
+                assert!(offers(Os::Android, rule, &json!({"restart": true}), &at_home(), Some("twice")).is_empty());
+            });
+        }
+    }
+
     /// Whatever the router, the phone and its clock do: one restart, an end in time, and no
     /// end that says more than the last looks have shown.
     #[test]
@@ -3950,8 +4496,8 @@ mod tests {
             }
             assert_eq!(
                 ends.len(),
-                RESTART_ENDS.len() - 1,
-                "all but WORKS, which is for an app that was closed: {ends:?}"
+                RESTART_ENDS.len() - 2,
+                "all but WORKS, which is for an app that was closed, and STILL_SLOW: {ends:?}"
             );
         });
     }
