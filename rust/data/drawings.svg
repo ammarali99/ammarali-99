@@ -19,8 +19,8 @@
 <symbol id="do-lights" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
   <rect x="8" y="66" width="144" height="44" rx="11"/><path d="M24 66L14 28M136 66l10-38"/>
   <path d="M46 28c16-22 52-22 68 0-16 22-52 22-68 0z"/><circle cx="80" cy="28" r="7"/>
-  <circle cx="38" cy="93" r="5"/><circle cx="66" cy="93" r="5"/><circle cx="94" cy="93" r="5"/><circle cx="122" cy="93" r="5"/>
-  <path d="M38 81v-3M29 84l-2-2M47 84l2-2M66 81v-3M57 84l-2-2M75 84l2-2M94 81v-3M85 84l-2-2M103 84l2-2M122 81v-3M113 84l-2-2M131 84l2-2"/></g></symbol>
+  <circle cx="35" cy="95" r="5"/><circle cx="65" cy="95" r="5"/><circle cx="95" cy="95" r="5"/><circle cx="125" cy="95" r="5"/>
+  <path d="M35 82v-5M27 86l-3-4M43 86l3-4M65 82v-5M57 86l-3-4M73 86l3-4M95 82v-5M87 86l-3-4M103 86l3-4M125 82v-5M117 86l-3-4M133 86l3-4"/></g></symbol>
 <symbol id="do-los_light" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
   <rect x="8" y="6" width="68" height="88" rx="10"/><path d="M28 24h28M23 70h.01M38 70h.01M42 94v6c0 9 5 13 13 13h32"/>
   <circle cx="57" cy="70" r="9"/><path d="M57 70h.01M64 63l23-14"/>
@@ -35,9 +35,10 @@
   <path d="M43 57h14v16H43M117 57h-14v16h14M57 65c17 0 7 43 23 43s6-43 23-43"/>
   <path stroke-width="4" d="M74 36H51M60 27l-9 9 9 9M86 36h23M100 27l9 9-9 9"/></g></symbol>
 <symbol id="do-box_power" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="6" y="36" width="42" height="54" rx="9"/><path d="M48 46h11a17 17 0 0 1 0 34H48zM76 63c16 0 2 47 22 47h14c9 0 14-4 14-14"/>
-  <rect x="94" y="6" width="60" height="90" rx="10"/><path d="M108 80h.01M124 80h.01M140 80h.01"/>
-  <path stroke-width="4" d="M128 19l-14 22h20l-14 22"/></g></symbol>
+  <rect x="6" y="36" width="42" height="54" rx="9"/><circle cx="24" cy="54" r="4"/><circle cx="24" cy="72" r="4"/>
+  <path d="M28 54h30M28 72h30M58 43h6a20 20 0 0 1 0 40h-6zM84 63c12 0 2 47 20 47h10c8 0 12-4 12-14"/>
+  <rect x="98" y="6" width="56" height="90" rx="10"/><path d="M112 82h.01M126 82h.01M140 82h.01"/>
+  <path stroke-width="4" d="M129 18l-14 22h21l-14 24"/></g></symbol>
 <symbol id="do-wifi_button" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
   <path d="M68 72H18c-6 0-10-4-10-10V50c0-6 4-10 10-10h124c6 0 10 4 10 10v12c0 6-4 10-10 10H94M24 40L16 10M136 40l8-30M26 56h.01M40 56h.01"/>
   <path d="M61 18a27 27 0 0 1 38 0M69 27a16 16 0 0 1 22 0M80 34h.01"/>
@@ -57,10 +58,10 @@
   <path d="M80 15c5 0 6 5 6 10v9l20 13v7l-20-6v11l6 5v6l-12-4-12 4v-6l6-5V48l-20 6v-7l20-13v-9c0-5 1-10 6-10z"/>
   <rect x="62" y="82" width="36" height="20" rx="10"/><circle cx="72" cy="92" r="4"/></g></symbol>
 <symbol id="do-sim" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M58 62V14c0-6-4-10-10-10H16C10 4 6 8 6 14v92c0 6 4 10 10 10h32c6 0 10-4 10-10v-4M25 14h14"/>
-  <path d="M58 68h50v28H58"/><rect x="108" y="60" width="8" height="44" rx="4"/>
-  <path d="M74 6h20l12 12v28c0 3-2 5-5 5H74c-3 0-5-2-5-5V11c0-3 2-5 5-5z"/><path d="M79 26h17v15H79zM87.500 26v15"/>
-  <path stroke-width="4" d="M128 52V16M120 25l8-9 8 9M148 16v36M140 43l8 9 8-9"/></g></symbol>
+  <path d="M60 30V14c0-6-4-10-10-10H16C10 4 6 8 6 14v92c0 6 4 10 10 10h34c6 0 10-4 10-10V84M25 14h16"/>
+  <path d="M60 30h78M60 84h78"/><rect x="138" y="22" width="9" height="70" rx="4.500"/>
+  <path d="M74 40h42l10 10v19c0 3-2 5-5 5H74c-3 0-5-2-5-5V45c0-3 2-5 5-5z"/><path d="M80 50h20v14H80zM90 50v14"/>
+  <path stroke-width="4" d="M76 105h56M85 96l-9 9 9 9M123 96l9 9-9 9"/></g></symbol>
 <symbol id="do-phone_restart" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
   <rect x="10" y="4" width="68" height="112" rx="11"/><path d="M36 14h16"/>
   <path stroke-width="4" d="M63 49a21 21 0 1 0 3 14M66 38v13H53"/>
