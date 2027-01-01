@@ -215,7 +215,10 @@ pub const MODELS: [(&str, &str); 17] = [
         r"(?:Archer (?:A|AX|AXE|BE|C|D|GE|GX|MR|NX|VR|XR)\d{1,4}(?:HP|[UXv])?|TL-(?:ER|MR|R|W|WA|WDR|WPA|WR|XDR)\d{3,4}(?:AC|HP|N|ND|RE|VPN|X)?|Deco (?:BE|E|HX|M|P|PX|S|W|X|XE)\d{1,3}|T[DX]-W?\d{4}(?:B|N|ND)?|X[CNXZ]\d{3}(?:-G\d{1,2})?v?)(?:\s?[vV]\d{1,2}(?:\.\d)?)?",
     ),
     ("Mercusys", r"(?:MW|AC|MR|MF)\d{2,4}(?:BE|G|HP|R|RE|X)?"),
-    ("Huawei", r"(?:(?:HG|HS|EG|DG)\d{3,4}(?:[A-Za-z]\d?)?(?:-\d{1,2}T?)?|WS\d{3,4}|AX\d|B\d{3}[a-z]?(?:-\d{2,3})?|K\d{3}[a-z]?)"),
+    (
+        "Huawei",
+        r"(?:(?:HG|HS|EG|DG)\d{3,4}(?:[A-Za-z]\d?)?(?:-\d{1,2}T?)?|WS\d{3,4}|AX\d|B\d{3}[a-z]?(?:-\d{2,3})?|K\d{3}[a-z]?)",
+    ),
     ("ZTE", r"(?:(?:ZXHN )?[FH]\d{3,4}(?:[A-Z]|V\d)?|MF\d{3}[A-Z]?)"),
     ("FiberHome", r"(?:AN55\d{2}-\d{2}(?:-?[A-Z]{1,2}\d?)?|HG6\d{3}[A-Z]?\d?)"),
     ("Nokia", r"(?:G|XS)-\d{3,4}[A-Z]{1,2}-[A-Z]"),
