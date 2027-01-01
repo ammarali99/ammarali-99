@@ -75,6 +75,19 @@ impl Plays {
                 self.start_over();
                 plays[what].as_str().unwrap_or("done").to_string()
             }
+            "channel" | "channel_back" => {
+                locked(&self.log).push(what.into());
+                let word = plays[what].as_str().unwrap_or("done").to_string();
+                // The Wi-Fi moves, and is what the test says it is there.
+                if word == "done"
+                    && let Some(then) =
+                        facts["router_plays"].as_object_mut().and_then(|p| p.shift_remove(&format!("{what}_then")))
+                {
+                    merge(facts, then);
+                }
+                word
+            }
+            "quality" => plays["quality"].to_string(),
             "working_dns" => facts["found"]["internet"]["reachable"].to_string(),
             "answers" => {
                 let states = plays["states"].as_array().cloned().unwrap_or_default();

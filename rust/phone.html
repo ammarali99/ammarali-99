@@ -1451,7 +1451,7 @@ function restartOutcome(p, done) {
       : unsure || why === "stopped" ? [again, guide] // Trying the old result once more would only stop again.
         : BY_HAND.includes(why) ? [guide || again, why !== "still_on" && state.router_check && { label: t("rs_check"), click: () => go("router"), k: "router" }]
           : [guide || again, can && { label: t("try_again"), click: can.click, k: "retry" }];
-  return [...notes(), heading(unsure ? say(p.title) : t(["still_on", "no_internet"].includes(why) ? "no_luck" : "nothing_changed")), para(say(p.result.text)), blocked(p), big(first.label, first.click, first), next && second(next.label, next.click, next),
+  return [...notes(), heading(unsure ? say(p.title) : t(["still_on", "no_internet", "still_slow"].includes(why) ? "no_luck" : "nothing_changed")), para(say(p.result.text)), blocked(p), big(first.label, first.click, first), next && second(next.label, next.click, next),
     why === "no_password" && state.map && state.map.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }), link(t("close"), done), technical(why, "outcome")];
 }
 
