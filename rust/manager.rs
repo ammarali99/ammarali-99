@@ -833,7 +833,8 @@ impl Manager {
         let finding = finding.ok_or_else(|| format!("the latest check has no problem {finding_id}"))?;
         if again {
             let computer = self.machine.computer();
-            Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {}, stop: &|| false }.try_again(finding_id)?;
+            Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {}, stop: &|| false }
+                .try_again(finding_id)?;
         }
         let rule = finding["rule_id"].as_str().unwrap_or_default();
         let mut action = "";
@@ -986,7 +987,8 @@ impl Manager {
                 let cache = manager.cache()?;
                 let computer = manager.machine.computer();
                 let say = |progress: Progress| manager.say(&id, progress);
-                let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &say, stop: &|| false };
+                let engine =
+                    Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &say, stop: &|| false };
                 let (status, reason) = engine.resume_restart(&fix);
                 manager.after_restart(&cache, &id, &fix.details["gateway"], status, reason, lock)?;
                 Ok(true)
@@ -1120,7 +1122,8 @@ impl Manager {
         let mut result = self.machine.compare(a4_rollback::baseline(&cache, Some(scan_id))?);
         if put_back {
             let computer = self.machine.computer();
-            let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
+            let engine =
+                Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {}, stop: &|| false };
             let status = engine.restore(scan_id, &mut result.differences)?;
             *locked(&self.results) = json!({});
             self.report_again(&cache)?;

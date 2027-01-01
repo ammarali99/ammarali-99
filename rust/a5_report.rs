@@ -8,9 +8,11 @@
 //! rollbacks (A4) from A6, and saves the report there. It never talks to the
 //! other engines, and uses no internet: every text is a template in this file.
 //!
-//! VERSION: 0.6.0
+//! VERSION: 0.7.0
 //!
 //! CHANGELOG
+//! 0.7.0 -- The words of the auto fix run on a phone: its question, its steps, and how each of
+//!          them and the whole run ended.
 //! 0.6.0 -- Words for a finished fault that a person can share (`describe_case`): each field
 //!          in a sentence, so that it can be read before anything is sent. And the question
 //!          what helped. On a phone: the words for what AI1 suggests to try next, and for
@@ -48,7 +50,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.6.0";
+pub const VERSION: &str = "0.7.0";
 
 /// The same text in both languages.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -1868,6 +1870,182 @@ pub fn describe_advice(advice: &Value, card: &Value, verdict: &Value, rule: &str
     said
 }
 
+// ---- The auto fix run ----
+// The manager works through the steps and keeps only fixed words. These are the sentences for them.
+// None of them claims more than the app did: a line that came back by itself was repaired by nobody.
+
+/// One step of a run: what it is, what that means, and what is going on while it's done. `step` is a
+/// step of AI1's `ALONE`, or "ai" for the row that holds the picked ones.
+pub fn describe_run_step(step: &str, by_model: bool) -> Value {
+    let (text, about, now) = match step {
+        "ai" => (
+            if by_model {
+                t("AI fix", "إصلاح بالذكاء الاصطناعي")
+            } else {
+                t("Smart fix", "إصلاح ذكي")
+            },
+            t(
+                "The app picks what it can still do by itself, one step after the other.",
+                "يختار التطبيق ما يستطيع فعله بنفسه، خطوة بعد خطوة.",
+            ),
+            t("Choosing the next step...", "جارٍ اختيار الخطوة التالية..."),
+        ),
+        "do:restart_router" => (
+            describe_restart().button,
+            t(
+                "Everyone on this Wi-Fi is offline for about 3 minutes.",
+                "ينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق.",
+            ),
+            t("Restarting the router...", "جارٍ إعادة تشغيل الراوتر..."),
+        ),
+        "do:reconnect_line" => (
+            t("Connect the router to the internet again", "أعد اتصال الراوتر بالإنترنت"),
+            t(
+                "The router ends its internet connection and starts a new one. No setting is changed.",
+                "ينهي الراوتر اتصاله بالإنترنت ثم يبدأ اتصالاً جديداً. لا يتغير أي إعداد.",
+            ),
+            t("The router is connecting again...", "الراوتر يعيد الاتصال..."),
+        ),
+        "do:router_dns" => (
+            t("Give the router other name servers (DNS)", "ضع في الراوتر خوادم أسماء أخرى (DNS)"),
+            t(
+                "This changes one setting in the router. It can be put back.",
+                "يغيّر هذا إعداداً واحداً في الراوتر، ويمكن إرجاعه.",
+            ),
+            t("Changing the router's name servers...", "جارٍ تغيير خوادم الأسماء في الراوتر..."),
+        ),
+        "do:retest" => (
+            t("Let Android test this Wi-Fi again", "اجعل أندرويد يفحص هذه الشبكة من جديد"),
+            t("So that the phone uses the Wi-Fi again if it works.", "ليعود الهاتف إلى استخدام الواي فاي إن كان يعمل."),
+            t("Android is testing the Wi-Fi...", "يفحص أندرويد الشبكة..."),
+        ),
+        "check:full" => (
+            t("Check everything", "افحص كل شيء"),
+            t("The app looks at the whole way to the internet.", "ينظر التطبيق إلى الطريق كله حتى الإنترنت."),
+            t("Checking everything...", "جارٍ فحص كل شيء..."),
+        ),
+        "wait:router" => (
+            t("Wait until the router has started", "انتظر حتى يكتمل تشغيل الراوتر"),
+            t(
+                "The app looks every few seconds, for 4 minutes at most.",
+                "ينظر التطبيق كل بضع ثوانٍ، لمدة 4 دقائق على الأكثر.",
+            ),
+            t("Waiting for the router...", "بانتظار الراوتر..."),
+        ),
+        "wait:line" => (
+            t("Watch whether the internet comes back", "راقب إن كان الإنترنت سيعود"),
+            t("The app looks every 10 seconds, for 2 minutes.", "ينظر التطبيق كل 10 ثوانٍ، لمدة دقيقتين."),
+            t("Waiting for the internet...", "بانتظار الإنترنت..."),
+        ),
+        _ => return Value::Null,
+    };
+    json!({"text": text, "about": about, "now": now})
+}
+
+/// How a step ended. `state` is "yes", "no" or "skipped", and `reason` a word of the manager, or of
+/// `describe_restart_end` for a restart.
+pub fn describe_run_said(step: &str, state: &str, reason: &str) -> Option<Text> {
+    Some(match (state, reason) {
+        ("skipped", "without") => t("Left out, as you wanted.", "تُركت كما أردت."),
+        ("skipped", "not_sent") => t("The app was closed before this.", "أُغلق التطبيق قبل هذه الخطوة."),
+        ("skipped", "stopped") => t("You stopped it.", "أوقفتها أنت."),
+        ("skipped", _) => t("This wasn't needed.", "لم تكن هناك حاجة إليها."),
+        ("no", "still_restarting") => t(
+            "You stopped it. The router may still be restarting.",
+            "أوقفتها أنت. قد يكون الراوتر ما زال يعيد التشغيل.",
+        ),
+        ("no" | "yes", reason) if step == "do:restart_router" && !reason.is_empty() => describe_restart_end(reason),
+        ("yes", _) => match step {
+            "wait:line" => t("The internet came back by itself.", "عاد الإنترنت من نفسه."),
+            "wait:router" => t("The router has started, and it works again.", "اكتمل تشغيل الراوتر وعاد كل شيء للعمل."),
+            "check:full" => t("It works now.", "كل شيء يعمل الآن."),
+            _ => t("That solved it.", "هذا حل المشكلة."),
+        },
+        ("no", "back") => {
+            t("The router answers now, but the problem is still there.", "الراوتر يرد الآن، لكن المشكلة ما زالت موجودة.")
+        }
+        ("no", _) => match step {
+            "wait:line" => t("It didn't come back.", "لم يعد الإنترنت."),
+            "wait:router" => t("The router doesn't answer yet.", "الراوتر لا يرد بعد."),
+            "check:full" => t("The problem is still there.", "المشكلة ما زالت موجودة."),
+            _ => t("It didn't help.", "لم يفد ذلك."),
+        },
+        _ => return None,
+    })
+}
+
+/// How a run ended. `kind`: "solved", "only_you", "company", "stopped" or "cut_off". `word`: for
+/// "solved" the step that did it, for "company" whom to tell, otherwise why.
+pub fn describe_run_end(kind: &str, word: &str) -> Text {
+    match (kind, word) {
+        ("solved", "do:restart_router") => describe_restart_end("solved"),
+        ("solved", "wait:line") => {
+            t("The internet came back by itself. The app only watched.", "عاد الإنترنت من نفسه. التطبيق راقب فقط.")
+        }
+        ("solved", _) => t("The internet works again.", "عاد الإنترنت للعمل."),
+        ("only_you", _) => t(
+            "The app did everything it can by itself. The next step is yours.",
+            "فعل التطبيق كل ما يستطيع فعله بنفسه. الخطوة التالية عليك.",
+        ),
+        ("company", "mobile") => t(
+            "The app did everything it can by itself. Now only the mobile company can help.",
+            "فعل التطبيق كل ما يستطيع فعله بنفسه. الآن لا يساعدك إلا شركة الاتصالات.",
+        ),
+        ("company", _) => t(
+            "The app did everything it can by itself. Now only the internet company can help.",
+            "فعل التطبيق كل ما يستطيع فعله بنفسه. الآن لا يساعدك إلا شركة الإنترنت.",
+        ),
+        ("stopped", "still_restarting") => t(
+            "You stopped the auto fix. The router may still be restarting, so wait 3 minutes and check again.",
+            "أوقفت الإصلاح التلقائي. قد يكون الراوتر ما زال يعيد التشغيل، لذلك انتظر 3 دقائق ثم افحص مرة أخرى.",
+        ),
+        ("stopped", _) => t("You stopped the auto fix.", "أوقفت الإصلاح التلقائي."),
+        (_, "other_network") => t(
+            "It looks like the phone isn't on your Wi-Fi any more, so the app stopped. Join it and check again.",
+            "يبدو أن الهاتف لم يعد على شبكتك، لذلك توقف التطبيق. اتصل بها ثم افحص مرة أخرى.",
+        ),
+        (_, "vpn_on") => t(
+            "A VPN is on now, so the app can't see your router and stopped. Turn the VPN off and check again.",
+            "يوجد VPN يعمل الآن، لذلك لا يرى التطبيق الراوتر وتوقف. أطفئ الـ VPN ثم افحص مرة أخرى.",
+        ),
+        _ => t(
+            "The auto fix was interrupted. Check again to see how things are.",
+            "انقطع الإصلاح التلقائي. افحص مرة أخرى لترى النتيجة.",
+        ),
+    }
+}
+
+/// Why no run is offered: "wifi", "company", "done", or "you".
+pub fn describe_no_run(why: &str) -> Text {
+    match why {
+        "wifi" => t("The phone isn't on your Wi-Fi.", "الهاتف ليس على شبكتك."),
+        "company" => t("Only the internet company can repair this.", "لا يستطيع إصلاح هذا إلا شركة الإنترنت."),
+        "done" => t("There's nothing left that the app can do by itself.", "لم يبقَ شيء يستطيع التطبيق فعله بنفسه."),
+        _ => t("Only you can solve this one. Follow the steps.", "لا يقدر على حل هذه المشكلة غيرك. اتبع الخطوات."),
+    }
+}
+
+/// The question before a run. `restarts`: the router is restarted first, and that can be left out.
+pub fn describe_run_question(restarts: bool) -> Value {
+    let about = if restarts {
+        t(
+            "The app restarts your router, then checks everything, and watches whether the internet comes back. Everyone on \
+             this Wi-Fi will be offline for about 3 minutes. No setting is changed. You can stop it at any time.",
+            "يعيد التطبيق تشغيل الراوتر، ثم يفحص كل شيء ويراقب إن كان الإنترنت سيعود. سينقطع الإنترنت عن كل من يستخدم هذه \
+             الشبكة لحوالي 3 دقائق. لن يتغير أي إعداد. يمكنك إيقافه في أي وقت.",
+        )
+    } else {
+        t(
+            "The app checks everything and watches whether the internet comes back. This takes a few minutes, and nothing is \
+             changed. You can stop it at any time.",
+            "يفحص التطبيق كل شيء ويراقب إن كان الإنترنت سيعود. يستغرق ذلك بضع دقائق ولا يتغير أي شيء. يمكنك إيقافه في أي وقت.",
+        )
+    };
+    let without = restarts.then(|| t("Start without the restart", "ابدأ دون إعادة التشغيل"));
+    json!({"text": t("Start the auto fix?", "هل تريد بدء الإصلاح التلقائي؟"), "about": about,
+           "yes": t("Start", "ابدأ"), "without": without})
+}
+
 // ---- The report ----
 
 /// Everything a report is made of.
@@ -2796,6 +2974,49 @@ mod tests {
         assert!(!en.trim().is_empty() && ar.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c)), "{what}");
         assert!(!["computer", "cable", "keyboard", "fn "].iter().any(|w| en.contains(w)), "{what}: {en}");
         assert!(!["كمبيوتر", "كيبل", "لوحة المفاتيح"].iter().any(|w| ar.contains(w)), "{what}: {ar}");
+    }
+
+    #[test]
+    fn every_word_of_a_run_has_a_sentence() {
+        let steps = ["restart_router", "reconnect_line", "router_dns", "retest"].map(|step| format!("do:{step}"));
+        let others = ["ai", "check:full", "wait:router", "wait:line"].map(String::from);
+        for step in steps.iter().chain(&others) {
+            for by_model in [false, true] {
+                let its = describe_run_step(step, by_model);
+                for part in ["text", "about", "now"] {
+                    for_a_phone(&its[part], step);
+                }
+                let named = its["text"]["en"].as_str().unwrap().contains("AI");
+                assert_eq!(named, by_model && step == "ai", "only a model is called AI");
+            }
+            for state in ["yes", "no", "skipped"] {
+                for reason in ["", "without", "not_sent", "stopped", "still_restarting", "back", "no_internet"] {
+                    for_a_phone(&json!(describe_run_said(step, state, reason)), step);
+                }
+            }
+            assert!(describe_run_said(step, "now", "").is_none() && describe_run_said(step, "waiting", "").is_none());
+        }
+        assert!(describe_run_step("do:explode", false).is_null());
+        for kind in ["solved", "only_you", "company", "stopped", "cut_off"] {
+            for word in ["", "do:restart_router", "wait:line", "mobile", "still_restarting", "other_network", "vpn_on"]
+            {
+                for_a_phone(&json!(describe_run_end(kind, word)), kind);
+            }
+        }
+        for why in ["wifi", "company", "you", "done"] {
+            for_a_phone(&json!(describe_no_run(why)), why);
+        }
+        for restarts in [true, false] {
+            let question = describe_run_question(restarts);
+            for part in ["text", "about", "yes"] {
+                for_a_phone(&question[part], part);
+            }
+            assert_eq!(question["without"].is_null(), !restarts);
+        }
+        // Nobody repaired what came back by itself.
+        for text in [describe_run_end("solved", "wait:line"), describe_run_said("wait:line", "yes", "").unwrap()] {
+            assert!(text.en.contains("by itself") && text.ar.contains("من نفسه"));
+        }
     }
 
     /// The words in quotes in one part of A2's code.

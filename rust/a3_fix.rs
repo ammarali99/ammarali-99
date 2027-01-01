@@ -1308,10 +1308,7 @@ impl Engine<'_> {
     }
 
     /// Does `part` on a thread of its own if it can, and doesn't wait for it after a `stop`.
-    fn unless_stopped<T: Send + 'static>(
-        &self,
-        part: impl FnOnce(&dyn Computer) -> T + Send + 'static,
-    ) -> Option<T> {
+    fn unless_stopped<T: Send + 'static>(&self, part: impl FnOnce(&dyn Computer) -> T + Send + 'static) -> Option<T> {
         let Some(pc) = self.pc.another() else { return Some(part(self.pc)) };
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || send.send(part(&*pc)));

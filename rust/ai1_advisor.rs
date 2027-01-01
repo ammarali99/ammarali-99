@@ -56,15 +56,8 @@ const FULL_CHECK: &str = "check:full";
 const MOST_CHOICES: usize = 12;
 /// The steps that need nobody, in the order in which the rule takes them. `wait:router` watches
 /// a router that is starting, `wait:line` a line that may come back by itself.
-pub const ALONE: [&str; 7] = [
-    "wait:router",
-    "do:reconnect_line",
-    "do:router_dns",
-    "do:restart_router",
-    "do:retest",
-    FULL_CHECK,
-    "wait:line",
-];
+pub const ALONE: [&str; 7] =
+    ["wait:router", "do:reconnect_line", "do:router_dns", "do:restart_router", "do:retest", FULL_CHECK, "wait:line"];
 /// The highest one that A2 takes.
 const HIGHEST_VERSION: u32 = 99_999;
 
