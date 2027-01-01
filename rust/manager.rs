@@ -3209,7 +3209,7 @@ impl Manager {
                 let part = &mut || loader.next_part(&self.folder, &m, troubles, &stop);
                 match self.machine.on_network(kept["any"] == true, part) {
                     None => {
-                        waits("wifi");
+                        waits(if kept["any"] == true { "offline" } else { "wifi" });
                         return Ok(true);
                     }
                     Some(Ok(_)) => troubles = 0,
