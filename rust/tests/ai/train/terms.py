@@ -48,8 +48,9 @@ def words(html):
     for place in PLACES:
         page = Article(*place)
         page.feed(html)
-        lines = (line.strip() for line in "".join(page.text).splitlines())
-        text = re.sub(r"^-\n+", "- ", "\n\n".join(line for line in lines if line), flags=re.M) + "\n"
+        # Without the page's own marks: a sign behind each heading, and a link above the text.
+        lines = (line.strip().removesuffix("¶") for line in "".join(page.text).splitlines())
+        text = re.sub(r"^-\n+", "- ", "\n\n".join(line for line in lines if line and line != "View as markdown"), flags=re.M) + "\n"
         if len(text) > 2000:
             print(f"found in {place}")
             return text

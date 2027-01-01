@@ -324,8 +324,9 @@ place of the rule. **No customer is offered one yet**, and where none is offered
   the package on PyPI by its hash. It runs in a process of its own (`AiService.java`), so its crash isn't the app's. First comes a
   trial of two questions. Too slow: it's never used there. After each run the process ends and its memory is free.
 - **Only phones with 64-bit ARM** have the library. The signed app gets it once there's a model for everybody (`android-release.yml`).
-- **The terms** can be read in the app, offline. Those of Gemma aren't in `data/gemma-terms.txt` and
-  `data/gemma-prohibited-use.txt` yet, and without them the app offers no model that needs them.
+- **The terms** can be read in the app, offline. Those of Gemma are in `data/gemma-terms.txt` and
+  `data/gemma-prohibited-use.txt` (as of 2027-01-01). `gemma-terms.yml` says whether Google's pages still say the same. Without
+  them the app offers no model that needs them.
 - **Guesses:** how much memory and storage a phone needs and the seconds that it may take (`data/models.json`). Only the 270M's memory was
   measured, on a computer: 820 MB. Neither model has run on a real phone. `tests/ai/tiny.litertlm`, which always says "B", stands for
   one in the tests.

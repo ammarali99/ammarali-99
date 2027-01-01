@@ -218,7 +218,7 @@ the verdict yet.
 **A model on the phone.** The app can load a language model after a yes: FunctionGemma 270M,
 which we train, or Gemma 4 E2B on strong phones. It only picks the next step of an auto fix
 from the rules' own list; any other answer, or none, and the rule picks. **No customer is
-offered one yet**: the 270M has no final file and Google's terms aren't in the app, and E2B
+offered one yet**: the 270M has no final file, and E2B
 shows only in the test app. Tried with a tiny stand-in, never on a real phone. See
 "A model on the phone" in `rust/README.md`.
 
