@@ -6472,19 +6472,31 @@ mod tests {
     /// nothing to the router, and comes to an end.
     #[test]
     fn a_run_goes_on_after_the_app_was_closed() {
-        let copies: Arc<Mutex<Vec<(PathBuf, Value, usize)>>> = Default::default();
-        let (from, home) = (folder("run-killed"), Arc::new(quick_home(false)));
+        closed_at_each_moment("line", "do:restart_router", &|| quick_home(false));
+    }
+
+    /// The same while the router gets another DNS: that one can still be put back later.
+    #[test]
+    fn a_run_goes_on_after_the_app_was_closed_during_the_dns() {
+        closed_at_each_moment("dns", "do:router_dns", &|| no_names(false));
+    }
+
+    fn closed_at_each_moment(name: &str, step: &str, new_home: &dyn Fn() -> Home) {
+        type Copy = (PathBuf, Value, Vec<&'static str>);
+        let copies: Arc<Mutex<Vec<Copy>>> = Default::default();
+        let (from, home) = (folder(&format!("run-killed-{name}")), Arc::new(new_home()));
+        let its_name = name.to_string();
         let (send, events) = channel();
         let (send, kept, its_home, its_folder) = (Mutex::new(send), copies.clone(), home.clone(), from.clone());
         let emit: Emit = Box::new(move |event| {
             if event["type"] == "run" || event["type"] == "repair" && event["step"].is_string() {
                 let mut all = kept.lock().unwrap();
-                let to = folder(&format!("run-killed-{}", all.len()));
+                let to = folder(&format!("run-killed-{its_name}-{}", all.len()));
                 std::fs::create_dir_all(&to).unwrap();
                 for file in std::fs::read_dir(&its_folder).unwrap().flatten() {
                     std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
                 }
-                all.push((to, event.clone(), its_home.restarts.load(Ordering::SeqCst) as usize));
+                all.push((to, event.clone(), its_home.jobs.lock().unwrap().clone()));
             }
             drop(send.lock().unwrap().send(event));
         });
@@ -6496,9 +6508,11 @@ mod tests {
         let copies = std::mem::take(&mut *copies.lock().unwrap());
         assert!(copies.len() >= 7, "{}", copies.len());
         let mut kinds = std::collections::BTreeSet::new();
-        for (n, (folder, event, sent)) in copies.into_iter().enumerate() {
-            let home = Arc::new(quick_home(false));
-            if sent > 0 {
+        for (n, (folder, event, jobs)) in copies.into_iter().enumerate() {
+            let home = Arc::new(new_home());
+            let job = if name == "dns" { "dns" } else { "restart" };
+            let sent = jobs.contains(&job);
+            if sent {
                 *home.restarted.lock().unwrap() = Some(home.time());
             }
             let (m, events) = open(&folder, HomePhone(home.clone()));
@@ -6514,13 +6528,16 @@ mod tests {
             };
             holds_together(&run);
             assert!(home.logins.lock().unwrap().is_empty() && home.restarts.load(Ordering::SeqCst) == 0, "{n}");
-            assert_eq!(run["end"]["kind"], "only_you", "{n}: {run}");
+            assert!(["only_you", "company"].iter().any(|kind| run["end"]["kind"] == *kind), "{n}: {run}");
             // It knows whether the restart was sent, and never picks it again.
-            let restart = rows(&run).into_iter().find(|row| row.starts_with("do:restart_router"));
-            assert_eq!(restart.is_some(), sent > 0, "{n}: {event}");
+            let restart = rows(&run).into_iter().find(|row| row.starts_with(step));
+            assert_eq!(restart.is_some(), sent, "{n}: {event}");
             assert!(restart.iter().all(|row| row.ends_with("=no")), "{n}: {restart:?}");
             kinds.insert(restart);
-            assert!(m.cache().unwrap().fixes(None, 9).unwrap().iter().all(|fix| fix.status != "started"), "{n}");
+            let fixes = m.cache().unwrap().fixes(None, 9).unwrap();
+            assert!(fixes.iter().all(|fix| fix.status != "started"), "{n}");
+            let left = sent && name == "dns" && !jobs.contains(&"dns_back");
+            assert_eq!(fixes.iter().filter(|fix| a3_fix::can_undo(fix)).count(), usize::from(left), "{n}: {event}");
             assert_eq!(m.state().unwrap()["notice"], Value::Null, "{n}");
             close(&folder, m);
         }
