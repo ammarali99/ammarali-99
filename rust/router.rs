@@ -2354,10 +2354,10 @@ mod tests {
     /// What's wrong with a catalogue. Only what was read somewhere, and only in fixed words,
     /// because a small model learns from it and a report may show it.
     fn wrong_in(text: &str) -> Result<(), String> {
-        const LIGHTS: [&str; 9] =
-            ["power", "system", "status", "pon", "los", "auth", "line", "internet", "signal"];
+        const LIGHTS: [&str; 10] =
+            ["fault", "power", "system", "status", "pon", "los", "auth", "line", "internet", "signal"];
         const COLOURS: [&str; 4] = ["green", "blue", "red", "white"];
-        const MEANS: [&str; 26] = [
+        const MEANS: [&str; 24] = [
             "blocked by the company",
             "cannot send light",
             "fault in the box",
@@ -2382,8 +2382,6 @@ mod tests {
             "starting, or no internet",
             "weak signal",
             "Wi-Fi is off",
-            "fault",
-            "new messages",
         ];
         let state = r"(?:off|(?:stays on|blinks|blinks slowly|blinks quickly)(?: (?:green|blue|red|white|orange|yellow|purple|cyan))?)";
         let states = Regex::new(&format!("^{state}(?: or {state})*$")).unwrap();
@@ -2395,7 +2393,8 @@ mod tests {
             if !re!(r"^[a-z0-9]+(?:_[a-z0-9]+)+$").is_match(&e.id) || !ids.insert(e.id.clone()) {
                 return wrong("its id");
             }
-            if e.sources.is_empty() || !e.sources.iter().all(|s| re!(r"^https://[a-z0-9.-]+\.[a-z]+/\S+$").is_match(s)) {
+            if e.sources.is_empty() || !e.sources.iter().all(|s| re!(r"^https://[a-z0-9.-]+\.[a-z]+/\S+$").is_match(s))
+            {
                 return wrong("no source");
             }
             if !re!(r"^20\d\d-[01]\d-[0-3]\d$").is_match(&e.read) {
@@ -2421,8 +2420,8 @@ mod tests {
             }
             let mut seen = BTreeSet::new();
             for light in &e.lights {
-                let known = LIGHTS.contains(&light.is.as_str()) || light.is == "fault";
-                if !known || !seen.insert(&light.is) || light.label.as_deref() == Some("") {
+                if !LIGHTS.contains(&light.is.as_str()) || !seen.insert(&light.is) || light.label.as_deref() == Some("")
+                {
                     return wrong("a light");
                 }
                 if light.colour.as_deref().is_some_and(|c| !COLOURS.contains(&c)) {
@@ -2514,7 +2513,10 @@ mod tests {
     fn what_is_known_about_a_model() {
         let of = |maker: &str, model: &str| facts(&json!({"brand": null, "maker": maker, "model": model}));
         let box_ = of("Huawei", "EG8145V5").unwrap();
-        assert_eq!((box_.id.as_str(), box_.kind.as_str(), box_.label("los")), ("huawei_eg8145v5", "fibre_box", Some("LOS")));
+        assert_eq!(
+            (box_.id.as_str(), box_.kind.as_str(), box_.label("los")),
+            ("huawei_eg8145v5", "fibre_box", Some("LOS"))
+        );
         assert_eq!(box_.label("signal"), None);
         for (maker, model, id) in [
             ("ZTE", "ZXHN F660 V6.0", "zte_f660"),
