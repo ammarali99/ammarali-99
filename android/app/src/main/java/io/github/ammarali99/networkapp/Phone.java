@@ -23,6 +23,7 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.ProxyInfo;
 import android.net.RouteInfo;
+import android.net.TrafficStats;
 import android.net.Uri;
 import android.net.wifi.ScanResult;
 import android.net.wifi.WifiInfo;
@@ -33,6 +34,7 @@ import android.os.IBinder;
 import android.os.LocaleList;
 import android.os.Looper;
 import android.os.Parcel;
+import android.os.PowerManager;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
@@ -57,6 +59,7 @@ import java.security.Key;
 import java.security.KeyStore;
 import java.security.UnrecoverableKeyException;
 import java.time.LocalDate;
+import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -455,12 +458,65 @@ final class Phone implements Engine.Shell {
         put(facts, "link", link == null ? null : link(link, seen.kind.equals("wifi") && !seen.vpn));
         put(facts, "wifi", seen.kind.equals("wifi") ? wifiLink() : null);
         put(facts, "mobile", mobile());
+        put(facts, "saver", orNull(() -> context.getSystemService(PowerManager.class).isPowerSaveMode()));
+        put(facts, "clock", clock());
+        NetworkCapabilities data = orNull(this::mobileData);
+        put(facts, "roaming", data == null ? null : !data.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING));
+        // Only Android's own word, and it can be minutes old: nothing of ours is sent over mobile data.
+        put(facts, "other_mobile", data == null || seen.vpn || !seen.kind.equals("wifi") ? null
+                : data.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ? "works" : "dead");
+        put(facts, "busy_mbps", null);
         put(facts, "networks", new JSONArray());
         put(facts, "location", location);
         // How far "networks" can be trusted: a name that is missing means something only after a fresh look.
         put(facts, "look", !withNetworks ? "not_asked" : !wifi.isWifiEnabled() ? "wifi_off"
                 : !allowed() ? "no_permission" : !locationIsOn() ? "location_off" : networksAround(facts));
         return facts;
+    }
+
+    /** Mobile data, if the phone is connected to it at this moment. */
+    @SuppressWarnings("deprecation") // See look().
+    private NetworkCapabilities mobileData() {
+        for (Network network : connectivity.getAllNetworks()) {
+            NetworkCapabilities its = connectivity.getNetworkCapabilities(network);
+            // Without INTERNET it's the phone company's own network, such as for calls.
+            if (its != null && its.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    && its.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && its.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                return its;
+            }
+        }
+        return null;
+    }
+
+    /** What the phone's own clock says, right or wrong. */
+    private static JSONObject clock() throws JSONException {
+        ZonedDateTime now = ZonedDateTime.now();
+        JSONObject clock = new JSONObject();
+        put(clock, "zone", now.getZone().getId());
+        put(clock, "month", now.getMonthValue());
+        put(clock, "day", now.getDayOfMonth());
+        put(clock, "hour", now.getHour());
+        put(clock, "minute", now.getMinute());
+        return clock;
+    }
+
+    /** How much everything on this phone has loaded since it started, in bytes, or null. Counts only, not what or from where. */
+    private static Long loaded() {
+        return orNull(() -> {
+            long bytes = TrafficStats.getTotalRxBytes();
+            return bytes == TrafficStats.UNSUPPORTED ? null : bytes;
+        });
+    }
+
+    /** What this phone was loading since `before`, in megabits each second. Null if that is too short ago to say. */
+    private static Double busy(Long before, long since) {
+        Long now = loaded();
+        long millis = SystemClock.elapsedRealtime() - since;
+        if (before == null || now == null || now < before || millis < 1000) {
+            return null;
+        }
+        return Math.round((now - before) * 8 / (double) millis / 100) / 10.0;
     }
 
     /** An odd phone may lose what it says about mobile data over an exception, but never the other facts. */
@@ -509,7 +565,7 @@ final class Phone implements Engine.Shell {
         try {
             return question.get();
         } catch (RuntimeException e) { // A SecurityException is one too.
-            Log.i(TAG, "mobile: " + e.getClass().getSimpleName());
+            Log.i(TAG, "a fact: " + e.getClass().getSimpleName());
             return null;
         }
     }
@@ -653,10 +709,14 @@ final class Phone implements Engine.Shell {
             }
         };
         JSONArray found = new JSONArray();
+        Long loaded = loaded();
+        long start = SystemClock.elapsedRealtime();
         context.registerReceiver(ready, new IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION));
         try {
             if (wifi.startScan()) {
                 done.await(6, TimeUnit.SECONDS);
+                // Nothing of ours loads anything yet, so this is what the other apps do.
+                put(facts, "busy_mbps", busy(loaded, start));
             }
             for (ScanResult result : wifi.getScanResults()) {
                 // The time is in microseconds since the phone was started.
