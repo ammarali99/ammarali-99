@@ -19,9 +19,13 @@
 //! and `pick_alone` takes the first. `letter` writes a situation as the text that a small model
 //! gets, and `--prompt` prints it, so that training and the phone use the very same text.
 //!
-//! VERSION: 0.4.0
+//! VERSION: 0.5.0
 //!
 //! CHANGELOG
+//! 0.5.0 -- Three more questions: what happens on joining the Wi-Fi, whether others near have
+//!          internet, and whether the subscription still runs. Two more steps in the router for a
+//!          run, once A3 offers them: another Wi-Fi channel, and its DHCP server. No wait for a line
+//!          that can't come back by itself. The rule is called "rules-2".
 //! 0.4.0 -- A new step of `ALONE`, `look:router`: the app signs in to the router and reads how its
 //!          line is. What it finds are signs, so the steps after it can be chosen better.
 //!          Can ask a model file through Google's LiteRT-LM, which is opened only then (`think`), and
@@ -52,9 +56,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 /// Who picks, for A6 and for a case. Another way of picking gets another name.
-pub const PICKER: &str = "rules-1";
+pub const PICKER: &str = "rules-2";
 
 /// The pick for "nothing here helps", as a case knows it.
 pub const NONE: &str = "none";
@@ -65,12 +69,15 @@ const MOST_CHOICES: usize = 12;
 /// The steps that need nobody, in the order in which the rule takes them. `wait:router` watches
 /// a router that is starting, `wait:line` a line that may come back by itself.
 /// `do:reconnect_line` has the router end and start its internet connection, `do:router_dns` gives it
-/// other servers for names. `look:router` only reads how its line is, so it comes before them.
-pub const ALONE: [&str; 8] = [
+/// other servers for names, `do:wifi_channel` a quieter channel for its Wi-Fi, and `do:router_dhcp`
+/// lets it give out addresses again. `look:router` only reads how its line is, so it comes before them.
+pub const ALONE: [&str; 10] = [
     "wait:router",
     LOOK,
     "do:reconnect_line",
     "do:router_dns",
+    "do:wifi_channel",
+    "do:router_dhcp",
     "do:restart_router",
     "do:retest",
     FULL_CHECK,
@@ -81,7 +88,7 @@ const HIGHEST_VERSION: u32 = 99_999;
 
 /// The cards that are a question or no fault at all, as in `a7_sync::cases::NO_CASE`. A test
 /// in manager.rs compares them.
-pub const NO_FAULT: [&str; 10] = [
+pub const NO_FAULT: [&str; 14] = [
     "choose_goal",
     "ask_at_home",
     "ask_home_seen",
@@ -92,9 +99,13 @@ pub const NO_FAULT: [&str; 10] = [
     "airplane",
     "just_started",
     "router_starting",
+    "exam_ask",
+    "maybe_shutdown",
+    "slow_not_now",
+    "drops_any",
 ];
 /// These cards only ask, and their questions are choices of their own.
-const ONLY_ASK: [&str; 4] = ["choose_goal", "ask_at_home", "ask_home_seen", "ask_light"];
+const ONLY_ASK: [&str; 5] = ["choose_goal", "ask_at_home", "ask_home_seen", "ask_light", "exam_ask"];
 /// The phone itself keeps the app offline, so nothing is known about what comes after it. The
 /// first two never let it through.
 const PHONE_BLOCKS: [&str; 3] = ["problem:phone_vpn_lock", "problem:phone_app_blocked", "problem:vpn_active"];
@@ -229,7 +240,7 @@ pub fn instead(s: &Situation, rule: &Advice, pick: String) -> Advice {
 
 fn tell_for(who: &Value) -> Option<&'static str> {
     match who.as_str()? {
-        "line" | "company" => Some("company"),
+        "line" | "company" | "subscription" => Some("company"),
         "mobile" | "bundle" => Some("mobile"),
         _ => None,
     }
@@ -254,20 +265,20 @@ fn whom_to_call(s: &Situation) -> Option<&'static str> {
 /// What may be picked in this situation: only what can be so and can be done now, and never
 /// the same again. At most 12, best kind first, and always `NONE` at the end.
 ///
-/// - `ask:light`, `ask:at_home`, `ask:home_seen`: a question that isn't answered and that the
-///   app can't answer by itself.
+/// - `ask:light`, `ask:at_home`, `ask:home_seen`, `ask:join`, `ask:others`, `ask:paid`: a question
+///   that isn't answered and that the app can't answer by itself.
 /// - `do:` and an action: A3 offers it, and it wasn't tried. If it failed it wasn't done.
 ///   Suggested and not done until the next check means that the person can't or won't.
 /// - `card:` and an id: A2 has it in `nearly`.
 /// - `check:full`: the last check was a quick one, and a whole one could see more.
 pub fn choices(s: &Situation) -> Vec<String> {
     let mut first: Vec<String> = Vec::new();
-    let light_is_known = ["told_red", "told_no_red", "told_no_light"];
-    // Somebody's page answers, or the router is connected: then light arrives.
-    let light_says_nothing = ["hotspot", "portal", "wan_up"];
-    if ["on_wifi", "router_answers", "internet_down"].iter().all(|sign| s.holds(sign))
-        && ![&light_is_known[..], &light_says_nothing, &PHONE_BLOCKS].iter().any(|signs| s.any(signs))
-    {
+    let light_is_known = ["told_red", "told_no_red", "told_no_light", "told_dark", "told_dish"];
+    // Somebody's page answers, or the router is connected: then light arrives. One with a SIM card
+    // has no such light.
+    let light_says_nothing = ["hotspot", "portal", "wan_up", "sim_router"];
+    let line_is_down = ["on_wifi", "router_answers", "internet_down"].iter().all(|sign| s.holds(sign));
+    if line_is_down && ![&light_is_known[..], &light_says_nothing, &PHONE_BLOCKS].iter().any(|signs| s.any(signs)) {
         first.push("ask:light".into());
     }
     if s.holds("off_wifi") && s.holds("goal_home") {
@@ -278,6 +289,36 @@ pub fn choices(s: &Situation) -> Vec<String> {
         if !s.any(&["told_home_seen", "told_home_unseen", "home_visible", "home_missing"]) {
             first.push("ask:home_seen".into());
         }
+        if s.any(&["home_visible", "told_home_seen"])
+            && !s.any(&["told_password", "told_no_ip", "told_join_other", "wifi_off"])
+        {
+            first.push("ask:join".into());
+        }
+    }
+    // First what can be seen in the house, and then the neighbours.
+    let seen = s.any(&["told_no_red", "told_no_light", "told_dish", "wan_up", "sim_router"]);
+    let others = ["told_others_out", "told_only_mine", "told_others_unknown"];
+    // These say already where the fault is, or that there's no line to ask about.
+    let known_cause = [
+        "line_cable_out",
+        "line_login_refused",
+        "router_no_sim",
+        "lan_clash",
+        "router_reset",
+        "told_ended",
+        "hotspot",
+        "portal",
+    ];
+    if line_is_down && seen && !s.any(&others) && !s.any(&known_cause) && !s.any(&PHONE_BLOCKS) {
+        first.push("ask:others".into());
+    }
+    let about_the_bill = line_is_down && s.any(&["told_only_mine", "line_login_refused"])
+        || s.holds("on_wifi") && s.holds("portal") && s.holds("known_home");
+    if about_the_bill
+        && !s.any(&["told_ended", "told_paid", "told_paid_unknown", "told_red", "told_dark", "hotspot", "line_cable_out"])
+        && !s.any(&PHONE_BLOCKS)
+    {
+        first.push("ask:paid".into());
     }
     let done =
         |action: &str| action == "look_router" || s.tried.iter().any(|t| t["what"] == action && t["end"] != "failed");
@@ -313,7 +354,8 @@ pub fn pick(s: &Situation, choices: &[String]) -> Option<(String, Sure)> {
     let guess = |pick: Option<String>| pick.map(|pick| (pick, Sure::Medium));
 
     // A question or a repair that's left comes first, and a repair doesn't need an answer first.
-    if let Some(best) = sure(first_of(&["ask:light", "ask:at_home", "ask:home_seen", "do:"])) {
+    let first = ["ask:light", "ask:at_home", "ask:home_seen", "ask:join", "do:", "ask:others", "ask:paid"];
+    if let Some(best) = sure(first_of(&first)) {
         return Some(best);
     }
     // A router that was restarted a moment ago gets its two minutes.
@@ -374,7 +416,7 @@ pub fn alone(s: &Situation) -> Vec<String> {
         // page say nothing about the line at home.
         "wait:line" => {
             ["internet_down", "on_wifi", "router_answers"].iter().all(|sign| s.holds(sign))
-                && !s.any(&["told_red", "hotspot", "portal"])
+                && !s.any(&["told_red", "told_dark", "told_ended", "router_reset", "hotspot", "portal"])
                 && !s.any(&PHONE_BLOCKS)
         }
         _ => false,

@@ -409,11 +409,13 @@ pub mod cases {
         "other",
     ];
     /// What A3 can do on a phone, and how it can end.
-    pub const TRIED: [&str; 13] = [
+    pub const TRIED: [&str; 15] = [
         "retest",
         "restart_router",
         "reconnect_line",
         "router_dns",
+        "wifi_channel",
+        "router_dhcp",
         "visit_wifi_panel",
         "visit_wifi",
         "visit_airplane",
@@ -426,7 +428,9 @@ pub mod cases {
     ];
     pub const ENDS: [&str; 6] = ["fixed", "already-gone", "not-yet", "no-help", "unconfirmed", "failed"];
     /// Who can suggest a next step besides the model: AI1's own rule, `PICKER` there.
-    pub const RULE: &str = "rules-1";
+    pub const RULE: &str = "rules-2";
+    /// Its name in older apps, whose cases still come.
+    const OLD_RULE: &str = "rules-1";
     /// How sure the smart helper can be about a suggestion that is shown.
     pub const HELPER_SURE: [&str; 2] = ["high", "medium"];
     pub const RESULTS: [&str; 3] = ["solved", "unsolved", "unknown"];
@@ -446,7 +450,7 @@ pub mod cases {
 
     /// The cards that are a question or no fault at all. They open no case, and the smart
     /// helper isn't asked about them.
-    pub const NO_CASE: [&str; 10] = [
+    pub const NO_CASE: [&str; 14] = [
         "choose_goal",
         "ask_at_home",
         "ask_home_seen",
@@ -457,10 +461,14 @@ pub mod cases {
         "airplane",
         "just_started",
         "router_starting",
+        "exam_ask",
+        "maybe_shutdown",
+        "slow_not_now",
+        "drops_any",
     ];
     /// The words that A2 has too. This file doesn't load A2, and what may leave the phone
     /// should stand in one place. A test in manager.rs compares them.
-    pub const SIGNS: [&str; 45] = [
+    pub const SIGNS: [&str; 88] = [
         "on_wifi",
         "off_wifi",
         "hotspot",
@@ -506,8 +514,51 @@ pub mod cases {
         "company_dns_bad",
         "router_dhcp_off",
         "android_happy",
+        "told_dark",
+        "told_dish",
+        "told_slow",
+        "told_drops",
+        "told_some",
+        "told_this_phone",
+        "told_one_place",
+        "told_cant_join",
+        "told_password",
+        "told_no_ip",
+        "told_join_other",
+        "told_others_out",
+        "told_only_mine",
+        "told_others_unknown",
+        "told_ended",
+        "told_paid",
+        "told_paid_unknown",
+        "on_mobile",
+        "on_5ghz",
+        "on_24ghz",
+        "other_band_near",
+        "stronger_near",
+        "line_slow",
+        "far_slow",
+        "router_slow",
+        "many_devices",
+        "sim_router",
+        "dhcp_other",
+        "line_just_back",
+        "phone_busy",
+        "battery_saver",
+        "roaming",
+        "mobile_dead",
+        "mobile_works",
+        "exam_hours",
+        "known_home",
+        "router_moved",
+        "router_reset",
+        "drops_often",
+        "router_no_sim",
+        "lan_clash",
+        "wifi_schedule",
+        "wifi_filter",
     ];
-    pub const PROBLEMS: [&str; 32] = [
+    pub const PROBLEMS: [&str; 33] = [
         "phone_airplane_mode",
         "phone_not_connected",
         "phone_on_mobile_data",
@@ -525,6 +576,7 @@ pub mod cases {
         "upnp_sanity_note",
         "telnet_open",
         "wifi_channel_recommendation",
+        "wifi_crowded",
         "dns_not_configured",
         "phone_private_dns_broken",
         "dns_not_resolving",
@@ -554,7 +606,8 @@ pub mod cases {
         "tplink_mr",
         "tplink_deco",
     ];
-    pub const WHO: [&str; 7] = ["phone", "router", "line", "company", "signal", "bundle", "mobile"];
+    pub const WHO: [&str; 8] =
+        ["phone", "router", "line", "company", "signal", "bundle", "mobile", "subscription"];
     pub const SURE: [&str; 3] = ["certain", "probably", "unsure"];
     /// How each maker writes its models, as in router.rs. Anything else isn't a model. Only
     /// groups of letters that exist, so that a serial number doesn't pass as one.
@@ -592,7 +645,16 @@ pub mod cases {
 
     /// The questions that the smart helper can suggest, and its other fixed ids. Besides
     /// these: `do:` with a word of `TRIED`, and `card:` with a card.
-    pub const PICKS: [&str; 5] = ["ask:light", "ask:at_home", "ask:home_seen", "check:full", "none"];
+    pub const PICKS: [&str; 8] = [
+        "ask:light",
+        "ask:at_home",
+        "ask:home_seen",
+        "ask:join",
+        "ask:others",
+        "ask:paid",
+        "check:full",
+        "none",
+    ];
     /// Only an answer, not a way in which something was solved.
     pub const NOT_YET: &str = "not_yet";
 
@@ -728,7 +790,7 @@ pub mod cases {
         // Every check asks about the light anew, also the one after a restart. What the person
         // said about this fault counts more than that nobody has answered again. In the same
         // check it means that the person took the answer back.
-        let knew = |sign: &Value| ["told_red", "told_no_red", "told_no_light"].iter().any(|told| sign == told);
+        let knew = |sign: &Value| ["told_red", "told_no_red", "told_no_light", "told_dark", "told_dish"].iter().any(|told| sign == told);
         let same_check = payload["scan"] == seen.scan;
         payload["scan"] = json!(seen.scan);
         if card == "ask_light"
@@ -906,7 +968,7 @@ pub mod cases {
                 || pick.strip_prefix("do:").is_some_and(|what| TRIED.contains(&what))
                 || pick.strip_prefix("card:").is_some_and(is_card)
         });
-        let known = ai["model"] == RULE || model::built_in().iter().any(|model| ai["model"] == model.id);
+        let known = [RULE, OLD_RULE].iter().any(|rule| ai["model"] == *rule) || model::built_in().iter().any(|model| ai["model"] == model.id);
         pick && known && is_one_of(&ai["sure"], &HELPER_SURE)
     }
 
@@ -997,7 +1059,7 @@ pub mod cases {
     pub fn words() -> Value {
         let models: serde_json::Map<String, Value> =
             MODELS.iter().map(|(maker, models)| (maker.to_string(), json!(models))).collect();
-        let ai_models: Vec<&str> = [RULE].into_iter().chain(model::built_in().iter().map(|model| &*model.id)).collect();
+        let ai_models: Vec<&str> = [RULE, OLD_RULE].into_iter().chain(model::built_in().iter().map(|model| &*model.id)).collect();
         json!({
             "format": FORMAT, "brands": BRANDS, "tried": TRIED, "ends": ENDS, "helper_sure": HELPER_SURE,
             "results": RESULTS, "solved_by": SOLVED_BY, "models": models, "ai_models": ai_models,

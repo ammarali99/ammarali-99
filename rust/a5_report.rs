@@ -615,6 +615,12 @@ fn explain_for_all(finding: &Value) -> Explained {
 
 /// The same on a phone, where it differs: other places for the settings, no
 /// cables, and nothing the app could change by itself.
+/// The quietest channel, as A2 found it.
+fn best_channel(finding: &Value) -> Text {
+    let best = own(&finding["evidence"]["best_channel"]);
+    t(format!("Best channel for you: {best}."), format!("أفضل قناة لك: {best}."))
+}
+
 fn explain_on_phone(finding: &Value) -> Option<Explained> {
     let evidence = &finding["evidence"];
     let closer = || {
@@ -921,6 +927,20 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
                     "إذا استمرت المشكلة، أخبر شركة الاتصالات أن DNS لا يعمل.",
                 ),
             ],
+        ),
+        "wifi_crowded" => (
+            t("Your Wi-Fi channel is crowded", "قناة الواي فاي عندك مزدحمة"),
+            t(
+                format!("Many neighbours use the same channel. {}", best_channel(finding).en),
+                format!("كثير من الجيران يستخدمون نفس القناة. {}", best_channel(finding).ar),
+            ),
+            std::iter::once(draw(
+                "two_names",
+                "If your network has a second name with 5G, join that one.",
+                "إذا كان لشبكتك اسم ثانٍ فيه 5G، فاتصل به.",
+            ))
+            .chain(unplug_router())
+            .collect(),
         ),
         "proxy_configured" => (
             t("This Wi-Fi uses a proxy", "شبكة الواي فاي هذه تستخدم بروكسي"),
@@ -1819,6 +1839,8 @@ fn message_for(tell: &str, card: &str, signs: &[Text], at: &str, company: Option
     let at = own(&json!(local_time(at)));
     let lines = |pick: fn(&Text) -> &str| signs.iter().map(|s| format!("- {}\n", pick(s))).collect::<String>();
     let (en, ar) = (lines(|s| &s.en), lines(|s| &s.ar));
+    // The signs speak to the person, and this message is from the person.
+    let (en, ar) = (en.replace("- You say: ", "- "), ar.replace("- تقول إن ", "- "));
     let (what, wish) = match (tell, card) {
         ("company", "line_slow") => {
             (t("my home internet is very slow", "الإنترنت في بيتي بطيء جداً"), t("it will be faster", "سيصبح أسرع"))
@@ -1865,7 +1887,7 @@ fn message_for(tell: &str, card: &str, signs: &[Text], at: &str, company: Option
                 what.en
             ),
             format!(
-                "مرحباً، {}. فحصتها في {at}:\n{ar}أرجو التأكد من رصيد الإنترنت ومن وجود عطل في منطقتي.",
+                "مرحباً، {}. فحصت الخدمة في {at}:\n{ar}أرجو التأكد من رصيد الإنترنت ومن وجود عطل في منطقتي.",
                 what.ar
             ),
         )
@@ -1905,8 +1927,7 @@ fn apply_verdict(report: &mut Value, verdict: &Value, company: Option<&Text>) {
     if ["line_slow", "mobile_slow"].contains(&card_id)
         && let Some(mbps) = report["facts"]["download_mbps"].as_f64()
     {
-        let mbps = own(&json!(format!("{mbps:.1}")));
-        seen.push(t(format!("Measured: {mbps} Mbps."), format!("السرعة المقاسة: {mbps} ميغابت في الثانية.")));
+        seen.push(t(format!("Measured: {mbps:.1} Mbps."), format!("السرعة المقاسة: {mbps:.1} ميغابت في الثانية.")));
     }
     let card = format!("card {}, library {}: {}", field(verdict, "card"), verdict["library"], ids.join(", "));
     first["technical"] = json!(match first["technical"].as_str() {
@@ -2207,8 +2228,9 @@ pub fn describe_advice(
         _ => return Value::Null,
     };
     let signs: Vec<Text> = list(&verdict["signs"]).iter().filter_map(|s| describe_sign(s.as_str()?)).collect();
+    let card = field(verdict, "card");
     let message =
-        message_for(field(verdict, "tell"), &signs, at, company).or_else(|| message_for(tell, &signs, at, company));
+        message_for(field(verdict, "tell"), card, &signs, at, company).or_else(|| message_for(tell, card, &signs, at, company));
     (said["kind"], said["message"]) = (json!(kind), json!(message));
     for (key, nothing) in
         [("steps", json!([])), ("text", Value::Null), ("question", Value::Null), ("button", Value::Null)]
@@ -2271,6 +2293,22 @@ pub fn describe_run_step(step: &str, by_model: bool) -> Value {
                 "يغيّر هذا إعداداً واحداً في الراوتر. إذا لم يفد، يعيده التطبيق كما كان.",
             ),
             t("Changing the router's name servers...", "جارٍ تغيير خوادم الأسماء في الراوتر..."),
+        ),
+        "do:wifi_channel" => (
+            t("Move the Wi-Fi to a quieter channel", "انقل الواي فاي إلى قناة أهدأ"),
+            t(
+                "This changes one setting in the router. If it doesn't help, the app puts it back.",
+                "يغيّر هذا إعداداً واحداً في الراوتر. إذا لم يفد، يعيده التطبيق كما كان.",
+            ),
+            t("Changing the Wi-Fi channel...", "جارٍ تغيير قناة الواي فاي..."),
+        ),
+        "do:router_dhcp" => (
+            t("Let the router give out addresses again", "اجعل الراوتر يوزع العناوين من جديد"),
+            t(
+                "This switches on one setting in the router, so that new devices can join.",
+                "يفعّل هذا إعداداً واحداً في الراوتر حتى تتمكن أجهزة جديدة من الاتصال.",
+            ),
+            t("Changing the router's setting...", "جارٍ تغيير إعداد الراوتر..."),
         ),
         "do:retest" => (
             t("Let Android test this Wi-Fi again", "اجعل أندرويد يفحص هذه الشبكة من جديد"),
@@ -2506,6 +2544,28 @@ pub fn build(mut input: Input) -> Value {
     }
     if let Some(verdict) = &input.verdict {
         apply_verdict(&mut report, verdict, input.company.as_ref());
+        let first = &mut report["problems"][0];
+        let crowded = input.findings.iter().find(|f| f["rule_id"] == "wifi_crowded");
+        if let ("crowded", Some(finding)) = (field(verdict, "card"), crowded) {
+            let (meaning, best) = (&first["meaning"], best_channel(finding));
+            let more = |lang: &str, best: &str| format!("{} {best}", field(meaning, lang));
+            first["meaning"] = json!(t(more("en", &best.en), more("ar", &best.ar)));
+        }
+        // With an address typed in by hand the phone also asks a DNS that somebody typed in.
+        if verdict["card"] == "names" && scan["phone"]["link"]["fixed_address"] == true {
+            let forget = draw(
+                "forget",
+                "Tap your network, choose Forget, then join it again with its password.",
+                "اضغط على شبكتك واختر «نسيان الشبكة»، ثم اتصل بها من جديد بكلمة المرور.",
+            );
+            let steps = std::iter::once(json!(forget)).chain(list(&first["steps"]).iter().cloned());
+            first["steps"] = steps.collect();
+        }
+    }
+    // Nothing was found that stops the phone, but the person may know better.
+    let works = scan["internet"]["reachable"] == true && input.verdict.is_none();
+    if scan["phone"].is_object() && works {
+        report["trouble"] = describe_question("trouble", &Value::Null);
     }
     judge(&mut report);
     report
@@ -3081,7 +3141,7 @@ mod tests {
     #[test]
     fn the_message_has_the_companys_name() {
         let company = t("EarthLink", "ايرثلنك");
-        let say = |tell, company| message_for(tell, &[], "2026-12-30T10:00:00+00:00", company).unwrap();
+        let say = |tell, company| message_for(tell, "", &[], "2026-12-30T10:00:00+00:00", company).unwrap();
         let named = say("company", Some(&company));
         assert!(named.en.starts_with("Hello \u{2068}EarthLink\u{2069}, my home internet"), "{}", named.en);
         assert!(named.ar.starts_with("مرحباً \u{2068}ايرثلنك\u{2069}، الإنترنت"), "{}", named.ar);
@@ -3578,7 +3638,7 @@ mod tests {
             }
         }
         for tell in words("const TELL", "];") {
-            let message = message_for(tell, &[t("Sign.", "علامة.")], "2026-12-30T10:00:00+00:00", None).unwrap();
+            let message = message_for(tell, "", &[t("Sign.", "علامة.")], "2026-12-30T10:00:00+00:00", None).unwrap();
             for_a_phone(&json!(message), tell);
             assert!(message.en.contains("\n- Sign.\nPlease ") && message.ar.contains("\n- علامة.\nأرجو "));
         }
