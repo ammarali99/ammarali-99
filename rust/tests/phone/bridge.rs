@@ -10,6 +10,7 @@
 //! that A7_SERVER and A7_KEYS name when this starts. Without them there is none, as in an app without a server.
 
 use super::*;
+use router::{Again, Dns, DnsEnd};
 use std::io::{BufRead, Write};
 
 /// A router for the script and for the tests in phone.rs. What A1 finds in `facts.found.router` is what
@@ -19,6 +20,11 @@ use std::io::{BufRead, Write};
 ///   refuses   it lets us in, and then doesn't restart
 ///   states    whether it answers, look by look after the restart: ["back", "silent", ...]. The last one stays
 ///   then      changes to `facts` once that last one is reached
+///   told      what it says of its line, as `router::look_inside` does, or the word of a trouble
+///   line      how a reconnect ends: "line", "restart", or the word of a trouble
+///   line_then changes to `facts` after that
+///   dns       how another DNS ends: "done", "back", "unknown", or the word of a trouble
+///   dns_back  the same for putting the earlier one back
 #[derive(Default)]
 pub struct Plays {
     looks: std::sync::atomic::AtomicUsize,
@@ -50,6 +56,24 @@ impl Plays {
                 self.start_over();
                 "ok".into()
             }
+            "look" => {
+                locked(&self.log).push("look".into());
+                plays["told"].to_string()
+            }
+            "line" => {
+                locked(&self.log).push("line".into());
+                self.start_over();
+                if let Some(then) = facts["router_plays"].as_object_mut().and_then(|p| p.shift_remove("line_then")) {
+                    merge(facts, then);
+                }
+                plays["line"].as_str().unwrap_or("line").to_string()
+            }
+            "dns" | "dns_back" => {
+                locked(&self.log).push(what.into());
+                self.start_over();
+                plays[what].as_str().unwrap_or("done").to_string()
+            }
+            "working_dns" => facts["found"]["internet"]["reachable"].to_string(),
             "answers" => {
                 let states = plays["states"].as_array().cloned().unwrap_or_default();
                 let look = self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -101,6 +125,50 @@ pub mod driver {
             return Err(Trouble::Stopped);
         }
         outcome(ask(phone, "restart"))
+    }
+    pub fn in_router(
+        phone: &Phone,
+        _: Ipv4Addr,
+        its: &Value,
+        login: &Login,
+        job: &Job,
+        signed_in: &dyn Fn(&Value) -> bool,
+    ) -> Result<Did, Trouble> {
+        assert_eq!(its["supported"], true);
+        let trouble = |word: &str| Trouble::from_name(word).map_or(Ok(()), Err);
+        trouble(&ask(phone, &format!("login\n{}\n{}", login.username, login.password)))?;
+        let noted = match job {
+            Job::Dns(_) => json!({"old": {"DNSServers": "10.0.0.1"}, "ours": {"DNSServers": "1.1.1.1,8.8.8.8"}}),
+            _ => Value::Null,
+        };
+        if !signed_in(&noted) {
+            return Err(Trouble::Stopped);
+        }
+        let (word, back) = match job {
+            Job::Look => {
+                let told: Value = serde_json::from_str(&ask(phone, "look")).unwrap();
+                trouble(told.as_str().unwrap_or_default())?;
+                return if told.is_object() { Ok(Did::Told(told)) } else { Err(Trouble::NotUnderstood) };
+            }
+            Job::Reconnect => (ask(phone, "line"), false),
+            Job::Dns(Dns::Use(_)) => (ask(phone, "dns"), false),
+            Job::Dns(Dns::Back { old, ours }) => {
+                assert_eq!((&noted["old"], &noted["ours"]), (*old, *ours));
+                (ask(phone, "dns_back"), true)
+            }
+        };
+        trouble(&word)?;
+        Ok(match word.as_str() {
+            "line" => Did::Line(Again::Line),
+            "restart" => Did::Line(Again::Restart),
+            "done" => Did::Dns(DnsEnd::Done { restarts: !back }),
+            "back" => Did::Dns(DnsEnd::Back),
+            "other" => Did::Dns(DnsEnd::Other),
+            _ => Did::Dns(DnsEnd::Unknown),
+        })
+    }
+    pub fn working_dns(phone: &Phone, servers: &[String]) -> Vec<String> {
+        if ask(phone, "working_dns") == "true" { servers.to_vec() } else { vec![] }
     }
     pub fn answers(phone: &Phone, _: Ipv4Addr, its: &Value) -> bool {
         assert!(its["key"].is_string() && its["evidence"].is_null());

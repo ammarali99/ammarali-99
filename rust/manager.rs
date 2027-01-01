@@ -1267,14 +1267,14 @@ impl Manager {
             for p in report["problems"].as_array_mut().into_iter().flatten() {
                 let rule = p["rule_id"].as_str().unwrap_or_default();
                 let offers = a3_fix::offers(os, rule, &p["verdict"], &scan.discovery, blocked);
-                let button = offers.first().map(|offer| offer.button);
+                let button = offers.iter().map(|offer| offer.button).find(|button| *button != Button::Router);
                 // A restart that would be offered, also if it's blocked now.
                 let restarts = a3_fix::can_restart(os, &p["verdict"], &scan.discovery);
                 let restarts = restarts && button.is_none_or(|b| b == Button::Restart);
                 let shown = button.map(|b| match b {
                     Button::Repair => ("repair", text("Fix", "إصلاح")),
                     Button::Visit(_) => ("visit", a5_report::describe_visit(rule).button),
-                    Button::Restart => ("restart", a5_report::describe_restart().button),
+                    Button::Restart | Button::Router => ("restart", a5_report::describe_restart().button),
                 });
                 p["router_page"] = json!(IN_ROUTER.contains(&rule) && router_page(&scan.discovery).is_some());
                 p["can_fix"] = json!(button.is_some());

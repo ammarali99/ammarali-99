@@ -72,7 +72,9 @@ use manager::a3_fix::a4_rollback::a1_discovery::router::{self, Login, Trouble};
 use manager::a3_fix::a4_rollback::a1_discovery::util::Os;
 use manager::a3_fix::a4_rollback::a1_discovery::{self, Skip};
 use manager::a3_fix::a4_rollback::diff::Difference;
-use manager::a3_fix::{Check, Computer, Connection, Known, OneOff, RouterState, Screen, a2_rules, wifi_has_password};
+use manager::a3_fix::{
+    Check, Computer, Connection, Did, Job, Known, OneOff, RouterState, Screen, a2_rules, wifi_has_password,
+};
 use manager::a7_sync;
 use manager::credential_manager::KeyLock;
 use manager::{Emit, Lang, Machine, Manager, Problem, locked, text};
@@ -421,7 +423,7 @@ impl KeyLock for Keystore {
 /// The router itself, as `router.rs` speaks with it. The tests have a pretend one.
 #[cfg(not(test))]
 mod driver {
-    use super::{Login, Phone, Trouble, a1_discovery};
+    use super::{Did, Job, Login, Phone, Trouble, a1_discovery};
     use a1_discovery::{lan, router};
     use serde_json::{Value, json};
     use std::net::Ipv4Addr;
@@ -437,6 +439,27 @@ mod driver {
         signed_in: &dyn Fn() -> bool,
     ) -> Result<(), Trouble> {
         router::restart(gateway, its, login, signed_in)
+    }
+    pub fn in_router(
+        _: &Phone,
+        gateway: Ipv4Addr,
+        its: &Value,
+        login: &Login,
+        job: &Job,
+        signed_in: &dyn Fn(&Value) -> bool,
+    ) -> Result<Did, Trouble> {
+        let in_now = || signed_in(&Value::Null);
+        match job {
+            Job::Look => router::look_inside(gateway, its, login, &in_now).map(Did::Told),
+            Job::Reconnect => router::reconnect(gateway, its, login, &in_now).map(Did::Line),
+            Job::Dns(dns) => router::set_dns(gateway, its, login, dns, signed_in).map(Did::Dns),
+        }
+    }
+    /// Those of the servers that answer over the network that is bound.
+    pub fn working_dns(_: &Phone, servers: &[String]) -> Vec<String> {
+        let tested = a1_discovery::probes::dns_resolution(servers);
+        let tested = tested["servers_tested"].as_array().into_iter().flatten();
+        tested.filter(|t| t["working"] == true).filter_map(|t| t["server"].as_str().map(String::from)).collect()
     }
     pub fn answers(_: &Phone, gateway: Ipv4Addr, its: &Value) -> bool {
         router::answers(gateway, its)
@@ -521,6 +544,49 @@ fn undecided(rule: &str, scan: &Value) -> Option<&'static str> {
             Some("nothing says what the right time is, because the internet can't be reached")
         }
         _ => None,
+    }
+}
+
+impl PhoneComputer {
+    /// Everything that has to be right before a password leaves the phone, and then `job`.
+    fn at_the_router<T>(
+        &self,
+        known: &Known,
+        login: &Login,
+        signs_in: &dyn Fn() -> bool,
+        signed_in: &dyn Fn(&Value) -> bool,
+        job: impl FnOnce(&Phone, Ipv4Addr, &Value, &dyn Fn(&Value) -> bool) -> Result<T, Trouble>,
+    ) -> Result<T, Trouble> {
+        let phone = &*self.0;
+        let there = || phone.facts(false).is_some_and(|facts| is_its_wifi(&facts, known));
+        let (Some(network), Ok(gateway)) = (known.network.as_str(), known.gateway.parse::<Ipv4Addr>()) else {
+            return Err(Trouble::Stopped);
+        };
+        if !there() {
+            return Err(Trouble::Stopped);
+        }
+        let _bound = phone.bind_to(network).map_err(|_| Trouble::Stopped)?;
+        // The password goes only to a router that was recognised just now. One of its
+        // signs can get lost on the way, so it's looked at twice.
+        let mut its = driver::identify(phone, gateway);
+        if !is_the_one(&its, known) {
+            its = driver::identify(phone, gateway);
+        }
+        let (now, then) = (key_now(&its, known), known.router["key"].as_str().unwrap_or_default());
+        if !is_the_one(&its, known) {
+            let silent = its["brand"].is_null() && its["family"].is_null();
+            // It only didn't say which one it is. That can work the next time.
+            let quiet = router::is_same(&now, then) && !router::has_id(&now);
+            return Err(if silent || quiet { Trouble::NoAnswer } else { Trouble::NotUnderstood });
+        }
+        // Nobody typed this one now, so nobody but this comparison sees where it goes.
+        if login.saved_for.as_ref().is_some_and(|saved_for| !router::is_surely(saved_for, &now)) {
+            return Err(Trouble::NotUnderstood);
+        }
+        if !signs_in() {
+            return Err(Trouble::Stopped);
+        }
+        job(phone, gateway, &its, &|kept: &Value| there() && signed_in(kept))
     }
 }
 
@@ -612,36 +678,32 @@ impl Computer for PhoneComputer {
         signs_in: &dyn Fn() -> bool,
         signed_in: &dyn Fn() -> bool,
     ) -> Result<(), Trouble> {
-        let phone = &*self.0;
-        let there = || phone.facts(false).is_some_and(|facts| is_its_wifi(&facts, known));
-        let (Some(network), Ok(gateway)) = (known.network.as_str(), known.gateway.parse::<Ipv4Addr>()) else {
-            return Err(Trouble::Stopped);
-        };
-        if !there() {
-            return Err(Trouble::Stopped);
-        }
-        let _bound = phone.bind_to(network).map_err(|_| Trouble::Stopped)?;
-        // The password goes only to a router that was recognised just now. One of its
-        // signs can get lost on the way, so it's looked at twice.
-        let mut its = driver::identify(phone, gateway);
-        if !is_the_one(&its, known) {
-            its = driver::identify(phone, gateway);
-        }
-        let (now, then) = (key_now(&its, known), known.router["key"].as_str().unwrap_or_default());
-        if !is_the_one(&its, known) {
-            let silent = its["brand"].is_null() && its["family"].is_null();
-            // It only didn't say which one it is. That can work the next time.
-            let quiet = router::is_same(&now, then) && !router::has_id(&now);
-            return Err(if silent || quiet { Trouble::NoAnswer } else { Trouble::NotUnderstood });
-        }
-        // Nobody typed this one now, so nobody but this comparison sees where it goes.
-        if login.saved_for.as_ref().is_some_and(|saved_for| !router::is_surely(saved_for, &now)) {
-            return Err(Trouble::NotUnderstood);
-        }
-        if !signs_in() {
-            return Err(Trouble::Stopped);
-        }
-        driver::restart(phone, gateway, &its, login, &|| there() && signed_in())
+        let signed_in = |_: &Value| signed_in();
+        self.at_the_router(known, login, signs_in, &signed_in, |phone, gateway, its, signed_in| {
+            driver::restart(phone, gateway, its, login, &|| signed_in(&Value::Null))
+        })
+    }
+
+    fn in_router(
+        &self,
+        known: &Known,
+        login: &Login,
+        job: &Job,
+        signs_in: &dyn Fn() -> bool,
+        signed_in: &dyn Fn(&Value) -> bool,
+    ) -> Result<Did, Trouble> {
+        self.at_the_router(known, login, signs_in, signed_in, |phone, gateway, its, signed_in| {
+            driver::in_router(phone, gateway, its, login, job, signed_in)
+        })
+    }
+
+    fn working_dns(&self, servers: &[String]) -> Vec<String> {
+        let Ok(_bound) = self.0.bind() else { return vec![] };
+        driver::working_dns(&self.0, servers)
+    }
+
+    fn network_number(&self) -> Value {
+        self.0.facts(false).unwrap_or_default()["network"].take()
     }
 
     fn router_state(&self, known: &Known) -> RouterState {
@@ -690,9 +752,6 @@ impl Computer for PhoneComputer {
     }
     fn network(&self) -> Value {
         Value::Null
-    }
-    fn working_dns(&self, _: &[String]) -> Vec<String> {
-        vec![]
     }
     fn current(&self, _: &Difference) -> Result<Value, String> {
         Err("a phone doesn't let an app read this".into())
