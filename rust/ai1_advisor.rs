@@ -12,15 +12,19 @@
 //! The picking is one function, `pick`: the situation and the choices go in, one of the
 //! choices comes out. A rule written by hand does it. A trial with language models that are
 //! small enough for a phone had them pick worse (rust/tests/ai/try_model.py). A better one
-//! could take the place of that one function, and everything around it would stay.
+//! can take the place of that one function during the auto fix run (`think`), and everything
+//! around it stays: it sees the text of `letter`, and only a letter of the list counts.
 //!
 //! For the auto fix run there's a second, shorter list: `alone` says which steps need nobody,
 //! and `pick_alone` takes the first. `letter` writes a situation as the text that a small model
 //! gets, and `--prompt` prints it, so that training and the phone use the very same text.
 //!
-//! VERSION: 0.3.0
+//! VERSION: 0.4.0
 //!
 //! CHANGELOG
+//! 0.4.0 -- Can ask a model file through Google's LiteRT-LM, which is opened only then (`think`), and
+//!          reads its answer (`read_letter`). `--prompt` can ask one too. What the rule picks is the
+//!          same as before.
 //! 0.3.0 -- The auto fix run uses `alone`. Two more steps that it may take once A3 offers them:
 //!          the router connects to the internet company again, and it gets other DNS servers.
 //! 0.2.0 -- Knows the steps that the app can take without a person (`ALONE`, `alone`,
@@ -46,7 +50,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.4.0";
 /// Who picks, for A6 and for a case. Another way of picking gets another name.
 pub const PICKER: &str = "rules-1";
 
@@ -871,6 +875,61 @@ mod tests {
 
     fn tried(steps: &[(&str, &str)]) -> Vec<Value> {
         steps.iter().map(|(what, end)| json!({"what": what, "end": end})).collect()
+    }
+
+    #[test]
+    fn only_a_letter_of_the_list_is_an_answer() {
+        let choices = ["card:a", "ask:b", NONE].map(String::from);
+        let read = |answer: &str| read_letter(answer, &choices);
+        assert_eq!((read("A").as_deref(), read(" B\n").as_deref()), (Some("card:a"), Some("ask:b")));
+        assert_eq!(read("C").as_deref(), Some(NONE));
+        for answer in ["", " ", "D", "Z", "a", "AB", "A B", "A.", "1", "\u{0391}", "card:a", "<A>"] {
+            assert_eq!(read(answer), None, "{answer:?}");
+        }
+        for (text, choices) in super::trial() {
+            assert!(choices.len() > 2, "{choices:?}");
+            assert!(text.len() < 2000 && choices.iter().all(|choice| text.contains(choice)));
+        }
+    }
+
+    /// Without the library, or with nonsense, there's a plain error and no crash.
+    #[test]
+    fn a_model_that_cannot_be_asked() {
+        for job in [
+            "",
+            "{}",
+            "[]",
+            r#"{"library":"/nowhere/liblitert-lm.so"}"#,
+            r#"{"library":"/nowhere/liblitert-lm.so","model":"/nowhere/x","cache":"/nowhere","text":"A"}"#,
+            r#"{"library":"a\u0000b","model":"/nowhere/x","cache":"/nowhere","text":"A"}"#,
+        ] {
+            let said: Value = serde_json::from_str(&think(job)).unwrap();
+            assert!(said["error"].is_string() && said["answer"].is_null(), "{job}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_pick_of_a_model_as_an_advice() {
+        let library = cards();
+        let verdict = verdict(&library, &json!("line_or_company"));
+        let signs = ["internet_down", "on_wifi", "router_answers"].map(String::from);
+        let s = Situation {
+            signs: &signs,
+            verdict: &verdict,
+            offers: &["restart_router"],
+            nearly: &library,
+            tried: &[],
+            quick: false,
+            picked: &[],
+            again: false,
+        };
+        let rule = advise(&s).unwrap();
+        assert_eq!(instead(&s, &rule, rule.pick.clone()), rule);
+        let company = instead(&s, &rule, "card:company_up".into());
+        let its = library.iter().find(|card| card["id"] == "company_up");
+        assert_eq!(company.tell, its.and_then(|card| tell_for(&card["who"])));
+        assert_ne!(company.sure, Sure::High);
+        assert_eq!(instead(&s, &rule, "check:full".into()).tell, None);
     }
 
     /// The 60 situations of the trial with the models, 40 and then 20 that were held out.

@@ -19,14 +19,19 @@
 //! A7 (helping others, newer cards), AI1 (what to try next), the auto fix run, the internet
 //! company and a model for AI1 have a block each at the end. The rest calls them when a report
 //! is ready, a repair is over, and the app starts or is left. They only exist on a phone, and
-//! nothing depends on them. The model is only a place so far: nobody sees anything of it.
+//! nothing depends on them. A model is loaded on a thread of its own, only after the person's yes.
 //!
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.7.0
+//! VERSION: 0.8.0
 //!
 //! CHANGELOG
+//! 0.8.0 -- A model on the phone can pick the steps of the auto fix run, always from the rules' own
+//!          list. The person loads it in the app, over a Wi-Fi that costs nothing or after a
+//!          second yes, never during a check or a repair, and can pause, switch off or remove it.
+//!          It has to pass a trial on that phone first. No answer, a strange one or a late one
+//!          means that the rule picks, and after three of them it's off.
 //! 0.7.0 -- The auto fix run on a phone: one question, then all steps that need nobody, one after
 //!          the other, at most 6 in 15 minutes. It can be stopped at any time, and it goes on
 //!          after Android ended the app in the middle. A3's limits are the same as for the button.
@@ -108,7 +113,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -6957,7 +6962,7 @@ mod tests {
         assert_eq!((&ai["have_mb"], &ai["size_mb"], &ai["licence"]), (&json!(0), &json!(1), &json!("apache")));
         let asked = c.brain.asked();
         assert_eq!(asked.len(), 2, "a trial with two questions");
-        assert!(!asked[0].ends_with('\n') && asked[0] != asked[1]);
+        assert!(asked[0].ends_with("ANSWER\n") && asked[0] != asked[1]);
         assert!(c.brain.ended.load(Ordering::SeqCst) >= 1, "its memory is free again");
         assert_eq!(c.web.web.got().len(), 1);
 
@@ -7201,7 +7206,6 @@ mod tests {
         c.m.note_model(|kept| kept["failures"] = json!(MOST_FAILURES - 1)).unwrap();
         same(&run_with(&c).0);
         c.wait("off", json!("failed"));
-        c.m.cache().unwrap();
         c.tap("on");
         assert_eq!((c.ai()["state"].clone(), c.fails()), (json!("ready"), json!(0)));
         // Too little memory now isn't a failure.

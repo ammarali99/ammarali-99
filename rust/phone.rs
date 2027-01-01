@@ -20,10 +20,15 @@
 //!
 //! If the app was built with the address of our server, a person can agree to share finished
 //! faults, and newer advice comes from there (`a7_sync.rs`). Nothing else ever leaves the phone.
+//! If a person wants a model for the auto fix, its file is fetched with a plain request that says
+//! nothing about them. It runs on the phone, in a process of its own (`AiService.java`).
 //!
-//! VERSION: 0.5.0
+//! VERSION: 0.6.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- The page "Smart help" for a model that the person can load: what it is, its size, its
+//!          terms, loading, pause, on, off and remove. Without a model for this phone nothing
+//!          of it can be seen.
 //! 0.5.0 -- The auto fix (see manager.rs): the page starts it, shows its steps, stops it, and says
 //!          how it ended. A look at the network can run beside it, so that "Stop" works at once.
 //!          A drawing for every step (`data/drawings.svg`), for who can't read well, and a clock
@@ -82,7 +87,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// The drawings for what a person does by hand. They go where the page has its other ones.
