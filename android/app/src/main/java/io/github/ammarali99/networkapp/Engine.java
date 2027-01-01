@@ -27,6 +27,12 @@ final class Engine {
     static native String page(String nonce);
 
     /**
+     * Asks the model that the person has loaded: see ai1_advisor.rs. Only called in the process of AiService, and takes
+     * seconds. It needs no start() there.
+     */
+    static native String think(String job);
+
+    /**
      * What the engines ask of Android. Called from any thread. Never throws: null means "couldn't".
      *
      * <pre>
@@ -48,6 +54,10 @@ final class Engine {
      * save            HTML              "ok" if the "Save as" screen opened. The result comes back as a command:
      *                                   handle({"do":"saved","path":"name.html"}) or handle({"do":"save_failed","why":"..."}).
      *                                   Nothing comes back when the person cancels
+     * strength        ""                JSON: {"library","ram_mb","free_ram_mb","low_ram","api","free_mb"}. "library" is the path of
+     *                                   liblitert-lm.so, or null if this app has none for this phone's processor
+     * think           a job (JSON)      the answer of Engine.think from the other process. Takes seconds; null if that ended
+     * think_stop      ""                "ok": the other process ends, also in the middle of a question
      * </pre>
      */
     interface Shell {

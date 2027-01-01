@@ -44,5 +44,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- The model that the person can load, in a process of its own. No other app can reach it. -->
+        <service
+            android:name=".AiService"
+            android:exported="false"
+            android:process=":ai" />
     </application>
 </manifest>
