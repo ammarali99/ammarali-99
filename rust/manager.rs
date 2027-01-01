@@ -14,9 +14,10 @@
 //! The window (`app.rs`) sends commands and shows events; the manager has no
 //! screen of its own, so it can also run without the window.
 //!
-//! A7 (helping others, newer cards) and AI1 (what to try next) have a block
-//! each at the end. The rest calls them when a report is ready, a repair is over, and the
-//! app starts or is left. They only exist on a phone, and nothing depends on them.
+//! A7 (helping others, newer cards), AI1 (what to try next), the auto fix run, the internet
+//! company and a model for AI1 have a block each at the end. The rest calls them when a report
+//! is ready, a repair is over, and the app starts or is left. They only exist on a phone, and
+//! nothing depends on them. The last three are only places so far: nobody sees anything of them.
 //!
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
@@ -315,6 +316,9 @@ pub struct Manager {
     notice: Mutex<Option<Text>>,
     helping: Helping,
     advising: Advising,
+    running: Running,
+    company: Company,
+    thinking: Thinking,
 }
 
 pub fn text(en: &str, ar: &str) -> Text {
@@ -417,6 +421,9 @@ impl Manager {
             notice: Mutex::new(None),
             helping: Helping::default(),
             advising: Advising::default(),
+            running: Running::default(),
+            company: Company::default(),
+            thinking: Thinking::default(),
         };
         let (cache, moved) = Cache::open_or_replace(&manager.db(), &manager.key())?;
         if let Some(folder) = moved {
@@ -672,6 +679,7 @@ impl Manager {
             cache.write_answer(scan_id, a2_rules::RESTARTED, Some("yes"))?;
         }
         self.aside(|| self.keep_answers(&cache, scan_id, restarted));
+        self.aside(|| self.company_after_check(&cache, scan_id, &scan));
         if !errors.is_empty() {
             self.show(json!({"type": "error", "text": text(
                 "Some checks couldn't be judged, so the result may be incomplete.",
@@ -1252,6 +1260,8 @@ impl Manager {
             "logins": logins,
             "help": self.aside(|| self.help_for_page(&cache)),
             "ai": self.aside(|| self.ai_for_page(&cache)),
+            "run": self.aside(|| self.run_for_page(&cache)),
+            "isp": self.aside(|| self.company_for_page(&cache)),
         }))
     }
 
@@ -1351,6 +1361,9 @@ impl Manager {
             // Only A1's part of a check: a repair is never cut off.
             return self.stop.store(self.scanning.load(Ordering::SeqCst), Ordering::SeqCst);
         }
+        if command["do"] == "auto_stop" && self.on_phone() {
+            return self.stop_run(); // Like "stop": the run itself keeps the app busy.
+        }
         // At once and in the order of the taps: side by side, one of two quick changes got lost.
         let changed = (command["do"] == "settings").then(|| self.change_settings(&command));
         let manager = self.clone();
@@ -1425,6 +1438,8 @@ impl Manager {
             "forget_router" if self.on_phone() => self.forget_router(),
             "share" | "case_answer" | "case_drop" if self.on_phone() => self.help_command(command),
             "ai" if self.on_phone() => self.ai_command(command),
+            "auto" if self.on_phone() => self.auto_fix(word("finding_id")),
+            "isp" if self.on_phone() => self.company_command(command),
             "close_notice" => {
                 *locked(&self.notice) = None;
                 Ok(())
@@ -1504,13 +1519,13 @@ impl Manager {
     /// The app has started. Called once.
     pub fn start_helpers(self: &Arc<Self>) {
         self.aside(|| self.start_helping());
-        self.aside(|| self.start_advising());
+        self.aside(|| self.start_thinking());
     }
 
     /// The person left the app. It may be ended at any moment from now on.
     pub fn leaving(&self) {
         self.aside(|| self.stop_helping());
-        self.aside(|| self.stop_advising());
+        self.aside(|| self.stop_model());
     }
 }
 
@@ -1784,15 +1799,6 @@ fn within(then: &str, now: &str, limit: chrono::TimeDelta) -> bool {
 }
 
 impl Manager {
-    /// Nothing to start: AI1 needs no thread.
-    fn start_advising(self: &Arc<Self>) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn stop_advising(&self) -> Result<(), String> {
-        Ok(())
-    }
-
     fn ai_after_report(&self, scan_id: i64) -> Result<(), String> {
         self.advise(scan_id)
     }
@@ -1945,22 +1951,12 @@ impl Manager {
         Ok(())
     }
 
-    /// The command "ai". It's for a model, and there's none.
-    fn ai_command(&self, command: &Value) -> Done {
-        Err(Problem::from(format!("unknown command {}", command["do"])))
-    }
-
     /// The command "fix" with an `action` of its own, that A3 has to offer at this moment.
     fn fix_chosen(&self, command: &Value) -> Done {
         let (Some(finding_id), Some(action)) = (command["finding_id"].as_str(), command["action"].as_str()) else {
             return Err(Problem::from(format!("{} isn't offered now", command["action"])));
         };
         self.fix_with(finding_id, command["again"] == true, Some(action)).map(drop)
-    }
-
-    /// `ai` in the state. Null: this phone has no model.
-    fn ai_for_page(&self, _cache: &Cache) -> Result<Value, String> {
-        Ok(Value::Null)
     }
 
     /// `problems[0].advice` in the state: A5's words for what AI1 suggests, with `pick`, `action`
@@ -1994,6 +1990,89 @@ impl Manager {
             said["action"] = json!((kind == "do").then_some(id));
         }
         Ok(said)
+    }
+}
+
+// ---- The auto fix run ----
+// The steps that need nobody, one after the other, after one question. AI1 says which
+// (`ai1_advisor::alone`). Not built yet: the page gets no run, and the command isn't known.
+
+/// What the run has to remember while the app runs.
+#[derive(Default)]
+struct Running {}
+
+impl Manager {
+    /// The command "auto": asks once, and then works through the steps.
+    fn auto_fix(&self, _finding_id: &str) -> Done {
+        Err(Problem::from("unknown command \"auto\"".to_string()))
+    }
+
+    /// The command "auto_stop". It comes while the run is going on, and must not wait.
+    fn stop_run(&self) {}
+
+    /// `run` in the state. Null: there is none, and none is offered.
+    fn run_for_page(&self, _cache: &Cache) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+}
+
+// ---- The internet company ----
+// Its name, from the home's address on the internet (isp.rs) or from the person, whose word
+// always wins. Not built yet: the page gets no name, and the command isn't known.
+
+/// What this part has to remember while the app runs.
+#[derive(Default)]
+struct Company {}
+
+impl Manager {
+    /// A check was saved. It comes before the report, which can name the company.
+    fn company_after_check(&self, _cache: &Cache, _scan_id: i64, _scan: &Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The command "isp": the person says which company it is, or takes that back.
+    fn company_command(&self, command: &Value) -> Done {
+        Err(Problem::from(format!("unknown command {}", command["do"])))
+    }
+
+    /// `isp` in the state. Null: nothing is known, and nobody is asked.
+    fn company_for_page(&self, _cache: &Cache) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+}
+
+// ---- The model ----
+// A model on the phone that picks AI1's next step in place of the rule. There's none yet.
+
+/// What this part has to remember while the app runs.
+#[derive(Default)]
+struct Thinking {}
+
+impl Manager {
+    /// Nothing to start: there's no model.
+    fn start_thinking(self: &Arc<Self>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn stop_model(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The model's pick, which is always one of the choices. None: there's no model, or no good
+    /// answer in time, and then the rule picks. `by_itself`: the choices are those of
+    /// `ai1_advisor::alone`.
+    fn picked_by_model(&self, _s: &ai1_advisor::Situation, _choices: &[String], _by_itself: bool) -> Option<String> {
+        None
+    }
+
+    /// The command "ai". It's for a model, and there's none.
+    fn ai_command(&self, command: &Value) -> Done {
+        Err(Problem::from(format!("unknown command {}", command["do"])))
+    }
+
+    /// `ai` in the state. Null: this phone has no model.
+    fn ai_for_page(&self, _cache: &Cache) -> Result<Value, String> {
+        Ok(Value::Null)
     }
 }
 
@@ -3657,6 +3736,8 @@ mod tests {
         assert_eq!(ai1_advisor::NO_FAULT, a7_sync::cases::NO_CASE);
         assert_eq!(ai1_advisor::PICKER, a7_sync::cases::RULE);
         assert!(a7_sync::cases::PICKS.contains(&ai1_advisor::NONE));
+        let done: Vec<&str> = ai1_advisor::ALONE.iter().filter_map(|step| step.strip_prefix("do:")).collect();
+        assert!(done.len() == 2 && done.iter().all(|action| a7_sync::cases::TRIED.contains(action)));
     }
 
     // ---- Helping others (A7) ----

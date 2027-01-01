@@ -48,6 +48,8 @@
 
 #[path = "a6_cache.rs"]
 pub mod a6_cache;
+#[path = "isp.rs"]
+pub mod isp;
 #[path = "router.rs"]
 pub mod router;
 

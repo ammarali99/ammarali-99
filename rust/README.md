@@ -16,7 +16,7 @@ is also a complete program of its own, for testing:
 | A5 Report Generator | `a5_report.rs` v0.6.0 | New. Explains everything in plain English and Arabic |
 | A6 Encrypted Cache | `a6_cache.rs` v0.10.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers, verdicts, finished faults and newer cards |
 | A7 Sync | `a7_sync.rs` v0.1.0 | New, only on a phone. [Learning from cases](#learning-from-cases). Off until there's a server |
-| AI1 Advisor | `ai1_advisor.rs` v0.1.1 | New, only on a phone. [What to try next](#what-to-try-next). Rules written by hand, no language model |
+| AI1 Advisor | `ai1_advisor.rs` v0.2.0 | New, only on a phone. [What to try next](#what-to-try-next). Rules written by hand, no language model |
 | Credential Manager | `credential_manager.rs` v0.3.0 | New. Keeps router logins. Only the phone uses them, to [restart the router](#restarting-the-router) |
 | Manager | `manager.rs` v0.6.0 | New. Starts each engine when it's its turn |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
@@ -205,6 +205,8 @@ of what's possible (`choices`) and picks one (`pick`). It works on every phone, 
 - **Why no language model:** two trials on GitHub had Gemma 4 E2B and E4B pick from the same lists. On 20 situations that
   nobody had tuned anything for, the rules picked well in 17, E2B in 15 at best (and once something forbidden), E4B in 12. A model would
   also be a download of 2.6 GB. `tests/ai/try_model.py` compares any other one, and only `pick` would be replaced.
+- **For training a smaller one**, `ai1_advisor --prompt -` turns situations into the very text that a model gets on the phone.
+  `tests/ai/prompts.jsonl` has 20 of them. Nothing in the app uses it yet.
 
 ### Learning from cases
 

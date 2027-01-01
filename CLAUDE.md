@@ -151,7 +151,7 @@ running anywhere yet. The app is in `rust/`, one file per engine, the server in
 | `a5_report.rs` | 0.6.0 | A5, English and Arabic |
 | `a6_cache.rs` | 0.10.0 | A6 |
 | `a7_sync.rs` | 0.1.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address |
-| `ai1_advisor.rs` | 0.1.1 | AI1, only on a phone: picks the next step to try. Rules, no language model |
+| `ai1_advisor.rs` | 0.2.0 | AI1, only on a phone: picks the next step to try. Rules, no language model |
 | `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them to restart the router |
 | `manager.rs` | 0.6.0 | Starts each engine in order |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |

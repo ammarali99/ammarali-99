@@ -1904,6 +1904,23 @@ pub fn for_case(router: &Value) -> Value {
     json!({"brand": maker, "family": family, "model": router["model"].as_str().filter(is_model)})
 }
 
+// ---- What is known about a model ----
+
+/// What a maker's own pages say about some of its routers.
+pub struct Entry {
+    /// A fixed word, such as "huawei_eg8245w5".
+    pub id: String,
+    pub maker: String,
+    /// "fibre_box", "router" or "sim_router", as in `KINDS` of ai1_advisor.rs.
+    pub kind: String,
+}
+
+/// What is known about this check's router, by its maker and model. The list isn't there yet,
+/// so nothing is.
+pub fn facts(_router: &Value) -> Option<&'static Entry> {
+    None
+}
+
 // ---- The router check ----
 
 /// What a tester sends: only what's needed to teach the app this router. Read

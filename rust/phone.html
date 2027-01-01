@@ -1375,14 +1375,14 @@ function verdictPanel(p, text) {
   const back = v.answered && v.answered !== "goal" && link(t("change_answer"), () => tell(v.answered, null));
   const restarts = button && a.kind === "restart", guide = () => go("guide", { id: p.finding_id, i: 0 });
   if (nextStep(p)) {
-    return [blame(p), para(text), any && fold(t("why_so"), "why", signs(p)), blocked(p), advice(p), button && !(restarts && nextStep(p).action === "restart_router") && second(a.label, a.click, { icon: a.icon, k: a.kind, disabled: isBusy() }),
+    return [blame(p), para(text), any && fold(t("why_so"), "why", signs(p)), blocked(p), runPanel(p), advice(p), button && !(restarts && nextStep(p).action === "restart_router") && second(a.label, a.click, { icon: a.icon, k: a.kind, disabled: isBusy() }),
       p.steps.length > 0 && link(t("guide"), guide), !isEnd(p) && messageButton(p), back];
   }
   if (!q) {
-    return [blame(p), para(text), any && signs(p, 3), blocked(p), button && nextLine(p), actionButton(p), restarts && p.steps.length > 0 && second(t("guide"), guide, { k: "guide" }), messageButton(p), back];
+    return [blame(p), para(text), any && signs(p, 3), blocked(p), runPanel(p), button && nextLine(p), actionButton(p), restarts && p.steps.length > 0 && second(t("guide"), guide, { k: "guide" }), messageButton(p), back];
   }
   const allow = q.id === "home_seen" && phone && (phone.permissions || {}).wifi_name === "ask" && link(t("look_itself"), () => send({ do: "ask_permission", what: "wifi_name" }));
-  return [blame(p), para(text), nextLine(p), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), !restarts && button,
+  return [blame(p), para(text), runPanel(p), nextLine(p), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), !restarts && button,
     el("div", { class: "choice answers", role: "group", "aria-label": say(q.text) }, q.answers.map((o) => el("button", { "data-k": `answer-${q.id}-${o.id}`, click: () => tell(q.id, o.id) }, say(o.text)))),
     blocked(p), restarts && second(a.label, a.click, { k: "restart", disabled: isBusy() }), restarts && p.steps.length > 0 && link(t("guide"), guide), allow, back, a && !button && second(a.label, a.click, { k: "guide" }), any && fold(t("why_so"), "why", signs(p))];
 }
@@ -1735,7 +1735,7 @@ const SHEETS = {
     const path = way(), value = stops(path)[id], f = (state && state.report && state.report.facts) || {}, top = unsolved()[0], fault = faultOf(path);
     const mine = top && !isBusy() && !isOld() && isAbout(top, fault) && ({ phone: ["phone"], router: ["link", "router"], company: ["internet"], internet: ["websites"] }[id]).includes(fault);
     const facts = { phone: [["address", f.local_ip]], router: [["wifi", f.wifi], ["band", f.wifi_band], ["address", f.router]], company: [["speed", f.download_mbps && `${f.download_mbps} Mbps`]], internet: [] }[id].filter(([, v]) => v);
-    return [el("div", { class: "row" }, sign(value), el("div", {}, heading(stopName(id)))), para(t("at")[id][value] || t("at")[id].unknown), mine && actionButton(top),
+    return [el("div", { class: "row" }, sign(value), el("div", {}, heading(stopName(id)))), para(t("at")[id][value] || t("at")[id].unknown), mine && actionButton(top), id === "company" && companyRow(),
       id === "router" && phone && phone.connection === "wifi" && ["ask", "blocked"].includes((phone.permissions || {}).wifi_name) && [el("h2", { class: "group" }, t("p_wifi")), para(t("p_wifi_text")),
         second(t((phone.permissions || {}).wifi_name === "blocked" ? "app_settings" : "allow"), () => send({ do: "ask_permission", what: "wifi_name" }), { k: "allow-name" })],
       id === "router" && state && state.map && state.map.router && value !== "left_out" && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
@@ -1834,9 +1834,6 @@ PAGES.help = () => {
 };
 
 /* ---- What to try next (AI1). The words come from the engine. ---- */
-/** The page of a model, which isn't built: the row that leads here only shows if the engine has one. */
-Object.assign(WORDS.en, { ai: "Smart helper" });
-Object.assign(WORDS.ar, { ai: "المساعد الذكي" });
 /** The suggestion that needs a place of its own. Often it's the verdict's own question or button: then those are enough. */
 const nextStep = (p) => { const a = p && p.verdict && !p.solved && p.advice; return a && !a.own && !p.verdict.question ? a : null; };
 const isEnd = (p) => Boolean(nextStep(p) && nextStep(p).kind === "end");
@@ -1855,6 +1852,24 @@ function advice(p) {
   return el("section", { class: "next", "data-next": a.kind }, a.head && el("p", { class: "group" }, say(a.head)), el("h2", {}, say(a.title)), para(say(a.text)), q && para(say(q.about), "soft"),
     a.steps.length > 0 && el("ol", { class: "sheet-steps" }, a.steps.map((s, i) => el("li", {}, el("b", { "aria-hidden": "true" }, String(i + 1)), el("span", {}, say(s))))), main && main());
 }
+
+/* ---- The auto fix run. The steps and the words come from the engine. ---- */
+Object.assign(WORDS.en, {});
+Object.assign(WORDS.ar, {});
+/** Part of the verdict: the button that starts a run, its steps, and how it ended. Nothing until the engine has a run. */
+const runPanel = () => null;
+EVENTS.run = (e) => { if (state) { state.run = e.run; } };
+
+/* ---- The internet company: its name, and "Is this your company?" ---- */
+Object.assign(WORDS.en, {});
+Object.assign(WORDS.ar, {});
+/** Under the company's place on the way. Nothing until the engine has a name or asks for one. */
+const companyRow = () => null;
+SHEETS.company = () => { sheet = null; return null; };
+
+/* ---- The model: its page, which isn't built. The row that leads here only shows if the engine has one. ---- */
+Object.assign(WORDS.en, { ai: "Smart helper" });
+Object.assign(WORDS.ar, { ai: "المساعد الذكي" });
 PAGES.ai = () => gone();
 
 /* ---- Start ---- */

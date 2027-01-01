@@ -14,9 +14,16 @@
 //! small enough for a phone had them pick worse (rust/tests/ai/try_model.py). A better one
 //! could take the place of that one function, and everything around it would stay.
 //!
-//! VERSION: 0.1.1
+//! For the auto fix run there's a second, shorter list: `alone` says which steps need nobody,
+//! and `pick_alone` takes the first. `letter` writes a situation as the text that a small model
+//! gets, and `--prompt` prints it, so that training and the phone use the very same text.
+//!
+//! VERSION: 0.2.0
 //!
 //! CHANGELOG
+//! 0.2.0 -- Knows the steps that the app can take without a person (`ALONE`, `alone`,
+//!          `pick_alone`). `--prompt` prints the choices, the rule's pick and the text for a
+//!          model, called "letter-1". What the app suggests is the same as before.
 //! 0.1.1 -- No whole check is suggested where it can't show anything new. A newer card whose
 //!          name only begins like a known one is never picked in its place. `--ask` always
 //!          uses the cards in the file.
@@ -31,11 +38,13 @@
 mod a2_rules;
 
 use clap::Parser;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 
-pub const VERSION: &str = "0.1.1";
+pub const VERSION: &str = "0.2.0";
 /// Who picks, for A6 and for a case. Another way of picking gets another name.
 pub const PICKER: &str = "rules-1";
 
@@ -43,6 +52,9 @@ pub const PICKER: &str = "rules-1";
 pub const NONE: &str = "none";
 const FULL_CHECK: &str = "check:full";
 const MOST_CHOICES: usize = 12;
+/// The steps that need nobody, in the order in which the rule takes them. `wait:router` watches
+/// a router that is starting, `wait:line` a line that may come back by itself.
+pub const ALONE: [&str; 5] = ["wait:router", "do:restart_router", "do:retest", FULL_CHECK, "wait:line"];
 /// The highest one that A2 takes.
 const HIGHEST_VERSION: u32 = 99_999;
 
@@ -68,7 +80,8 @@ const PHONE_BLOCKS: [&str; 3] = ["problem:phone_vpn_lock", "problem:phone_app_bl
 /// A repair that ended like this is over, and the fault is still there.
 const DID_NOT_HELP: [&str; 3] = ["no-help", "unconfirmed", "not-yet"];
 
-/// What is known about the fault.
+/// What is known about the fault. For `alone` it's about one run: `tried` and `picked` also hold
+/// what the run has done already, and `quick` is also true if something changed since the last check.
 pub struct Situation<'a> {
     /// `a2_rules::signs_of`.
     pub signs: &'a [String],
@@ -308,6 +321,74 @@ pub fn pick(s: &Situation, choices: &[String]) -> Option<(String, Sure)> {
     guess(first_of(&["card:router_gone"]).filter(|_| s.holds("told_restarted")))
 }
 
+/// What the auto fix run may do now without a person: each step of `ALONE` at most once, in that
+/// order, and always `NONE` at the end.
+///
+/// Whether a run makes sense at all is for the manager to say: on another network, or with a cut
+/// fibre, it starts none. `offers` must only hold the restart if the router's password is there.
+pub fn alone(s: &Situation) -> Vec<String> {
+    // As in `choices`, one that failed wasn't done. A step of this run is in `picked` too.
+    let done = |action: &str| s.tried.iter().any(|t| t["what"] == action && t["end"] != "failed");
+    let offered = |action: &str| s.offers.contains(&action) && !done(action);
+    let can = |step: &&str| match *step {
+        "wait:router" => {
+            s.holds("router_silent") || s.card() == "just_started" || s.end_of("restart_router") == Some("unconfirmed")
+        }
+        "do:restart_router" => offered("restart_router"),
+        "do:retest" => offered("retest"),
+        // While the phone keeps the app offline, a whole check sees no more.
+        FULL_CHECK => s.quick && !s.any(&PHONE_BLOCKS[..2]),
+        // Without light nothing comes back in two minutes, and a VPN, a hotspot or somebody's
+        // page say nothing about the line at home.
+        "wait:line" => {
+            ["internet_down", "on_wifi", "router_answers"].iter().all(|sign| s.holds(sign))
+                && !s.any(&["told_red", "hotspot", "portal"])
+                && !s.any(&PHONE_BLOCKS)
+        }
+        _ => false,
+    };
+    let fresh = |step: &&str| !s.picked.iter().any(|picked| picked == step);
+    ALONE.into_iter().filter(fresh).filter(can).chain([NONE]).map(String::from).collect()
+}
+
+/// Picks one of these steps: the first that `ALONE` has. None: nothing is left to do alone.
+pub fn pick_alone(_s: &Situation, choices: &[String]) -> Option<String> {
+    ALONE.iter().find(|step| choices.iter().any(|choice| choice == *step)).map(|step| step.to_string())
+}
+
+// ---- The text for a model ----
+
+/// The name of the form that `letter` writes. Whoever changes a letter of it gives it a new name,
+/// because a model only understands the one that it was trained with.
+pub const SPEAKS: &str = "letter-1";
+/// What the router is, for `letter`. router.rs says it.
+pub const KINDS: [&str; 4] = ["fibre_box", "router", "sim_router", UNKNOWN];
+pub const UNKNOWN: &str = "unknown";
+
+/// The situation as a small model gets it: only fixed words, and a letter for every choice. Its
+/// answer is one of the letters. `maker` is a word of A7's `BRANDS` in small letters, or `UNKNOWN`,
+/// `kind` one of `KINDS`, and `by_itself` whether the choices are those of `alone`.
+pub fn letter(s: &Situation, maker: &str, kind: &str, choices: &[String], by_itself: bool) -> String {
+    let list = |words: Vec<String>| if words.is_empty() { NONE.to_string() } else { words.join(" ") };
+    let is_router = |sign: &&String| sign.starts_with("brand:") || sign.starts_with("family:");
+    let mut signs: Vec<String> = s.signs.iter().filter(|sign| !is_router(sign)).cloned().collect();
+    signs.sort();
+    signs.dedup();
+    let word = |value: &Value| value.as_str().unwrap_or(UNKNOWN).to_string();
+    let rule = if s.card().is_empty() { vec![] } else { vec![word(&s.verdict["card"]), word(&s.verdict["sure"])] };
+    let tried = s.tried.iter().map(|t| format!("{}={}", word(&t["what"]), word(&t["end"]))).collect();
+    let lines = choices.iter().zip('A'..='Z').map(|(choice, letter)| format!("{letter} {choice}\n"));
+    format!(
+        "TASK {}\nSIGNS {}\nROUTER {maker} {kind}\nRULE {}\nTRIED {}\nPICKED {}\nCHOICES\n{}ANSWER\n",
+        if by_itself { "alone" } else { "person" },
+        list(signs),
+        list(rule),
+        list(tried),
+        list(s.picked.to_vec()),
+        lines.collect::<String>(),
+    )
+}
+
 // ---- The program: options and printing ----
 
 /// What to try next (Module AI1): picks the next step from a fixed list
@@ -316,8 +397,135 @@ pub fn pick(s: &Situation, choices: &[String]) -> Option<(String, Sure)> {
 struct Args {
     /// Pick for {"signs":[...],"cards":"/path/of/cards.json"} in this file, or in another
     /// program's output with "-". Prints {"pick":"card:company_up","sure":"high"}, or null for both
+    #[arg(long, value_name = "PATH", required_unless_present = "prompt", conflicts_with = "prompt")]
+    ask: Option<String>,
+
+    /// For training a model: reads situations, one a line, from this file or with "-" from another
+    /// program, and prints for each one what the app would: {"card","choices","rule","text"}.
+    /// rust/tests/ai/prompts.jsonl shows what goes in and out
     #[arg(long, value_name = "PATH")]
-    ask: String,
+    prompt: Option<String>,
+}
+
+/// A situation as `--prompt` reads it. Only the signs have to be there.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Asked {
+    signs: Vec<String>,
+    #[serde(default)]
+    router: AskedRouter,
+    /// Actions of A3, such as "restart_router".
+    #[serde(default)]
+    offers: Vec<String>,
+    #[serde(default)]
+    tried: Vec<AskedStep>,
+    #[serde(default)]
+    quick: bool,
+    #[serde(default)]
+    picked: Vec<String>,
+    #[serde(default)]
+    again: bool,
+    /// Whether the app is to go on by itself.
+    #[serde(default)]
+    alone: bool,
+    /// The very choices that this program gave, in another order, to get the text with them.
+    choices: Option<Vec<String>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskedRouter {
+    maker: Option<String>,
+    kind: Option<String>,
+    family: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskedStep {
+    what: String,
+    end: String,
+}
+
+/// One line of `--prompt`. The cards are those that this program was built with.
+fn prompt(line: &str) -> Result<Value, String> {
+    static SURE: LazyLock<Vec<(String, Value)>> = LazyLock::new(|| {
+        let library: Value = serde_json::from_str(a2_rules::BUILT_IN).unwrap_or_default();
+        let cards = library["cards"].as_array().into_iter().flatten();
+        cards.filter_map(|card| Some((card["id"].as_str()?.to_string(), card["sure"].clone()))).collect()
+    });
+    let asked: Asked = serde_json::from_str(line).map_err(|e| format!("this isn't a situation: {e}"))?;
+    // A mistake in a training program must not get into the texts.
+    let is_sign = |sign: &str| {
+        let problem = sign.strip_prefix("problem:").or(sign.strip_prefix("note:"));
+        problem.map_or(a2_rules::SIGNS.contains(&sign), |rule| a2_rules::PROBLEMS.contains(&rule))
+    };
+    if let Some(sign) = asked.signs.iter().find(|sign| !is_sign(sign)) {
+        return Err(format!("A2 has no sign {sign:?}"));
+    }
+    let maker = asked.router.maker.as_deref().unwrap_or(UNKNOWN);
+    let kind = asked.router.kind.as_deref().unwrap_or(UNKNOWN);
+    let steps = asked.tried.iter().flat_map(|t| [&t.what, &t.end]);
+    let words = asked.offers.iter().chain(&asked.picked).chain(steps).map(String::as_str).chain([maker]);
+    let is_word = |word: &str| {
+        !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-:".contains(c))
+    };
+    if let Some(word) = words.into_iter().find(|word| !is_word(word)) {
+        return Err(format!("{word:?} isn't a word of the app"));
+    }
+    if !KINDS.contains(&kind) {
+        return Err(format!("there is no kind of router {kind:?}"));
+    }
+
+    // As in `a2_rules::signs_of`: a card can ask for the router.
+    let mut signs = asked.signs;
+    signs.extend(a2_rules::BRANDS.contains(&maker).then(|| format!("brand:{maker}")));
+    if let Some(family) = asked.router.family {
+        if !a2_rules::FAMILIES.contains(&family.as_str()) {
+            return Err(format!("there is no family of routers {family:?}"));
+        }
+        signs.push(format!("family:{family}"));
+    }
+    let card = a2_rules::choose(&signs);
+    let sure = SURE.iter().find(|(id, _)| card.as_ref() == Some(id)).map(|(_, sure)| sure);
+    let verdict = json!({"card": card, "sure": sure});
+    let tried: Vec<Value> = asked.tried.iter().map(|t| json!({"what": t.what, "end": t.end})).collect();
+    let s = Situation {
+        signs: &signs,
+        verdict: &verdict,
+        offers: &asked.offers.iter().map(String::as_str).collect::<Vec<_>>(),
+        nearly: &a2_rules::nearly(&signs),
+        tried: &tried,
+        quick: asked.quick,
+        picked: &asked.picked,
+        again: asked.again,
+    };
+    let mut choices = if asked.alone { alone(&s) } else { choices(&s) };
+    let rule = if asked.alone { pick_alone(&s, &choices) } else { pick(&s, &choices).map(|(pick, _)| pick) };
+    if let Some(order) = asked.choices {
+        let sorted = |list: &[String]| {
+            let mut list = list.to_vec();
+            list.sort();
+            list
+        };
+        if sorted(&order) != sorted(&choices) {
+            return Err(format!("the choices here are {choices:?}"));
+        }
+        choices = order;
+    }
+    let text = letter(&s, maker, kind, &choices, asked.alone);
+    Ok(json!({"card": card, "choices": choices, "rule": rule.as_deref().unwrap_or(NONE), "text": text}))
+}
+
+/// Answers each line at once, so that another program can ask one after the other.
+fn prompts(lines: impl BufRead) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    for (n, line) in lines.lines().enumerate() {
+        let line = line.map_err(|e| format!("nothing to read: {e}"))?;
+        let answer = prompt(&line).map_err(|e| format!("line {}: {e}", n + 1))?;
+        writeln!(out, "{answer}").and_then(|()| out.flush()).map_err(|e| format!("can't write: {e}"))?;
+    }
+    Ok(())
 }
 
 /// The same rule for signs alone, of which nobody knows what was tried or could be offered.
@@ -351,21 +559,25 @@ fn answer(question: &str) -> Result<Value, String> {
     Ok(json!({"pick": pick, "sure": sure.map(Sure::name)}))
 }
 
-fn main() -> ExitCode {
-    let args = Args::parse();
-    let read = || {
-        if args.ask != "-" {
-            return std::fs::read_to_string(&args.ask).map_err(|e| format!("{} can't be read: {e}", args.ask));
-        }
-        let mut text = String::new();
-        std::io::stdin().read_to_string(&mut text).map_err(|e| format!("nothing to read: {e}"))?;
-        Ok(text)
+fn run(args: &Args) -> Result<(), String> {
+    let path = args.prompt.as_deref().or(args.ask.as_deref()).unwrap_or("-");
+    let input: Box<dyn Read> = match path {
+        "-" => Box::new(std::io::stdin()),
+        _ => Box::new(std::fs::File::open(path).map_err(|e| format!("{path} can't be read: {e}"))?),
     };
-    match read().and_then(|question| answer(&question)) {
-        Ok(answer) => {
-            println!("{answer}");
-            ExitCode::SUCCESS
-        }
+    let mut input = BufReader::new(input);
+    if args.prompt.is_some() {
+        return prompts(input);
+    }
+    let mut question = String::new();
+    input.read_to_string(&mut question).map_err(|e| format!("nothing to read: {e}"))?;
+    println!("{}", answer(&question)?);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run(&Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
@@ -596,6 +808,99 @@ mod tests {
             let v = verdict(&cards, &json!(card));
             let s = Situation { offers: &[], again: true, ..at_home(&signs, &v, &[], &[]) };
             assert_eq!(advise(&s).unwrap().tell, tell, "{card}");
+        }
+    }
+
+    /// The texts that a model is trained with. If one changes on purpose, `SPEAKS` gets a new name.
+    #[test]
+    fn writes_the_saved_texts() {
+        let (mut seen, mut texts) = (0, std::collections::HashSet::new());
+        for line in include_str!("tests/ai/prompts.jsonl").lines() {
+            let its: Value = serde_json::from_str(line).unwrap();
+            let (name, answer) = (&its["name"], prompt(&its["in"].to_string()).unwrap());
+            assert_eq!(answer, its["out"], "{name}");
+            let text = answer["text"].as_str().unwrap();
+            assert!(text.is_ascii() && text.ends_with("ANSWER\n") && !text.contains("brand:"), "{name}");
+            assert!(words(&answer["choices"]).iter().any(|choice| answer["rule"] == **choice), "{name}");
+            texts.insert(text.to_string());
+            seen += 1;
+        }
+        assert_eq!((seen, texts.len()), (20, 19), "two differ only in the order of the signs");
+    }
+
+    #[test]
+    fn a_wrong_situation_gives_no_text() {
+        for (asked, why) in [
+            (json!({}), "signs"),
+            (json!({"signs": ["internet_is_down"]}), "no sign"),
+            (json!({"signs": ["brand:huawei"]}), "no sign"),
+            (json!({"signs": ["problem:x\nRULE"]}), "no sign"),
+            (json!({"signs": [], "pickd": []}), "pickd"),
+            (json!({"signs": [], "router": {"maker": "TP-Link"}}), "isn't a word"),
+            (json!({"signs": [], "router": {"kind": "box"}}), "no kind"),
+            (json!({"signs": [], "router": {"family": "tplink"}}), "no family"),
+            (json!({"signs": [], "tried": [{"what": "retest", "end": "no help"}]}), "isn't a word"),
+            (json!({"signs": [], "choices": ["wait:line", "none"]}), "the choices here are"),
+        ] {
+            let e = prompt(&asked.to_string()).unwrap_err();
+            assert!(e.contains(why), "{asked}: {e}");
+        }
+    }
+
+    /// Every situation of the cases, with every end of a restart: what runs alone is always one of
+    /// the five steps, is never done twice, and comes to an end.
+    #[test]
+    fn a_run_alone_stays_within_its_steps_and_ends() {
+        let file: Value = serde_json::from_str(include_str!("tests/phone/cases_signs.json")).unwrap();
+        let cards = cards();
+        let mut most = 0;
+        for its in file["situations"].as_array().unwrap().iter().filter(|its| its["card"].is_string()) {
+            let (name, signs) = (&its["name"], words(&its["signs"]));
+            for end in [None, Some("no-help"), Some("not-yet"), Some("unconfirmed"), Some("failed")] {
+                let tried = end.map_or(vec![], |end| tried(&[("restart_router", end)]));
+                let mut picked: Vec<String> = vec![];
+                loop {
+                    let s = Situation {
+                        signs: &signs,
+                        verdict: &verdict(&cards, &its["card"]),
+                        offers: &["restart_router", "visit_wifi", "retest"],
+                        nearly: &[],
+                        tried: &tried,
+                        quick: true,
+                        picked: &picked,
+                        again: false,
+                    };
+                    let all = alone(&s);
+                    let (last, steps) = all.split_last().unwrap();
+                    assert!(last == NONE && steps.iter().all(|step| ALONE.contains(&step.as_str())), "{name}: {all:?}");
+                    let Some(pick) = pick_alone(&s, &all) else {
+                        assert!(steps.is_empty(), "{name}: {all:?}");
+                        break;
+                    };
+                    assert!(steps[0] == pick && !picked.contains(&pick), "{name}: {pick}");
+                    assert!(pick != "do:restart_router" || matches!(end, None | Some("failed")), "{name}: {end:?}");
+                    picked.push(pick);
+                }
+                most = most.max(picked.len());
+            }
+        }
+        assert_eq!(most, ALONE.len());
+    }
+
+    #[test]
+    fn waits_for_the_line_only_where_it_can_come_back() {
+        let wait = String::from("wait:line");
+        let line = ["internet_down", "on_wifi", "router_answers"];
+        let can = |signs: &[&str]| {
+            let signs: Vec<String> = signs.iter().map(|sign| sign.to_string()).collect();
+            alone(&at_home(&signs, &Value::Null, &[], &[])).contains(&wait)
+        };
+        assert!(can(&line));
+        for missing in line {
+            assert!(!can(&line.into_iter().filter(|sign| *sign != missing).collect::<Vec<_>>()), "{missing}");
+        }
+        for against in ["told_red", "hotspot", "portal", "problem:vpn_active", "problem:phone_app_blocked"] {
+            assert!(!can(&[&line[..], &[against]].concat()), "{against}");
         }
     }
 
