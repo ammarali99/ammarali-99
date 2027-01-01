@@ -3066,8 +3066,10 @@ struct Thinking {
     /// The model is in the memory of the other process.
     loaded: AtomicBool,
     /// What it picked for the person in the last check: the check, the choices, the model and the pick.
-    picked: Mutex<Option<(i64, Vec<String>, String, String)>>,
+    picked: Mutex<Option<Picked>>,
 }
+
+type Picked = (i64, Vec<String>, String, String);
 
 /// What came of a question to the model.
 enum Said {
@@ -7074,7 +7076,8 @@ mod tests {
         c.tap("get");
         c.wait("getting", json!("space"));
         assert!(c.web.web.got().is_empty());
-        (set("free_mb", json!(9000)), set("free_ram_mb", json!(499)));
+        set("free_mb", json!(9000));
+        set("free_ram_mb", json!(499));
         c.wait("getting", json!("memory"));
         assert!(c.brain.asked().is_empty());
         // It's too slow here: it isn't used and not offered again.
@@ -7183,7 +7186,8 @@ mod tests {
         let same = |run: &Value| {
             assert_eq!((rows(run), &run["by"], &run["end"]), (rows(&by_rule), &json!("rules-1"), &by_rule["end"]));
         };
-        let ways: [(&str, Box<dyn Fn(&Brain)>); 5] = [
+        type Way = Box<dyn Fn(&Brain)>;
+        let ways: [(&str, Way); 5] = [
             ("junk", Box::new(|b| b.word("The router, I think"))),
             ("outside", Box::new(|b| b.word("Z"))),
             ("error", Box::new(|b| b.says(|_| Some(json!({"error": "no memory"}).to_string())))),

@@ -1323,7 +1323,9 @@ pub(crate) mod tests {
             spoil(&mut one);
             assert_eq!(best(&phone(8000, 99_999), &[one]), None, "{n}");
         }
-        let built_in = best(&phone(64_000, 99_999), model::built_in());
+        let mut strong = phone(64_000, 99_999);
+        strong["api"] = json!(36);
+        let built_in = best(&strong, model::built_in());
         let for_testers = cfg!(feature = "testers").then_some("gemma-4-e2b-1");
         assert_eq!(built_in.as_deref(), for_testers, "no customer is offered one of them yet");
     }
