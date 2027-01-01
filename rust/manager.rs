@@ -7677,9 +7677,11 @@ mod tests {
         c.m.check(true, false).ok().unwrap();
         assert!(c.brain.asked().is_empty(), "only a run asks it");
         let (run, asked) = run_with(&c);
-        let rows = rows(&run);
-        // The rule would take the whole check first.
-        assert_eq!(rows[..3], ["restart_router=no", "wait:line=no", "check:full=no"], "{run}");
+        // It always takes the second one. The rule lets the router connect again first.
+        assert_eq!(rows(&run)[..3], ["look:router=yes", "do:restart_router=no", "check:full=no"], "{run}");
+        let rule = Clever::new("picks-rule", 10);
+        assert_eq!(rows(&run_with(&rule).0)[1], "do:reconnect_line=no");
+        rule.end();
         assert_eq!(run["by"], "test-1");
         assert!(!asked.is_empty() && asked.iter().all(|text| !text.contains("192.168") && !text.contains("Marker")));
         // What it picked for the person at the end is what the page suggests, under the model's name.
