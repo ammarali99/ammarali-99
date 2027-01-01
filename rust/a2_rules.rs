@@ -73,7 +73,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
-pub const VERSION: &str = "0.16.0";
+pub const VERSION: &str = "0.18.0";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";

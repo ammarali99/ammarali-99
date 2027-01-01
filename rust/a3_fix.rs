@@ -2243,8 +2243,14 @@ fn is_about(restart: &Fix, scan: &Value) -> bool {
     a.len() == 4 && b.len() == 4 && a[..2] == b[..2] && either(2) && either(3)
 }
 
+/// Whether another DNS that this fix left in a router can be put back now: the check `scan` was
+/// about that router.
+pub fn can_put_back(fix: &Fix, scan: &Value) -> bool {
+    is_dns_left(fix) && scan["phone"]["checked"] == "wifi" && is_about(fix, scan)
+}
+
 /// Whether the router was told to restart by it.
-fn has_restarted(fix: &Fix) -> bool {
+pub fn has_restarted(fix: &Fix) -> bool {
     fix.action == RESTART_ROUTER || is_in_router(fix) && fix.details["restarted"] == true
 }
 
