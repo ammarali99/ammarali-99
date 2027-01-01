@@ -3642,7 +3642,7 @@ mod tests {
     use super::super::util::broken::Random;
     use super::*;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// How a pretend router answers one question: everything after the request.
@@ -5763,29 +5763,42 @@ mod tests {
     struct Running {
         port: u16,
         fake: Arc<Mutex<Fake>>,
+        /// Nobody may ever come here.
+        elsewhere: TcpListener,
+        over: Arc<AtomicBool>,
+    }
+
+    /// Ends its thread. A Mac allows only some thousands of them, and there are as many routers in these tests.
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.over.store(true, Ordering::SeqCst);
+            drop(TcpStream::connect(("127.0.0.1", self.port)));
+            self.elsewhere.set_nonblocking(true).unwrap();
+            if self.elsewhere.accept().is_ok() {
+                eprintln!("somebody was sent elsewhere, and went there");
+                std::process::abort();
+            }
+        }
     }
 
     impl Running {
         fn start(mut fake: Fake) -> Running {
             let server = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = server.local_addr().unwrap().port();
-            // Nobody may ever come here.
             let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
             fake.elsewhere = elsewhere.local_addr().unwrap().port();
-            std::thread::spawn(move || {
-                if elsewhere.accept().is_ok() {
-                    std::process::abort();
-                }
-            });
-            let fake = Arc::new(Mutex::new(fake));
-            let shared = fake.clone();
+            let (fake, over) = (Arc::new(Mutex::new(fake)), Arc::new(AtomicBool::new(false)));
+            let (shared, ends) = (fake.clone(), over.clone());
             std::thread::spawn(move || {
                 for stream in server.incoming() {
+                    if ends.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let (stream, fake) = (stream.unwrap(), shared.clone());
                     std::thread::spawn(move || Running::serve(stream, &fake));
                 }
             });
-            Running { port, fake }
+            Running { port, fake, elsewhere, over }
         }
 
         fn serve(mut stream: TcpStream, fake: &Mutex<Fake>) {

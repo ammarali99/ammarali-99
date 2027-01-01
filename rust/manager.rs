@@ -6955,6 +6955,7 @@ mod tests {
             let (latest, _) = cache.scan_times(1).unwrap().remove(0);
             assert_eq!(cache.answers(latest).unwrap()[ROUTER_MORE], word);
         }
+        drop(cache);
         close(&folder, m);
 
         let home = Home { line_helps: true, ..quick_home(false) };
@@ -7069,6 +7070,7 @@ mod tests {
         m.look_inside(&cache, &mut run, &scan, &mut Some(key)).ok().unwrap();
         assert_eq!((&run["looked"][ROUTER_MORE], home.jobs.lock().unwrap().len()), (&json!("filter"), 1));
         drain(&events);
+        drop(cache);
         close(&folder, m);
     }
 
@@ -7083,6 +7085,7 @@ mod tests {
             m.check(true, false).ok().unwrap();
             assert_eq!(noted(), word, "{up}");
         }
+        drop(cache);
         close(&folder, m);
     }
 
@@ -7134,6 +7137,7 @@ mod tests {
                 assert!(state["history"].as_array().unwrap().iter().all(|entry| entry["can_undo"] == false));
                 assert_eq!(state["history"][0]["result"]["en"], "The Wi-Fi is on its earlier channel again.");
             }
+            drop(cache);
             close(&folder, m);
         }
     }

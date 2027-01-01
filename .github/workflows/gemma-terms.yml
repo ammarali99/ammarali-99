@@ -1,0 +1,22 @@
+# Prints Google's terms for Gemma as they stand today, and says whether the app holds the same words. They go with every copy of
+# the model. A person reads them and commits them to rust/data/gemma-*.txt. See rust/tests/ai/train/terms.py.
+name: Google's terms
+
+on:
+  push:
+    branches: ["claude/**"]
+    paths: [rust/tests/ai/train/terms.py, rust/data/gemma-*.txt]
+  workflow_dispatch: # By hand.
+
+permissions:
+  contents: read
+
+jobs:
+  terms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 rust/tests/ai/train/terms.py

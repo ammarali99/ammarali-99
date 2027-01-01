@@ -68,9 +68,6 @@ jobs:
         run: |
           python3 "$TRAIN/simulate.py" --judge "$RUNNER_TEMP/data" | tee judged.txt
           echo "::notice title=Without a model::$(sed 's/%/%25/g' judged.txt | awk '{printf "%s%%0A", $0}' | head -c 3900)"
-      - name: Google's terms as they stand today, which go with every copy of the model
-        continue-on-error: true
-        run: python3 "$TRAIN/terms.py"
       - run: cp rust/target/debug/ai1_advisor "$RUNNER_TEMP/data/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

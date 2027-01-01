@@ -739,8 +739,8 @@ def firewall(tool, *rules):
 
 
 def android_notices():
-    """Android's own opinion can be from before the cut. The app asks it to look again."""
-    page.wait("Android notices", 120, "phone.internet === false")
+    """Android's own opinion can be from before the cut. The app asks it to look again. Android 14 took 121 seconds once."""
+    page.wait("Android notices", 240, "phone.internet === false")
 
 
 def after_a_cut():

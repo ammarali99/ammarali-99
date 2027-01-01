@@ -13,15 +13,20 @@ PAGES = {"gemma-terms.txt": "https://ai.google.dev/gemma/terms", "gemma-prohibit
 BLOCKS = {"p", "li", "h1", "h2", "h3", "h4", "ol", "ul", "div", "br", "section", "table", "tr"}
 
 
-class Article(HTMLParser):
-    """The words of the page's article, a line for each block."""
+# Where the words of the page may stand, the best place first.
+PLACES = [("div", "devsite-article-body"), ("article", ""), ("main", ""), ("body", "")]
 
-    def __init__(self):
+
+class Article(HTMLParser):
+    """The words inside the first tag of this kind, a line for each block."""
+
+    def __init__(self, tag, its_class):
         super().__init__()
+        self.tag, self.its_class = tag, its_class
         self.depth, self.skip, self.text = 0, 0, []
 
     def handle_starttag(self, tag, attrs):
-        if tag == "div" and (self.depth or "devsite-article-body" in (dict(attrs).get("class") or "")):
+        if tag == self.tag and (self.depth or self.its_class in (dict(attrs).get("class") or "")):
             self.depth += 1
         if self.depth:
             self.skip += tag in ("script", "style", "button")
@@ -32,7 +37,7 @@ class Article(HTMLParser):
         if self.depth:
             self.skip -= tag in ("script", "style", "button")
             self.text.append("\n" * (tag in BLOCKS))
-            self.depth -= tag == "div"
+            self.depth -= tag == self.tag
 
     def handle_data(self, data):
         if self.depth and not self.skip:
@@ -40,17 +45,23 @@ class Article(HTMLParser):
 
 
 def words(html):
-    page = Article()
-    page.feed(html)
-    lines = (line.strip() for line in "".join(page.text).splitlines())
-    text = re.sub(r"^-\n+", "- ", "\n\n".join(line for line in lines if line), flags=re.M)
-    return text + "\n"
+    for place in PLACES:
+        page = Article(*place)
+        page.feed(html)
+        lines = (line.strip() for line in "".join(page.text).splitlines())
+        text = re.sub(r"^-\n+", "- ", "\n\n".join(line for line in lines if line), flags=re.M) + "\n"
+        if len(text) > 2000:
+            print(f"found in {place}")
+            return text
+    print(f"nothing found. It begins with: {html[:1500]!r} and has {len(html)} letters")
+    return text
 
 
 failed = False
 for name, url in PAGES.items():
-    asked = urllib.request.Request(url + "?hl=en", headers={"User-Agent": "Mozilla/5.0"})
+    asked = urllib.request.Request(url + "?hl=en", headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"})
     with urllib.request.urlopen(asked, timeout=60) as its:
+        print(f"{its.status} {its.url}")
         text = words(its.read().decode("utf-8"))
     ours = (DATA / name).read_text(encoding="utf-8")
     print(f"==== BEGIN {name} ({url}, {len(text)} letters)\n{text}==== END {name}")
