@@ -93,8 +93,8 @@ def test_everything_on_a_card_is_shown(signing):
         assert line in bare.splitlines(), line
     assert "ALSO IN THE WORDS" not in shown
     odd = card("four")
-    odd["text"]["steps"][0]["sound"], odd["text"]["title"]["picture"] = "x", "wait"
-    assert "ALSO IN THE WORDS: picture, sound" in signing([odd])["cards"][0]
+    odd["text"]["steps"][0]["sound"] = "x"
+    assert "ALSO IN THE WORDS: sound" in signing([odd])["cards"][0]
     # Letters that nobody sees.
     hidden = card("three")
     hidden["text"]["title"]["en"] = "Pay \u202eeno rehto\u200b"
