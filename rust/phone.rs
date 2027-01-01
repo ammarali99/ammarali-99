@@ -21,9 +21,11 @@
 //! If the app was built with the address of our server, a person can agree to share finished
 //! faults, and newer advice comes from there (`a7_sync.rs`). Nothing else ever leaves the phone.
 //!
-//! VERSION: 0.4.2
+//! VERSION: 0.5.0
 //!
 //! CHANGELOG
+//! 0.5.0 -- The auto fix (see manager.rs): the page starts it, shows its steps, stops it, and says
+//!          how it ended. A look at the network can run beside it, so that "Stop" works at once.
 //! 0.4.2 -- Only in that app for our tests: the emulator's router can also say which one it is.
 //! 0.4.1 -- Only in the app for our tests on an emulator: the emulator's own Wi-Fi, which has no
 //!          password, can count as one that has. Without that the restart can't be tried there.
@@ -77,7 +79,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.4.2";
+pub const VERSION: &str = "0.5.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// A longer command can't come from our page.

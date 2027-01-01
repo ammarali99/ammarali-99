@@ -11,16 +11,16 @@ is also a complete program of its own, for testing:
 |---|---|---|
 | A1 Discovery | `a1_discovery.rs` v0.22.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.3.0, which [recognises the router](#recognising-the-router) and can restart it |
 | A2 Rule Engine | `a2_rules.rs` v0.16.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
-| A3 Fix Engine | `a3_fix.rs` v0.6.1 | New, no Python version. See below |
+| A3 Fix Engine | `a3_fix.rs` v0.7.0 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A5 Report Generator | `a5_report.rs` v0.6.0 | New. Explains everything in plain English and Arabic |
+| A5 Report Generator | `a5_report.rs` v0.7.0 | New. Explains everything in plain English and Arabic |
 | A6 Encrypted Cache | `a6_cache.rs` v0.10.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers, verdicts, finished faults and newer cards |
 | A7 Sync | `a7_sync.rs` v0.1.0 | New, only on a phone. [Learning from cases](#learning-from-cases). Off until there's a server |
-| AI1 Advisor | `ai1_advisor.rs` v0.2.0 | New, only on a phone. [What to try next](#what-to-try-next). Rules written by hand, no language model |
+| AI1 Advisor | `ai1_advisor.rs` v0.3.0 | New, only on a phone. [What to try next](#what-to-try-next). Rules written by hand, no language model |
 | Credential Manager | `credential_manager.rs` v0.3.0 | New. Keeps router logins. Only the phone uses them, to [restart the router](#restarting-the-router) |
-| Manager | `manager.rs` v0.6.0 | New. Starts each engine when it's its turn |
+| Manager | `manager.rs` v0.7.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
-| Phone app | `phone.rs` + `phone.html` v0.4.2 | New. The same on Android |
+| Phone app | `phone.rs` + `phone.html` v0.5.0 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `Cargo.toml`, which lists the libraries; and the tests. Engines that
@@ -171,6 +171,26 @@ honestly how it ended. Nothing is ever sent twice. If Android ends the app meanw
 - While it's typed and used, the password is in the memory of the page, of Java and of Rust. Nobody can wipe it there reliably.
 - If the phone goes to another Wi-Fi or a VPN starts meanwhile, the app can't see whether the restart helped, and says so.
 
+### Auto fix
+
+"Start auto fix" does, after one yes, everything that the app can do by itself for the fault on the screen, one step after
+the other, until the internet works or nothing is left. Then it says what it did, and what the person or the company must do.
+
+- **The steps**, in this order, and only those that fit: restart the router, wait for a router that is starting (4 minutes at
+  most), let Android test the Wi-Fi again, check everything, and watch whether the line comes back (2 minutes). For a router
+  that the app can't restart only the last ones are left, so there it mostly looks and waits.
+- **All limits stay**: the restart is the same one as above, with its password, its counts and its one yes. It can be left out
+  ("Start without the restart"). No step comes twice within 24 hours for one fault. At most 6 picked steps or 15 minutes.
+- **"Solved" only after a check** at home that found internet and no fault any more. If the line came back by itself, it says so.
+- **Stop** works within a second. Only a sign-in on its way is finished first, and then no restart is sent. One that was sent
+  can't be called back, and the app says so.
+- **If Android ends the app**, it goes on at the next start within 10 minutes, and never sends anything to the router again.
+  It only works while the app is open.
+- It isn't offered where only a person can help: a setting of the phone, a red light, mobile data, somebody else's network.
+
+It's `auto_fix` in `manager.rs`. Which step is next comes from `ai1_advisor.rs` (`alone`, `pick_alone`), by rules.
+**Only tried with pretend routers.**
+
 ### Who is at fault
 
 After a check on a phone, the first thing people read is whose fault it is: the phone, the router, the line to the
@@ -206,7 +226,7 @@ of what's possible (`choices`) and picks one (`pick`). It works on every phone, 
   nobody had tuned anything for, the rules picked well in 17, E2B in 15 at best (and once something forbidden), E4B in 12. A model would
   also be a download of 2.6 GB. `tests/ai/try_model.py` compares any other one, and only `pick` would be replaced.
 - **For training a smaller one**, `ai1_advisor --prompt -` turns situations into the very text that a model gets on the phone.
-  `tests/ai/prompts.jsonl` has 20 of them. Nothing in the app uses it yet.
+  `tests/ai/prompts.jsonl` has 22 of them. Nothing in the app uses it yet.
 
 ### Learning from cases
 
