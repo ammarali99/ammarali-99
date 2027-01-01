@@ -764,7 +764,7 @@ def trial(path, way, called, minutes):
 
 def ask_letter(model, said):
     """One question. `said` is what `ai1_advisor --prompt` gave. The pick is None if the answer isn't a letter on the list."""
-    answer = model.ask({"system": None, "user": said["text"], "form": None, "letter": True, "most": 1})
+    answer = model.ask({"system": None, "user": said["text"].strip(), "form": None, "letter": True, "most": 1})
     letter = answer["text"].strip()
     place = ord(letter) - 65 if len(letter) == 1 else -1
     return (said["choices"][place] if 0 <= place < len(said["choices"]) else None), answer

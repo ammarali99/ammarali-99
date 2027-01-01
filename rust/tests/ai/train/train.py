@@ -48,7 +48,8 @@ TURN = "<bos><start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n"
 
 
 def turn(text):
-    """LiteRT-LM drops the empty end of a message, so training does too."""
+    """LiteRT-LM drops the empty end of a message for some models and keeps it for others. So nobody sends one: whoever asks
+    the model has to take the last new line off the text first."""
     return TURN.format(text.strip())
 
 
@@ -281,6 +282,10 @@ def train(args):
     state.unlink(missing_ok=True)
 
 
+def is_gemma4(folder):
+    return json.loads((folder / "model" / "config.json").read_text(encoding="utf-8"))["model_type"].startswith("gemma4")
+
+
 def convert(folder, file):
     """For the processor of a phone. The longest text has about 300 tokens. 8 bit, and 4 for Gemma 4 as Google's own file
     has it, because that is ten times as large."""
@@ -289,7 +294,7 @@ def convert(folder, file):
     from litert_torch.generative.export_hf import export
 
     began = time.monotonic()
-    large = json.loads((folder / "model" / "config.json").read_text(encoding="utf-8"))["model_type"].startswith("gemma4")
+    large = is_gemma4(folder)
     with tempfile.TemporaryDirectory(dir=file.parent) as work:
         export.export(
             model=str(folder / "model"),
@@ -317,19 +322,24 @@ def same_tokens(folder, file, data):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(folder / "model")
+    asks = turn
+    if is_gemma4(folder):
+        import e2b
+
+        asks = e2b.own_turn(tokenizer)
     lm.set_min_log_severity(lm.LogSeverity.ERROR)
     texts = [line["text"] for line in read(data / "held_out.jsonl")[:300]]
     with lm.Engine(str(file), backend=lm.Backend.CPU(thread_count=2), max_num_tokens=1024) as engine:
         for text in texts:
             with engine.create_conversation() as conversation:
-                shown = conversation.render_message_to_string({"role": "user", "content": [{"type": "text", "text": text}]})
-            ours = tokenizer.encode(turn(text), add_special_tokens=False)
+                shown = conversation.render_message_to_string({"role": "user", "content": [{"type": "text", "text": text.strip()}]})
+            ours = tokenizer.encode(asks(text), add_special_tokens=False)
             theirs = list(engine.tokenize(shown))
             # The first token is put before it by the engine itself.
             if theirs[:1] != ours[:1]:
                 theirs = [engine.bos_token_id, *theirs]
             if theirs != ours:
-                sys.exit(f"LiteRT-LM reads another text:\n{shown!r}\n{theirs}\nTraining had:\n{turn(text)!r}\n{ours}")
+                sys.exit(f"LiteRT-LM reads another text:\n{shown!r}\n{theirs}\nTraining had:\n{asks(text)!r}\n{ours}")
     say(f"The same tokens in {len(texts)} texts")
 
 
