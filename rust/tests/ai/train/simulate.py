@@ -231,9 +231,10 @@ class World:
 
     def p(self, name, base):
         """A chance, between 0 and 1."""
-        if name not in self.known:
-            self.known[name] = base if base in (0, 1) else 1 / (1 + math.exp(-math.log(base / (1 - base)) - self.moved(name)))
-        return self.known[name]
+        key = name, base
+        if key not in self.known:
+            self.known[key] = base if base in (0, 1) else 1 / (1 + math.exp(-math.log(base / (1 - base)) - self.moved(name)))
+        return self.known[key]
 
     def cost(self, name):
         if "cost " + name not in self.known:
@@ -731,6 +732,13 @@ def invent(dice, w, alone, allowed):
         signs |= its
     if signs & LIGHT and "router_answers" not in signs:
         signs -= LIGHT
+    # A run is only for the home's Wi-Fi, and these waits were only offered where they could help.
+    if alone and "on_wifi" not in signs:
+        return None
+    if "wait:line" in picked and not {"internet_down", "router_answers"} <= signs:
+        return None
+    if "wait:router" in picked and not (w0 or signs & {"router_silent", "just_started"}):
+        return None
     return add_notes(dice, s, signs), cause
 
 
