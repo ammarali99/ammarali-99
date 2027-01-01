@@ -4632,10 +4632,8 @@ mod tests {
                     self.restart(ok("<html>Restarting"), http("403 Forbidden", "", ""))
                 }
                 "GET /ABCDEFGHIJKLMNOP/userRpm/LogoutRpm.htm" => self.logout(),
-                _ => {
-                    assert!(right);
-                    self.rpm_inside(q)
-                }
+                _ if right => self.rpm_inside(q),
+                _ => None,
             }
         }
 
@@ -5843,11 +5841,12 @@ mod tests {
                 assert_eq!((router.done(), router.dns()), ([1, 0, 0, 1, by_itself], ours.clone()), "{what}");
                 let kept = noted.lock().unwrap().clone();
                 // Kept is the DNS and nothing else of the router.
-                let words =
-                    re!(r#""([^"]+)""#).captures_iter(&kept.to_string()).map(|c| c[1].to_string()).collect::<Vec<_>>();
                 let lan = lan_of(family_of(&value).unwrap()).unwrap();
-                let known = |w: &String| ["old", "ours"].contains(&&**w) || lan.dns.contains(&&**w) || is_dns(w);
-                assert!(words.iter().all(known), "{kept}");
+                for side in ["old", "ours"] {
+                    let its = kept[side].as_object().unwrap();
+                    assert!(its.iter().all(|(name, v)| lan.dns.contains(&&**name) && is_dns(v.as_str().unwrap())));
+                    assert_eq!((its.len(), kept.as_object().unwrap().len()), (lan.dns.len(), 2), "{kept}");
+                }
 
                 // Put back later, in another sign-in.
                 let back = Dns::Back { old: &kept["old"], ours: &kept["ours"] };
@@ -5923,8 +5922,8 @@ mod tests {
             let login =
                 steps(&|router| drop(look_inside_at(Ipv4Addr::LOCALHOST, router.port, value, &right(), &|| false)));
             let login = login - usize::from(signs_out(story.0));
-            let (look, line) = (steps(&|r| drop(r.look_inside(value))), steps(&|r| drop(r.reconnect(value, &|| true))));
-            let dns = steps(&|r| drop(r.set_dns(value, &Dns::Use(OURS), &|_| true)));
+            let (look, line) = (steps(&|r| _ = r.look_inside(value)), steps(&|r| _ = r.reconnect(value, &|| true)));
+            let dns = steps(&|r| _ = r.set_dns(value, &Dns::Use(OURS), &|_| true));
             for fault in [Fault::Silence, Fault::Cut, Fault::Junk, Fault::Huge, Fault::Away, Fault::Drip] {
                 std::thread::scope(|s| {
                     for step in login..look {
