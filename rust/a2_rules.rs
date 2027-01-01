@@ -1870,13 +1870,8 @@ const COVERED: [&str; 8] = [
 ];
 
 /// The problems that a restart of the router can solve.
-const RESTART_HELPS: [&str; 5] = [
-    "internet_unreachable",
-    "dns_not_resolving",
-    "throughput_critically_low",
-    "gateway_high_latency",
-    "wifi_crowded",
-];
+const RESTART_HELPS: [&str; 5] =
+    ["internet_unreachable", "dns_not_resolving", "throughput_critically_low", "gateway_high_latency", "wifi_crowded"];
 
 /// A text in both languages.
 #[derive(Deserialize)]
@@ -2082,7 +2077,10 @@ impl Library {
             let missing: Vec<&String> = card.all.iter().filter(|sign| !holds(sign)).collect();
             let group = !card.any.is_empty() && !card.any.iter().any(holds);
             let possible = |sign: &String| could_be_so(sign, signs);
-            let answered = card.question.as_ref().is_some_and(|question| is_answered(question, signs));
+            // "I don't know" is no answer that another card would be about.
+            let nobody_knows =
+                |question: &str| question == "others" && signs.iter().any(|s| s == "told_others_unknown");
+            let answered = card.question.as_ref().is_some_and(|q| is_answered(q, signs) && !nobody_knows(q));
             card.text.is_some()
                 && Some(card.id.as_str()) != shown
                 && !answered
@@ -2266,9 +2264,7 @@ fn is_answered(question: &str, signs: &[String]) -> bool {
         "at_home" => &["told_at_home", "told_away"],
         "home_seen" => &["told_home_seen", "told_home_unseen"],
         "light" => &["told_red", "told_no_red", "told_no_light", "told_dark", "told_dish"],
-        "trouble" => {
-            &["told_slow", "told_drops", "told_some", "told_this_phone", "told_one_place", "told_cant_join"]
-        }
+        "trouble" => &["told_slow", "told_drops", "told_some", "told_this_phone", "told_one_place", "told_cant_join"],
         "join" => &["told_password", "told_no_ip", "told_join_other"],
         "others" => &["told_others_out", "told_only_mine", "told_others_unknown"],
         "paid" => &["told_ended", "told_paid", "told_paid_unknown"],

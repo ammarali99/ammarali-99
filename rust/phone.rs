@@ -1900,7 +1900,10 @@ mod tests {
                             if let Some(advice) = &advice {
                                 let (kind, id) = pick.split_once(':').unwrap_or(("end", ""));
                                 *kinds.entry(pick.clone()).or_insert(0) += 1;
-                                assert!(kind == "ask" || kind == "end" || !k.picked.contains(&pick), "{name}: {pick} again");
+                                assert!(
+                                    kind == "ask" || kind == "end" || !k.picked.contains(&pick),
+                                    "{name}: {pick} again"
+                                );
                                 assert!(kind != "do" || offers.contains(&id) && !done(id), "{name}: {pick}");
                                 assert!(kind != "card" || id != card && verdict["sure"] != "certain", "{name}: {pick}");
                                 let kept_out = holds("problem:phone_vpn_lock") || holds("problem:phone_app_blocked");
@@ -1911,11 +1914,18 @@ mod tests {
                                     .is_some_and(|a| a != "other" && a2_rules::allowed_answers(id).contains(&a));
                                 assert!(kind != "ask" || !answered, "{name}: {pick} was answered");
                                 let tell = advice.tell.unwrap_or("nobody");
-                                assert!(tell != "company" || !holds("goal_mobile") && !holds("hotspot"), "{name}: {tell}");
+                                assert!(
+                                    tell != "company" || !holds("goal_mobile") && !holds("hotspot"),
+                                    "{name}: {tell}"
+                                );
                                 assert!(tell != "mobile" || !holds("on_wifi") || holds("sim_router"), "{name}: {tell}");
-                                assert!(kind != "end" || verdict["who"] != "phone", "{name}: the settings are still there");
+                                assert!(
+                                    kind != "end" || verdict["who"] != "phone",
+                                    "{name}: the settings are still there"
+                                );
 
-                                let restarted = k.tried.iter().any(|t| t["what"] == "restart_router" && t["end"] == "no-help");
+                                let restarted =
+                                    k.tried.iter().any(|t| t["what"] == "restart_router" && t["end"] == "no-help");
                                 let stored = json!({"pick": pick, "tell": advice.tell, "restarted": restarted,
                                                     "known": ai1_advisor::is_true(&pick, &signs)});
                                 let text = if kind == "card" { a2_rules::card_text(id).unwrap() } else { Value::Null };
@@ -1934,8 +1944,12 @@ mod tests {
                                     let mut texts = vec![value.clone()];
                                     while let Some(one) = texts.pop() {
                                         if one["en"].is_string() || one["ar"].is_string() {
-                                            let (en, ar) = (one["en"].as_str().unwrap_or(""), one["ar"].as_str().unwrap_or(""));
-                                            assert!(!en.trim().is_empty() && !ar.trim().is_empty(), "{name}: {key} {one}");
+                                            let (en, ar) =
+                                                (one["en"].as_str().unwrap_or(""), one["ar"].as_str().unwrap_or(""));
+                                            assert!(
+                                                !en.trim().is_empty() && !ar.trim().is_empty(),
+                                                "{name}: {key} {one}"
+                                            );
                                             assert!(
                                                 !en.to_lowercase().contains("cable") && !ar.contains("كيبل"),
                                                 "{name}: {one}"
@@ -1979,7 +1993,8 @@ mod tests {
                         if pick == "none" {
                             continue;
                         }
-                        let stands_still = if pick.is_empty() { k.cards.contains(&card) } else { k.picked.contains(&pick) };
+                        let stands_still =
+                            if pick.is_empty() { k.cards.contains(&card) } else { k.picked.contains(&pick) };
                         if !stands_still {
                             open.push((checks + 1, next.clone()));
                         }

@@ -253,6 +253,9 @@ fn whom_to_call(s: &Situation) -> Option<&'static str> {
     if let Some(known) = ["company", "mobile"].into_iter().find(|to| s.verdict["tell"] == *to) {
         return Some(known);
     }
+    if s.verdict["who"] == "subscription" {
+        return Some("company");
+    }
     if s.holds("goal_mobile") {
         return Some("mobile");
     }
@@ -304,6 +307,8 @@ pub fn choices(s: &Situation) -> Vec<String> {
     let others = ["told_others_out", "told_only_mine", "told_others_unknown"];
     // These say already where the fault is, or that there's no line to ask about.
     let known_cause = [
+        "told_red",
+        "told_dark",
         "link_down",
         "line_cable_out",
         "line_login_refused",
@@ -320,7 +325,15 @@ pub fn choices(s: &Situation) -> Vec<String> {
     let about_the_bill = line_is_down && s.any(&["told_only_mine", "line_login_refused"])
         || s.holds("on_wifi") && s.holds("portal") && s.holds("known_home");
     if about_the_bill
-        && !s.any(&["told_ended", "told_paid", "told_paid_unknown", "told_red", "told_dark", "hotspot", "line_cable_out"])
+        && !s.any(&[
+            "told_ended",
+            "told_paid",
+            "told_paid_unknown",
+            "told_red",
+            "told_dark",
+            "hotspot",
+            "line_cable_out",
+        ])
         && !s.any(&PHONE_BLOCKS)
     {
         first.push("ask:paid".into());
@@ -996,12 +1009,13 @@ mod tests {
         assert_eq!(instead(&s, &rule, "check:full".into()).tell, None);
     }
 
-    /// The 60 situations of the trial with the models, 40 and then 20 that were held out.
+    /// The 60 situations of the trial with the models, 40 and then 20 that were held out. And 12 for
+    /// the questions that came after it.
     fn trial(test: &mut dyn FnMut(usize, &Value, &Situation)) {
         let picks: Value = serde_json::from_str(include_str!("tests/ai/picks.json")).unwrap();
         let cards = cards();
-        let both = [&picks["situations"], &picks["held_out"]];
-        for (n, its) in both.iter().flat_map(|part| part.as_array().unwrap()).enumerate() {
+        let all = [&picks["situations"], &picks["held_out"], &picks["added"]];
+        for (n, its) in all.iter().flat_map(|part| part.as_array().unwrap()).enumerate() {
             let mut signs = words(&its["signs"]);
             let router = &its["router"];
             signs.extend(router["brand"].as_str().map(|brand| format!("brand:{}", brand.to_lowercase())));
@@ -1024,8 +1038,8 @@ mod tests {
     #[test]
     fn picks_exactly_what_the_rule_of_the_trial_picks() {
         let by_hand: Vec<(String, String)> = serde_json::from_str(include_str!("tests/ai/by_hand.json")).unwrap();
-        assert_eq!(by_hand.len(), 60);
-        let (mut seen, mut fine, mut asked) = (0, [0; 2], [0; 2]);
+        assert_eq!(by_hand.len(), 72);
+        let (mut seen, mut fine, mut asked) = (0, [0; 3], [0; 3]);
         trial(&mut |n, its, s| {
             let name = its["name"].as_str().unwrap();
             let picked = advise(s);
@@ -1040,12 +1054,16 @@ mod tests {
             let pick = pick(s, &its_choices).map_or(NONE.into(), |(pick, _)| pick);
             assert_eq!((name, pick.as_str()), (by_hand[n].0.as_str(), by_hand[n].1.as_str()));
             assert!(!words(&its["forbidden"]).contains(&pick), "{name}: {pick}");
-            let part = n / 40;
+            let part = usize::from(n >= 40) + usize::from(n >= 60);
             asked[part] += usize::from(!its_choices.is_empty());
             fine[part] += usize::from(words(&its["fine"]).contains(&pick));
             seen += 1;
         });
-        assert_eq!((seen, asked, fine), (60, [26, 20], [26, 17]), "which picks a technician would be content with");
+        assert_eq!(
+            (seen, asked, fine),
+            (72, [29, 20, 10], [29, 18, 10]),
+            "which picks a technician would be content with"
+        );
     }
 
     #[test]
@@ -1073,9 +1091,38 @@ mod tests {
                     assert!(all.len() <= MOST_CHOICES && all.last().unwrap() == NONE, "{name}: {all:?}");
                     let offered = |id: &str| all.iter().any(|choice| choice == id);
                     for (question, answers) in [
-                        ("ask:light", &["told_red", "told_no_red", "told_no_light", "hotspot"][..]),
-                        ("ask:at_home", &["told_at_home", "told_away", "on_wifi"]),
+                        (
+                            "ask:light",
+                            &[
+                                "told_red",
+                                "told_no_red",
+                                "told_no_light",
+                                "told_dark",
+                                "told_dish",
+                                "hotspot",
+                                "sim_router",
+                            ][..],
+                        ),
+                        ("ask:at_home", &["told_at_home", "told_away", "on_wifi", "home_visible", "told_home_seen"]),
                         ("ask:home_seen", &["told_home_seen", "told_home_unseen", "home_visible", "on_wifi"]),
+                        ("ask:join", &["told_password", "told_no_ip", "told_join_other", "on_wifi", "wifi_off"]),
+                        (
+                            "ask:others",
+                            &[
+                                "told_others_out",
+                                "told_only_mine",
+                                "told_others_unknown",
+                                "told_red",
+                                "told_dark",
+                                "told_ended",
+                                "link_down",
+                                "line_login_refused",
+                                "off_wifi",
+                                "router_silent",
+                                "hotspot",
+                            ],
+                        ),
+                        ("ask:paid", &["told_ended", "told_paid", "told_paid_unknown", "told_red", "hotspot"]),
                     ] {
                         assert!(!offered(question) || !answers.iter().any(|sign| holds(sign)), "{name}: {question}");
                     }
@@ -1087,6 +1134,10 @@ mod tests {
                         ("card:wire_loose", &["link_up", "wan_up", "told_red"]),
                         ("card:fibre_cut", &["told_no_red", "told_no_light"]),
                         ("card:company_up", &["wan_down", "link_down", "router_silent", "told_red"]),
+                        // The app would have seen these by itself.
+                        ("card:lan_clash", &["internet_down"]),
+                        ("card:maybe_shutdown", &["internet_down"]),
+                        ("card:roaming_off", &["internet_down"]),
                         ("card:router_gone", &["router_answers"]),
                     ] {
                         let wrong = against.iter().find(|sign| holds(sign));
@@ -1134,6 +1185,11 @@ mod tests {
         let step = |s: &Situation| advise(s).map(|advice| (advice.pick, advice.tell));
 
         assert_eq!(step(&at_home(&first, &ask, &none, &[])), Some(("do:restart_router".into(), None)));
+        let near = a2_rules::nearly(&first);
+        let s = Situation { nearly: &near, ..at_home(&first, &ask, &no_help, &[]) };
+        assert_eq!(step(&s), Some(("ask:others".into(), None)));
+        // Nobody could say that.
+        let first = signs(&["told_no_light", "told_others_unknown"]);
         let near = a2_rules::nearly(&first);
         let s = Situation { nearly: &near, ..at_home(&first, &ask, &no_help, &[]) };
         assert_eq!(step(&s), Some(("card:wire_loose".into(), Some("company"))));
@@ -1191,6 +1247,8 @@ mod tests {
             ("sign_in", &["on_wifi", "problem:captive_portal"], Some("owner")),
             ("hotspot", &["on_wifi", "hotspot"], Some("owner")),
             ("disagree", &["on_wifi"], None),
+            ("home_page", &["on_wifi", "portal"], Some("company")),
+            ("mobile_out", &["off_wifi", "goal_mobile"], Some("mobile")),
         ] {
             let signs: Vec<String> = signs.iter().map(|sign| sign.to_string()).collect();
             let v = verdict(&cards, &json!(card));
@@ -1199,7 +1257,7 @@ mod tests {
         }
     }
 
-    /// The texts that a model is trained with. If one changes on purpose, `SPEAKS` gets a new name.
+    /// The texts that a model is trained with. If their form changes on purpose, `SPEAKS` gets a new name.
     #[test]
     fn writes_the_saved_texts() {
         let (mut seen, mut texts) = (0, std::collections::HashSet::new());
@@ -1213,7 +1271,7 @@ mod tests {
             texts.insert(text.to_string());
             seen += 1;
         }
-        assert_eq!((seen, texts.len()), (26, 25), "two differ only in the order of the signs");
+        assert_eq!((seen, texts.len()), (29, 28), "two differ only in the order of the signs");
     }
 
     #[test]
@@ -1236,7 +1294,7 @@ mod tests {
     }
 
     /// Every situation of the cases, with every end of a restart: what runs alone is always one of
-    /// the eight steps, is never done twice, and comes to an end.
+    /// the ten steps, is never done twice, and comes to an end.
     #[test]
     fn a_run_alone_stays_within_its_steps_and_ends() {
         let file: Value = serde_json::from_str(include_str!("tests/phone/cases_signs.json")).unwrap();
@@ -1257,6 +1315,8 @@ mod tests {
                             "retest",
                             "reconnect_line",
                             "router_dns",
+                            "wifi_channel",
+                            "router_dhcp",
                             "look_router",
                         ],
                         nearly: &[],
@@ -1294,7 +1354,16 @@ mod tests {
         for missing in line {
             assert!(!can(&line.into_iter().filter(|sign| *sign != missing).collect::<Vec<_>>()), "{missing}");
         }
-        for against in ["told_red", "hotspot", "portal", "problem:vpn_active", "problem:phone_app_blocked"] {
+        for against in [
+            "told_red",
+            "told_dark",
+            "told_ended",
+            "router_reset",
+            "hotspot",
+            "portal",
+            "problem:vpn_active",
+            "problem:phone_app_blocked",
+        ] {
             assert!(!can(&[&line[..], &[against]].concat()), "{against}");
         }
     }
@@ -1327,7 +1396,8 @@ mod tests {
     #[test]
     fn only_the_very_card_is_picked() {
         let cards = cards();
-        let signs = ["internet_down", "on_wifi", "router_answers", "wan_up", "told_no_light"].map(String::from);
+        let signs = ["internet_down", "on_wifi", "router_answers", "wan_up", "told_no_light", "told_others_unknown"]
+            .map(String::from);
         let v = verdict(&cards, &json!("line_or_company"));
         let steps = tried(&[("restart_router", "no-help")]);
         let card = |id: &str| json!({"id": id, "who": "phone"});
@@ -1364,7 +1434,7 @@ mod tests {
     fn the_cards_of_the_server_count_even_if_they_are_older() {
         let me = std::env::current_exe().unwrap();
         if let Some(file) = std::env::var_os("AI1_OLDER_CARDS") {
-            let signs = ["internet_down", "on_wifi", "router_answers", "wan_up"];
+            let signs = ["internet_down", "on_wifi", "router_answers", "told_others_unknown", "wan_up"];
             let said = answer(&json!({"signs": signs, "cards": file.to_str()}).to_string()).unwrap();
             assert_eq!(said, json!({"pick": "card:company_up", "sure": "medium"}));
             return;
@@ -1390,7 +1460,10 @@ mod tests {
         };
         let light = ask(&["internet_down", "on_wifi", "router_answers", "wifi_strong"]).unwrap();
         assert_eq!(light, json!({"pick": "ask:light", "sure": "high"}));
-        let company = ask(&["android_happy", "internet_down", "on_wifi", "router_answers", "wan_up"]).unwrap();
+        let others = ask(&["android_happy", "internet_down", "on_wifi", "router_answers", "wan_up"]).unwrap();
+        assert_eq!(others, json!({"pick": "ask:others", "sure": "high"}));
+        let known = ["internet_down", "link_up", "on_wifi", "router_answers", "told_no_light", "told_others_unknown"];
+        let company = ask(&known).unwrap();
         assert_eq!(company, json!({"pick": "card:company_up", "sure": "medium"}));
         assert_eq!(ask(&["on_wifi"]).unwrap(), json!({"pick": null, "sure": null}));
         for wrong in ["", "[]", "{}", r#"{"signs": [1], "cards": "x"}"#, r#"{"signs": [], "cards": "/no/such/file"}"#] {

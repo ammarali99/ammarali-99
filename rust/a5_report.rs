@@ -1692,10 +1692,14 @@ pub fn describe_sign(sign: &str) -> Option<Text> {
         "told_join_other" => ("The phone joins and drops out again.", "يتصل الهاتف ثم ينقطع."),
         "told_others_out" => ("You say: nobody near has internet.", "تقول إن الإنترنت مقطوع عند الجميع."),
         "told_only_mine" => ("You say: others near you have internet.", "تقول إن الإنترنت يعمل عند غيرك."),
-        "told_others_unknown" => ("Not known whether others near you have internet.", "لا نعرف إن كان الإنترنت يعمل عند غيرك."),
+        "told_others_unknown" => {
+            ("Not known whether others near you have internet.", "لا نعرف إن كان الإنترنت يعمل عند غيرك.")
+        }
         "told_ended" => ("You say: the subscription has ended.", "تقول إن الاشتراك انتهى."),
         "told_paid" => ("You say: the subscription is paid.", "تقول إن الاشتراك مدفوع."),
-        "told_paid_unknown" => ("Not known whether the subscription still runs.", "لا نعرف إن كان الاشتراك ما زال سارياً."),
+        "told_paid_unknown" => {
+            ("Not known whether the subscription still runs.", "لا نعرف إن كان الاشتراك ما زال سارياً.")
+        }
         "on_mobile" => ("The phone is on mobile data.", "الهاتف يستخدم بيانات الموبايل."),
         "on_5ghz" => ("The phone is on the 5 GHz Wi-Fi.", "الهاتف على واي فاي 5 غيغا."),
         "on_24ghz" => ("The phone is on the 2.4 GHz Wi-Fi.", "الهاتف على واي فاي 2.4 غيغا."),
@@ -1719,7 +1723,9 @@ pub fn describe_sign(sign: &str) -> Option<Text> {
         "router_reset" => ("The Wi-Fi has the factory's name again.", "عاد اسم الشبكة إلى اسم المصنع."),
         "drops_often" => ("The internet came and went several times today.", "انقطع الإنترنت وعاد عدة مرات اليوم."),
         "router_no_sim" => ("The router finds no SIM card that it can use.", "لا يجد الراوتر شريحة يستطيع استخدامها."),
-        "lan_clash" => ("The router and the box use the same addresses.", "الراوتر والجهاز الذي قبله لهما نفس العناوين."),
+        "lan_clash" => {
+            ("The router and the box use the same addresses.", "الراوتر والجهاز الذي قبله لهما نفس العناوين.")
+        }
         "wifi_schedule" => ("A timetable for the Wi-Fi is on in the router.", "جدول أوقات الواي فاي مفعّل في الراوتر."),
         "wifi_filter" => ("A list of allowed devices is on in the router.", "قائمة الأجهزة المسموحة مفعّلة في الراوتر."),
         _ => return None,
@@ -1859,9 +1865,7 @@ fn message_for(tell: &str, card: &str, signs: &[Text], at: &str, company: Option
         ("mobile", "mobile_slow") => {
             (t("the mobile data on my phone is very slow", "بيانات الموبايل في هاتفي بطيئة جداً"), t("", ""))
         }
-        ("mobile", _) => {
-            (t("the mobile data on my phone isn't working", "بيانات الموبايل في هاتفي لا تعمل"), t("", ""))
-        }
+        ("mobile", _) => (t("the mobile data on my phone isn't working", "بيانات الموبايل في هاتفي لا تعمل"), t("", "")),
         _ => return None,
     };
     Some(if tell == "company" {
@@ -2229,8 +2233,8 @@ pub fn describe_advice(
     };
     let signs: Vec<Text> = list(&verdict["signs"]).iter().filter_map(|s| describe_sign(s.as_str()?)).collect();
     let card = field(verdict, "card");
-    let message =
-        message_for(field(verdict, "tell"), card, &signs, at, company).or_else(|| message_for(tell, card, &signs, at, company));
+    let message = message_for(field(verdict, "tell"), card, &signs, at, company)
+        .or_else(|| message_for(tell, card, &signs, at, company));
     (said["kind"], said["message"]) = (json!(kind), json!(message));
     for (key, nothing) in
         [("steps", json!([])), ("text", Value::Null), ("question", Value::Null), ("button", Value::Null)]

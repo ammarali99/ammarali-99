@@ -242,7 +242,7 @@
        {"en": "Wait 30 minutes, then check again here.", "ar": "انتظر 30 دقيقة ثم افحص من جديد هنا.", "picture": "wait"}
      ]}},
   {"id": "mobile_out",
-   "all": ["goal_mobile", "internet_down", "told_others_out"], "any": [], "none": [],
+   "all": ["goal_mobile", "internet_down", "told_others_out"], "any": [], "none": ["exam_hours"],
    "finding": ["internet_unreachable"], "who": "mobile", "sure": "probably", "place": "internet", "severity": "critical",
    "show": ["told_others_out", "internet_down", "signal_fine"], "button": false, "question": null, "tell": "mobile",
    "text": {

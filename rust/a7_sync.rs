@@ -606,8 +606,7 @@ pub mod cases {
         "tplink_mr",
         "tplink_deco",
     ];
-    pub const WHO: [&str; 8] =
-        ["phone", "router", "line", "company", "signal", "bundle", "mobile", "subscription"];
+    pub const WHO: [&str; 8] = ["phone", "router", "line", "company", "signal", "bundle", "mobile", "subscription"];
     pub const SURE: [&str; 3] = ["certain", "probably", "unsure"];
     /// How each maker writes its models, as in router.rs. Anything else isn't a model. Only
     /// groups of letters that exist, so that a serial number doesn't pass as one.
@@ -645,16 +644,8 @@ pub mod cases {
 
     /// The questions that the smart helper can suggest, and its other fixed ids. Besides
     /// these: `do:` with a word of `TRIED`, and `card:` with a card.
-    pub const PICKS: [&str; 8] = [
-        "ask:light",
-        "ask:at_home",
-        "ask:home_seen",
-        "ask:join",
-        "ask:others",
-        "ask:paid",
-        "check:full",
-        "none",
-    ];
+    pub const PICKS: [&str; 8] =
+        ["ask:light", "ask:at_home", "ask:home_seen", "ask:join", "ask:others", "ask:paid", "check:full", "none"];
     /// Only an answer, not a way in which something was solved.
     pub const NOT_YET: &str = "not_yet";
 
@@ -790,7 +781,9 @@ pub mod cases {
         // Every check asks about the light anew, also the one after a restart. What the person
         // said about this fault counts more than that nobody has answered again. In the same
         // check it means that the person took the answer back.
-        let knew = |sign: &Value| ["told_red", "told_no_red", "told_no_light", "told_dark", "told_dish"].iter().any(|told| sign == told);
+        let knew = |sign: &Value| {
+            ["told_red", "told_no_red", "told_no_light", "told_dark", "told_dish"].iter().any(|told| sign == told)
+        };
         let same_check = payload["scan"] == seen.scan;
         payload["scan"] = json!(seen.scan);
         if card == "ask_light"
@@ -968,7 +961,8 @@ pub mod cases {
                 || pick.strip_prefix("do:").is_some_and(|what| TRIED.contains(&what))
                 || pick.strip_prefix("card:").is_some_and(is_card)
         });
-        let known = [RULE, OLD_RULE].iter().any(|rule| ai["model"] == *rule) || model::built_in().iter().any(|model| ai["model"] == model.id);
+        let known = [RULE, OLD_RULE].iter().any(|rule| ai["model"] == *rule)
+            || model::built_in().iter().any(|model| ai["model"] == model.id);
         pick && known && is_one_of(&ai["sure"], &HELPER_SURE)
     }
 
@@ -1059,7 +1053,8 @@ pub mod cases {
     pub fn words() -> Value {
         let models: serde_json::Map<String, Value> =
             MODELS.iter().map(|(maker, models)| (maker.to_string(), json!(models))).collect();
-        let ai_models: Vec<&str> = [RULE, OLD_RULE].into_iter().chain(model::built_in().iter().map(|model| &*model.id)).collect();
+        let ai_models: Vec<&str> =
+            [RULE, OLD_RULE].into_iter().chain(model::built_in().iter().map(|model| &*model.id)).collect();
         json!({
             "format": FORMAT, "brands": BRANDS, "tried": TRIED, "ends": ENDS, "helper_sure": HELPER_SURE,
             "results": RESULTS, "solved_by": SOLVED_BY, "models": models, "ai_models": ai_models,

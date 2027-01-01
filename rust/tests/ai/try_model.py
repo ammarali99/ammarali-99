@@ -282,7 +282,8 @@ NO_CASE = {"choose_goal", "ask_at_home", "ask_home_seen", "away", "home_in_sight
 NO_CASE |= {"airplane", "just_started", "router_starting", "exam_ask", "maybe_shutdown", "slow_not_now", "drops_any"}
 # These say already where the fault is, or that there's no line to ask about.
 KNOWN_CAUSE = set(
-    "link_down line_cable_out line_login_refused router_no_sim lan_clash router_reset told_ended hotspot portal".split()
+    "told_red told_dark link_down line_cable_out line_login_refused router_no_sim lan_clash router_reset told_ended hotspot "
+    "portal".split()
 )
 
 
@@ -316,7 +317,7 @@ def nearly(cards, situation):
             card["id"] == situation["card"]
             or not card["text"]  # Without words of its own it has nothing to show here.
             or signs & set(card["none"])
-            or signs & ANSWERS.get(card["question"], set())
+            or signs & ANSWERS.get(card["question"], set()) - {"told_others_unknown"}  # "I don't know" is no answer.
             or "hotspot" in signs
             and needed & {"router_answers", "router_silent"}
             or signs & PHONE_BLOCKS

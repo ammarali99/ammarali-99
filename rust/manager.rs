@@ -6627,7 +6627,8 @@ mod tests {
             (Some("none"), "only_you", "guide", json!("card:wire_loose"), Value::Null),
             (Some("fine"), "only_you", "guide", json!("card:wire_loose"), Value::Null),
         ] {
-            let (folder, home, m, events) = faulty(&format!("no-{}", light.unwrap_or("unasked")), quick_home(false), false, light);
+            let (folder, home, m, events) =
+                faulty(&format!("no-{}", light.unwrap_or("unasked")), quick_home(false), false, light);
             let said = run_it(&m, &events, typed()).1;
             let run = end_of(&said);
             let all =
