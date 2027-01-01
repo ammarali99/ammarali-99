@@ -2047,7 +2047,8 @@ mod tests {
         app.handle(&json!({"do": "fix", "finding_id": id}).to_string());
         let question = wait_for(&events, "question");
         assert_eq!((&question["kind"], &question["text"]["en"]), (&json!("visit"), &json!("Turn airplane mode off")));
-        assert!(question["steps"].as_array().unwrap().len() == 2 && question["yes"]["ar"].is_string());
+        assert_eq!(question["steps"].as_array().unwrap().len(), 1, "coming back is no step of its own");
+        assert!(question["steps"][0]["picture"] == "airplane" && question["yes"]["ar"].is_string());
         app.handle(r#"{"do":"show"}"#);
         assert_eq!(wait_for(&events, "state")["now"]["type"], "question", "a new page can draw it again");
         app.handle(r#"{"do":"answer","yes":true}"#);
