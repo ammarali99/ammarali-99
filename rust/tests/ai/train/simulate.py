@@ -27,7 +27,6 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -59,6 +58,7 @@ ON_WIFI = {
     "subscription_over": 9,
     "company_dns": 4,
     "router_dns": 2,  # The router names a server that is dead.
+    "names_hung": 4,  # The part of the router that finds names hangs.
     "dns_unset": 1,
     "weak_wifi": 5,
     "second_router": 2,  # The phone is on a second router that has no way out.
@@ -76,7 +76,7 @@ ON_WIFI = {
 OFF_WIFI = {"router_off": 3, "not_joined": 3, "wifi_stuck": 1.5, "away": 1}
 MOBILE = {"data_off": 1, "sim_missing": 0.3, "mobile_weak": 1, "mobile_outage": 1, "bundle_over": 1.5}
 CAUSES = {**ON_WIFI, **OFF_WIFI, **MOBILE}
-NAMES_ONLY = {"company_dns", "router_dns", "dns_unset", "private_dns"}  # The internet works, but no names are found.
+NAMES_ONLY = {"company_dns", "router_dns", "names_hung", "dns_unset", "private_dns"}  # The internet works, but no names are found.
 PHONE_ONLY = {"fixed_address", "android_unsure", "vpn", "vpn_lock", "app_blocked", "private_dns", "hotspot"}
 # Without the right wire or box these can't be.
 NOT_WITH = {
@@ -90,7 +90,7 @@ SOLVES = {
     "power": {
         "router_frozen": 0.9, "session_hung": 0.85, "router_starting": 0.8, "no_address": 0.7, "outage_short": 0.3,
         "false_alarm": 0.4, "box_no_power": 0.1, "wire_loose": 0.05, "router_broken": 0.05, "second_router": 0.1,
-        "company_dns": 0.05, "router_dns": 0.03,
+        "company_dns": 0.05, "router_dns": 0.03, "names_hung": 0.9,
     },
     "cables": {"wire_loose": 0.85, "box_no_power": 0.8, "second_router": 0.3},
     "wait": {"router_starting": 0.85, "outage_short": 0.25, "false_alarm": 0.4, "session_hung": 0.05},
@@ -111,10 +111,12 @@ SOLVES = {
     # By the app alone.
     "do:restart_router": {
         "router_frozen": 0.9, "session_hung": 0.85, "no_address": 0.6, "outage_short": 0.3, "false_alarm": 0.4,
-        "router_starting": 0.5, "box_no_power": 0.05, "router_broken": 0.05, "company_dns": 0.05, "router_dns": 0.03,
+        "router_starting": 0.5, "box_no_power": 0.05, "router_broken": 0.05, "company_dns": 0.05, "router_dns": 0.03, "names_hung": 0.9,
     },
-    "do:reconnect_line": {"session_hung": 0.8, "router_frozen": 0.1, "outage_short": 0.1, "company_dns": 0.1, "false_alarm": 0.1},
-    "do:router_dns": {"router_dns": 0.9, "company_dns": 0.85},
+    "do:reconnect_line": {"names_hung": 0.3, "session_hung": 0.8, "router_frozen": 0.1, "outage_short": 0.1, "company_dns": 0.1,
+        "false_alarm": 0.1,
+    },
+    "do:router_dns": {"names_hung": 0.5, "router_dns": 0.9, "company_dns": 0.85},
     "do:retest": {"android_unsure": 0.7, "false_alarm": 0.1},
     "wait:router": {"router_starting": 0.93, "router_frozen": 0.04, "outage_short": 0.2, "weak_wifi": 0.1},
     "wait:line": {"outage_short": 0.25, "router_starting": 0.5, "false_alarm": 0.3, "session_hung": 0.06},
@@ -135,7 +137,10 @@ COST = {
     "ask:light": 2.5, "ask:at_home": 1, "ask:home_seen": 1.5,
 }  # fmt: skip
 WRONG_BLAME = 8  # A card that names the wrong one costs trust.
-DOES_IT = 0.7  # So many do what a card says.
+# So many do what a card says. The less sure it sounds, the fewer. A card that was only suggested is a guess.
+DOES_IT = {"certain": 0.9, "probably": 0.75, "unsure": 0.5}
+DOES_A_GUESS = 0.6
+COMES_BACK = 45  # It's only starting: an open fault that ends by itself.
 
 # What an open fault is worth at the end: (if somebody was told to call the company, if nobody was).
 NEEDS_HELP = {
@@ -148,7 +153,7 @@ WHO = {  # Whose fault it is, as the cards say it.
     "fibre_cut": {"line", "company"}, "wire_loose": {"line"}, "box_no_power": {"line"}, "outage_short": {"company"},
     "outage_long": {"company"}, "subscription_over": {"company"}, "company_dns": {"company"}, "mobile_outage": {"mobile"},
     "bundle_over": {"bundle"}, "mobile_weak": {"signal"}, "session_hung": {"router"}, "second_router": {"router", "line"},
-    "router_dns": {"router"}, "no_address": {"router"}, "data_off": {"phone"}, "sim_missing": {"phone"},
+    "router_dns": {"router"}, "names_hung": {"router"}, "no_address": {"router"}, "data_off": {"phone"}, "sim_missing": {"phone"},
     "not_joined": {"phone"}, "wifi_stuck": {"phone"},
 }  # fmt: skip
 WHO |= {c: {"router"} for c in CAUSES if c.startswith("router")} | {c: {"phone"} for c in PHONE_ONLY - {"hotspot"}}
@@ -238,14 +243,34 @@ class World:
     def solves(self, step, cause):
         return self.p(f"{step} solves {cause}", SOLVES[step].get(cause, 0))
 
+    def causes(self, kind, group):
+        """{cause: chance} for a router of this kind, as `invent` draws them."""
+        here = self.prior(kind, group)
+        if kind != "unknown":
+            return {cause: chance * (1 - self.hidden(cause)) for cause, chance in here.items()}
+        total = Counter()
+        for other, share in KINDS.items():
+            for cause, chance in self.prior(other, group).items():
+                total[cause] += share / KINDS["unknown"] * chance * (1 if other == "unknown" else self.hidden(cause))
+        return dict(total)
+
+    def hidden(self, cause):
+        """How likely the app can't see a router of this home: on somebody else's network, or on none."""
+        if cause in OFF_WIFI or cause in MOBILE or cause in ("hotspot", "vpn"):
+            return 1
+        return self.p("foreign page", 0.8) if cause == "sign_in" else 0
+
     def prior(self, kind, group):
+        if (kind, tuple(group)) in self.known:
+            return self.known[kind, tuple(group)]
         weights = {
             cause: share * math.exp(self.moved("share " + cause))
             for cause, share in group.items()
             if cause not in NOT_WITH.get(kind, ())
         }
         total = sum(weights.values())
-        return {cause: weight / total for cause, weight in weights.items()}
+        self.known[kind, tuple(group)] = {cause: weight / total for cause, weight in weights.items()}
+        return self.known[kind, tuple(group)]
 
 
 # ---- What the app sees ----
@@ -481,11 +506,28 @@ def does_of(card, known):
     return [step for step in DOES[card] if not (step == "power" and known["restarted"])]
 
 
-def card_solves(w, cards, state, router, known):
-    """How likely it is that what these cards say ends the fault."""
+def follows(shown, suggested=None):
+    """{card: how many do what it says}, for the card of the verdict and one that was suggested besides."""
+    both = {shown: DOES_IT[CARDS[shown]["sure"]]}
+    if suggested:
+        both[suggested] = max(DOES_A_GUESS, both.get(suggested, 0))
+    return both
+
+
+def doing(cards, known):
+    """{what the person does: how likely}, for what `follows` says."""
+    does = {}
+    for card, share in cards.items():
+        for step in does_of(card, known):
+            does[step] = max(share, does.get(step, 0))
+    return dict(sorted(does.items()))
+
+
+def card_solves(w, does, state, router, known):
+    """How likely it is that what the person does ends the fault."""
     fails = 1.0
-    for step in sorted({step for card in cards for step in does_of(card, known)}):
-        fails *= 1 - DOES_IT * solving(w, step, state, router, known)
+    for step, share in does.items():
+        fails *= 1 - share * solving(w, step, state, router, known)
     return 1 - fails
 
 
@@ -495,7 +537,7 @@ def weigh(w, s):
     known = {"restarted": False}
     group = MOBILE if "goal_mobile" in signs else OFF_WIFI if "off_wifi" in signs else ON_WIFI
     weights = {}
-    for cause, weight in w.prior(router["kind"], group).items():
+    for cause, weight in w.causes(router["kind"], group).items():
         # What was tried, and that the fault is still there.
         here, pending = weight, 0.0
         for t in s["tried"]:
@@ -510,7 +552,7 @@ def weigh(w, s):
                 here *= 1 - solved * (0.6 if t["end"] in HELPS_LATER else 1)
         for step in s["picked"]:
             if step.startswith("card:"):
-                here *= 1 - card_solves(w, [step[5:]], (cause, False), router, known)
+                here *= 1 - card_solves(w, doing({step[5:]: DOES_A_GUESS}, known), (cause, False), router, known)
             elif step in WAITS:
                 here *= 1 - w.solves(step, cause)
                 pending *= 1 - waits_out(w, step, router)
@@ -530,45 +572,36 @@ def known_of(s):
     return {"restarted": any(t["what"] == "restart_router" and t["end"] == "no-help" for t in s["tried"])}
 
 
-def card_cost(w, cards, known):
-    return sum(w.cost(step) for step in sorted({step for card in cards for step in does_of(card, known)})) * DOES_IT
+def trouble_of(w, does):
+    return sum(share * w.cost(step) for step, share in does.items())
 
 
-@lru_cache(maxsize=None)
-def whom(card):
-    """Whether a card, or the line under it, says to call somebody."""
-    return bool(CARDS[card]["tell"]) or "call" in DOES[card]
-
-
-def ends(w, cards, state, router, known):
-    """What it's worth to leave the person with these cards."""
-    called = any(whom(card) for card in cards) or known["restarted"]
+def ends(w, does, state, router, known):
+    """What it's worth to leave the person with these things to do."""
     with_call, without = WORTH[state[0]]
-    rest = DOES_IT * with_call + (1 - DOES_IT) * without if called else without
-    if state[1]:
-        rest = 60  # It comes back by itself.
-    solved = card_solves(w, cards, state, router, known)
+    # After a restart that didn't help, the app itself names whom to call.
+    calls = max(does.get("call", 0), 0.5 if known["restarted"] else 0)
+    rest = COMES_BACK if state[1] else calls * with_call + (1 - calls) * without
+    solved = card_solves(w, does, state, router, known)
     return solved * 100 + (1 - solved) * rest
 
 
 def at_once(w, step, shown, weights, router, known):
     """One step, and then nothing more."""
-    total = sum(weights.values())
-    if step == "none" or step.startswith("ask:"):
-        value = sum(weight * ends(w, [shown], state, router, known) for state, weight in weights.items())
-        return value / total - card_cost(w, [shown], known) - (w.cost(step) if step != "none" else 0)
-    if step.startswith("card:"):
-        cards, who = [shown, step[5:]], CARDS[step[5:]]["who"]
-        value = sum(weight * ends(w, cards, state, router, known) for state, weight in weights.items())
-        wrong = sum(weight for state, weight in weights.items() if who and who not in WHO.get(state[0], ()))
-        return (value - wrong * WRONG_BLAME) / total - card_cost(w, cards, known) - w.cost("card")
+    total, suggested = sum(weights.values()), step[5:] if step.startswith("card:") else None
     after = {**known, "restarted": known["restarted"] or step == "do:restart_router"}
+    does = doing(follows(shown, suggested), after)
     value = trouble = 0
     for state, weight in weights.items():
-        solved = solving(w, step, state, router, known)
-        value += weight * (solved * 100 + (1 - solved) * ends(w, [shown], state, router, after))
+        solved = 0 if suggested or step == "none" or step.startswith("ask:") else solving(w, step, state, router, known)
+        value += weight * (solved * 100 + (1 - solved) * ends(w, does, state, router, after))
         trouble += weight * (1 - solved)
-    return (value - trouble * card_cost(w, [shown], after)) / total - w.cost(step)
+    value = (value - trouble * trouble_of(w, does)) / total
+    if suggested:
+        who = CARDS[suggested]["who"]
+        wrong = sum(weight for state, weight in weights.items() if who and who not in WHO.get(state[0], ()))
+        return value - wrong * WRONG_BLAME / total - w.cost("card")
+    return value - (w.cost(step) if step != "none" else 0)
 
 
 SHOWN_AFTER = {"told_red": "fibre_cut", "told_no_red": "company_light", "told_no_light": "line_or_company"}
@@ -601,6 +634,8 @@ def values(w, s, choices, card, weights=None):
                 now = SHOWN_AFTER.get(answer, shown)
                 if answer == "told_at_home" and signs & {"home_missing", "told_home_unseen"}:
                     now = "router_off"
+                if answer == "told_home_unseen" and "told_at_home" in signs:
+                    now = "router_off_maybe"
                 if "link_down" in signs and answer in ("told_no_red", "told_no_light"):
                     now = "wire_loose"
                 best = max(at_once(w, other, now, then, router, known) for other in later)
@@ -629,8 +664,8 @@ def invent(dice, w, alone, allowed):
     group = dice.choices(groups, [88, 7, 5][: len(groups)])[0]
     kind = drawn(dice, KINDS)
     cause = drawn(dice, w.prior(kind, group))
-    if group is not ON_WIFI or cause in ("hotspot", "vpn"):
-        kind = "unknown"  # No router of this home can be seen.
+    if dice.random() < w.hidden(cause):
+        kind = "unknown"
     router = {"maker": "unknown", "kind": kind, "family": None}
     if kind != "unknown":
         weights = {maker: share for maker, (share, _) in ALL_MAKERS[kind].items()}
@@ -924,8 +959,10 @@ def leaks(out):
     for its in training + held_out:
         if its["choices"][ord(its["answer"]) - 65] != its["best"] or f"\n{its['answer']} {its['best']}\n" not in its["text"]:
             wrong.append(f"{its['id']}: the letter isn't the best choice")
-        if its["cause"] in its["text"] and its["cause"] not in str(its["situation"]["signs"]) and its["cause"] not in CARDS:
-            wrong.append(f"{its['id']}: the text names the cause")
+    for its in training[:: max(len(training) // 200, 1)] + held_out[:: max(len(held_out) // 200, 1)]:
+        # Only from what the app sees: here nobody says what the cause was.
+        if values(World(its["world"]), its["situation"], its["choices"], its["card"]) != its["value"]:
+            wrong.append(f"{its['id']}: the values don't follow from the situation")
     return wrong
 
 
@@ -1059,7 +1096,7 @@ def judge(out, second=None):
             mean, low, high = better_by(got, rule)
             fine = sum(pick in h["fine"] for h, pick in zip(those, picks)) / len(those)
             print(f"  {sum(got) / len(got):6.2f} points, {fine:6.1%} fine, against the rule {mean:+.2f} ({low:+.2f} to {high:+.2f})  {name}")
-    for title, part in (("Situations 1-40", "situations"), ("H1-H20", "held_out")):
+    for title, part in (("Situations 1-40", "situations"), ("H1-H20", "held_out"))[: 1 if second else 2]:
         rows = of_picks(part)
         said = ask_advisor([s for s, _ in rows])
         assert all(its["choices"] == by_hand["choices"] for its, (_, by_hand) in zip(said, rows))
@@ -1083,7 +1120,7 @@ def main():
     args.add_argument("--train", type=int, default=TRAIN, help="lines for training")
     args.add_argument("--held", type=int, default=HELD_OUT, help="lines that are held out")
     args.add_argument("--seed", type=int, default=1)
-    args.add_argument("--misses", action="store_true", help="with --judge: the misses in situations 1 to 40")
+    args.add_argument("--misses", action="store_true", help="with --judge: the misses in situations 1 to 40, and nothing about H1 to H20")
     args = args.parse_args()
     if args.out:
         build(args.out, args.train, args.held, args.seed)
