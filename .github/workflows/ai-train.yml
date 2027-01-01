@@ -33,7 +33,7 @@ concurrency:
 
 env:
   TRAIN: rust/tests/ai/train
-  PIP: -m pip install --disable-pip-version-check --no-cache-dir --only-binary :all: --require-hashes --no-deps -q
+  PIP: "-m pip install --disable-pip-version-check --no-cache-dir --only-binary :all: --require-hashes --no-deps -q"
   MODEL_SHA256: af4f8a7c4c5eb82291759fd828720c7bcfcb92a5274556d13dde3caccf5f427b # As in train.py, which checks it.
 
 defaults:
