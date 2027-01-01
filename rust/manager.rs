@@ -1027,6 +1027,7 @@ impl Manager {
                 a3_fix::RESTART_ROUTER => engine.restart_router(finding, found, login, accepted),
                 a3_fix::RECONNECT_LINE => engine.reconnect_line(finding, found, login, accepted),
                 a3_fix::ROUTER_DNS => engine.router_dns(finding, found, login, accepted),
+                a3_fix::WIFI_CHANNEL => engine.wifi_channel(finding, found, login, accepted),
                 other => Err(format!("nothing in the router is called {other}")),
             })?;
         self.forget_wrong(found, key, reason)?;
@@ -1105,7 +1106,9 @@ impl Manager {
         if let Some(fix) = &fix {
             let sent = fix.details["sent_at"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
             let since = sent.map_or(0, |at| chrono::Utc::now().signed_duration_since(at).num_seconds().max(0) as u64);
-            self.say(&json!(fix.finding_id), Progress::Restart { step: RestartStep::Restarting, since, join: false });
+            let moves = fix.action == a3_fix::WIFI_CHANNEL;
+            let step = if moves { RestartStep::Moving } else { RestartStep::Restarting };
+            self.say(&json!(fix.finding_id), Progress::Restart { step, since, join: false });
         }
         let manager = self.clone();
         std::thread::spawn(move || {
@@ -1174,13 +1177,12 @@ impl Manager {
         self.undo_if(fix_id, &|_| true)
     }
 
-    /// Undo on a phone: the only thing there is another DNS that the app left in the router. Asks
-    /// first, with the password if there's none saved.
+    /// Undo on a phone: the only thing there is a setting that the app left in the router. Asks first, with the password if there's none saved.
     fn undo_in_router(&self, fix_id: i64) -> Done {
         let _busy = self.start()?;
         let lock = self.start_changing()?;
         let cache = self.cache()?;
-        let is_its = |fix: &Fix| fix.id == fix_id && fix.action == a3_fix::ROUTER_DNS && a3_fix::can_undo(fix);
+        let is_its = |fix: &Fix| fix.id == fix_id && a3_fix::way_back(&fix.action).is_some() && a3_fix::can_undo(fix);
         let fix = cache.fixes(None, u32::MAX)?.into_iter().find(is_its);
         let fix = fix.ok_or_else(|| format!("the fix {fix_id} left nothing in a router"))?;
         let scan = cache.scans(1)?.pop().ok_or("there is no check yet".to_string())?;
@@ -1198,10 +1200,10 @@ impl Manager {
         if let Some(why) = a3_fix::blocked(&cache, found)?.filter(|why| *why != "twice") {
             return Err(Problem { plain: a5_report::describe_blocked(why), technical: why.into() });
         }
-        let action = a3_fix::ROUTER_DNS_BACK;
+        let action = a3_fix::way_back(&fix.action).unwrap_or_default();
         let Some(key) = self.ask_for_router(found, action) else { return Ok(()) };
         let finding = json!({"finding_id": fix.finding_id, "rule_id": fix.rule_id});
-        let job = |engine: &Engine, accepted: &dyn Fn()| engine.put_back_dns(fix_id, found, &key.login, accepted);
+        let job = |engine: &Engine, accepted: &dyn Fn()| engine.put_back_in_router(fix_id, found, &key.login, accepted);
         let ((status, reason), _) = self.with_key(&cache, &finding, found, &key, &|| false, &job)?;
         self.forget_wrong(found, &key, reason)?;
         *locked(&self.notice) = None; // It may be about this one.
@@ -2119,7 +2121,11 @@ impl Manager {
     fn offers_for(&self, cache: &Cache, scan: &Scan, first: &Value) -> Result<Vec<a3_fix::Offer>, String> {
         let rule = first["rule_id"].as_str().unwrap_or_default();
         let blocked = a3_fix::blocked(cache, &scan.discovery)?;
-        Ok(a3_fix::offers(self.machine.os(), rule, &first["verdict"], &scan.discovery, blocked))
+        let mut offers = a3_fix::offers(self.machine.os(), rule, &first["verdict"], &scan.discovery, blocked);
+        if a3_fix::had_channel(cache, &scan.discovery)? {
+            offers.retain(|offer| offer.action != a3_fix::WIFI_CHANNEL);
+        }
+        Ok(offers)
     }
 
     /// The earlier checks of the fault that this check found: at the same place, not long ago,
@@ -2418,16 +2424,21 @@ const FULL_CHECK: &str = "check:full";
 const WAIT_ROUTER: &str = "wait:router";
 const WAIT_LINE: &str = "wait:line";
 /// The ends of a job in the router after which the problem was gone.
-const WORKS_AGAIN: [&str; 3] = [a3_fix::SOLVED, a3_fix::WORKS, a3_fix::LINE_BACK];
+const WORKS_AGAIN: [&str; 4] = [a3_fix::SOLVED, a3_fix::WORKS, a3_fix::LINE_BACK, a3_fix::CHANNEL_BETTER];
 /// Those after which it's still there, and a check can show something new.
-const CHANGED_NOTHING_YET: [&str; 7] = [
+const CHANGED_NOTHING_YET: [&str; 12] = [
     a3_fix::NO_INTERNET,
+    a3_fix::STILL_SLOW,
     a3_fix::NOT_BACK,
     a3_fix::LINE_STILL_DOWN,
     a3_fix::DNS_BACK,
     a3_fix::DNS_LEFT,
     a3_fix::DNS_OTHER,
     a3_fix::DNS_UNKNOWN,
+    a3_fix::CHANNEL_BACK,
+    a3_fix::CHANNEL_LEFT,
+    a3_fix::CHANNEL_OTHER,
+    a3_fix::CHANNEL_UNKNOWN,
 ];
 /// Why a step or a run ended, besides the words of a restart. A5 has the sentences.
 const WITHOUT: &str = "without";
@@ -2634,7 +2645,10 @@ impl Manager {
         let found = &scan.discovery;
         let wants_key = run["steps"].as_array().into_iter().flatten().any(|step| step["kind"] == "ready");
         let saved = if wants_key { self.router_login(found) } else { None };
-        let words = a5_report::describe_run_question(wants_key);
+        // The run changes only what the question names.
+        let channel = self.offers_for(&cache, &scan, first)?.iter().any(|offer| offer.action == a3_fix::WIFI_CHANNEL);
+        run["channel"] = json!(wants_key && channel);
+        let words = a5_report::describe_run_question(wants_key, channel);
         let login = wants_key.then(|| self.about_login(found, saved.is_some()));
         let question = json!({
             "type": "question", "kind": "auto", "undo": false, "finding_id": finding_id, "text": words["text"],
@@ -2811,7 +2825,9 @@ impl Manager {
         if NOT_ALONE.iter().any(|card| facts.verdict["card"] == *card) {
             return Ok(None);
         }
-        let may = |offer: &&a3_fix::Offer| has_key || !offer.needs_password;
+        let may = |offer: &&a3_fix::Offer| {
+            (has_key || !offer.needs_password) && (offer.action != a3_fix::WIFI_CHANNEL || run["channel"] == true)
+        };
         let mut offers: Vec<&str> = facts.offers.iter().filter(may).map(|offer| offer.action).collect();
         let looks = has_key && self.can_look(cache, scan, &facts.first)?;
         offers.extend(looks.then_some(a3_fix::LOOK_ROUTER));
@@ -3030,7 +3046,9 @@ impl Manager {
         let solved_by = match &did {
             // Nobody did anything.
             Did { by_itself: true, .. } => "",
-            _ if in_router && ![a3_fix::SOLVED, a3_fix::LINE_BACK].contains(&&*did.reason) => "works",
+            _ if in_router && ![a3_fix::SOLVED, a3_fix::LINE_BACK, a3_fix::CHANNEL_BETTER].contains(&&*did.reason) => {
+                "works"
+            }
             _ => step,
         };
         // A look solves nothing, but it can succeed.
@@ -3060,7 +3078,8 @@ impl Manager {
         }
         if self.run_stopped() {
             // What was sent to the router can't be taken back.
-            let sent = in_router && did.changed && did.reason == a3_fix::CUT_OFF;
+            let restarts = in_router && router_action(step) != Some(a3_fix::WIFI_CHANNEL);
+            let sent = restarts && did.changed && did.reason == a3_fix::CUT_OFF;
             if sent {
                 mark(run, step, "no", STILL_RESTARTING);
             } else if !did.changed && !did.checked && !seen && (!in_router || did.reason == a3_fix::CUT_OFF) {

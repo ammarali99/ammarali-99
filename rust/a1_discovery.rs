@@ -3606,6 +3606,17 @@ pub mod probes {
         latency_of(router, &pings)
     }
 
+    /// Twenty pings that say how good the phone's Wi-Fi is, after two that only wake it.
+    pub fn wifi_latency(router: &str) -> Value {
+        let ping = |_| {
+            std::thread::sleep(Duration::from_millis(100));
+            ping_once(Os::Android, router)
+        };
+        let awake: Vec<_> = (0..2).map(ping).collect();
+        let pings: Vec<_> = (0..20).map(ping).take(if awake.iter().all(Option::is_none) { 4 } else { 20 }).collect();
+        latency_of(router, &pings)
+    }
+
     fn latency_of(gateway: &str, pings: &[Option<Pong>]) -> Value {
         let rtts: Vec<f64> = pings.iter().flatten().filter_map(|p| p.0).collect();
         let received = pings.iter().flatten().count();

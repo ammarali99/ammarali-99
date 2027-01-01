@@ -1066,6 +1066,27 @@ pub fn describe_in_router(action: &str) -> Restart {
                 "يعيد الراوتر التشغيل بعد ذلك، فينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق.",
             ),
         },
+        "wifi_channel" => Restart {
+            button: t("Change the Wi-Fi channel", "غيّر قناة الواي فاي"),
+            what: t("Move your Wi-Fi to a quieter channel?", "هل تريد نقل شبكتك إلى قناة أهدأ؟"),
+            about: t(
+                "A channel is like a road, and your neighbours' networks are on the same one. The app keeps the present \
+                 channel in mind and sets another in the router. The Wi-Fi is gone for a few seconds, then the phone joins \
+                 it again. If it isn't better, the app puts the earlier channel back. You can also do that later, in \
+                 History. The name and the password of the Wi-Fi stay the same.",
+                "القناة مثل الطريق، وشبكات الجيران على الطريق نفسه. يحفظ التطبيق القناة الحالية ويضع غيرها في الراوتر. \
+                 تختفي الشبكة بضع ثوانٍ ثم يتصل بها الهاتف من جديد. إذا لم تتحسن، يعيد التطبيق القناة السابقة. ويمكنك أن تفعل \
+                 ذلك لاحقاً من السجل. اسم الشبكة وكلمة مرورها لا يتغيران.",
+            ),
+        },
+        "wifi_channel_back" => Restart {
+            button: t("Put it back", "أعدها كما كانت"),
+            what: t("Put the earlier Wi-Fi channel back?", "هل تريد إعادة قناة الواي فاي السابقة؟"),
+            about: t(
+                "The Wi-Fi is gone for a few seconds, then the phone joins it again.",
+                "تختفي الشبكة بضع ثوانٍ ثم يتصل بها الهاتف من جديد.",
+            ),
+        },
         _ => describe_restart(),
     }
 }
@@ -1080,6 +1101,33 @@ pub fn describe_router_end(action: &str, reason: &str) -> Text {
             "في الراوتر الآن DNS آخر، وعاد الإنترنت للعمل. يمكنك إعادة السابق من السجل.",
         ),
         ("router_dns_back", "dns_back") => t("The router has its earlier DNS again.", "عاد DNS السابق إلى الراوتر."),
+        ("wifi_channel_back", "channel_back") => {
+            t("The Wi-Fi is on its earlier channel again.", "عادت شبكة الواي فاي إلى قناتها السابقة.")
+        }
+        (_, "channel_better") => t(
+            "The Wi-Fi is on a quieter channel now, and it's better. In History you can put the earlier one back.",
+            "شبكتك الآن على قناة أهدأ وأصبحت أفضل. يمكنك إعادة القناة السابقة من السجل.",
+        ),
+        (_, "channel_back") => t(
+            "Another Wi-Fi channel didn't help, so the app put the earlier one back.",
+            "لم تفد قناة الواي فاي الأخرى، فأعاد التطبيق السابقة.",
+        ),
+        (_, "channel_left") => t(
+            "Another Wi-Fi channel didn't help, and the app couldn't put the earlier one back yet. You can do that in History.",
+            "لم تفد قناة الواي فاي الأخرى، ولم يتمكن التطبيق من إعادة السابقة بعد. يمكنك فعل ذلك من السجل.",
+        ),
+        (_, "channel_unknown") => t(
+            "The router answered strangely, so the app can't tell which Wi-Fi channel it uses now. Look at its settings page.",
+            "كان رد الراوتر غريباً، لذلك لا يعرف التطبيق أي قناة يستخدم الآن. انظر في صفحة إعداداته.",
+        ),
+        (_, "channel_other") => t(
+            "Somebody else has changed the Wi-Fi channel since then, so the app left it as it is.",
+            "غيّر شخص آخر قناة الواي فاي بعد ذلك، فتركها التطبيق كما هي.",
+        ),
+        ("wifi_channel", "not_back") => t(
+            "The Wi-Fi hasn't come back yet. Open the phone's Wi-Fi settings and choose your network.",
+            "لم تعد الشبكة بعد. افتح إعدادات الواي فاي في الهاتف واختر شبكتك.",
+        ),
         (_, "looked") => {
             t("The app looked inside the router and changed nothing.", "نظر التطبيق داخل الراوتر ولم يغيّر شيئاً.")
         }
@@ -1131,6 +1179,10 @@ fn describe_router_done(action: &str, reason: &str) -> Text {
         "reconnect_line" => ["line_back", "line_still_down", "solved", "no_internet", "not_back"].contains(&reason),
         "router_dns" => ["solved", "dns_back", "dns_left", "dns_other", "not_back"].contains(&reason),
         "router_dns_back" => reason == "dns_back",
+        "wifi_channel" => {
+            ["channel_better", "channel_back", "channel_left", "channel_other", "not_back"].contains(&reason)
+        }
+        "wifi_channel_back" => reason == "channel_back",
         _ => return describe_restart_done(reason),
     };
     match (action, done) {
@@ -1140,6 +1192,14 @@ fn describe_router_done(action: &str, reason: &str) -> Text {
         ("reconnect_line", false) => t("Tried to let the router connect again", "محاولة إعادة اتصال الراوتر"),
         ("router_dns", true) => t("Gave the router another DNS", "وضع DNS آخر في الراوتر"),
         ("router_dns", false) => t("Tried to give the router another DNS", "محاولة وضع DNS آخر في الراوتر"),
+        ("wifi_channel", true) => t("Moved the Wi-Fi to another channel", "نقل الواي فاي إلى قناة أخرى"),
+        ("wifi_channel", false) => {
+            t("Tried to move the Wi-Fi to another channel", "محاولة نقل الواي فاي إلى قناة أخرى")
+        }
+        ("wifi_channel_back", true) => t("Put the earlier Wi-Fi channel back", "إعادة قناة الواي فاي السابقة"),
+        ("wifi_channel_back", false) => {
+            t("Tried to put the earlier Wi-Fi channel back", "محاولة إعادة قناة الواي فاي السابقة")
+        }
         (_, true) => t("Put the router's earlier DNS back", "إعادة DNS السابق في الراوتر"),
         (_, false) => t("Tried to put the router's earlier DNS back", "محاولة إعادة DNS السابق في الراوتر"),
     }
@@ -1147,7 +1207,9 @@ fn describe_router_done(action: &str, reason: &str) -> Text {
 
 /// A3's `IN_ROUTER`.
 fn is_in_router(action: &str) -> bool {
+    let channel = ["wifi_channel", "wifi_channel_back"];
     ["restart_router", "look_router", "reconnect_line", "router_dns", "router_dns_back"].contains(&action)
+        || channel.contains(&action)
 }
 
 /// How a restart ended, or why there was none. `reason` is a word of `Trouble`, or one
@@ -1156,6 +1218,9 @@ pub fn describe_restart_end(reason: &str) -> Text {
     match reason {
         "solved" => t("The router was restarted, and the internet works again.", "أُعيد تشغيل الراوتر وعاد الإنترنت."),
         "works" => t("The internet works again.", "عاد الإنترنت للعمل."),
+        "still_slow" => {
+            t("The router was restarted, but it's still slow.", "أُعيد تشغيل الراوتر، لكن البطء ما زال موجوداً.")
+        }
         "no_internet" => {
             t("The router was restarted, but there's still no internet.", "أُعيد تشغيل الراوتر، لكن الإنترنت لم يعد.")
         }
@@ -1209,7 +1274,7 @@ pub fn describe_restart_end(reason: &str) -> Text {
 /// What was done, for the history. Only what is certain counts as a restart.
 fn describe_restart_done(reason: &str) -> Text {
     match reason {
-        "solved" | "no_internet" | "not_back" => t("Restarted the router", "إعادة تشغيل الراوتر"),
+        "solved" | "no_internet" | "still_slow" | "not_back" => t("Restarted the router", "إعادة تشغيل الراوتر"),
         _ => t("Tried to restart the router", "محاولة إعادة تشغيل الراوتر"),
     }
 }
@@ -1223,6 +1288,10 @@ pub fn describe_restart_step(step: &str, join: bool) -> Text {
             "يبدو أن الهاتف خرج من شبكتك. افتح إعدادات الواي فاي واختر شبكتك.",
         ),
         "signing_in" => t("Talking to the router...", "جارٍ الاتصال بالراوتر..."),
+        "moving" => t(
+            "The Wi-Fi is moving to another channel. The phone joins it again by itself. Keep the app open.",
+            "تنتقل الشبكة إلى قناة أخرى. سيتصل بها الهاتف من نفسه. اترك التطبيق مفتوحاً.",
+        ),
         "back" => t("The router is back. Waiting for the internet...", "عاد الراوتر للعمل. بانتظار الإنترنت..."),
         _ => t(
             "The router is restarting. This takes about 3 minutes. Keep the app open.",
@@ -1398,6 +1467,8 @@ pub fn describe_action(action: &str, what: &str, changes: &Value) -> Text {
         "reconnect_line" => describe_router_done(action, "line_back"),
         "router_dns" => describe_router_done(action, "solved"),
         "router_dns_back" => describe_router_done(action, "dns_back"),
+        "wifi_channel" => describe_router_done(action, "channel_better"),
+        "wifi_channel_back" => describe_router_done(action, "channel_back"),
         "retest" => t("Let Android test this network again", "جعل أندرويد يفحص هذه الشبكة من جديد"),
         "visit_wifi_panel" | "visit_wifi" => t("Opened the Wi-Fi settings", "فتح إعدادات الواي فاي"),
         "visit_airplane" => t("Opened airplane mode", "فتح وضع الطيران"),
@@ -2146,6 +2217,22 @@ pub fn describe_run_step(step: &str, by_model: bool) -> Value {
             ),
             t("Changing the router's name servers...", "جارٍ تغيير خوادم الأسماء في الراوتر..."),
         ),
+        "do:wifi_channel" => (
+            t("Move the Wi-Fi to a quieter channel", "انقل الواي فاي إلى قناة أهدأ"),
+            t(
+                "This changes one setting in the router. If it doesn't help, the app puts it back.",
+                "يغيّر هذا إعداداً واحداً في الراوتر. إذا لم يفد، يعيده التطبيق كما كان.",
+            ),
+            t("Changing the Wi-Fi channel...", "جارٍ تغيير قناة الواي فاي..."),
+        ),
+        "do:router_dhcp" => (
+            t("Let the router give out addresses again", "اجعل الراوتر يوزع العناوين من جديد"),
+            t(
+                "This switches on one setting in the router, so that new devices can join.",
+                "يفعّل هذا إعداداً واحداً في الراوتر حتى تتمكن أجهزة جديدة من الاتصال.",
+            ),
+            t("Changing the router's setting...", "جارٍ تغيير إعداد الراوتر..."),
+        ),
         "do:retest" => (
             t("Let Android test this Wi-Fi again", "اجعل أندرويد يفحص هذه الشبكة من جديد"),
             t("So that the phone uses the Wi-Fi again if it works.", "ليعود الهاتف إلى استخدام الواي فاي إن كان يعمل."),
@@ -2239,6 +2326,7 @@ pub fn describe_run_end(kind: &str, word: &str) -> Text {
         ("solved", "do:restart_router") => describe_restart_end("solved"),
         ("solved", "do:reconnect_line") => describe_router_end("reconnect_line", "line_back"),
         ("solved", "do:router_dns") => describe_router_end("router_dns", "solved"),
+        ("solved", "do:wifi_channel") => describe_router_end("wifi_channel", "channel_better"),
         ("solved", "wait:line") => {
             t("The internet came back by itself. The app only watched.", "عاد الإنترنت من نفسه. التطبيق راقب فقط.")
         }
@@ -2286,16 +2374,16 @@ pub fn describe_no_run(why: &str) -> Text {
 }
 
 /// The question before a run. `restarts`: the app signs in to the router and may restart it, and that can be
-/// left out.
-pub fn describe_run_question(restarts: bool) -> Value {
+/// left out. `channel`: it may also change the Wi-Fi's channel, because the neighbours crowd the present one.
+pub fn describe_run_question(restarts: bool, channel: bool) -> Value {
     let about = if restarts {
         t(
-            "The app signs in to your router and reads how the internet line is, which DNS it uses and how many devices it \
-             has. Names and passwords that stand there aren't kept. So it sees whether the fault is in the router or after \
+            "The app signs in to your router and reads how the internet line is, which DNS it uses, how many devices it has \
+             and whether its Wi-Fi has a timer or a filter. Names and passwords that stand there aren't kept. So it sees whether the fault is in the router or after \
              it. Then it may let the router connect again or restart it: everyone on this Wi-Fi is offline for about 3 \
              minutes. If only the names of websites aren't found, it may change one setting, the router's DNS, and puts it \
              back if that doesn't help. You can stop it at any time.",
-            "يدخل التطبيق إلى الراوتر ويقرأ حالة خط الإنترنت، وأي DNS يستخدم، وكم جهازاً متصلاً به. لا يحتفظ بالأسماء وكلمات \
+            "يدخل التطبيق إلى الراوتر ويقرأ حالة خط الإنترنت، وأي DNS يستخدم، وكم جهازاً متصلاً به، وهل للواي فاي مؤقت أو قائمة منع. لا يحتفظ بالأسماء وكلمات \
              المرور الموجودة هناك. هكذا يرى إن كان العطل في الراوتر أو بعده. ثم قد يجعل الراوتر يتصل من جديد أو يعيد تشغيله: \
              ينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. إذا كانت أسماء المواقع وحدها لا تعمل، فقد يغيّر إعداداً \
              واحداً هو DNS في الراوتر، ويعيده كما كان إذا لم يفد ذلك. يمكنك إيقافه في أي وقت.",
@@ -2307,6 +2395,13 @@ pub fn describe_run_question(restarts: bool) -> Value {
             "يفحص التطبيق كل شيء ويراقب إن كان الإنترنت سيعود. يستغرق ذلك بضع دقائق ولا يتغير أي شيء. يمكنك إيقافه في أي وقت.",
         )
     };
+    let also = t(
+        " Many networks near you use the same Wi-Fi channel as yours. So the app may also change the channel of your Wi-Fi \
+         in the router, and puts it back if the Wi-Fi isn't better then. Its name and password stay the same.",
+        " شبكات كثيرة قربك تستخدم قناة الواي فاي نفسها. لذلك قد يغيّر التطبيق أيضاً قناة شبكتك في الراوتر، ويعيدها كما كانت إذا \
+         لم تتحسن الشبكة. اسمها وكلمة مرورها لا يتغيران.",
+    );
+    let about = if restarts && channel { t(about.en + &also.en, about.ar + &also.ar) } else { about };
     let without = restarts.then(|| t("Start without the router", "ابدأ دون الراوتر"));
     json!({"text": t("Start the auto fix?", "هل تريد بدء الإصلاح التلقائي؟"), "about": about,
            "yes": t("Start", "ابدأ"), "without": without})
@@ -3015,12 +3110,12 @@ mod tests {
         };
         let mut ends = find(
             a3,
-            r#"(?m)^(?:pub )?const (?:SOLVED|WORKS|NO_INTERNET|NOT_BACK|OTHER_NETWORK|VPN_ON|STILL_ON|CUT_OFF): &str = "([a-z_]+)";"#,
+            r#"(?m)^(?:pub )?const (?:SOLVED|WORKS|NO_INTERNET|STILL_SLOW|NOT_BACK|OTHER_NETWORK|VPN_ON|STILL_ON|CUT_OFF): &str = "([a-z_]+)";"#,
         );
         let mut troubles = find(router, r#"Trouble::\w+ => "([a-z_]+)","#);
         // A restart needs nothing that could be impossible, and ends no line.
         troubles.retain(|word| !["not_possible", "line_off"].contains(&word.as_str()));
-        assert_eq!((ends.len(), troubles.len()), (8, 8));
+        assert_eq!((ends.len(), troubles.len()), (9, 8));
         ends.extend(troubles);
         let mut seen = std::collections::HashSet::new();
         for reason in &ends {
@@ -3055,14 +3150,14 @@ mod tests {
         };
         let actions = find(
             a3,
-            r#"(?m)^pub const (?:RESTART_ROUTER|LOOK_ROUTER|RECONNECT_LINE|ROUTER_DNS|ROUTER_DNS_BACK): &str = "([a-z_]+)";"#,
+            r#"(?m)^pub const (?:RESTART_ROUTER|LOOK_ROUTER|RECONNECT_LINE|ROUTER_DNS|ROUTER_DNS_BACK|WIFI_CHANNEL|WIFI_CHANNEL_BACK): &str = "([a-z_]+)";"#,
         );
         let ends = find(
             a3,
-            r#"(?m)^pub const (?:LOOKED|LINE_BACK|LINE_STILL_DOWN|DNS_BACK|DNS_LEFT|DNS_UNKNOWN|DNS_OTHER): &str = "([a-z_]+)";"#,
+            r#"(?m)^pub const (?:LOOKED|LINE_BACK|LINE_STILL_DOWN|DNS_BACK|DNS_LEFT|DNS_UNKNOWN|DNS_OTHER|CHANNEL_BETTER|CHANNEL_BACK|CHANNEL_LEFT|CHANNEL_UNKNOWN|CHANNEL_OTHER): &str = "([a-z_]+)";"#,
         );
         let troubles = find(router, r#"Trouble::\w+ => "([a-z_]+)","#);
-        assert_eq!((actions.len(), ends.len(), troubles.len()), (5, 7, 10));
+        assert_eq!((actions.len(), ends.len(), troubles.len()), (7, 12, 10));
         let cut_off = describe_restart_end("cut_off");
         for action in &actions {
             assert!(is_in_router(action));
@@ -3376,7 +3471,8 @@ mod tests {
 
     #[test]
     fn every_word_of_a_run_has_a_sentence() {
-        let steps = ["restart_router", "reconnect_line", "router_dns", "retest"].map(|step| format!("do:{step}"));
+        let steps = ["restart_router", "reconnect_line", "router_dns", "wifi_channel", "retest"]
+            .map(|step| format!("do:{step}"));
         let others = ["ai", "look:router", "check:full", "wait:router", "wait:line"].map(String::from);
         for step in steps.iter().chain(&others) {
             for by_model in [false, true] {
@@ -3403,6 +3499,7 @@ mod tests {
                 "do:restart_router",
                 "do:reconnect_line",
                 "do:router_dns",
+                "do:wifi_channel",
                 "wait:line",
                 "mobile",
                 "still_restarting",
@@ -3415,8 +3512,10 @@ mod tests {
         for why in ["wifi", "company", "you", "done"] {
             for_a_phone(&json!(describe_no_run(why)), why);
         }
-        for restarts in [true, false] {
-            let question = describe_run_question(restarts);
+        for (restarts, channel) in [(true, false), (true, true), (false, true)] {
+            let question = describe_run_question(restarts, channel);
+            let named = question["about"]["en"].as_str().unwrap().contains("change the channel of your Wi-Fi");
+            assert_eq!(named, restarts && channel, "it names what it may change");
             for part in ["text", "about", "yes"] {
                 for_a_phone(&question[part], part);
             }

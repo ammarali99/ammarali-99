@@ -12,7 +12,7 @@
 //! that A7_SERVER and A7_KEYS name when this starts. Without them there is none, as in an app without a server.
 
 use super::*;
-use router::{Again, ChangeEnd, Dns};
+use router::{Again, ChangeEnd, Channel, Dns};
 use std::io::{BufRead, Write};
 
 /// A router for the script and for the tests in phone.rs. What A1 finds in `facts.found.router` is what
@@ -141,6 +141,10 @@ pub mod driver {
         trouble(&ask(phone, &format!("login\n{}\n{}", login.username, login.password)))?;
         let noted = match job {
             Job::Dns(_) => json!({"old": {"DNSServers": "10.0.0.1"}, "ours": {"DNSServers": "1.1.1.1,8.8.8.8"}}),
+            Job::Channel(Channel::Use { from, to }) => {
+                json!({"old": {"Channel": from.to_string()}, "ours": {"Channel": to.to_string()}})
+            }
+            Job::Channel(Channel::Back { old, ours }) => json!({"old": old, "ours": ours}),
             _ => Value::Null,
         };
         if !signed_in(&noted) {
@@ -158,19 +162,26 @@ pub mod driver {
                 assert_eq!((&noted["old"], &noted["ours"]), (*old, *ours));
                 (ask(phone, "dns_back"), true)
             }
+            Job::Channel(Channel::Use { .. }) => (ask(phone, "channel"), false),
+            Job::Channel(Channel::Back { .. }) => (ask(phone, "channel_back"), true),
         };
         trouble(&word)?;
+        let change = |end| if matches!(job, Job::Channel(_)) { Did::Channel(end) } else { Did::Dns(end) };
         Ok(match word.as_str() {
             "line" => Did::Line(Again::Line),
             "restart" => Did::Line(Again::Restart),
-            "done" => Did::Dns(ChangeEnd::Done { restarts: !back }),
-            "back" => Did::Dns(ChangeEnd::Back),
-            "other" => Did::Dns(ChangeEnd::Other),
-            _ => Did::Dns(ChangeEnd::Unknown),
+            "done" => change(ChangeEnd::Done { restarts: !back && matches!(job, Job::Dns(_)) }),
+            "back" => change(ChangeEnd::Back),
+            "other" => change(ChangeEnd::Other),
+            _ => change(ChangeEnd::Unknown),
         })
     }
     pub fn working_dns(phone: &Phone, servers: &[String]) -> Vec<String> {
         if ask(phone, "working_dns") == "true" { servers.to_vec() } else { vec![] }
+    }
+    pub fn quality(phone: &Phone, _: &str, proxy: Option<&Value>) -> (Value, Value) {
+        let told: Value = serde_json::from_str(&ask(phone, "quality")).unwrap_or_default();
+        (told.clone(), if proxy.is_some() { told } else { Value::Null })
     }
     pub fn answers(phone: &Phone, _: Ipv4Addr, its: &Value) -> bool {
         assert!(its["key"].is_string() && its["evidence"].is_null());

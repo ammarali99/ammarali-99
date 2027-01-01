@@ -409,11 +409,13 @@ pub mod cases {
         "other",
     ];
     /// What A3 can do on a phone, and how it can end.
-    pub const TRIED: [&str; 13] = [
+    pub const TRIED: [&str; 15] = [
         "retest",
         "restart_router",
         "reconnect_line",
         "router_dns",
+        "wifi_channel",
+        "router_dhcp",
         "visit_wifi_panel",
         "visit_wifi",
         "visit_airplane",
