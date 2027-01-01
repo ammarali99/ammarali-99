@@ -1,6 +1,6 @@
 {
 "format": 4,
-"version": 5,
+"version": 6,
 "cards": [
   {"id": "airplane",
    "all": ["problem:phone_airplane_mode"], "any": [], "none": [],
@@ -35,10 +35,53 @@
    "finding": ["wifi_radio_software_off"], "who": "phone", "sure": "certain", "place": null, "severity": "warning",
    "show": ["wifi_off"], "button": true, "question": null, "tell": null,
    "text": null},
+  {"id": "join_password",
+   "all": ["goal_home", "told_password"], "any": [], "none": [],
+   "finding": ["phone_on_mobile_data", "phone_not_connected"], "who": "phone", "sure": "probably", "place": "link", "severity": "warning",
+   "show": ["told_password", "off_wifi"], "button": true, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The phone probably has a wrong password for your Wi-Fi", "ar": "كلمة مرور الواي فاي في الهاتف خاطئة على الأغلب"},
+     "meaning": {"en": "The password was changed or mistyped. The router itself is fine.", "ar": "تغيّرت كلمة المرور أو كُتبت خطأ. الراوتر نفسه سليم."},
+     "steps": [
+       {"en": "Tap your network, choose Forget, then join it again with its password.", "ar": "اضغط على شبكتك واختر «نسيان الشبكة»، ثم اتصل بها من جديد بكلمة المرور.", "picture": "forget"},
+       {"en": "Type the password again slowly. Use the eye sign to see the letters.", "ar": "اكتب كلمة المرور من جديد ببطء، واضغط علامة العين لترى الحروف.", "picture": "forget"},
+       {"en": "Look under the router: the first password stands there, if nobody changed it.", "ar": "انظر أسفل الراوتر: كلمة المرور الأولى مكتوبة هناك إذا لم يغيّرها أحد.", "picture": "lights"},
+       {"en": "Or open the Wi-Fi on a phone that is connected, tap Share, and scan the picture.", "ar": "أو افتح الواي فاي في هاتف متصل، واضغط «مشاركة»، ثم امسح الصورة بهاتفك.", "picture": "two_phones"}
+     ]}},
+  {"id": "join_address",
+   "all": ["goal_home", "told_no_ip"], "any": [], "none": [],
+   "finding": ["phone_on_mobile_data", "phone_not_connected"], "who": "router", "sure": "probably", "place": "router", "severity": "critical",
+   "show": ["told_no_ip", "off_wifi"], "button": true, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The router probably doesn't let this phone in", "ar": "الراوتر لا يسمح لهذا الهاتف بالدخول على الأغلب"},
+     "meaning": {"en": "The password was right, but the router gave this phone no address. It may be full or stuck, or it keeps this phone out.", "ar": "كلمة المرور صحيحة، لكن الراوتر لم يعطِ هذا الهاتف عنواناً. ربما هو ممتلئ أو متوقف، أو يمنع هذا الهاتف."},
+     "steps": [
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "Tap your network, choose Forget, then join it again with its password.", "ar": "اضغط على شبكتك واختر «نسيان الشبكة»، ثم اتصل بها من جديد بكلمة المرور.", "picture": "forget"},
+       {"en": "Turn off Wi-Fi on the devices that nobody uses, and stop downloads and updates.", "ar": "أطفئ الواي فاي في الأجهزة التي لا يستخدمها أحد، وأوقف التحميلات والتحديثات.", "picture": "other_device"},
+       {"en": "Open this app on a phone that is connected, and choose: a device can't join.", "ar": "افتح هذا التطبيق في هاتف متصل، واختر: جهاز لا يستطيع الاتصال.", "picture": "two_phones"}
+     ]}},
+  {"id": "join_other",
+   "all": ["goal_home", "told_join_other"], "any": [], "none": [],
+   "finding": ["phone_on_mobile_data", "phone_not_connected"], "who": null, "sure": "unsure", "place": "link", "severity": "warning",
+   "show": ["told_join_other", "off_wifi"], "button": true, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The phone doesn't stay on your Wi-Fi", "ar": "الهاتف لا يبقى متصلاً بشبكتك"},
+     "meaning": {"en": "Either the phone or the router is stuck. These steps free both.", "ar": "إما الهاتف أو الراوتر متوقف عن الاستجابة. هذه الخطوات تفيد الاثنين."},
+     "steps": [
+       {"en": "Turn the phone's Wi-Fi off, wait 5 seconds, and turn it on again.", "ar": "أطفئ الواي فاي في الهاتف وانتظر 5 ثوانٍ ثم شغّله من جديد.", "picture": "switch"},
+       {"en": "Tap your network, choose Forget, then join it again with its password.", "ar": "اضغط على شبكتك واختر «نسيان الشبكة»، ثم اتصل بها من جديد بكلمة المرور.", "picture": "forget"},
+       {"en": "Restart the phone.", "ar": "أعد تشغيل الهاتف.", "picture": "phone_restart"},
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"}
+     ]}},
   {"id": "home_in_sight",
    "all": ["goal_home", "told_home_seen"], "any": [], "none": [],
    "finding": ["phone_on_mobile_data", "phone_not_connected"], "who": "phone", "sure": "certain", "place": "link", "severity": "warning",
-   "show": ["told_home_seen", "off_wifi"], "button": true, "question": null, "tell": null,
+   "show": ["told_home_seen", "off_wifi"], "button": true, "question": "join", "tell": null,
    "text": {
      "title": {"en": "Your Wi-Fi is there, but the phone isn't on it", "ar": "شبكتك موجودة، لكن الهاتف غير متصل بها"},
      "meaning": {"en": "Connect to it first. Then Zajil checks your home internet by himself.", "ar": "اتصل بها أولاً، ثم يفحص زاجل إنترنت البيت وحده."},
@@ -48,7 +91,7 @@
   {"id": "used_before_in_sight",
    "all": ["goal_home", "home_visible"], "any": [], "none": [],
    "finding": ["phone_on_mobile_data", "phone_not_connected"], "who": "phone", "sure": "probably", "place": "link", "severity": "warning",
-   "show": ["off_wifi"], "button": true, "question": null, "tell": null,
+   "show": ["off_wifi"], "button": true, "question": "join", "tell": null,
    "text": {
      "title": {"en": "A Wi-Fi you used before is in sight", "ar": "توجد هنا شبكة استخدمتها من قبل"},
      "meaning": {"en": "If it's your home Wi-Fi, connect to it. Then Zajil checks your home internet by himself.", "ar": "إذا كانت شبكة بيتك فاتصل بها، ثم يفحص زاجل إنترنت البيت وحده."},
@@ -97,7 +140,8 @@
        {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
        {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
        {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
-       {"en": "If its lights are on, press the Wi-Fi button on the router once.", "ar": "إذا كانت أضواؤه تعمل، اضغط زر الواي فاي على الراوتر مرة واحدة.", "picture": "wifi_button"}
+       {"en": "If its lights are on, press the Wi-Fi button on the router once.", "ar": "إذا كانت أضواؤه تعمل، اضغط زر الواي فاي على الراوتر مرة واحدة.", "picture": "wifi_button"},
+       {"en": "Push the router's power plug in firmly, and try another socket in the wall.", "ar": "ثبّت محول كهرباء الراوتر جيداً، وجرّب مقبساً آخر في الحائط.", "picture": "adapter"}
      ]}},
   {"id": "router_off_maybe",
    "all": ["goal_home", "told_at_home", "told_home_unseen"], "any": [], "none": [],
@@ -111,7 +155,8 @@
        {"en": "Look whether the phone shows other networks. If it shows none, restart the phone.", "ar": "انظر إن كان الهاتف يعرض شبكات أخرى. إذا لم يعرض أي شبكة، أعد تشغيل الهاتف.", "picture": "wifi_list"},
        {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
        {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
-       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"}
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "If your Wi-Fi hides its name, tap Add network and type the name.", "ar": "إذا كانت شبكتك مخفية، اضغط «إضافة شبكة» واكتب اسمها.", "picture": "wifi_list"}
      ]}},
   {"id": "ask_home_seen",
    "all": ["goal_home"], "any": [], "none": [],
@@ -143,6 +188,17 @@
    "finding": ["phone_mobile_data_off"], "who": "phone", "sure": "certain", "place": null, "severity": "warning",
    "show": ["data_off", "internet_down"], "button": true, "question": null, "tell": null,
    "text": null},
+  {"id": "roaming_off",
+   "all": ["goal_mobile", "internet_down", "roaming"], "any": [], "none": [],
+   "finding": [], "who": "phone", "sure": "probably", "place": null, "severity": "critical",
+   "show": ["roaming", "internet_down"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "Roaming is probably switched off", "ar": "التجوال مطفأ على الأغلب"},
+     "meaning": {"en": "Your SIM card is on a foreign network, as near a border or while travelling. There mobile data only works with roaming, and it can be expensive.", "ar": "شريحتك على شبكة أجنبية، كما يحدث قرب الحدود أو في السفر. هناك لا تعمل البيانات إلا مع التجوال، وقد يكون مكلفاً."},
+     "steps": [
+       {"en": "Ask for the price first. Then turn on data roaming for this SIM card.", "ar": "اسأل عن السعر أولاً، ثم فعّل تجوال البيانات لهذه الشريحة.", "picture": "switch"},
+       {"en": "Ask your mobile company.", "ar": "اسأل شركة الاتصالات.", "picture": "call"}
+     ]}},
   {"id": "mobile_no_signal",
    "all": ["goal_mobile", "signal_none", "internet_down"], "any": [], "none": [],
    "finding": [], "who": "signal", "sure": "probably", "place": null, "severity": "critical",
@@ -175,16 +231,50 @@
        {"en": "Go near a window or to an open place.", "ar": "اقترب من نافذة أو اذهب إلى مكان مفتوح.", "picture": "open_place"},
        {"en": "Turn airplane mode on, wait 10 seconds, and turn it off again.", "ar": "شغّل وضع الطيران وانتظر 10 ثوانٍ ثم أطفئه.", "picture": "airplane"}
      ]}},
+  {"id": "maybe_shutdown",
+   "all": ["internet_down", "exam_hours"], "any": ["mobile_dead", "told_others_out"], "none": ["router_silent", "just_started", "mobile_works", "portal", "hotspot", "line_cable_out", "line_login_refused", "told_red", "told_dark", "told_ended", "told_only_mine", "router_no_sim", "lan_clash", "router_reset", "problem:gateway_not_found"],
+   "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
+   "show": ["exam_hours", "mobile_dead", "told_others_out", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The internet may be off in the whole country", "ar": "قد يكون الإنترنت مقطوعاً في كل البلد"},
+     "meaning": {"en": "The internet may be switched off for everybody right now, as during exams. That mostly takes one to two hours. Then nothing at home is broken.", "ar": "قد يكون الإنترنت مقطوعاً عن الجميع الآن، كما يحدث في أيام الامتحانات. يستمر ذلك غالباً من ساعة إلى ساعتين. عندها لا يوجد عطل في بيتك."},
+     "steps": [
+       {"en": "Wait 30 minutes, then check again here.", "ar": "انتظر 30 دقيقة ثم افحص من جديد هنا.", "picture": "wait"}
+     ]}},
+  {"id": "mobile_out",
+   "all": ["goal_mobile", "internet_down", "told_others_out"], "any": [], "none": ["exam_hours"],
+   "finding": ["internet_unreachable"], "who": "mobile", "sure": "probably", "place": "internet", "severity": "critical",
+   "show": ["told_others_out", "internet_down", "signal_fine"], "button": false, "question": null, "tell": "mobile",
+   "text": {
+     "title": {"en": "The mobile company probably has a fault here", "ar": "يوجد عطل عند شركة الاتصالات هنا على الأغلب"},
+     "meaning": {"en": "Nobody near you has internet, so it isn't your phone.", "ar": "الإنترنت مقطوع عند من حولك أيضاً، إذن ليس السبب هاتفك."},
+     "steps": [
+       {"en": "Wait 30 minutes, then check again here.", "ar": "انتظر 30 دقيقة ثم افحص من جديد هنا.", "picture": "wait"},
+       {"en": "Ask your mobile company.", "ar": "اسأل شركة الاتصالات.", "picture": "call"}
+     ]}},
   {"id": "mobile_down",
    "all": ["goal_mobile", "internet_down"], "any": [], "none": [],
    "finding": ["internet_unreachable"], "who": "mobile", "sure": "unsure", "place": null, "severity": "critical",
-   "show": ["internet_down", "signal_fine"], "button": false, "question": null, "tell": "mobile",
+   "show": ["internet_down", "signal_fine"], "button": false, "question": "others", "tell": "mobile",
    "text": {
      "title": {"en": "Mobile data gets nothing through", "ar": "بيانات الموبايل لا تمرر شيئاً"},
      "meaning": {"en": "Your data may be used up, or the mobile company has a fault. The app can't see which.", "ar": "ربما انتهت الباقة، أو يوجد عطل عند شركة الاتصالات. لا يستطيع التطبيق معرفة أيهما."},
      "steps": [
        {"en": "Turn airplane mode on, wait 10 seconds, and turn it off again.", "ar": "شغّل وضع الطيران وانتظر 10 ثوانٍ ثم أطفئه.", "picture": "airplane"},
-       {"en": "Ask your mobile company whether you still have data.", "ar": "اسأل شركة الاتصالات إن كان لديك رصيد إنترنت متبقٍ.", "picture": "call"}
+       {"en": "In the SIM card's settings, open Access Point Names and choose Reset to default.", "ar": "في إعدادات الشريحة افتح «أسماء نقاط الوصول» واختر «إعادة التعيين إلى الافتراضي».", "picture": "sim"},
+       {"en": "With two SIM cards, choose the one with the bundle for mobile data.", "ar": "إذا كان لديك شريحتان، فاختر التي فيها الباقة لبيانات الموبايل.", "picture": "sim"},
+       {"en": "Ask your mobile company.", "ar": "اسأل شركة الاتصالات.", "picture": "call"}
+     ]}},
+  {"id": "home_page",
+   "all": ["on_wifi", "portal", "known_home"], "any": [], "none": ["hotspot"],
+   "finding": ["captive_portal"], "who": "subscription", "sure": "probably", "place": "internet", "severity": "critical",
+   "show": ["told_ended", "portal", "known_home"], "button": true, "question": "paid", "tell": null,
+   "text": {
+     "title": {"en": "Your subscription has probably ended", "ar": "انتهى اشتراكك على الأغلب"},
+     "meaning": {"en": "A page of your internet company answers in place of the websites. At home that mostly means that the subscription has ended or the bundle is used up.", "ar": "تظهر صفحة من شركة الإنترنت بدلاً من المواقع. في البيت يعني هذا غالباً أن الاشتراك انتهى أو أن الباقة نفدت."},
+     "steps": [
+       {"en": "Renew the subscription with your agent or in the company's app.", "ar": "جدّد الاشتراك عند الوكيل أو من تطبيق الشركة.", "picture": "pay"},
+       {"en": "Ask your agent whether the subscription is paid and still runs.", "ar": "اسأل الوكيل إن كان الاشتراك مدفوعاً ولم ينتهِ بعد.", "picture": "pay"}
      ]}},
   {"id": "sign_in",
    "all": ["on_wifi", "problem:captive_portal"], "any": [], "none": [],
@@ -207,6 +297,17 @@
    "finding": ["gateway_not_found"], "who": "router", "sure": "probably", "place": null, "severity": "critical",
    "show": [], "button": true, "question": null, "tell": null,
    "text": null},
+  {"id": "two_routers",
+   "all": ["on_wifi", "internet_down"], "any": ["dhcp_other", "router_moved"], "none": ["hotspot", "portal", "told_red", "told_no_red", "told_no_light", "told_dark", "told_dish", "line_cable_out", "line_login_refused", "line_no_answer", "told_others_out", "told_only_mine", "told_ended", "router_reset", "wifi_weak", "problem:gateway_not_found"],
+   "finding": ["gateway_unreachable", "internet_unreachable"], "who": null, "sure": "unsure", "place": "router", "severity": "critical",
+   "show": ["dhcp_other", "router_moved", "on_wifi", "internet_down"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "Perhaps two routers disturb each other", "ar": "ربما يوجد راوتران يعطل أحدهما الآخر"},
+     "meaning": {"en": "The phone got its address from another device than usual. That happens when a second router or an extender was plugged in.", "ar": "أخذ الهاتف عنوانه من جهاز غير المعتاد. يحدث هذا عند توصيل راوتر ثانٍ أو مقوي إشارة."},
+     "steps": [
+       {"en": "Unplug the router or extender that was added last.", "ar": "افصل عن الكهرباء الراوتر أو المقوي الذي أُضيف أخيراً.", "picture": "plug_out"},
+       {"en": "Turn the phone's Wi-Fi off, wait 5 seconds, and turn it on again.", "ar": "أطفئ الواي فاي في الهاتف وانتظر 5 ثوانٍ ثم شغّله من جديد.", "picture": "switch"}
+     ]}},
   {"id": "too_far",
    "all": ["router_silent", "internet_down", "wifi_weak"], "any": [], "none": [],
    "finding": ["gateway_unreachable"], "who": null, "sure": "unsure", "place": "link", "severity": "critical",
@@ -266,7 +367,7 @@
        {"en": "Wait 2 minutes.", "ar": "انتظر دقيقتين.", "picture": "wait"}
      ]}},
   {"id": "disagree",
-   "all": ["router_answers", "internet_down", "android_happy"], "any": [], "none": ["told_red", "told_no_red", "told_no_light"],
+   "all": ["router_answers", "internet_down", "android_happy"], "any": [], "none": ["told_red", "told_no_red", "told_no_light", "told_dark", "told_dish", "told_others_out", "told_only_mine", "told_others_unknown", "told_ended", "told_paid", "told_paid_unknown", "sim_router"],
    "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": null, "severity": "critical",
    "show": ["android_happy", "router_answers", "internet_down"], "button": false, "question": null, "tell": null,
    "text": {
@@ -277,7 +378,7 @@
        {"en": "Wait 2 minutes.", "ar": "انتظر دقيقتين.", "picture": "wait"}
      ]}},
   {"id": "fibre_cut",
-   "all": ["router_answers", "internet_down", "told_red"], "any": [], "none": [],
+   "all": ["router_answers", "internet_down", "told_red"], "any": [], "none": ["sim_router"],
    "finding": ["internet_unreachable"], "who": "line", "sure": "certain", "place": "internet", "severity": "critical",
    "show": ["told_red", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
    "text": {
@@ -298,18 +399,112 @@
       {"en": "Plug the wire from the fibre box firmly into the router's internet port, which is often blue or has the word WAN.", "ar": "ثبّت السلك القادم من جهاز الفايبر في منفذ الإنترنت بالراوتر، وهو غالباً أزرق أو عليه كلمة WAN.", "picture": "cable_ends"},
        {"en": "See that the fibre box has power.", "ar": "تأكد أن جهاز الفايبر موصول بالكهرباء.", "picture": "box_power"},
        {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}]}},
+  {"id": "sub_ended",
+   "all": ["router_answers", "internet_down", "told_ended"], "any": [], "none": [],
+   "finding": ["internet_unreachable"], "who": "subscription", "sure": "certain", "place": "internet", "severity": "critical",
+   "show": ["told_ended", "line_login_refused", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The subscription has ended", "ar": "انتهى الاشتراك"},
+     "meaning": {"en": "Your Wi-Fi and router work. The internet comes back after the subscription is renewed.", "ar": "الواي فاي والراوتر يعملان. يعود الإنترنت بعد تجديد الاشتراك."},
+     "steps": [
+       {"en": "Renew the subscription with your agent or in the company's app.", "ar": "جدّد الاشتراك عند الوكيل أو من تطبيق الشركة.", "picture": "pay"},
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"}
+     ]}},
+  {"id": "exam_ask",
+   "all": ["router_answers", "internet_down", "exam_hours"], "any": [], "none": ["told_others_out", "told_only_mine", "told_others_unknown", "mobile_dead", "mobile_works", "told_red", "told_no_red", "told_no_light", "told_dark", "told_dish", "line_cable_out", "line_login_refused", "told_ended", "hotspot", "router_no_sim", "lan_clash", "router_reset"],
+   "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
+   "show": ["exam_hours", "on_wifi", "router_answers", "internet_down"], "button": false, "question": "others", "tell": null,
+   "text": {
+     "title": {"en": "No internet reaches your home", "ar": "لا يصل الإنترنت إلى بيتك"},
+     "meaning": {"en": "At this time of day that can be so for everybody, as during exams. One question before you touch anything.", "ar": "في هذا الوقت قد يكون الأمر كذلك عند الجميع، كما في أيام الامتحانات. سؤال واحد قبل أن تلمس أي شيء."},
+     "steps": []}},
+  {"id": "area_out",
+   "all": ["router_answers", "internet_down", "told_others_out"], "any": [], "none": ["line_cable_out", "told_red", "told_dark", "hotspot", "router_no_sim", "lan_clash", "router_reset"],
+   "finding": ["internet_unreachable"], "who": "company", "sure": "probably", "place": "internet", "severity": "critical",
+   "show": ["told_others_out", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
+   "text": {
+     "title": {"en": "The internet is probably out in your whole area", "ar": "الإنترنت مقطوع عن منطقتك كلها على الأغلب"},
+     "meaning": {"en": "So it isn't your router or your wire. Your company or agent has a fault, or no electricity.", "ar": "إذن ليس السبب الراوتر ولا السلك. يوجد عطل أو انقطاع كهرباء عند الشركة أو الوكيل."},
+     "steps": [
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"},
+       {"en": "Wait 30 minutes, then check again here.", "ar": "انتظر 30 دقيقة ثم افحص من جديد هنا.", "picture": "wait"}
+     ]}},
+  {"id": "box_dark",
+   "all": ["router_answers", "internet_down", "told_dark"], "any": [], "none": ["hotspot"],
+   "finding": ["internet_unreachable"], "who": "line", "sure": "probably", "place": "internet", "severity": "critical",
+   "show": ["told_dark", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
+   "text": {
+     "title": {"en": "The fibre box probably has no power", "ar": "جهاز الفايبر بلا كهرباء على الأغلب"},
+     "meaning": {"en": "None of its lights is on, so no internet can pass. Its plug or its adapter is the likeliest cause.", "ar": "كل أضوائه مطفأة، فلا يمر الإنترنت. السبب الأقرب هو المقبس أو المحول."},
+     "steps": [
+       {"en": "See that the fibre box has power.", "ar": "تأكد أن جهاز الفايبر موصول بالكهرباء.", "picture": "box_power"},
+       {"en": "Push the plug of the fibre box in firmly, and try another socket in the wall.", "ar": "ثبّت محول جهاز الفايبر جيداً، وجرّب مقبساً آخر في الحائط.", "picture": "adapter"},
+       {"en": "If its lights stay off or go off again, take the adapter to a shop and buy one with the same numbers.", "ar": "إذا بقيت أضواؤه مطفأة أو انطفأت مرة أخرى، خذ المحول إلى المحل واشترِ محولاً بنفس الأرقام.", "picture": "adapter"},
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
+     ]}},
   {"id": "line_refused",
    "all": ["router_answers", "internet_down", "line_login_refused"], "any": [], "none": [],
    "finding": ["internet_unreachable"], "who": "company", "sure": "probably", "place": "internet", "severity": "critical",
-   "show": ["line_login_refused", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
+   "show": ["line_login_refused", "on_wifi", "router_answers", "internet_down"], "button": false, "question": "paid", "tell": "company",
    "text": {
      "title": {"en": "The internet company probably refuses your line", "ar": "شركة الإنترنت ترفض خطك على الأغلب"},
      "meaning": {"en": "Your router says: the company refused the line's name or password. Often the subscription has ended or isn't paid. The router itself works.", "ar": "يقول الراوتر: رفضت الشركة اسم الخط أو كلمة مروره. غالباً انتهى الاشتراك أو لم يُدفع. الراوتر نفسه يعمل."},
      "steps": [
        {"en": "Check that your subscription is paid.", "ar": "تأكد أن اشتراكك مدفوع.", "picture": "call"},
        {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}]}},
+  {"id": "lan_clash",
+   "all": ["router_answers", "internet_down", "lan_clash"], "any": [], "none": [],
+   "finding": ["internet_unreachable"], "who": "router", "sure": "probably", "place": "router", "severity": "critical",
+   "show": ["lan_clash", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
+   "text": {
+     "title": {"en": "Two devices probably use the same addresses", "ar": "جهازان يستخدمان نفس العناوين على الأغلب"},
+     "meaning": {"en": "Your router and the box before it have the same kind of address, so nothing gets through. The one who installed it can change that.", "ar": "الراوتر والجهاز الذي قبله لهما نفس العناوين، فلا يمر شيء. يستطيع من ركّب الشبكة تغيير ذلك."},
+     "steps": [
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
+     ]}},
+  {"id": "router_reset",
+   "all": ["router_answers", "internet_down", "router_reset"], "any": [], "none": ["wan_up"],
+   "finding": ["internet_unreachable"], "who": "router", "sure": "probably", "place": "router", "severity": "critical",
+   "show": ["router_reset", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
+   "text": {
+     "title": {"en": "The router was probably reset", "ar": "أُعيد الراوتر إلى ضبط المصنع على الأغلب"},
+     "meaning": {"en": "Its Wi-Fi has the factory's name again. Then the name and password of your line are gone too, and only your company has them.", "ar": "عاد اسم الشبكة إلى اسم المصنع. عندها يضيع أيضاً اسم الخط وكلمة مروره، وهما عند الشركة فقط."},
+     "steps": [
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
+     ]}},
+  {"id": "sim_router_empty",
+   "all": ["router_answers", "internet_down", "router_no_sim"], "any": [], "none": [],
+   "finding": ["internet_unreachable"], "who": "router", "sure": "probably", "place": "router", "severity": "critical",
+   "show": ["router_no_sim", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The router probably can't use its SIM card", "ar": "الراوتر لا يستطيع استخدام شريحته على الأغلب"},
+     "meaning": {"en": "This router gets the internet from a SIM card. It finds none, or the card is locked.", "ar": "يأخذ هذا الراوتر الإنترنت من شريحة. لا يجد الشريحة أو أنها مقفلة."},
+     "steps": [
+       {"en": "Unplug the router, take its SIM card out, and put it back in.", "ar": "افصل الراوتر عن الكهرباء، وأخرج الشريحة منه ثم أعد تركيبها.", "picture": "sim"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"}
+     ]}},
+  {"id": "sim_router_down",
+   "all": ["router_answers", "internet_down", "sim_router"], "any": [], "none": [],
+   "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
+   "show": ["told_restarted", "sim_router", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": "others", "tell": "mobile",
+   "text": {
+     "title": {"en": "The router gets nothing from the mobile network", "ar": "لا يصل شيء إلى الراوتر من شبكة الموبايل"},
+     "meaning": {"en": "This router works with a SIM card. Its bundle may be used up, the signal weak, or the company has a fault.", "ar": "يعمل هذا الراوتر بشريحة. ربما انتهت الباقة أو ضعفت الإشارة أو يوجد عطل عند الشركة."},
+     "steps": [
+       {"en": "Put the router near a window.", "ar": "ضع الراوتر قرب نافذة.", "picture": "open_place"},
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "Ask the company of its SIM card whether there's still data.", "ar": "اسأل شركة الشريحة إن بقي فيها رصيد إنترنت.", "picture": "call"}
+     ]}},
   {"id": "line_no_answer",
-   "all": ["router_answers", "internet_down", "line_no_answer"], "any": [], "none": ["told_no_red", "told_no_light"],
+   "all": ["router_answers", "internet_down", "line_no_answer"], "any": [], "none": ["told_no_red", "told_no_light", "told_dark", "told_dish", "sim_router"],
    "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
    "show": ["told_restarted", "line_no_answer", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": "light", "tell": "company",
    "text": {
@@ -321,7 +516,7 @@
        {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
        {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}]}},
   {"id": "wire_loose",
-   "all": ["router_answers", "internet_down", "link_down"], "any": ["told_no_red", "told_no_light"], "none": [],
+   "all": ["router_answers", "internet_down", "link_down"], "any": ["told_no_red", "told_no_light"], "none": ["told_others_out"],
    "finding": ["internet_unreachable"], "who": "line", "sure": "probably", "place": "internet", "severity": "critical",
    "show": ["link_down", "told_no_red", "told_no_light", "on_wifi", "router_answers", "internet_down"], "button": false, "question": null, "tell": "company",
    "text": {
@@ -336,7 +531,7 @@
        {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
      ]}},
   {"id": "link_down",
-   "all": ["router_answers", "internet_down", "link_down"], "any": [], "none": [],
+   "all": ["router_answers", "internet_down", "link_down"], "any": [], "none": ["sim_router", "told_others_out"],
    "finding": ["internet_unreachable"], "who": "line", "sure": "probably", "place": "internet", "severity": "critical",
    "show": ["link_down", "on_wifi", "router_answers", "internet_down"], "button": false, "question": "light", "tell": "company",
    "text": {
@@ -350,10 +545,24 @@
        {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
        {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
      ]}},
+  {"id": "only_mine",
+   "all": ["router_answers", "internet_down", "told_only_mine"], "any": [], "none": ["told_red", "told_dark", "hotspot"],
+   "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
+   "show": ["told_restarted", "told_only_mine", "told_paid", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": "paid", "tell": "company",
+   "text": {
+     "title": {"en": "Only your line is out", "ar": "خطك وحده مقطوع"},
+     "meaning": {"en": "Others near you have internet, so the company works. Mostly the subscription has ended, or your own line has a fault.", "ar": "الإنترنت يعمل عند غيرك، إذن الشركة تعمل. غالباً انتهى اشتراكك، أو يوجد عطل في خطك."},
+     "steps": [
+       {"en": "Ask your agent whether the subscription is paid and still runs.", "ar": "اسأل الوكيل إن كان الاشتراك مدفوعاً ولم ينتهِ بعد.", "picture": "pay"},
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
+     ]}},
   {"id": "company_up",
    "all": ["router_answers", "internet_down", "wan_up"], "any": [], "none": [],
    "finding": ["internet_unreachable"], "who": "company", "sure": "probably", "place": "internet", "severity": "critical",
-   "show": ["told_restarted", "wan_up", "link_up", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": null, "tell": "company",
+   "show": ["told_restarted", "wan_up", "link_up", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": "others", "tell": "company",
    "text": {
      "title": {"en": "The problem is probably at your internet company", "ar": "المشكلة على الأغلب عند شركة الإنترنت"},
      "meaning": {"en": "Your router is connected to the company, but no internet comes through.", "ar": "الراوتر متصل بالشركة، لكن الإنترنت لا يصل."},
@@ -363,10 +572,25 @@
        {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
        {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
      ]}},
+  {"id": "dish_down",
+   "all": ["router_answers", "internet_down", "told_dish"], "any": [], "none": ["hotspot"],
+   "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
+   "show": ["told_restarted", "told_dish", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": "others", "tell": "company",
+   "text": {
+     "title": {"en": "The dish on the roof or its tower is out", "ar": "الصحن على السطح أو برجه متوقف"},
+     "meaning": {"en": "Your Wi-Fi and router work. The wireless link to your agent brings nothing.", "ar": "الواي فاي والراوتر يعملان، لكن الوصلة اللاسلكية مع الوكيل لا توصل شيئاً."},
+     "steps": [
+       {"en": "See that the small power box of the dish has power and its light is on.", "ar": "تأكد أن محول الصحن موصول بالكهرباء وأن ضوءه يعمل.", "picture": "box_power"},
+       {"en": "Push in the plugs of the wire that comes from the roof. Don't climb up.", "ar": "ثبّت طرفي السلك القادم من السطح. لا تصعد إلى السطح.", "picture": "cable_ends"},
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
+     ]}},
   {"id": "company_light",
    "all": ["router_answers", "internet_down", "told_no_red"], "any": [], "none": [],
    "finding": ["internet_unreachable"], "who": "company", "sure": "probably", "place": "internet", "severity": "critical",
-   "show": ["told_restarted", "told_no_red", "wan_down", "link_up", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": null, "tell": "company",
+   "show": ["told_restarted", "told_no_red", "wan_down", "link_up", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": "others", "tell": "company",
    "text": {
      "title": {"en": "The problem is probably at your internet company", "ar": "المشكلة على الأغلب عند شركة الإنترنت"},
      "meaning": {"en": "Your Wi-Fi, the router and the fibre light look fine, but no internet arrives. An unpaid subscription can also be the reason.", "ar": "الواي فاي والراوتر وضوء الفايبر سليمة، لكن الإنترنت لا يصل. قد يكون السبب أيضاً اشتراكاً غير مدفوع."},
@@ -379,7 +603,7 @@
   {"id": "line_or_company",
    "all": ["router_answers", "internet_down", "told_no_light"], "any": [], "none": [],
    "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
-   "show": ["told_restarted", "told_no_light", "wan_down", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": null, "tell": "company",
+   "show": ["told_restarted", "told_no_light", "wan_down", "on_wifi", "router_answers", "internet_down"], "button": false, "restart": true, "question": "others", "tell": "company",
    "text": {
      "title": {"en": "The line or the internet company", "ar": "الخط أو شركة الإنترنت"},
      "meaning": {"en": "Your Wi-Fi and router work, but no internet arrives. From here the app can't tell which of the two it is.", "ar": "الواي فاي والراوتر يعملان، لكن الإنترنت لا يصل. لا يستطيع التطبيق معرفة أيهما السبب."},
@@ -390,7 +614,7 @@
        {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
      ]}},
   {"id": "ask_light",
-   "all": ["router_answers", "internet_down"], "any": [], "none": [],
+   "all": ["router_answers", "internet_down"], "any": [], "none": ["sim_router"],
    "finding": ["internet_unreachable"], "who": null, "sure": "unsure", "place": "internet", "severity": "critical",
    "show": ["told_restarted", "on_wifi", "router_answers", "internet_down", "wan_down"], "button": false, "restart": true, "question": "light", "tell": "company",
    "text": {
@@ -434,6 +658,272 @@
    "all": ["on_wifi"], "any": ["problem:dns_not_resolving", "problem:dns_not_configured"], "none": [],
    "finding": ["dns_not_resolving", "dns_not_configured"], "who": null, "sure": "unsure", "place": null, "severity": "critical",
    "show": ["told_restarted", "on_wifi"], "button": true, "restart": true, "question": null, "tell": null,
-   "text": null}
+   "text": null},
+  {"id": "kept_out_inside",
+   "all": ["on_wifi", "told_cant_join", "wifi_filter"], "any": [], "none": ["internet_down", "portal"],
+   "finding": [], "who": "router", "sure": "probably", "place": "router", "severity": "warning",
+   "show": ["told_cant_join", "wifi_filter"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The router probably keeps that device out", "ar": "الراوتر يمنع ذلك الجهاز على الأغلب"},
+     "meaning": {"en": "Its list of allowed or blocked devices is on. A device that isn't allowed can't join, also with the right password.", "ar": "قائمة الأجهزة المسموحة أو الممنوعة فيه مفعّلة. الجهاز غير المسموح لا يتصل حتى بكلمة مرور صحيحة."},
+     "steps": [
+       {"en": "In the router's page, open MAC filter, and take that device off the list or allow it.", "ar": "في صفحة الراوتر افتح «تصفية MAC»، واحذف الجهاز من قائمة المنع أو اسمح له.", "picture": "browser"},
+       {"en": "On that device, open the details of your Wi-Fi and use the device's own MAC address, not a random one.", "ar": "في ذلك الجهاز افتح تفاصيل شبكتك واختر عنوان MAC الخاص بالجهاز وليس العشوائي.", "picture": "forget"}
+     ]}},
+  {"id": "dhcp_off",
+   "all": ["on_wifi", "told_cant_join", "router_dhcp_off"], "any": [], "none": ["internet_down", "portal"],
+   "finding": [], "who": "router", "sure": "probably", "place": "router", "severity": "warning",
+   "show": ["told_cant_join", "router_dhcp_off"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The router probably gives out no addresses", "ar": "الراوتر لا يوزع العناوين على الأغلب"},
+     "meaning": {"en": "So new devices can't join. That's a switch in the router, and mostly nobody turned it off on purpose.", "ar": "لذلك لا تستطيع أجهزة جديدة الاتصال. هذا مفتاح في الراوتر، وغالباً لم يُطفئه أحد عن قصد."},
+     "steps": [
+       {"en": "In the router's page, open DHCP server, and turn it on. Not if another router gives the addresses.", "ar": "في صفحة الراوتر افتح «خادم DHCP» وفعّله، إلا إذا كان راوتر آخر يوزع العناوين.", "picture": "browser"},
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"}
+     ]}},
+  {"id": "wifi_sleeps",
+   "all": ["on_wifi", "wifi_schedule"], "any": ["told_drops", "told_cant_join"], "none": ["internet_down", "portal"],
+   "finding": [], "who": "router", "sure": "probably", "place": "router", "severity": "warning",
+   "show": ["told_drops", "told_cant_join", "wifi_schedule"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The router probably switches its Wi-Fi off at times", "ar": "الراوتر يطفئ الواي فاي في أوقات محددة على الأغلب"},
+     "meaning": {"en": "A timetable for the Wi-Fi is on in the router. Then the Wi-Fi disappears every day at the same time.", "ar": "يوجد في الراوتر جدول لأوقات الواي فاي، فتختفي الشبكة كل يوم في نفس الوقت."},
+     "steps": [
+       {"en": "In the router's page, open the Wi-Fi schedule and turn it off.", "ar": "في صفحة الراوتر افتح «جدولة الواي فاي» وأطفئها.", "picture": "browser"}
+     ]}},
+  {"id": "device_cant_join",
+   "all": ["on_wifi", "told_cant_join"], "any": [], "none": ["internet_down", "portal"],
+   "finding": [], "who": null, "sure": "unsure", "place": null, "severity": "warning",
+   "show": ["told_cant_join", "on_wifi"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "A device can't join your Wi-Fi", "ar": "جهاز لا يستطيع الاتصال بشبكتك"},
+     "meaning": {"en": "Your Wi-Fi works for this phone, so it's mostly the password, an old device, or a router that is full.", "ar": "الواي فاي يعمل في هذا الهاتف. السبب غالباً كلمة المرور أو جهاز قديم أو راوتر ممتلئ."},
+     "steps": [
+       {"en": "Type the password again slowly. Use the eye sign to see the letters.", "ar": "اكتب كلمة المرور من جديد ببطء، واضغط علامة العين لترى الحروف.", "picture": "forget"},
+       {"en": "If your network has a second name without 5G, join that one.", "ar": "إذا كان لشبكتك اسم ثانٍ بدون 5G، فاتصل به.", "picture": "two_names"},
+       {"en": "Turn off Wi-Fi on the devices that nobody uses, and stop downloads and updates.", "ar": "أطفئ الواي فاي في الأجهزة التي لا يستخدمها أحد، وأوقف التحميلات والتحديثات.", "picture": "other_device"},
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"}
+     ]}},
+  {"id": "saver_on",
+   "all": ["told_some"], "any": ["battery_saver", "problem:phone_data_saver", "note:phone_data_saver"], "none": ["internet_down", "portal"],
+   "finding": [], "who": "phone", "sure": "probably", "place": "phone", "severity": "warning",
+   "show": ["told_some", "battery_saver"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The phone probably saves too much for this app", "ar": "الهاتف يوفر أكثر من اللازم لهذا التطبيق على الأغلب"},
+     "meaning": {"en": "Battery saver or data saver is on. Then some apps get nothing while they aren't open, so messages come late.", "ar": "توفير البطارية أو توفير البيانات مفعّل. عندها لا تحصل بعض التطبيقات على شيء وهي مغلقة، فتتأخر الرسائل."},
+     "steps": [
+       {"en": "Turn off battery saver and data saver, then open that app again.", "ar": "أطفئ توفير البطارية وتوفير البيانات، ثم افتح التطبيق من جديد.", "picture": "switch"}
+     ]}},
+  {"id": "vpn_slow",
+   "all": ["note:vpn_active"], "any": ["told_slow", "told_some", "told_drops"], "none": ["internet_down", "portal"],
+   "finding": ["vpn_active"], "who": null, "sure": "unsure", "place": "phone", "severity": "warning",
+   "show": ["told_slow", "told_some", "told_drops"], "button": true, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The VPN may be the reason", "ar": "قد يكون الـ VPN هو السبب"},
+     "meaning": {"en": "Everything takes a detour through the VPN. That makes it slow, and some apps refuse it.", "ar": "يمر كل شيء عبر الـ VPN، فيصبح أبطأ وترفضه بعض التطبيقات."},
+     "steps": [
+       {"en": "Turn the VPN off and try the same thing again.", "ar": "أطفئ الـ VPN ثم جرّب نفس الشيء مرة أخرى.", "picture": "switch"}
+     ]}},
+  {"id": "sticks_far",
+   "all": ["on_wifi", "stronger_near"], "any": ["told_slow", "told_drops", "told_one_place"], "none": ["internet_down", "portal"],
+   "finding": [], "who": "phone", "sure": "probably", "place": "link", "severity": "warning",
+   "show": ["told_slow", "told_drops", "told_one_place", "stronger_near"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The phone probably holds on to the farther device", "ar": "الهاتف متمسك بالجهاز الأبعد على الأغلب"},
+     "meaning": {"en": "The same network is stronger from another device here. The phone only has to choose again.", "ar": "نفس الشبكة أقوى هنا من جهاز آخر. يكفي أن يختار الهاتف من جديد."},
+     "steps": [
+       {"en": "Turn the phone's Wi-Fi off, wait 5 seconds, and turn it on again.", "ar": "أطفئ الواي فاي في الهاتف وانتظر 5 ثوانٍ ثم شغّله من جديد.", "picture": "switch"}
+     ]}},
+  {"id": "far_fast_wifi",
+   "all": ["on_wifi", "wifi_weak", "on_5ghz"], "any": ["told_slow", "told_drops", "told_one_place"], "none": ["internet_down", "portal"],
+   "finding": [], "who": "phone", "sure": "probably", "place": "link", "severity": "warning",
+   "show": ["told_slow", "told_drops", "told_one_place", "wifi_weak", "on_5ghz"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "5G Wi-Fi probably doesn't reach this place well", "ar": "شبكة 5G لا تصل جيداً إلى هذا المكان على الأغلب"},
+     "meaning": {"en": "5G is fast near the router, but weak behind walls. The other name reaches farther.", "ar": "شبكة 5G سريعة قرب الراوتر لكنها ضعيفة خلف الجدران. الاسم الآخر يصل أبعد."},
+     "steps": [
+       {"en": "If your network has a second name without 5G, join that one.", "ar": "إذا كان لشبكتك اسم ثانٍ بدون 5G، فاتصل به.", "picture": "two_names"},
+       {"en": "Move closer to the router and check again.", "ar": "اقترب من الراوتر ثم افحص من جديد.", "picture": "closer"},
+       {"en": "Put the router high and in the open, away from the microwave and metal.", "ar": "ضع الراوتر في مكان مرتفع ومكشوف، بعيداً عن المايكروويف والمعادن.", "picture": "place_router"}
+     ]}},
+  {"id": "far",
+   "all": ["on_wifi", "wifi_weak"], "any": ["told_slow", "told_drops", "told_one_place"], "none": ["internet_down", "portal"],
+   "finding": [], "who": null, "sure": "unsure", "place": "link", "severity": "warning",
+   "show": ["told_slow", "told_drops", "told_one_place", "wifi_weak"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The Wi-Fi is weak in this place", "ar": "الواي فاي ضعيف في هذا المكان"},
+     "meaning": {"en": "The router works. Distance and walls make it slow or cut it here.", "ar": "الراوتر يعمل، لكن المسافة والجدران تجعله بطيئاً أو متقطعاً هنا."},
+     "steps": [
+       {"en": "Move closer to the router and check again.", "ar": "اقترب من الراوتر ثم افحص من جديد.", "picture": "closer"},
+       {"en": "Put the router high and in the open, away from the microwave and metal.", "ar": "ضع الراوتر في مكان مرتفع ومكشوف، بعيداً عن المايكروويف والمعادن.", "picture": "place_router"},
+       {"en": "For a far room, a second Wi-Fi device (a mesh or an extender) halfway helps.", "ar": "للغرفة البعيدة يفيد جهاز واي فاي ثانٍ (ميش أو مقوي) في منتصف الطريق.", "picture": "place_router"}
+     ]}},
+  {"id": "crowded",
+   "all": ["on_wifi", "problem:wifi_crowded"], "any": [], "none": ["internet_down", "portal", "told_some", "told_this_phone"],
+   "finding": ["wifi_crowded"], "who": "router", "sure": "probably", "place": "link", "severity": "warning",
+   "show": ["told_restarted", "told_slow", "told_drops", "on_24ghz"], "button": false, "restart": true, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "Your Wi-Fi channel is probably too crowded", "ar": "قناة الواي فاي عندك مزدحمة على الأغلب"},
+     "meaning": {"en": "Your neighbours' networks are on the same channel, so yours has to wait. A quieter channel helps.", "ar": "شبكات الجيران على نفس القناة، فتضطر شبكتك إلى الانتظار. القناة الأهدأ تساعد."},
+     "steps": [
+       {"en": "If your network has a second name with 5G, join that one.", "ar": "إذا كان لشبكتك اسم ثانٍ فيه 5G، فاتصل به.", "picture": "two_names"},
+       {"en": "In the router's page, open Wi-Fi, and choose the channel that the app names above.", "ar": "في صفحة الراوتر افتح إعدادات الواي فاي، واختر القناة التي يذكرها التطبيق في الأعلى.", "picture": "browser"},
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"}
+     ]}},
+  {"id": "phone_loads",
+   "all": ["on_wifi", "phone_busy", "told_slow"], "any": [], "none": ["internet_down", "portal"],
+   "finding": [], "who": "phone", "sure": "probably", "place": "phone", "severity": "warning",
+   "show": ["told_slow", "phone_busy"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "This phone is probably loading something big now", "ar": "هذا الهاتف يحمّل شيئاً كبيراً الآن على الأغلب"},
+     "meaning": {"en": "Updates or backups of photos take the internet away from everything else.", "ar": "التحديثات أو نسخ الصور تأخذ الإنترنت من كل شيء آخر."},
+     "steps": [
+       {"en": "Let it finish, or stop it in the Play Store and in the photo app.", "ar": "انتظر حتى ينتهي، أو أوقفه من متجر التطبيقات وتطبيق الصور.", "picture": "switch"}
+     ]}},
+  {"id": "router_tired",
+   "all": ["on_wifi", "told_slow", "wifi_strong", "router_slow"], "any": [], "none": ["internet_down", "portal"],
+   "finding": ["gateway_high_latency"], "who": "router", "sure": "probably", "place": "router", "severity": "warning",
+   "show": ["told_restarted", "told_slow", "wifi_strong", "router_slow"], "button": false, "restart": true, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The router is probably overloaded", "ar": "الراوتر مرهق على الأغلب"},
+     "meaning": {"en": "You're near it, but it answers slowly. A restart mostly helps.", "ar": "أنت قريب منه، لكنه يجيب ببطء. إعادة التشغيل تفيد غالباً."},
+     "steps": [
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "Put it where air gets to it, not in a cupboard or in the sun.", "ar": "ضعه في مكان يصله الهواء، لا في خزانة ولا تحت الشمس.", "picture": "place_router"}
+     ]}},
+  {"id": "take_fast_wifi",
+   "all": ["on_wifi", "on_24ghz", "other_band_near"], "any": ["told_slow", "told_one_place"], "none": ["internet_down", "portal"],
+   "finding": [], "who": "phone", "sure": "probably", "place": "link", "severity": "warning",
+   "show": ["told_slow", "told_one_place", "on_24ghz", "other_band_near"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "Your other Wi-Fi name is probably faster here", "ar": "اسم شبكتك الآخر أسرع هنا على الأغلب"},
+     "meaning": {"en": "The phone is on the slower, crowded kind of Wi-Fi. Your other name is strong in this place.", "ar": "الهاتف على نوع الواي فاي الأبطأ والأكثر ازدحاماً. اسم شبكتك الآخر قوي في هذا المكان."},
+     "steps": [
+       {"en": "If your network has a second name with 5G, join that one.", "ar": "إذا كان لشبكتك اسم ثانٍ فيه 5G، فاتصل به.", "picture": "two_names"}
+     ]}},
+  {"id": "busy_home",
+   "all": ["on_wifi", "told_slow", "many_devices"], "any": [], "none": ["internet_down", "portal"],
+   "finding": [], "who": null, "sure": "unsure", "place": null, "severity": "warning",
+   "show": ["told_slow", "many_devices", "wifi_strong"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "Many devices share this internet", "ar": "أجهزة كثيرة تتقاسم هذا الإنترنت"},
+     "meaning": {"en": "One device that downloads can take the internet away from all others.", "ar": "جهاز واحد يحمّل قد يأخذ الإنترنت من كل الأجهزة الأخرى."},
+     "steps": [
+       {"en": "Turn off Wi-Fi on the devices that nobody uses, and stop downloads and updates.", "ar": "أطفئ الواي فاي في الأجهزة التي لا يستخدمها أحد، وأوقف التحميلات والتحديثات.", "picture": "other_device"},
+       {"en": "If you don't know some of them, change the Wi-Fi password in the router's page.", "ar": "إذا كنت لا تعرف بعضها، غيّر كلمة مرور الواي فاي من صفحة الراوتر.", "picture": "browser"}
+     ]}},
+  {"id": "line_slow",
+   "all": ["on_wifi", "told_slow", "line_slow", "wifi_strong"], "any": [], "none": ["internet_down", "portal"],
+   "finding": ["throughput_critically_low"], "who": null, "sure": "unsure", "place": "internet", "severity": "warning",
+   "show": ["told_restarted", "told_slow", "line_slow", "far_slow", "wifi_strong", "router_answers"], "button": false, "restart": true, "question": null, "tell": "company",
+   "text": {
+     "title": {"en": "The internet comes slowly to your router", "ar": "الإنترنت يصل بطيئاً إلى الراوتر"},
+     "meaning": {"en": "Your Wi-Fi is fine. Slow in the evening means a crowded line. Slow all day means a used-up bundle, another device that downloads, or a fault.", "ar": "الواي فاي سليم. إذا كان بطيئاً مساءً فالخط مزدحم. وإذا كان بطيئاً طوال اليوم فربما نفدت الباقة أو يحمّل جهاز آخر أو يوجد عطل."},
+     "steps": [
+       {"en": "Turn off Wi-Fi on the devices that nobody uses, and stop downloads and updates.", "ar": "أطفئ الواي فاي في الأجهزة التي لا يستخدمها أحد، وأوقف التحميلات والتحديثات.", "picture": "other_device"},
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "Check once in the morning and once in the evening, and compare.", "ar": "افحص مرة صباحاً ومرة مساءً ثم قارن.", "picture": "wait"},
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
+     ]}},
+  {"id": "line_drops",
+   "all": ["on_wifi", "told_drops"], "any": ["line_just_back", "drops_often"], "none": ["internet_down", "portal", "wifi_weak"],
+   "finding": [], "who": null, "sure": "unsure", "place": "internet", "severity": "warning",
+   "show": ["told_drops", "line_just_back", "drops_often", "wifi_strong", "router_answers"], "button": false, "question": null, "tell": "company",
+   "text": {
+     "title": {"en": "The line to your house comes and goes", "ar": "الخط الواصل إلى بيتك يأتي ويذهب"},
+     "meaning": {"en": "The app saw that the connection to the company is new, or was cut several times today. The Wi-Fi itself isn't the reason.", "ar": "لاحظ التطبيق أن الاتصال بالشركة جديد أو انقطع اليوم عدة مرات. الواي فاي نفسه ليس السبب."},
+     "steps": [
+       {"en": "Push both ends of the wire from the router to the fibre box in firmly.", "ar": "ثبّت طرفي السلك بين الراوتر وجهاز الفايبر جيداً.", "picture": "cable_ends"},
+       {"en": "Push the router's power plug in firmly, and try another socket in the wall.", "ar": "ثبّت محول كهرباء الراوتر جيداً، وجرّب مقبساً آخر في الحائط.", "picture": "adapter"},
+       {"en": "If its lights stay off or go off again, take the adapter to a shop and buy one with the same numbers.", "ar": "إذا بقيت أضواؤه مطفأة أو انطفأت مرة أخرى، خذ المحول إلى المحل واشترِ محولاً بنفس الأرقام.", "picture": "adapter"},
+       {"en": "Send the ready message to your internet company, or call them.", "ar": "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.", "picture": "call"}
+     ]}},
+  {"id": "some_apps",
+   "all": ["told_some"], "any": [], "none": ["internet_down", "portal"],
+   "finding": [], "who": null, "sure": "unsure", "place": "websites", "severity": "warning",
+   "show": ["told_some", "on_wifi", "router_answers"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The internet works, but not for this app or site", "ar": "الإنترنت يعمل، لكن ليس لهذا التطبيق أو الموقع"},
+     "meaning": {"en": "Either the service itself is down, or it's blocked, or the app is old. Your router isn't the cause.", "ar": "إما أن الخدمة نفسها متوقفة أو محجوبة أو أن التطبيق قديم. الراوتر ليس السبب."},
+     "steps": [
+       {"en": "Try it on another phone, and once over mobile data. If it fails everywhere, only waiting helps.", "ar": "جرّبه في هاتف آخر ومرة عبر بيانات الموبايل. إذا لم يعمل في أي مكان فلا يفيد إلا الانتظار.", "picture": "two_phones"},
+       {"en": "Update that app in the Play Store.", "ar": "حدّث التطبيق من متجر التطبيقات.", "picture": "browser"},
+       {"en": "In the app's settings, see that Wi-Fi and mobile data are allowed for it.", "ar": "تأكد في إعدادات التطبيق أن الواي فاي وبيانات الموبايل مسموحان له.", "picture": "switch"},
+       {"en": "Wait 30 minutes, then check again here.", "ar": "انتظر 30 دقيقة ثم افحص من جديد هنا.", "picture": "wait"}
+     ]}},
+  {"id": "one_place",
+   "all": ["on_wifi", "told_one_place"], "any": [], "none": ["internet_down", "portal"],
+   "finding": [], "who": null, "sure": "unsure", "place": "link", "severity": "warning",
+   "show": ["told_one_place", "wifi_strong"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "Only one place in the house is bad", "ar": "المشكلة في مكان واحد من البيت"},
+     "meaning": {"en": "Here the app sees no weak signal. Check again in the bad place, so that it can compare.", "ar": "لا يرى التطبيق هنا إشارة ضعيفة. افحص من جديد في المكان السيئ حتى يقارن."},
+     "steps": [
+       {"en": "Go to the place where it's bad, and check there.", "ar": "اذهب إلى المكان الذي توجد فيه المشكلة وافحص هناك.", "picture": "closer"},
+       {"en": "Put the router high and in the open, away from the microwave and metal.", "ar": "ضع الراوتر في مكان مرتفع ومكشوف، بعيداً عن المايكروويف والمعادن.", "picture": "place_router"},
+       {"en": "For a far room, a second Wi-Fi device (a mesh or an extender) halfway helps.", "ar": "للغرفة البعيدة يفيد جهاز واي فاي ثانٍ (ميش أو مقوي) في منتصف الطريق.", "picture": "place_router"}
+     ]}},
+  {"id": "this_phone",
+   "all": ["told_this_phone"], "any": [], "none": ["internet_down", "portal"],
+   "finding": [], "who": "phone", "sure": "probably", "place": "phone", "severity": "warning",
+   "show": ["told_this_phone", "battery_saver", "router_answers"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The reason is probably in this phone", "ar": "السبب في هذا الهاتف على الأغلب"},
+     "meaning": {"en": "The app found no fault in its settings. These steps clear what it can't see. If nothing helps, a repair shop can look at its Wi-Fi part.", "ar": "لم يجد التطبيق خطأ في إعداداته. هذه الخطوات تزيل ما لا يستطيع رؤيته. إذا لم يفد شيء، يستطيع محل تصليح فحص قطعة الواي فاي فيه."},
+     "steps": [
+       {"en": "Tap your network, choose Forget, then join it again with its password.", "ar": "اضغط على شبكتك واختر «نسيان الشبكة»، ثم اتصل بها من جديد بكلمة المرور.", "picture": "forget"},
+       {"en": "Restart the phone.", "ar": "أعد تشغيل الهاتف.", "picture": "phone_restart"},
+       {"en": "Turn the VPN off and try the same thing again.", "ar": "أطفئ الـ VPN ثم جرّب نفس الشيء مرة أخرى.", "picture": "switch"},
+       {"en": "Last of all: in the phone's settings, reset Wi-Fi, mobile and Bluetooth. Saved Wi-Fi passwords are deleted.", "ar": "آخر حل: من إعدادات الهاتف أعد ضبط الواي فاي والموبايل والبلوتوث. ستُحذف كلمات مرور الواي فاي المحفوظة.", "picture": "switch"}
+     ]}},
+  {"id": "mobile_slow",
+   "all": ["told_slow", "on_mobile"], "any": [], "none": ["internet_down", "portal"],
+   "finding": [], "who": null, "sure": "unsure", "place": null, "severity": "warning",
+   "show": ["told_slow", "signal_weak", "signal_fine", "line_slow"], "button": false, "question": null, "tell": "mobile",
+   "text": {
+     "title": {"en": "Mobile data is slow here", "ar": "بيانات الموبايل بطيئة هنا"},
+     "meaning": {"en": "The tower may be far or crowded, or the fast part of your bundle is used up.", "ar": "ربما البرج بعيد أو مزدحم، أو انتهى الجزء السريع من باقتك."},
+     "steps": [
+       {"en": "Go near a window or to an open place.", "ar": "اقترب من نافذة أو اذهب إلى مكان مفتوح.", "picture": "open_place"},
+       {"en": "Turn airplane mode on, wait 10 seconds, and turn it off again.", "ar": "شغّل وضع الطيران وانتظر 10 ثوانٍ ثم أطفئه.", "picture": "airplane"},
+       {"en": "Ask your mobile company.", "ar": "اسأل شركة الاتصالات.", "picture": "call"}
+     ]}},
+  {"id": "slow_not_now",
+   "all": ["told_slow"], "any": [], "none": ["internet_down", "portal", "on_mobile"],
+   "finding": [], "who": null, "sure": "unsure", "place": null, "severity": "warning",
+   "show": ["told_slow", "wifi_strong", "router_answers"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The app saw nothing slow just now", "ar": "لم يرَ التطبيق شيئاً بطيئاً الآن"},
+     "meaning": {"en": "Your Wi-Fi and your line looked good enough in this check. The app has to look while it's slow.", "ar": "بدا الواي فاي والخط جيدين في هذا الفحص. يجب أن ينظر التطبيق في وقت البطء."},
+     "steps": [
+       {"en": "Check again at the moment when it's slow, in the same place.", "ar": "افحص من جديد في اللحظة التي يكون فيها بطيئاً وفي نفس المكان.", "picture": "wait"},
+       {"en": "Put the router high and in the open, away from the microwave and metal.", "ar": "ضع الراوتر في مكان مرتفع ومكشوف، بعيداً عن المايكروويف والمعادن.", "picture": "place_router"},
+       {"en": "Turn off Wi-Fi on the devices that nobody uses, and stop downloads and updates.", "ar": "أطفئ الواي فاي في الأجهزة التي لا يستخدمها أحد، وأوقف التحميلات والتحديثات.", "picture": "other_device"}
+     ]}},
+  {"id": "drops_any",
+   "all": ["told_drops"], "any": [], "none": ["internet_down", "portal"],
+   "finding": [], "who": null, "sure": "unsure", "place": null, "severity": "warning",
+   "show": ["told_drops", "wifi_strong", "router_answers"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "It works now, but it cuts out", "ar": "يعمل الآن لكنه ينقطع أحياناً"},
+     "meaning": {"en": "The app saw no cut during this check. Check at the moment when it cuts out: then the app sees where.", "ar": "لم يرَ التطبيق انقطاعاً في هذا الفحص. افحص لحظة الانقطاع حتى يعرف التطبيق مكانه."},
+     "steps": [
+       {"en": "Push the router's power plug in firmly, and try another socket in the wall.", "ar": "ثبّت محول كهرباء الراوتر جيداً، وجرّب مقبساً آخر في الحائط.", "picture": "adapter"},
+       {"en": "Put the router high and in the open, away from the microwave and metal.", "ar": "ضع الراوتر في مكان مرتفع ومكشوف، بعيداً عن المايكروويف والمعادن.", "picture": "place_router"},
+       {"en": "Unplug the router and wait 30 seconds.", "ar": "افصل الراوتر عن الكهرباء وانتظر 30 ثانية.", "picture": "plug_out"},
+       {"en": "Plug it back in.", "ar": "أعد توصيله بالكهرباء.", "picture": "plug_in"},
+       {"en": "Wait 2 minutes until it has started.", "ar": "انتظر دقيقتين حتى يكتمل تشغيله.", "picture": "wait"},
+       {"en": "When it cuts out, look at the router's lights first, then check here.", "ar": "عند الانقطاع انظر أولاً إلى أضواء الراوتر ثم افحص هنا.", "picture": "wait"}
+     ]}}
 ]
 }

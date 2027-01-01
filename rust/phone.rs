@@ -1687,6 +1687,7 @@ mod tests {
     fn every_card_is_a_case() {
         let file: Value = serde_json::from_str(include_str!("tests/phone/cases.json")).unwrap();
         let mut left = a2_rules::cards();
+        let mut faults: Vec<String> = file["faults"].as_object().unwrap().keys().cloned().collect();
         for case in file["cases"].as_array().unwrap() {
             let name = &case["name"];
             let (scan, verdict) = judged(case, &file["parts"]);
@@ -1694,6 +1695,10 @@ mod tests {
             assert_eq!(found("card"), case["card"], "{name}");
             assert_eq!(found("restart") == true, case["restart"] == true, "{name}");
             left.retain(|card| case["card"] != *card);
+            for fault in case["faults"].as_array().into_iter().flatten() {
+                assert!(file["faults"][fault.to_string()].is_string(), "{name}: {fault}");
+                faults.retain(|one| *one != fault.to_string());
+            }
 
             let (findings, errors) = a2_rules::evaluate(&scan);
             assert!(errors.is_empty(), "{name}: {errors:?}");
@@ -1713,6 +1718,10 @@ mod tests {
                 assert!(!["MyHome", "Office", "Next door"].iter().any(|n| sent.contains(n)), "{name}: {sent}");
             }
             let problems = report["problems"].as_array().unwrap();
+            if !case["problem"].is_null() {
+                let notes = report["notes"].as_array().into_iter().flatten();
+                assert!(problems.iter().chain(notes).any(|p| p["rule_id"] == case["problem"]), "{name}: {report}");
+            }
             let Some(verdict) = verdict else { continue };
             let first = &problems[0]["verdict"];
             assert_eq!(first["card"], case["card"], "{name}: the verdict comes first");
@@ -1738,6 +1747,28 @@ mod tests {
             }
         }
         assert!(left.is_empty(), "no situation has these cards: {left:?}");
+        assert!(faults.is_empty(), "no situation has these faults: {faults:?}");
+    }
+
+    /// A2 knows a router with a SIM card by the same list as router.rs.
+    #[test]
+    fn a_router_with_a_sim_card_is_known_as_one() {
+        let has = |its: Value| {
+            let scan = with(scan(&at_home(), all_good()), json!({"router": its}));
+            a2_rules::signs_of(&scan, &json!({}), &[]).contains(&"sim_router".to_string())
+        };
+        let mut found = 0;
+        for entry in router::catalogue() {
+            for model in &entry.models {
+                let its = json!({"maker": entry.maker, "model": format!("{model} V2.0")});
+                let sim = router::facts(&its).unwrap().kind == "sim_router";
+                assert_eq!(has(its.clone()), sim, "{its}");
+                found += usize::from(sim);
+            }
+        }
+        assert!(found > 10, "{found}");
+        assert!(has(json!({"brand": "TP-Link", "model": "tl-mr6400"})) && has(json!({"family": "tplink_mr"})));
+        assert!(!has(json!({"maker": "ZTE", "model": "TL-MR6400"})) && !has(json!(null)));
     }
 
     /// The situations again, as signs alone, for `a2_rules --check-library` and the server.
@@ -1789,170 +1820,218 @@ mod tests {
         let not_arabic = regex::Regex::new("[A-Za-z]{2,}").unwrap();
         let on_devices = ["LOS", "VPN", "DNS", "PIN", "SIM", "IP", "WAN"];
         let latin = |text: &str| not_arabic.find_iter(text).any(|word| !on_devices.contains(&word.as_str()));
-        let (mut seen, mut kinds) = (0, std::collections::BTreeMap::new());
+        let cases = file["cases"].as_array().unwrap();
+        // It takes a while, so there are a few at a time.
+        const PARTS: usize = 4;
+        let explore = &|part: usize| {
+            let (mut seen, mut kinds) = (0, std::collections::BTreeMap::<String, usize>::new());
+            // Many situations look the same to AI1. Each look gets a number, and what was picked there and
+            // checked once isn't checked again.
+            let (mut looks, mut checked) = (std::collections::HashMap::new(), std::collections::HashMap::new());
 
-        for case in file["cases"].as_array().unwrap() {
-            let usual: Vec<String> = serde_json::from_value(case["usual"].clone()).unwrap();
-            for (known_router, blocked) in [(true, None), (true, Some("locked")), (false, None)] {
-                let (mut scan, _) = judged(case, &file["parts"]);
-                if known_router && scan["gateway"].is_null() {
-                    continue; // There's none to know.
-                }
-                if known_router {
-                    scan["router"] = router.clone();
-                }
-                let start = Story { answers: case["answers"].clone(), ..Default::default() };
-                let mut open = vec![(0, start.clone()), (0, Story { quick: true, ..start })];
-                let mut been = std::collections::HashSet::new();
-                while let Some((checks, k)) = open.pop() {
-                    let same = format!("{} {:?} {:?} {:?} {}", k.answers, k.tried, k.picked, k.cards, k.quick);
-                    if !been.insert(same) {
-                        continue;
+            for case in cases.iter().skip(part).step_by(PARTS) {
+                let usual: Vec<String> = serde_json::from_value(case["usual"].clone()).unwrap();
+                for (known_router, blocked) in [(true, None), (true, Some("locked")), (false, None)] {
+                    let (mut scan, _) = judged(case, &file["parts"]);
+                    if known_router && scan["gateway"].is_null() {
+                        continue; // There's none to know.
                     }
-                    let name = format!(
-                        "{}, {known_router} {blocked:?}, {} {:?} {:?}",
-                        case["name"], k.answers, k.tried, k.picked
-                    );
-                    let Some(verdict) = a2_rules::diagnose(&scan, &k.answers, &usual) else { continue };
-                    let signs = a2_rules::signs_of(&scan, &k.answers, &usual);
-                    let holds = |sign: &str| signs.iter().any(|s| s == sign);
-                    let report = a5_report::build(a5_report::Input {
-                        company: None,
-                        scan_id: 1,
-                        scanned_at: "2026-12-30T10:00:00+00:00",
-                        scan: &scan,
-                        findings: a2_rules::evaluate(&scan).0,
-                        fixes: vec![],
-                        rollbacks: vec![],
-                        verdict: Some(verdict.clone()),
-                        goal: None,
-                    });
-                    let first = &report["problems"][0];
-                    let rule = first["rule_id"].as_str().unwrap();
-                    let offers = a3_fix::offers(Os::Android, rule, &first["verdict"], &scan, blocked);
-                    let offers: Vec<&str> = offers.iter().map(|offer| offer.action).collect();
-                    let card = verdict["card"].as_str().unwrap().to_string();
-                    let advice = ai1_advisor::advise(&ai1_advisor::Situation {
-                        signs: &signs,
-                        verdict: &verdict,
-                        offers: &offers,
-                        nearly: &a2_rules::nearly(&signs),
-                        tried: &k.tried,
-                        quick: k.quick,
-                        picked: &k.picked,
-                        again: k.cards.contains(&card),
-                    });
-                    seen += 1;
-                    let pick = advice.as_ref().map_or("", |advice| advice.pick.as_str()).to_string();
-                    let done = |what: &str| k.tried.iter().any(|t| t["what"] == what && t["end"] != "failed");
+                    if known_router {
+                        scan["router"] = router.clone();
+                    }
+                    let start = Story { answers: case["answers"].clone(), ..Default::default() };
+                    let mut open = vec![(0, start.clone()), (0, Story { quick: true, ..start })];
+                    let mut been = std::collections::HashSet::new();
+                    // What only depends on the answers.
+                    let mut known = std::collections::HashMap::new();
+                    while let Some((checks, k)) = open.pop() {
+                        // In which order it was picked makes no difference.
+                        let sorted = |list: &[String]| list.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+                        let (picked, cards) = (sorted(&k.picked), sorted(&k.cards));
+                        let same = format!("{} {:?} {picked:?} {cards:?} {}", k.answers, k.tried, k.quick);
+                        if !been.insert(same) {
+                            continue;
+                        }
+                        let known = known.entry(k.answers.to_string()).or_insert_with(|| {
+                            let verdict = a2_rules::diagnose(&scan, &k.answers, &usual)?;
+                            let signs = a2_rules::signs_of(&scan, &k.answers, &usual);
+                            let report = a5_report::build(a5_report::Input {
+                                company: None,
+                                scan_id: 1,
+                                scanned_at: "2026-12-30T10:00:00+00:00",
+                                scan: &scan,
+                                findings: a2_rules::evaluate(&scan).0,
+                                fixes: vec![],
+                                rollbacks: vec![],
+                                verdict: Some(verdict.clone()),
+                                goal: None,
+                            });
+                            let first = &report["problems"][0];
+                            let rule = first["rule_id"].as_str().unwrap().to_string();
+                            let offers = a3_fix::offers(Os::Android, &rule, &first["verdict"], &scan, blocked);
+                            let offers: Vec<&str> = offers.iter().map(|offer| offer.action).collect();
+                            let nearly = a2_rules::nearly(&signs);
+                            let next = looks.len();
+                            let look = *looks.entry(format!("{verdict} {signs:?} {rule} {offers:?}")).or_insert(next);
+                            Some((verdict, signs, rule, offers, nearly, look))
+                        });
+                        let Some((verdict, signs, rule, offers, nearly, look)) = known else { continue };
+                        let holds = |sign: &str| signs.iter().any(|s| s == sign);
+                        let card = verdict["card"].as_str().unwrap().to_string();
+                        let done = |what: &str| k.tried.iter().any(|t| t["what"] == what && t["end"] != "failed");
+                        seen += 1;
+                        let same = format!("{look} {:?} {picked:?} {cards:?} {} {}", k.tried, k.quick, k.answers);
+                        let pick = checked.entry(same).or_insert_with(|| {
+                            let name = format!(
+                                "{}, {known_router} {blocked:?}, {} {:?} {:?}",
+                                case["name"], k.answers, k.tried, k.picked
+                            );
+                            let advice = ai1_advisor::advise(&ai1_advisor::Situation {
+                                signs,
+                                verdict,
+                                offers,
+                                nearly,
+                                tried: &k.tried,
+                                quick: k.quick,
+                                picked: &k.picked,
+                                again: k.cards.contains(&card),
+                            });
+                            let pick = advice.as_ref().map_or("", |advice| advice.pick.as_str()).to_string();
+                            if let Some(advice) = &advice {
+                                let (kind, id) = pick.split_once(':').unwrap_or(("end", ""));
+                                *kinds.entry(pick.clone()).or_insert(0) += 1;
+                                assert!(
+                                    kind == "ask" || kind == "end" || !k.picked.contains(&pick),
+                                    "{name}: {pick} again"
+                                );
+                                assert!(kind != "do" || offers.contains(&id) && !done(id), "{name}: {pick}");
+                                assert!(kind != "card" || id != card && verdict["sure"] != "certain", "{name}: {pick}");
+                                let kept_out = holds("problem:phone_vpn_lock") || holds("problem:phone_app_blocked");
+                                let more_to_see = k.quick && !kept_out && verdict["sure"] != "certain";
+                                assert!(kind != "check" || more_to_see, "{name}: a whole check shows nothing new");
+                                let answered = k.answers[id]
+                                    .as_str()
+                                    .is_some_and(|a| a != "other" && a2_rules::allowed_answers(id).contains(&a));
+                                assert!(kind != "ask" || !answered, "{name}: {pick} was answered");
+                                let tell = advice.tell.unwrap_or("nobody");
+                                assert!(
+                                    tell != "company" || !holds("goal_mobile") && !holds("hotspot"),
+                                    "{name}: {tell}"
+                                );
+                                assert!(tell != "mobile" || !holds("on_wifi") || holds("sim_router"), "{name}: {tell}");
+                                assert!(
+                                    kind != "end" || verdict["who"] != "phone",
+                                    "{name}: the settings are still there"
+                                );
 
-                    if let Some(advice) = &advice {
-                        let (kind, id) = pick.split_once(':').unwrap_or(("end", ""));
-                        *kinds.entry(pick.clone()).or_insert(0) += 1;
-                        assert!(kind == "ask" || kind == "end" || !k.picked.contains(&pick), "{name}: {pick} again");
-                        assert!(kind != "do" || offers.contains(&id) && !done(id), "{name}: {pick}");
-                        assert!(kind != "card" || id != card && verdict["sure"] != "certain", "{name}: {pick}");
-                        let kept_out = holds("problem:phone_vpn_lock") || holds("problem:phone_app_blocked");
-                        let more_to_see = k.quick && !kept_out && verdict["sure"] != "certain";
-                        assert!(kind != "check" || more_to_see, "{name}: a whole check shows nothing new");
-                        let answered = k.answers[id]
-                            .as_str()
-                            .is_some_and(|a| a != "other" && a2_rules::allowed_answers(id).contains(&a));
-                        assert!(kind != "ask" || !answered, "{name}: {pick} was answered");
-                        let tell = advice.tell.unwrap_or("nobody");
-                        assert!(tell != "company" || !holds("goal_mobile") && !holds("hotspot"), "{name}: {tell}");
-                        assert!(tell != "mobile" || !holds("on_wifi"), "{name}: {tell}");
-                        assert!(kind != "end" || verdict["who"] != "phone", "{name}: the settings are still there");
-
-                        let restarted = k.tried.iter().any(|t| t["what"] == "restart_router" && t["end"] == "no-help");
-                        let stored = json!({"pick": pick, "tell": advice.tell, "restarted": restarted,
-                                            "known": ai1_advisor::is_true(&pick, &signs)});
-                        let text = if kind == "card" { a2_rules::card_text(id).unwrap() } else { Value::Null };
-                        let said = a5_report::describe_advice(
-                            &stored,
-                            &text,
-                            &verdict,
-                            rule,
-                            "2026-12-30T10:00:00+00:00",
-                            None,
-                        );
-                        assert!(said["title"].is_object() && said["steps"].is_array(), "{name}: {said}");
-                        let steps = said["steps"].to_string();
-                        assert!(!restarted || !steps.contains("Unplug"), "{name}: that was just done");
-                        for (key, value) in said.as_object().unwrap() {
-                            let mut texts = vec![value.clone()];
-                            while let Some(one) = texts.pop() {
-                                if one["en"].is_string() || one["ar"].is_string() {
-                                    let (en, ar) = (one["en"].as_str().unwrap_or(""), one["ar"].as_str().unwrap_or(""));
-                                    assert!(!en.trim().is_empty() && !ar.trim().is_empty(), "{name}: {key} {one}");
-                                    assert!(
-                                        !en.to_lowercase().contains("cable") && !ar.contains("كيبل"),
-                                        "{name}: {one}"
-                                    );
-                                    assert!(key == "message" || !latin(ar), "{name}: {ar}");
-                                } else if let Some(all) = one.as_array() {
-                                    texts.extend(all.iter().cloned());
-                                } else if let Some(all) = one.as_object() {
-                                    texts.extend(all.values().cloned());
+                                let restarted =
+                                    k.tried.iter().any(|t| t["what"] == "restart_router" && t["end"] == "no-help");
+                                let stored = json!({"pick": pick, "tell": advice.tell, "restarted": restarted,
+                                                    "known": ai1_advisor::is_true(&pick, &signs)});
+                                let text = if kind == "card" { a2_rules::card_text(id).unwrap() } else { Value::Null };
+                                let said = a5_report::describe_advice(
+                                    &stored,
+                                    &text,
+                                    &verdict,
+                                    rule,
+                                    "2026-12-30T10:00:00+00:00",
+                                    None,
+                                );
+                                assert!(said["title"].is_object() && said["steps"].is_array(), "{name}: {said}");
+                                let steps = said["steps"].to_string();
+                                assert!(!restarted || !steps.contains("Unplug"), "{name}: that was just done");
+                                for (key, value) in said.as_object().unwrap() {
+                                    let mut texts = vec![value.clone()];
+                                    while let Some(one) = texts.pop() {
+                                        if one["en"].is_string() || one["ar"].is_string() {
+                                            let (en, ar) =
+                                                (one["en"].as_str().unwrap_or(""), one["ar"].as_str().unwrap_or(""));
+                                            assert!(
+                                                !en.trim().is_empty() && !ar.trim().is_empty(),
+                                                "{name}: {key} {one}"
+                                            );
+                                            assert!(
+                                                !en.to_lowercase().contains("cable") && !ar.contains("كيبل"),
+                                                "{name}: {one}"
+                                            );
+                                            assert!(key == "message" || !latin(ar), "{name}: {ar}");
+                                        } else if let Some(all) = one.as_array() {
+                                            texts.extend(all.iter().cloned());
+                                        } else if let Some(all) = one.as_object() {
+                                            texts.extend(all.values().cloned());
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
+                            pick
+                        });
+                        let pick = pick.clone();
 
-                    assert!(checks < 9, "{name}: it never ends");
-                    let mut later = k.answers.clone();
-                    later.as_object_mut().map(|answers| answers.remove("restarted"));
-                    let next = Story {
-                        answers: later,
-                        picked: k.picked.iter().cloned().chain((!pick.is_empty()).then(|| pick.clone())).collect(),
-                        cards: k.cards.iter().cloned().chain([card.clone()]).collect(),
-                        quick: false,
-                        ..k.clone()
-                    };
-                    // Every question that's on the page can be answered.
-                    let asks = [verdict["question"].as_str(), pick.strip_prefix("ask:")];
-                    for question in asks.into_iter().flatten() {
-                        let page = a5_report::describe_question(question, &verdict["wifi"]);
-                        for answer in page["answers"].as_array().unwrap().iter().map(|answer| &answer["id"]) {
-                            let mut k = k.clone();
-                            if !k.answers.is_object() {
-                                k.answers = json!({});
+                        assert!(checks < 9, "{}: {} {:?} never ends", case["name"], k.answers, k.picked);
+                        let mut later = k.answers.clone();
+                        later.as_object_mut().map(|answers| answers.remove("restarted"));
+                        let next = Story {
+                            answers: later,
+                            picked: k.picked.iter().cloned().chain((!pick.is_empty()).then(|| pick.clone())).collect(),
+                            cards: k.cards.iter().cloned().chain([card.clone()]).collect(),
+                            quick: false,
+                            ..k.clone()
+                        };
+                        // Every question that's on the page can be answered.
+                        let asks = [verdict["question"].as_str(), pick.strip_prefix("ask:")];
+                        for question in asks.into_iter().flatten() {
+                            let page = a5_report::describe_question(question, &verdict["wifi"]);
+                            for answer in page["answers"].as_array().unwrap().iter().map(|answer| &answer["id"]) {
+                                let mut k = k.clone();
+                                if !k.answers.is_object() {
+                                    k.answers = json!({});
+                                }
+                                k.answers[question] = answer.clone();
+                                open.push((checks, k));
                             }
-                            k.answers[question] = answer.clone();
-                            open.push((checks, k));
                         }
-                    }
-                    if pick == "none" {
-                        continue;
-                    }
-                    let stands_still = if pick.is_empty() { k.cards.contains(&card) } else { k.picked.contains(&pick) };
-                    if !stands_still {
-                        open.push((checks + 1, next.clone()));
-                    }
-                    if k.tried.len() < 2 {
-                        for what in offers.iter().filter(|what| !done(what)) {
-                            let ends: &[&str] = match *what {
-                                "restart_router" => &["no-help", "unconfirmed", "failed"],
-                                _ => &["not-yet", "failed"],
-                            };
-                            for end in ends {
-                                let mut now = k.clone();
-                                now.tried.push(json!({"what": what, "end": end}));
-                                if *end == "no-help" {
-                                    // The check that follows. What was picked before it isn't counted.
-                                    now.cards.push(card.clone());
-                                    now.answers["restarted"] = json!("yes");
-                                    now.quick = false;
-                                    open.push((checks + 1, now));
-                                } else {
-                                    open.push((checks, now));
+                        if pick == "none" {
+                            continue;
+                        }
+                        let stands_still =
+                            if pick.is_empty() { k.cards.contains(&card) } else { k.picked.contains(&pick) };
+                        if !stands_still {
+                            open.push((checks + 1, next.clone()));
+                        }
+                        if k.tried.len() < 2 {
+                            for what in offers.iter().filter(|what| !done(what)) {
+                                let ends: &[&str] = match *what {
+                                    "restart_router" => &["no-help", "unconfirmed", "failed"],
+                                    _ => &["not-yet", "failed"],
+                                };
+                                for end in ends {
+                                    let mut now = k.clone();
+                                    now.tried.push(json!({"what": what, "end": end}));
+                                    if *end == "no-help" {
+                                        // The check that follows. What was picked before it isn't counted.
+                                        now.cards.push(card.clone());
+                                        now.answers["restarted"] = json!("yes");
+                                        now.quick = false;
+                                        open.push((checks + 1, now));
+                                    } else {
+                                        open.push((checks, now));
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
+            (seen, kinds)
+        };
+        let (mut seen, mut kinds) = (0, std::collections::BTreeMap::new());
+        std::thread::scope(|scope| {
+            let all: Vec<_> = (0..PARTS).map(|part| scope.spawn(move || explore(part))).collect();
+            for (its, picks) in all.into_iter().map(|one| one.join().unwrap()) {
+                seen += its;
+                picks.into_iter().for_each(|(pick, n)| *kinds.entry(pick).or_insert(0) += n);
+            }
+        });
         println!("{seen} situations: {kinds:?}");
         assert!(seen > 3000, "{seen}");
     }
