@@ -2001,6 +2001,11 @@ mod tests {
                     self.bound.fetch_sub(1, Ordering::SeqCst);
                     return Some("ok".into());
                 }
+                // The same as reading the facts.
+                "strength" => {
+                    let strength = locked(&self.facts)["strength"].clone();
+                    return strength.is_object().then(|| strength.to_string());
+                }
                 // What these say isn't for `calls`.
                 "seal" | "unseal" => {
                     let lost = what == "unseal" && self.lost_key.load(Ordering::SeqCst);
@@ -2042,6 +2047,39 @@ mod tests {
             let event = events.recv_timeout(Duration::from_secs(40)).expect(kind);
             if event["type"] == kind && !(kind == "question" && event["text"].is_null()) {
                 return event;
+            }
+        }
+    }
+
+    /// A model's file comes only over a Wi-Fi that costs nothing, and "costs nothing" has to be known. With a second
+    /// yes any connection will do.
+    #[test]
+    fn a_model_comes_only_over_the_right_connection() {
+        let wifi = json!({"checked": "wifi", "default": "wifi", "network": "7", "vpn": false, "metered": false});
+        for (change, free, any) in [
+            (json!({}), true, true),
+            (json!({"metered": true}), false, true),
+            (json!({"metered": null}), false, true),
+            (json!({"vpn": true}), false, true),
+            (json!({"vpn": null}), false, true),
+            (json!({"checked": "mobile", "default": "mobile"}), false, true),
+            (json!({"checked": "cable", "default": "cable"}), false, true),
+            (json!({"network": null}), false, true),
+            // The Wi-Fi is fine, while Android itself uses mobile data.
+            (json!({"default": "mobile"}), true, true),
+            (json!({"checked": "none", "default": "none", "network": null}), false, false),
+        ] {
+            let (app, shell, _) = app("model-network", with(wifi.clone(), change.clone()), true);
+            for (with_yes, expected) in [(false, free), (true, any)] {
+                let mut bound = None;
+                let done = PhoneMachine(app.phone.clone()).on_network(with_yes, &mut || {
+                    bound = Some(shell.bound.load(Ordering::SeqCst));
+                    Ok(7)
+                });
+                assert_eq!(done, expected.then_some(Ok(7)), "{change} {with_yes}");
+                // Only the free one is held: a network that comes or goes meanwhile changes nothing for our sockets.
+                assert_eq!(bound, expected.then_some(usize::from(!with_yes)), "{change} {with_yes}");
+                assert_eq!(shell.bound.load(Ordering::SeqCst), 0, "{change}: it's let go");
             }
         }
     }
