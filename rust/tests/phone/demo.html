@@ -30,7 +30,7 @@ const names = { good: "All good", slow: "Slow Wi-Fi", provider: "Internet compan
 for (const end of ["solved", "no_internet", "not_back", "other_network", "cut_off", "still_on", "wrong_password", "locked", "busy", "no_answer", "no_password", "not_understood", "stopped"]) { form.after.querySelector("optgroup").append(new Option(end)); }
 for (const [value, name] of Object.entries(names)) { form.scenario.append(new Option(name, value)); }
 async function play() {
-  const page = await (await fetch("../../phone.html")).text(), begin = form.begin.value;
+  const read = async (name) => (await fetch(`../../${name}`)).text(), page = (await read("phone.html")).replace("<!-- DRAWINGS -->", await read("data/drawings.svg")), begin = form.begin.value;
   const demo = { scenario: form.scenario.value, lang: form.lang.value, speed: Number(form.speed.value), welcomed: begin !== "welcome", checked: begin === "checked", after: form.after.value || null, permissions: { nearby: "not_needed", wifi_name: "ask" } };
   const router = { saved: form.saved.value === "saved", asks_name: form.saved.value === "name" };
   Object.assign(demo, { router, join: Boolean(form.during.value), blocked: form.blocked.value || null });

@@ -12,7 +12,7 @@ import { fileURLToPath } from "url";
 import assert from "assert/strict";
 const RUST = fileURLToPath(new URL("../..", import.meta.url)), HOME = "https://appassets.androidplatform.net/";
 const { chromium } = createRequire(`${process.argv[2] || "/opt/node22/lib/node_modules"}/`)("playwright");
-const html = readFileSync(`${RUST}phone.html`, "utf8"), sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const html = readFileSync(`${RUST}phone.html`, "utf8").replace("<!-- DRAWINGS -->", readFileSync(`${RUST}data/drawings.svg`, "utf8")), sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const built = execFileSync("cargo", ["test", "--locked", "--lib", "--no-default-features", "--features", "test-server", "--no-run", "--message-format=json"], { cwd: RUST, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 1e9 });
 const program = built.toString().split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l)).filter((m) => m.executable && m.target.name === "phone").at(-1).executable;
 const browser = await chromium.launch();

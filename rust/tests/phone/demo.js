@@ -5,6 +5,7 @@
      router: { supported, saved, asks_name, can_remember, wifi_unknown, ... } (what the app knows about the router), blocked ("twice", "tries"), join (the phone leaves the Wi-Fi during a restart),
      help: { share: true | false | null, question: "is_it_back" | "what_helped" | null, newest: true, waiting: 1, sent: 2, library: 5, is_new: true, under: true } (helping others; without it the app has no server) }
    With `by_hand`, "check" or "restart", every step of that lasts until the test calls window.demoNext(), however slow the computer is.
+     isp: { address: "earthlink", said: { id } | { name } } (the internet company: what its address says, and the person)
      next: "own" | "card" | "do" | "ask" | "check" | "end" | "nobody" (what AI1 suggests under the verdict, in the words of A5; "own" is the verdict's own question or button)
    A restart of the router ends as `after` says, with one of the words in ENDS. The password that works is "geheim", any other is wrong. */
 (() => {
@@ -13,46 +14,47 @@
   const options = { scenario: "good", lang: "en", welcomed: true, speed: 1, checked: false, after: null, ...window.DEMO };
   const wait = (ms) => new Promise((done) => setTimeout(done, ms / options.speed));
   const pass = (what, ms) => (options.by_hand === what ? new Promise((done) => { window.demoNext = done; }) : wait(ms));
-  const restart = T("Unplug the router for 30 seconds, plug it back in, and wait 2 minutes.", "افصل الراوتر عن الكهرباء لمدة 30 ثانية، ثم أعد تشغيله وانتظر دقيقتين.");
-  const back = T("Come back to this app.", "عُد إلى هذا التطبيق.");
+  /** A step: its words, and the name of its drawing in data/drawings.svg. */
+  const S = (picture, en, ar) => ({ en, ar, picture });
+  const restart = [S("plug_out", "Unplug the router and wait 30 seconds.", "افصل الراوتر عن الكهرباء وانتظر 30 ثانية."), S("plug_in", "Plug it back in.", "أعد توصيله."), S("wait", "Wait 2 minutes until it has started.", "انتظر دقيقتين حتى يبدأ العمل.")];
   const visit = (en, ar) => ({ kind: "visit", label: T(en, ar) });
   const wifiSettings = visit("Open Wi-Fi settings", "افتح إعدادات الواي فاي");
 
   const PROBLEMS = {
     airplane: { rule_id: "wifi_radio_software_off", severity: "critical", button: visit("Open airplane mode", "افتح وضع الطيران"),
       title: T("Airplane mode is on", "وضع الطيران مفعّل"), meaning: T("Your phone has switched off every connection, so nothing can reach the internet.", "أوقف هاتفك كل الاتصالات، لذلك لا يصل أي شيء إلى الإنترنت."),
-      steps: [T("Tap the switch next to Airplane mode, so that it's off.", "اضغط المفتاح بجانب وضع الطيران حتى ينطفئ."), back] },
+      steps: [S("airplane", "Tap the switch next to Airplane mode, so that it's off.", "اضغط المفتاح بجانب وضع الطيران حتى ينطفئ.")] },
     nowifi: { rule_id: "wifi_radio_software_off", severity: "critical", button: wifiSettings, title: T("Wi-Fi is switched off", "الواي فاي مطفأ"),
       meaning: T("Wi-Fi is turned off on this phone, so it can't join your network.", "الواي فاي مطفأ في هذا الهاتف، لذلك لا يمكنه الاتصال بشبكتك."),
-      steps: [T("Tap the switch next to Wi-Fi.", "اضغط المفتاح بجانب الواي فاي."), T("Tap the name of your network.", "اضغط اسم شبكتك."), back] },
+      steps: [S("switch", "Tap the switch next to Wi-Fi.", "اضغط المفتاح بجانب الواي فاي."), S("wifi_list", "Tap the name of your network.", "اضغط اسم شبكتك.")] },
     provider: { rule_id: "internet_unreachable", severity: "critical", button: null, title: T("There is no internet", "لا يوجد إنترنت"),
       meaning: T("Your router works, but it has no internet. The cause is most likely the line or your internet provider.", "الراوتر يعمل، لكن لا يصله إنترنت. السبب غالباً في الخط أو عند شركة الإنترنت."),
-      steps: [T("Look at the router or fibre box: a red light, or a dark PON or Internet light, means the line is down.", "انظر إلى الراوتر أو جهاز الفايبر: الضوء الأحمر، أو انطفاء ضوء PON أو Internet، يعني أن الخط مقطوع."), restart,
-        T("If it's still down, call your internet provider and say that the router works but has no internet.", "إذا بقي مقطوعاً، اتصل بشركة الإنترنت وأخبرهم أن الراوتر يعمل لكن بدون إنترنت.")] },
+      steps: [S("los_light", "Look at the router or fibre box: a red light, or a dark PON or Internet light, means the line is down.", "انظر إلى الراوتر أو جهاز الفايبر: الضوء الأحمر، أو انطفاء ضوء PON أو Internet، يعني أن الخط مقطوع."), ...restart,
+        S("call", "If it's still down, call your internet provider and say that the router works but has no internet.", "إذا بقي مقطوعاً، اتصل بشركة الإنترنت وأخبرهم أن الراوتر يعمل لكن بدون إنترنت.")] },
     dns: { rule_id: "dns_not_resolving", severity: "critical", button: visit("Open private DNS settings", "افتح إعدادات DNS الخاص"), title: T("Websites can't be found by name", "لا يمكن العثور على المواقع بأسمائها"),
       meaning: T("The internet itself works, but the service that turns names into addresses (DNS) doesn't answer. It looks as if the internet is down.", "الإنترنت نفسه يعمل، لكن خدمة تحويل الأسماء إلى عناوين (DNS) لا تستجيب، فيبدو وكأن الإنترنت مقطوع."),
-      steps: [T("Tap Private DNS and choose Automatic.", "اضغط DNS الخاص واختر تلقائي."), back, restart] },
+      steps: [S("switch", "Tap Private DNS and choose Automatic.", "اضغط DNS الخاص واختر تلقائي."), ...restart] },
     portal: { rule_id: "captive_portal", severity: "warning", button: visit("Open the sign-in page", "افتح صفحة تسجيل الدخول"), title: T("This network wants you to sign in first", "هذه الشبكة تطلب تسجيل الدخول أولاً"),
       meaning: T("The network shows a sign-in page before it lets you online. That's common in hotels, cafes, and with some internet providers.", "تعرض الشبكة صفحة تسجيل دخول قبل السماح بالإنترنت. هذا شائع في الفنادق والمقاهي وعند بعض شركات الإنترنت."),
-      steps: [T("Fill in the page that opens, or tap Accept.", "املأ الصفحة التي تفتح، أو اضغط موافق."), back] },
+      steps: [S("browser", "Fill in the page that opens, or tap Accept.", "املأ الصفحة التي تفتح، أو اضغط موافق.")] },
     weak: { rule_id: "wifi_weak_signal", severity: "warning", button: null, title: T("The Wi-Fi signal is weak", "إشارة الواي فاي ضعيفة"),
       meaning: T("The signal is barely stronger than the noise around it, so the connection is slow or drops.", "الإشارة أقوى بقليل فقط من التشويش حولها، لذلك يكون الاتصال بطيئاً أو ينقطع."),
-      steps: [T("Move closer to the router, or place the router higher and in the open.", "اقترب من الراوتر، أو ضعه في مكان أعلى ومكشوف.")] },
+      steps: [S("closer", "Move closer to the router, or place the router higher and in the open.", "اقترب من الراوتر، أو ضعه في مكان أعلى ومكشوف.")] },
     slow: { rule_id: "gateway_high_latency", severity: "warning", button: null, title: T("The router answers slowly", "الراوتر يستجيب ببطء"),
       meaning: T("Messages to your own router take longer than normal. The router may be busy, or the Wi-Fi signal weak.", "الرسائل إلى الراوتر تستغرق وقتاً أطول من الطبيعي. قد يكون الراوتر مشغولاً أو إشارة الواي فاي ضعيفة."),
-      steps: [T("Move closer to the router, or use a cable.", "اقترب من الراوتر أو استخدم كيبلاً."), restart] },
+      steps: [S("closer", "Move closer to the router.", "اقترب من الراوتر."), ...restart] },
     wps: { rule_id: "wps_enabled", severity: "warning", button: null, router_page: true, title: T("Your Wi-Fi has WPS turned on", "ميزة WPS مفعّلة في شبكتك"),
       meaning: T("WPS is an easy way to join your Wi-Fi, but also an easy way for a stranger to break in.", "WPS طريقة سهلة للاتصال بشبكتك، لكنها تسهّل أيضاً على الغرباء اختراقها."),
-      steps: [T("In the router's Wi-Fi settings, turn WPS off.", "من إعدادات الواي فاي في الراوتر، أطفئ WPS.")] },
+      steps: [S(null, "In the router's Wi-Fi settings, turn WPS off.", "من إعدادات الواي فاي في الراوتر، أطفئ WPS.")] },
     channel: { rule_id: "wifi_channel_recommendation", severity: "info", button: null, router_page: true, title: T(`Best Wi-Fi channel for ${iso("2.4GHz")}: ${iso("6")}`, `أفضل قناة واي فاي لتردد ${iso("2.4GHz")}: ${iso("6")}`),
       meaning: T("This channel is the least crowded near you. Only worth changing if your Wi-Fi is slow.", "هذه القناة هي الأقل ازدحاماً حولك. لا داعي للتغيير إلا إذا كان الواي فاي بطيئاً."),
-      steps: [T(`In the router's Wi-Fi settings, set the channel to ${iso("6")}.`, `من إعدادات الواي فاي في الراوتر، اختر القناة ${iso("6")}.`)] },
+      steps: [S(null, `In the router's Wi-Fi settings, set the channel to ${iso("6")}.`, `من إعدادات الواي فاي في الراوتر، اختر القناة ${iso("6")}.`)] },
     repair: { rule_id: "wifi_power_saving_enabled", severity: "critical", button: { kind: "repair", label: T("Fix", "إصلاح") }, title: T("Wi-Fi power saving causes drops", "توفير طاقة الواي فاي يسبب انقطاعاً"),
-      meaning: T("This phone puts its Wi-Fi to sleep to save power, and the connection suffers from it.", "يُدخل هذا الهاتف الواي فاي في وضع السكون لتوفير الطاقة، وهذا يؤثر على الاتصال."), steps: [T("Turn Wi-Fi power saving off in the phone's settings.", "أطفئ توفير طاقة الواي فاي من إعدادات الهاتف.")] },
+      meaning: T("This phone puts its Wi-Fi to sleep to save power, and the connection suffers from it.", "يُدخل هذا الهاتف الواي فاي في وضع السكون لتوفير الطاقة، وهذا يؤثر على الاتصال."), steps: [S(null, "Turn Wi-Fi power saving off in the phone's settings.", "أطفئ توفير طاقة الواي فاي من إعدادات الهاتف.")] },
   };
   /* Who is at fault: cards, signs and questions like those in data/cards.json and A5, only as many as the page needs for trying. */
-  const again = T("Check again.", "افحص مرة أخرى."), lights = T("Check that the router has power and its lights are on.", "تأكد أن الراوتر موصول بالكهرباء وأن أضواءه تعمل.");
-  const call = T("Send the ready message to your internet company, or call them.", "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.");
+  const lights = S("lights", "Check that the router has power and its lights are on.", "تأكد أن الراوتر موصول بالكهرباء وأن أضواءه تعمل.");
+  const call = S("call", "Send the ready message to your internet company, or call them.", "أرسل الرسالة الجاهزة إلى شركة الإنترنت أو اتصل بها.");
   const SIGNS = {
     on_wifi: T("The phone is connected to the Wi-Fi.", "الهاتف متصل بالواي فاي."), off_wifi: T("The phone isn't on a Wi-Fi now.", "الهاتف ليس على شبكة واي فاي الآن."),
     router_answers: T("The router answers.", "الراوتر يستجيب."), router_silent: T("The router answers nothing at all.", "الراوتر لا يرد على أي شيء."), waited: T("The app waited and asked again, without an answer.", "انتظر التطبيق وسأل مرة أخرى بدون رد."),
@@ -70,22 +72,22 @@
   };
   const CARDS = {
     ask_light: { restart: true, title: T("No internet reaches your router", "الإنترنت لا يصل إلى الراوتر"), meaning: T("Your Wi-Fi works and the router answers. One look at the fibre box tells more.", "الواي فاي يعمل والراوتر يستجيب. نظرة واحدة إلى جهاز الفايبر توضح أكثر."),
-      steps: [restart, call], signs: ["on_wifi", "router_answers", "internet_down"], question: "light", place: "internet", message: true },
+      steps: [...restart, call], signs: ["on_wifi", "router_answers", "internet_down"], question: "light", place: "internet", message: true },
     fibre_cut: { title: T("The fibre line has no signal", "خط الفايبر بلا إشارة"), meaning: T("A red LOS light means that no light arrives through the fibre. Your Wi-Fi isn't the cause.", "ضوء LOS الأحمر يعني أن إشارة الفايبر لا تصل. الواي فاي ليس السبب."), who: "line", sure: "certain",
-      steps: [T("See that the thin fibre wire is plugged in and not bent. Don't look into its end.", "تأكد أن سلك الفايبر الرفيع موصول وغير مثني. لا تنظر إلى طرفه."), call], signs: ["told_red", "on_wifi", "router_answers", "internet_down"], place: "internet", message: true },
-    company_light: { restart: true, title: T("The problem is probably at your internet company", "المشكلة على الأغلب عند شركة الإنترنت"), who: "company", sure: "probably", steps: [restart, call], signs: ["told_no_red", "on_wifi", "router_answers", "internet_down"], place: "internet", message: true,
+      steps: [S("fibre_wire", "See that the thin fibre wire is plugged in and not bent. Don't look into its end.", "تأكد أن سلك الفايبر الرفيع موصول وغير مثني. لا تنظر إلى طرفه."), call], signs: ["told_red", "on_wifi", "router_answers", "internet_down"], place: "internet", message: true },
+    company_light: { restart: true, title: T("The problem is probably at your internet company", "المشكلة على الأغلب عند شركة الإنترنت"), who: "company", sure: "probably", steps: [...restart, call], signs: ["told_no_red", "on_wifi", "router_answers", "internet_down"], place: "internet", message: true,
       meaning: T("Your Wi-Fi, the router and the fibre light look fine, but no internet arrives. An unpaid subscription can also be the reason.", "الواي فاي والراوتر وضوء الفايبر سليمة، لكن الإنترنت لا يصل. قد يكون السبب أيضاً اشتراكاً غير مدفوع.") },
-    line_or_company: { restart: true, title: T("The line or the internet company", "الخط أو شركة الإنترنت"), steps: [restart, call], signs: ["told_no_light", "router_answers", "internet_down"], place: "internet", message: true,
+    line_or_company: { restart: true, title: T("The line or the internet company", "الخط أو شركة الإنترنت"), steps: [...restart, call], signs: ["told_no_light", "router_answers", "internet_down"], place: "internet", message: true,
       meaning: T("Your Wi-Fi and router work, but no internet arrives. From here the app can't tell which of the two it is.", "الواي فاي والراوتر يعملان، لكن الإنترنت لا يصل. لا يستطيع التطبيق معرفة أيهما السبب.") },
     router_frozen: { title: T("The router is probably frozen", "الراوتر متوقف عن الاستجابة على الأغلب"), meaning: T("Its Wi-Fi is there, but it answers nothing, even after a wait.", "الواي فاي موجود، لكن الراوتر لا يرد على شيء حتى بعد الانتظار."), who: "router", sure: "probably",
-      steps: [restart, again], signs: ["wifi_strong", "router_silent", "waited"], place: "router" },
+      steps: [...restart], signs: ["wifi_strong", "router_silent", "waited"], place: "router" },
     choose_goal: { title: T("What do you want to fix?", "ماذا تريد أن تصلح؟"), meaning: T("The phone isn't on your home Wi-Fi now, so tell Zajil where to look.", "الهاتف ليس على واي فاي البيت الآن، فأخبر زاجل أين يبحث."), severity: "warning", steps: [], signs: ["off_wifi"], question: "goal" },
-    ask_home_seen: { title: T("You're using mobile data", "أنت تستخدم بيانات الموبايل"), meaning: T("The phone isn't on a Wi-Fi.", "الهاتف ليس على شبكة واي فاي."), severity: "warning", steps: [T("Tap the name of your network.", "اضغط اسم شبكتك."), back], signs: ["off_wifi"], question: "home_seen", button: wifiSettings },
+    ask_home_seen: { title: T("You're using mobile data", "أنت تستخدم بيانات الموبايل"), meaning: T("The phone isn't on a Wi-Fi.", "الهاتف ليس على شبكة واي فاي."), severity: "warning", steps: [S("wifi_list", "Tap the name of your network.", "اضغط اسم شبكتك.")], signs: ["off_wifi"], question: "home_seen", button: wifiSettings },
     ask_at_home: { title: T("Your Wi-Fi isn't in sight", "شبكة الواي فاي عندك غير ظاهرة"), meaning: T("That's normal when you're away from home.", "هذا طبيعي إذا كنت خارج البيت."), severity: "warning", steps: [], signs: ["home_missing", "others_visible"], question: "at_home" },
     router_off: { title: T("The router or its Wi-Fi is probably off", "الراوتر أو الواي فاي فيه مطفأ على الأغلب"), meaning: T("The phone sees other networks here, but not yours.", "يرى الهاتف شبكات أخرى هنا، لكنه لا يرى شبكتك."), who: "router", sure: "probably",
-      steps: [lights, restart, again], signs: ["told_at_home", "home_missing", "others_visible"], place: "router" },
+      steps: [lights, ...restart], signs: ["told_at_home", "home_missing", "others_visible"], place: "router" },
     away: { title: T("Your home internet can only be checked at home", "لا يمكن فحص إنترنت البيت إلا من البيت"), meaning: T("The phone has to be near your router for this. Nothing is known about a fault.", "يجب أن يكون الهاتف قريباً من الراوتر. لا نعرف الآن إن كان هناك عطل."), severity: "warning",
-      steps: [T("Open the app again when you're at home, and check.", "افتح التطبيق عندما تكون في البيت، ثم افحص.")], signs: ["told_away"] },
+      steps: [S("closer", "Open the app again when you're at home, and check.", "افتح التطبيق عندما تكون في البيت، ثم افحص.")], signs: ["told_away"] },
   };
   /** Which card fits, as A2 decides it. `a`: the answers so far. */
   const FROM_HOME = (a) => ({ yes: "router_off", no: "away" }[a.at_home] || (a.at_home === "other" ? "ask_home_seen" : "ask_at_home"));
@@ -188,22 +190,22 @@
       return null;
     }
     const q = card.question && QUESTIONS[card.question], who = card.who && WHO[card.who], lines = [...restarted ? ["told_restarted"] : [], ...card.signs].map((k) => SIGNS[k]);
-    const offers = Boolean(card.restart) && its.supported && !restarted, button = offers && !options.blocked ? { kind: "restart", label: RESTART } : card.button || null, steps = restarted ? card.steps.filter((s) => s !== restart) : card.steps;
+    const offers = Boolean(card.restart) && its.supported && !restarted, button = offers && !options.blocked ? { kind: "restart", label: RESTART } : card.button || null, steps = restarted ? card.steps.filter((s) => !restart.includes(s)) : card.steps;
     const word = { certain: ["Certain: ", "المؤكد: "], probably: ["Probably: ", "على الأغلب: "] }[card.sure];
     return { finding_id: card.button ? "f-list" : "verdict", rule_id: "verdict", fix_classification: "not-fixable", severity: card.severity || "critical", title: card.title, meaning: card.meaning, steps, button, can_fix: Boolean(button), solved: false, last_result: null,
       result: results.list && card.button ? { status: results.list, text: STATUS[results.list], technical: "A3" } : ended && { status: ENDS[ended][0], text: ENDS[ended][1], technical: ended },
       ...offers && { restart: { router: itsName, saved: its.saved, asks_name: its.asks_name, blocked: options.blocked ? { id: options.blocked, text: BLOCKED[options.blocked] } : null } }, technical: `card ${id}, library 1: ${card.signs.join(", ")}`,
       verdict: { card: id, who: card.who || null, sure: card.sure || "unsure", blame: who ? T(word[0] + who.en, word[1] + who.ar) : T("Not certain yet", "ليس مؤكداً بعد"), signs: lines, button: Boolean(card.button), answered: Object.keys(answers).pop() || null,
         question: q ? { id: card.question, text: q[0], about: q[1], answers: Object.entries(q[2]).map(([key, text]) => ({ id: key, text })) } : null,
-        message: card.message ? T(`Hello, my home internet isn't working. I checked it with an app at 30 December, 14:20:\n${lines.map((l) => `- ${l.en}`).join("\n")}\nPlease check my line and tell me when it will work again.`,
-          `مرحباً، الإنترنت في بيتي لا يعمل. فحصته بتطبيق في 30 ديسمبر 14:20:\n${lines.map((l) => `- ${l.ar}`).join("\n")}\nأرجو فحص الخط وإخباري متى سيعود.`) : null } };
+        message: card.message ? T(`Hello${companyIs() ? ` ${companyIs().en}` : ""}, my home internet isn't working. I checked it with an app at 30 December, 14:20:\n${lines.map((l) => `- ${l.en}`).join("\n")}\nPlease check my line and tell me when it will work again.`,
+          `مرحباً${companyIs() ? ` ${companyIs().ar}` : ""}، الإنترنت في بيتي لا يعمل. فحصته بتطبيق في 30 ديسمبر 14:20:\n${lines.map((l) => `- ${l.ar}`).join("\n")}\nأرجو فحص الخط وإخباري متى سيعود.`) : null } };
   };
   const NEXT = T("What to try next", "الخطوة التالية"), next = (kind, more) => ({ kind, head: NEXT, text: null, steps: [], question: null, button: null, message: null, own: false, action: null, pick: kind, ...more });
   const suggested = () => ({
     own: next("ask", { own: true }), ask: next("ask", { title: QUESTIONS.light[0], question: { id: "light", text: QUESTIONS.light[0], about: QUESTIONS.light[1], answers: Object.entries(QUESTIONS.light[2]).map(([id, text]) => ({ id, text })) } }),
     card: next("card", { head: T("What to try next. Perhaps:", "الخطوة التالية. ربما:"), title: T("The wire between the router and the fibre box is probably loose", "السلك بين الراوتر وجهاز الفايبر غير موصول جيداً على الأغلب"),
       text: T("This is only a guess, so it may not be the cause.", "هذا مجرد احتمال، وقد لا يكون هو السبب."),
-      steps: [T("Push both ends of that wire in firmly, and see that the fibre box has power.", "ثبّت طرفي هذا السلك جيداً، وتأكد أن جهاز الفايبر موصول بالكهرباء."), call] }),
+      steps: [S("cable_ends", "Push both ends of that wire in firmly, and see that the fibre box has power.", "ثبّت طرفي هذا السلك جيداً، وتأكد أن جهاز الفايبر موصول بالكهرباء."), call] }),
     do: next("do", { title: RESTART, button: RESTART, action: "restart_router", text: T("Everyone on this Wi-Fi will be offline for about 3 minutes. No setting is changed.", "سينقطع الإنترنت عن كل من يستخدم هذه الشبكة لحوالي 3 دقائق. لن يتغير أي إعداد.") }),
     check: next("check", { title: T("Check everything once more", "افحص كل شيء مرة أخرى"), text: T("The last check was only a short one. A whole one sees more.", "كان الفحص الأخير قصيراً. الفحص الكامل يرى أكثر.") }),
     end: next("end", { head: null, title: T("There's nothing left to try here", "لم يبقَ شيء نجربه هنا"), text: T("Call your internet company now, or send them the ready message.", "اتصل الآن بشركة الإنترنت، أو أرسل إليها الرسالة الجاهزة.") }),
@@ -235,8 +237,13 @@
     type: "state", busy, admin: true, windows: false, notice: options.notice || null, platform: "android", version: "0.1.0", features: { restore: false, logins: false, auto_check: false, save: true, share: true }, settings: { ...settings }, now,
     report, report_text: report ? Object.fromEntries(["en", "ar"].map((l) => [l, `${report.headline[l]}\n${report.summary[l]}\n\n${report.problems.map((p) => `${p.title[l]}\n${p.meaning[l]}\n${p.steps.map((s, i) => `${i + 1}. ${s[l]}`).join("\n")}`).join("\n\n")}\n\n${iso("192.168.1.1")}`])) : { en: "", ar: "" },
     map: report && { local_ip: "192.168.1.5", router: report.facts.router, internet: report.facts.internet, wifi: phone.wifi, second_router: false, devices: (story.devices || few).map((d) => ({ mac: null, router: false, this: false, ...d })) },
-    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [], help: helpState(), ai: null,
+    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [], help: helpState(), ai: null, isp: ispState(),
   });
+  /** The internet company, in the words of manager.rs. options.isp: { address: the table's id, said: what the person said before }, or null: not a network at home. */
+  const COMPANIES = [["earthlink", "EarthLink", "ايرثلنك"], ["zain", "Zain", "زين"], ["newroz", "Newroz Telecom", "Newroz Telecom"], ["jazeera", "Al-Jazeera Al-Arabiya", "الجزيرة العربية"], ["korek", "Korek Telecom", "كورك تيليكوم"]].map(([id, en, ar]) => ({ id, en, ar }));
+  const isp = options.isp === null ? null : { address: null, said: null, ...options.isp };
+  const companyIs = () => { const one = isp && COMPANIES.find((c) => c.id === (isp.said ? isp.said.id : isp.address)); return isp && isp.said && isp.said.name ? T(isp.said.name, isp.said.name) : one ? T(one.en, one.ar) : null; };
+  const ispState = () => report && isp && { name: companyIs(), from: isp.said ? "person" : companyIs() ? "address" : null, choices: COMPANIES };
   const show = (event) => { now = event; emit(event); };
   const end = () => { busy = false; now = null; emit(state()); };
 
@@ -305,7 +312,7 @@
     show({ type: "repair", finding_id, text: T("Checking the problem...", "جارٍ التحقق من المشكلة...") });
     await wait(1200);
     const isVisit = p.button && p.button.kind === "visit";
-    const { yes } = await ask(isVisit ? { type: "question", kind: "visit", undo: false, text: p.title.en.startsWith("Wi-Fi") ? T("Turn Wi-Fi on", "تشغيل الواي فاي") : p.button.label, steps: p.steps.slice(0, p.steps.findIndex((s) => s === back) + 1), yes: p.button.label }
+    const { yes } = await ask(isVisit ? { type: "question", kind: "visit", undo: false, text: p.title.en.startsWith("Wi-Fi") ? T("Turn Wi-Fi on", "تشغيل الواي فاي") : p.button.label, steps: p.steps.filter((s) => !restart.includes(s)), yes: p.button.label }
       : { type: "question", kind: "change", undo: false, text: T("Turn off Wi-Fi power saving", "إيقاف توفير طاقة الواي فاي") });
     emit({ type: "question", text: null });
     let status = "needs-yes";
@@ -377,6 +384,14 @@
         return emit(state());
       },
       case_drop({ case: id }) { waitingCases = waitingCases.filter((c) => c.id !== id); emit(state()); },
+    },
+    isp({ id = null, name = null }) {
+      if (!isp || name !== null && (id !== null || !name.trim() || name.length > 40) || id !== null && id !== "another" && !COMPANIES.some((c) => c.id === id)) {
+        return emit({ type: "error", text: T("Unknown command", "أمر غير معروف"), technical: "isp" });
+      }
+      isp.said = name !== null ? { name } : id !== null ? { id } : null;
+      report = report && makeReport();
+      return emit(state());
     },
     forget_router() { its.saved = false; emit(state()); },
     settings(c) { for (const k of ["lang", "check_every_hours", "welcomed", "look"]) { if (k in c) { settings[k] = c[k]; } } emit(state()); },
