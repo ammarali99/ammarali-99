@@ -831,17 +831,27 @@ pub fn had_channel(cache: &Cache, scan: &Value) -> Result<bool, String> {
     }))
 }
 
+/// A2's cards for which a restart helps nothing, but what stands in the router can say why.
+const LOOK_FOR: [&str; 2] = ["device_cant_join", "drops_any"];
+
 /// Whether the app may sign in to this router to look how its line is. `blocked` as in `offers`.
 pub fn can_look(os: Os, verdict: &Value, scan: &Value, blocked: Option<&str>) -> bool {
-    can_restart(os, verdict, scan) && [None, Some("twice")].contains(&blocked) && router::can_look(&scan["router"])
+    (verdict["restart"] == true || LOOK_FOR.iter().any(|card| verdict["card"] == *card))
+        && may_enter(os, scan)
+        && [None, Some("twice")].contains(&blocked)
+        && router::can_look(&scan["router"])
 }
 
 /// Whether the app may restart this router for this problem: on the person's own Wi-Fi,
 /// that has a password, and a router that it knows. Says nothing about the limits.
 pub fn can_restart(os: Os, verdict: &Value, scan: &Value) -> bool {
+    verdict["restart"] == true && may_enter(os, scan)
+}
+
+/// Whether a password may be sent to this router from here.
+fn may_enter(os: Os, scan: &Value) -> bool {
     let phone = &scan["phone"];
     os == Os::Android
-        && verdict["restart"] == true
         && scan["router"]["supported"] == true
         && phone["checked"] == "wifi"
         && wifi_has_password(phone) != Some(false)
@@ -4034,6 +4044,12 @@ mod tests {
             assert_eq!(crowd(&[change]), [RESTART_ROUTER]);
         }
         assert_eq!(names("wifi_crowded", &crowded(), Some("twice")), [""; 0]);
+        for card in LOOK_FOR {
+            let verdict = json!({"card": card, "restart": false});
+            assert!(can_look(Os::Android, &verdict, &with(&[]), None), "{card}");
+            assert!(!can_look(Os::Android, &verdict, &with(&[("/phone/vpn", json!(true))]), None), "{card}");
+            assert!(offers(Os::Android, "verdict", &verdict, &with(&[]), None).is_empty(), "{card}");
+        }
         for (blocked, can) in [
             (None, true),
             (Some("twice"), true),

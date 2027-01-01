@@ -2212,6 +2212,12 @@ impl Manager {
         if cache.fixes(None, 20)?.iter().any(been_away) {
             return Ok(());
         }
+        // A run that only looks solves nothing that a check could see.
+        if self.is_running()
+            && let Some(answer) = then["trouble"].as_str().filter(|answer| ["join", "drops"].contains(answer))
+        {
+            cache.write_answer(scan_id, "trouble", Some(answer))?;
+        }
         // That the person isn't at home has probably changed: otherwise they wouldn't look again.
         if off_wifi(&scan.discovery)
             && let Some(answer) = then["at_home"].as_str().filter(|answer| *answer != "no")
@@ -2597,10 +2603,14 @@ fn close_rows(run: &mut Value, kind: &str) {
 /// which A2 has none: then the missing internet counts.
 fn first_finding(cache: &Cache, scan: &Scan) -> Result<Option<(Value, Value)>, String> {
     let report = cache.report(scan.id)?.unwrap_or_default();
-    let id = report["problems"][0]["finding_id"].clone();
+    let first = &report["problems"][0];
+    let id = first["finding_id"].clone();
     let findings = a3_fix::findings_of(cache, scan.id)?;
     let its = findings.iter().find(|f| f["finding_id"] == id);
     let finding = its.or(findings.iter().find(|f| f["rule_id"] == "internet_unreachable")).cloned();
+    // Or only the person has seen it, for example that another device can't join.
+    let told = || json!({"finding_id": id, "rule_id": first["rule_id"], "summary": first["title"]["en"]});
+    let finding = finding.or_else(|| first["verdict"].is_object().then(told));
     Ok(finding.map(|finding| (id, finding)))
 }
 
@@ -6885,6 +6895,20 @@ mod tests {
         }
         close(&folder, m);
 
+        // What else it shows, as one word. The next look takes it away again.
+        let (folder, home, m, events) = faulty("look-more", quick_home(true), false, None);
+        let (mut told, cache) = (line("login_refused"), m.cache().unwrap());
+        told["wifi_timer"] = json!(true);
+        for (timer, word) in [(true, json!("timer")), (false, Value::Null)] {
+            told["wifi_timer"] = json!(timer);
+            *home.told.lock().unwrap() = told.clone();
+            m.check(true, false).ok().unwrap();
+            end_of(&run_it(&m, &events, typed()).1);
+            let (latest, _) = cache.scan_times(1).unwrap().remove(0);
+            assert_eq!(cache.answers(latest).unwrap()[ROUTER_MORE], word);
+        }
+        close(&folder, m);
+
         let home = Home { line_helps: true, ..quick_home(false) };
         let (folder, home, m, events) = faulty("look-again", home, false, None);
         let run = end_of(&run_it(&m, &events, typed()).1);
@@ -6968,6 +6992,49 @@ mod tests {
         assert_eq!(home.jobs.lock().unwrap().last(), Some(&"dns_back"));
         let state = m.state().unwrap();
         assert!(state["history"].as_array().unwrap().iter().all(|entry| entry["can_undo"] == false));
+        close(&folder, m);
+    }
+
+    /// A problem that only the person has seen, such as another device that can't join: the app looks
+    /// inside the router, and a check after it doesn't forget what the person said.
+    #[test]
+    fn a_look_for_what_only_the_person_sees() {
+        let (folder, home, m, events) = faulty("told", quick_home(true), false, None);
+        home.internet.store(true, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        let cache = m.cache().unwrap();
+        let scan = cache.scans(1).unwrap().remove(0);
+        assert!(first_finding(&cache, &scan).unwrap().is_none(), "nothing is wrong");
+        // As A2 and A5 write it for one of its cards.
+        let verdict = json!({"card": "device_cant_join", "restart": false});
+        let problem = json!({"finding_id": "verdict", "rule_id": "verdict", "title": {"en": "It can't join"},
+                             "verdict": verdict});
+        cache.write_report(scan.id, "test", &json!({"problems": [problem.clone()]})).unwrap();
+        assert!(m.can_look(&cache, &scan, &problem).unwrap());
+        assert!(m.offers_for(&cache, &scan, &problem).unwrap().is_empty(), "a look is all there is");
+        let (id, finding) = first_finding(&cache, &scan).unwrap().unwrap();
+        assert_eq!((id, &finding["summary"]), (json!("verdict"), &json!("It can't join")));
+        let login = router::Login { username: "admin".into(), password: SECRET.into(), saved_for: None };
+        let key = RouterKey { login, typed: true, remember: false };
+        *home.told.lock().unwrap() = json!({"line": "up", "kind": "pppoe", "filter_on": true, "dns": []});
+        let mut run = json!({"home": home_of(&scan.discovery)});
+        m.look_inside(&cache, &mut run, &scan, &mut Some(key)).ok().unwrap();
+        assert_eq!((&run["looked"][ROUTER_MORE], home.jobs.lock().unwrap().len()), (&json!("filter"), 1));
+        drain(&events);
+        close(&folder, m);
+    }
+
+    /// The internet comes and goes while the router answers: the last check knows it.
+    #[test]
+    fn a_line_that_drops_is_noted_with_the_check() {
+        let (folder, home, m, _events) = faulty("drops", quick_home(true), false, None);
+        let cache = m.cache().unwrap();
+        let noted = || cache.answers(cache.scan_times(1).unwrap()[0].0).unwrap()[LINE_HISTORY].clone();
+        for (up, word) in [(true, Value::Null), (false, Value::Null), (true, json!("drops"))] {
+            home.internet.store(up, Ordering::SeqCst);
+            m.check(true, false).ok().unwrap();
+            assert_eq!(noted(), word, "{up}");
+        }
         close(&folder, m);
     }
 
