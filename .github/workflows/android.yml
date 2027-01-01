@@ -9,6 +9,7 @@ on:
       - "rust/Cargo.*"
       - "rust/data/**"
       - "rust/tests/phone/**"
+      - "rust/tests/ai/tiny.litertlm"
       - ".github/workflows/android.yml"
   workflow_dispatch:
 
@@ -65,7 +66,7 @@ jobs:
       - name: Ask a model
         working-directory: rust
         run: |
-          cargo build --locked --bin ai1_advisor 2>&1 | tail -3
+          cargo build --locked --no-default-features --bin ai1_advisor 2>&1 | tail -3
           head -3 tests/ai/prompts.jsonl | python3 -c 'import json, sys
           for line in sys.stdin: print(json.dumps(json.loads(line)["in"]))' > "$RUNNER_TEMP/asked.jsonl"
           target/debug/ai1_advisor --prompt "$RUNNER_TEMP/asked.jsonl" --model tests/ai/tiny.litertlm \
