@@ -673,6 +673,21 @@ def wrong_clock():
           lambda: (clock(0), sh("settings put global auto_time 1")))
 
 
+def year_2010():
+    """A phone whose battery was empty starts in an old year. Without internet nothing says what time it is, but it can't be
+    a day from before the app was made."""
+    sh("svc data disable; settings put global auto_time 0")
+    try:
+        cut()
+        clock(1262347200 - int(time.time()))
+        found = rules(check(), "critical", "warning")
+        say("clock_not_synced" in found, "the year 2010, without internet", found)
+    finally:
+        clock(0)
+        sh("settings put global auto_time 1")
+        after_a_cut()
+
+
 def mobile_data():
     """Not a fault: the app asks what should work, and doesn't frighten."""
     sh("svc wifi disable")
@@ -1503,7 +1518,7 @@ def main():
     routers = {"tenda": restart_tenda, "tplink": restart_tplink}
     tests = [routers[only]] if only else [
         checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, mobile_data_off, airplane_mode, wifi_off,
-        private_dns, wrong_clock, line_down, router_silent, open_wifi, shut_out, mobile_down, wifi_name, other_screens, page_crash,
+        private_dns, wrong_clock, line_down, year_2010, router_silent, open_wifi, shut_out, mobile_down, wifi_name, other_screens, page_crash,
         our_server, *sync_stories.tests(sys.modules[__name__]), a_model]
     for test in tests:
         run(test)
