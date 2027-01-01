@@ -764,5 +764,68 @@
  {"id": "netis_wf2780", "maker": "Netis", "models": ["WF2471", "WF2471D", "WF2710", "WF2710D", "WF2722", "WF2722D", "WF2780", "WF2780D", "WF2891", "WF2891D"], "kind": "router",
   "lights": [],
   "starts_s": 60, "faults": [],
-  "sources": ["https://manualmachine.com/netis/wf2471/20666001-quick-installation-manual"], "read": "2027-01-01"}
+  "sources": ["https://manualmachine.com/netis/wf2471/20666001-quick-installation-manual"], "read": "2027-01-01"},
+ {"id": "asus_rtn12", "maker": "ASUS", "models": ["RT-N12"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.manualslib.com/manual/355070/Asus-Rt-N12.html?page=7"], "read": "2027-01-01"},
+ {"id": "asus_rtac51u", "maker": "ASUS", "models": ["RT-AC51U"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "line", "label": "WAN", "colour": null, "good": "stays on", "bad": "off", "means": "no cable to the line"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.manualowl.com/m/Asus/RT-AC51U/Manual/497172?page=7"], "read": "2027-01-01"},
+ {"id": "asus_rtac1200hp", "maker": "ASUS", "models": ["RT-AC1200HP"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "line", "label": "WAN", "colour": null, "good": "stays on or blinks", "bad": "off", "means": "no cable to the line"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.manualowl.com/m/Asus/RT-AC1200HP/Manual/497171?page=7"], "read": "2027-01-01"},
+ {"id": "asus_rtax53u", "maker": "ASUS", "models": ["RT-AX53U"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "internet", "label": "WAN", "colour": null, "good": "stays on", "bad": "stays on red", "means": "no internet, or no cable to the line"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://doc.moyo.ua/19419428_1708506221.pdf"], "read": "2027-01-01"},
+ {"id": "zte_h268a", "maker": "ZTE", "models": ["H268A"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "line", "label": "Broadband", "colour": null, "good": "stays on"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on or blinks", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.letsbemates.com.au/mate/wp-content/uploads/2021/04/ZTE_ZXHN_H268AV1.1User_Manual.pdf"], "read": "2027-01-01"},
+ {"id": "huawei_hg659", "maker": "Huawei", "models": ["HG659"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "line", "label": "WAN", "colour": "green", "good": "stays on", "bad": "off", "means": "no cable to the line"},
+   {"is": "internet", "label": "Internet", "colour": "green", "good": "stays on or blinks", "bad": "off", "means": "no internet"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.letsbemates.com.au/mate/wp-content/uploads/2021/07/HG659_user_guide.pdf"], "read": "2027-01-01"},
+ {"id": "huawei_hg658", "maker": "Huawei", "models": ["HG658"], "kind": "router",
+  "lights": [
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on green or blinks green", "bad": "stays on red", "means": "no internet"}],
+  "starts_s": null, "faults": [],
+  "sources": ["https://www.manualslib.com/manual/676149/Huawei-Hg658.html?page=27"], "read": "2027-01-01"},
+ {"id": "huawei_hg532d", "maker": "Huawei", "models": ["HG532d"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": "green", "good": "stays on", "bad": "off", "means": "no power"},
+   {"is": "line", "label": "ADSL", "colour": "green", "good": "stays on", "bad": "off", "means": "no signal on the phone line"},
+   {"is": "internet", "label": "Internet", "colour": "green", "good": "stays on or blinks", "bad": "off", "means": "no internet"}],
+  "starts_s": 180, "faults": [],
+  "sources": ["https://help.iinet.net.au/sites/default/files/2019-12/HG532d_300Mbps_Wireless_ADSL2%2B_Router_User_Guide_HG532d_02_English_0_0.pdf"], "read": "2027-01-01"},
+ {"id": "dlink_dirx1560", "maker": "D-Link", "models": ["DIR-X1560"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on white"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on white", "bad": "stays on orange", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "Power stays on orange", "means": "starting"}],
+  "sources": ["https://manualowl.com/m/D-Link/DIR-X1560/Manual/627208?page=9"], "read": "2027-01-01"},
+ {"id": "dlink_dir850l", "maker": "D-Link", "models": ["DIR-850L"], "kind": "router",
+  "lights": [
+   {"is": "power", "label": "Power", "colour": null, "good": "stays on green"},
+   {"is": "internet", "label": "Internet", "colour": null, "good": "stays on", "bad": "stays on orange", "means": "no internet"}],
+  "starts_s": null, "faults": [
+   {"lights": "Power stays on orange", "means": "starting"}],
+  "sources": ["https://www.manualowl.com/m/D-Link/DIR-850L/Manual/360977?page=10"], "read": "2027-01-01"}
 ]}
