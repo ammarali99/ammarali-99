@@ -207,8 +207,10 @@ dt { color: var(--soft); } dd { margin: 0; overflow-wrap: anywhere; font-weight:
 .promise { display: flex; gap: .75rem; align-items: flex-start; }
 .promise svg { width: 1.75rem; height: 1.75rem; flex: none; color: var(--good); }
 
-.stage { position: relative; background: var(--sky); display: flex; justify-content: center; align-items: flex-end; height: min(216px, 30vh); overflow: hidden; }
-.stage svg { height: 100%; width: auto; flex: none; overflow: visible; }
+.stage { background: var(--paper-2); display: flex; justify-content: center; height: clamp(120px, 30vh, 216px); padding: .5rem; }
+.stage svg { height: 100%; aspect-ratio: 4 / 3; flex: none; }
+.stage, .drawing { color: var(--ink); }
+.drawing { align-self: center; width: min(11.25rem, 100%); aspect-ratio: 4 / 3; flex: none; }
 .count { font-size: 1rem; font-weight: 700; color: var(--soft); }
 .step { font-size: 1.375rem; line-height: 1.45; font-weight: 600; }
 .clock { display: flex; align-items: center; gap: 1rem; }
@@ -254,6 +256,8 @@ dt { color: var(--soft); } dd { margin: 0; overflow-wrap: anywhere; font-weight:
 .choice button[aria-checked=true] { border: 3px solid var(--ink); background: var(--paper-2); }
 .answers button { min-height: 60px; border-color: var(--ink); font-size: 1.125rem; line-height: 1.3; }
 .answers button:active { background: var(--paper-2); }
+.companies button { flex: 1 1 9rem; min-width: 0; min-height: 52px; font-size: 1rem; overflow-wrap: anywhere; }
+.companies button[aria-pressed=true] { border-width: 3px; background: var(--paper-2); }
 .choice svg { width: 1.5rem; height: 1.5rem; }
 .choice button { position: relative; }
 .choice .tick { position: absolute; top: .375rem; inset-inline-end: .375rem; width: 1rem; height: 1rem; }
@@ -291,6 +295,7 @@ dialog[open] { animation: rise .26s cubic-bezier(.2, .8, .3, 1); }
 @keyframes rise { from { transform: translateY(40%); opacity: 0; } }
 .band { display: block; width: 100%; height: 1rem; }
 .sheet-steps li { display: flex; gap: .75rem; padding: .375rem 0; align-items: baseline; }
+.sheet-steps li > div { display: flex; flex-direction: column; gap: .5rem; min-width: 0; flex: 1; }
 .sheet-steps li > b { flex: none; width: 1.875rem; height: 1.875rem; line-height: 1.875rem; text-align: center; background: var(--ink); color: var(--paper); border-radius: 50%; }
 #toast { position: fixed; pointer-events: none; inset-inline: 1rem; bottom: 5.5rem; margin: auto; width: fit-content; max-width: calc(100% - 2rem); background: var(--ink); color: var(--paper);
   padding: .75rem 1.125rem; border-radius: 12px; font-weight: 600; z-index: 5; }
@@ -373,6 +378,9 @@ dialog[open] { animation: rise .26s cubic-bezier(.2, .8, .3, 1); }
   <symbol id="d-storage" viewBox="0 0 48 48"><path d="M9 5h30v38H9z" fill="#5d6f8f"/><path d="M13 10h22v8H13zM13 22h22v8H13z" fill="#17264a"/><circle cx="31" cy="14" r="1.8" fill="#ffbf29"/><circle cx="31" cy="26" r="1.8" fill="#ffbf29"/><path d="M14 37h8" stroke="#fff" stroke-width="2.5"/></symbol>
   <symbol id="d-other" viewBox="0 0 48 48"><rect x="6" y="10" width="36" height="28" rx="6" fill="#17264a"/><path d="M15 24h.1M24 24h.1M33 24h.1" stroke="#ffbf29" stroke-width="5" stroke-linecap="round"/></symbol>
   <symbol id="d-router" viewBox="0 0 48 48"><path d="M10 28L6 6M38 28l4-22" stroke="#17264a" stroke-width="4" stroke-linecap="round"/><path d="M3 26h42v15H3z" fill="#fff" stroke="#17264a" stroke-width="2.5" stroke-linejoin="round"/><path d="M11 34h.1M18 34h.1M25 34h.1" stroke="#146b47" stroke-width="4.5" stroke-linecap="round"/><path d="M18 17a9 9 0 0112 0M14 11a16 16 0 0120 0" fill="none" stroke="#0f8c94" stroke-width="3" stroke-linecap="round"/></symbol>
+
+  <!-- What to do with the hands, step by step (data/drawings.svg) -->
+  <!-- DRAWINGS -->
 </defs>
 </svg>
 
@@ -496,7 +504,7 @@ const WORDS = {
     solved: "Solved!", solved_next: "Next problem", solved_ok: "Good", not_yet: "Not solved yet", not_yet_text: "Zajil looked again, and the problem is still there. Go through the steps once more, one at a time.", no_luck: "That didn't solve it", nothing_changed: "The app stopped here",
     try_again: "Try again", all_well: "It works again!", one_more: "Zajil takes one more look at the whole way.",
     step: (i, n) => `Step ${i} of ${n}`, next: "Done, next step", before: "Step before", last: "Done. Check again",
-    router_page: "Open the router's page", count: "Count the seconds for me", unplug: "Leave it unplugged…", plug: "Now plug it in. It needs 2 minutes to start.", counted: "Ready. You can go on.",
+    router_page: "Open the router's page", count: "Count the time for me", unplug: "Leave it unplugged…", starting: "The router is starting…", counted: "Ready. You can go on.",
     building: "Your devices", building_text: (n) => (n === 1 ? "1 device was here at the last check." : `${n} devices were here at the last check.`),
     building_empty: "Every device on your Wi-Fi gets a window here", building_empty_text: "Run a check, and you see which ones are there.",
     may_look: "Let the app look around your network", may_look_text: "Android asks you first whether an app may look for devices nearby. The app needs this to find your router and your devices. It doesn't change anything on them.",
@@ -578,7 +586,7 @@ const WORDS = {
     solved: "تم حل المشكلة!", solved_next: "المشكلة التالية", solved_ok: "ممتاز", not_yet: "لم تُحل بعد", not_yet_text: "نظر زاجل مرة أخرى، والمشكلة ما زالت موجودة. اتبع الخطوات من جديد، واحدة بعد الأخرى.", no_luck: "لم يحل ذلك المشكلة", nothing_changed: "توقف التطبيق هنا",
     try_again: "حاول مرة أخرى", all_well: "عاد الإنترنت يعمل!", one_more: "ينظر زاجل الآن إلى الطريق كله مرة أخرى.",
     step: (i, n) => `الخطوة ${i} من ${n}`, next: "تم، الخطوة التالية", before: "الخطوة السابقة", last: "تم. افحص مرة أخرى",
-    router_page: "افتح صفحة الراوتر", count: "احسب لي الثواني", unplug: "اتركه مفصولاً…", plug: "أعد توصيله الآن. يحتاج دقيقتين ليعمل.", counted: "جاهز. يمكنك المتابعة.",
+    router_page: "افتح صفحة الراوتر", count: "احسب لي الوقت", unplug: "اتركه مفصولاً…", starting: "الراوتر يبدأ العمل…", counted: "جاهز. يمكنك المتابعة.",
     building: "أجهزتك", building_text: (n) => `عدد الأجهزة في آخر فحص: ${n}`,
     building_empty: "لكل جهاز على الواي فاي شباك هنا", building_empty_text: "ابدأ فحصاً لترى الأجهزة المتصلة.",
     may_look: "اسمح للتطبيق أن ينظر حوله في شبكتك", may_look_text: "يسألك أندرويد أولاً إن كان التطبيق يستطيع البحث عن الأجهزة القريبة. يحتاج التطبيق ذلك ليجد الراوتر وأجهزتك، ولا يغيّر فيها أي شيء.",
@@ -1361,7 +1369,7 @@ function panel() {
     top ? !checksNow(top) && checkButton(t("again"), false) : checkButton(t("again")), other,
     checkedAt,
     solved.length > 0 && fold(`${t("solved_list")} (${solved.length})`, "solved", list(solved)), info.length > 0 && fold(`${t("good_to_know")} (${info.length})`, "info", list(info)),
-    row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share"), ...followUp("under")];
+    row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share"), askCompany(), ...followUp("under")];
 }
 
 /** Who is at fault, and how sure that is. Before the first answer there's nothing to say about it. */
@@ -1382,7 +1390,7 @@ function verdictPanel(p, text) {
     return [blame(p), para(text), any && signs(p, 3), blocked(p), runPanel(p), button && nextLine(p), actionButton(p), restarts && p.steps.length > 0 && second(t("guide"), guide, { k: "guide" }), messageButton(p), back];
   }
   const allow = q.id === "home_seen" && phone && (phone.permissions || {}).wifi_name === "ask" && link(t("look_itself"), () => send({ do: "ask_permission", what: "wifi_name" }));
-  return [blame(p), para(text), runPanel(p), nextLine(p), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), para(say(q.about), "soft"), !restarts && button,
+  return [blame(p), para(text), runPanel(p), nextLine(p), say(q.text) !== say(p.title) && el("h2", { id: "asked" }, say(q.text)), q.id === "light" && drawing("los_light"), para(say(q.about), "soft"), !restarts && button,
     el("div", { class: "choice answers", role: "group", "aria-label": say(q.text) }, q.answers.map((o) => el("button", { "data-k": `answer-${q.id}-${o.id}`, click: () => tell(q.id, o.id) }, say(o.text)))),
     blocked(p), restarts && second(a.label, a.click, { k: "restart", disabled: isBusy() }), restarts && p.steps.length > 0 && link(t("guide"), guide), allow, back, a && !button && second(a.label, a.click, { k: "guide" }), any && fold(t("why_so"), "why", signs(p))];
 }
@@ -1472,12 +1480,12 @@ const PAGES = {
     if (!p || !p.steps.length) {
       return gone();
     }
-    const n = p.steps.length, i = Math.min(view.i, n - 1), step = p.steps[i], art = drawingFor(step, p);
+    const n = p.steps.length, i = Math.min(view.i, n - 1), step = p.steps[i], leads = !p.solved && action(p, true), visit = leads && leads.kind === "visit" && leads, art = drawingOf(step) || (visit ? "switch" : "wait");
     const move = (by) => () => { stopClock(); view.i = i + by; draw(); };
     // A step in the phone's settings has the button that leads there.
-    const visit = art === "settings" && !p.solved && action(p, true), there = visit && visit.kind === "visit" && second(visit.label, () => { visit.click(); agreed = p.finding_id; }, { icon: "i-out", k: "there", disabled: isBusy() });
-    return [topbar(), el("div", { class: "stage" }, ART[art]()), inner(el("p", { class: "count" }, t("step")(i + 1, n)), el("h1", { class: "step" }, say(step)),
-      there, art === "plug" && clockBox(), p.router_page === true && state.map && state.map.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
+    const there = visit && IN_SETTINGS.includes(art) && second(visit.label, () => { visit.click(); agreed = p.finding_id; }, { icon: "i-out", k: "there", disabled: isBusy() });
+    return [topbar(), el("div", { class: "stage" }, pic(`do-${art}`)), inner(el("p", { class: "count" }, t("step")(i + 1, n)), el("h1", { class: "step" }, say(step)),
+      there, clockBox(step), p.router_page === true && state.map && state.map.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
       art === "call" && (messageButton(p) || second(t("send"), () => go("share"))),
       i < n - 1 ? big(t("next"), move(1)) : big(t("last"), check, { disabled: isBusy() }), i > 0 && link(t("before"), move(-1)))];
   },
@@ -1493,7 +1501,7 @@ const PAGES = {
   /* The ready message for the internet or mobile company. */
   message({ id }) {
     const p = problem(id), text = messageOf(p), copy = () => copyText(say(text)), share = can("share", false);
-    return text ? [topbar(), inner(heading(t("message")), para(t("message_text")), share ? big(t("share_button"), () => send({ do: "share_message", scan_id: state.report.scan_id })) : big(t("copy"), copy), share && second(t("copy"), copy), letter(text))] : gone();
+    return text ? [topbar(), inner(heading(t("message")), para(t("message_text")), p.verdict && p.verdict.who === "mobile" ? null : companyRow(), share ? big(t("share_button"), () => send({ do: "share_message", scan_id: state.report.scan_id })) : big(t("copy"), copy), share && second(t("copy"), copy), letter(text))] : gone();
   },
   router() {
     const r = state && state.router_check;
@@ -1590,38 +1598,29 @@ const roof = () => el("svg", { class: "roof turn", viewBox: "0 0 360 56", preser
   el("path", { d: "M-200 40h760v16h-760z", fill: "var(--sand)" }), ...Array.from({ length: 24 }, (_, i) => el("path", { d: `M${-196 + i * 32} 41v-10l9-8 9 8v10z`, fill: "var(--sand)" })), el("path", { d: "M-200 51h760v5h-760z", fill: "var(--sand-dark)" }),
   el("use", { href: "#zajil", x: 276, y: -13, width: 52, height: 43.7 }));
 
-/* Pictures for the steps on the router. The engine says which one; without its word the text decides. If none fits: the settings, or Zajil waits. */
-const drawingFor = (step, p) => {
-  const name = step.picture === undefined ? guess(String(step.en || "")) : step.picture;
-  return Object.hasOwn(ART, name || "") ? name : p.button && p.button.kind === "visit" ? "settings" : "wait";
-};
-const guess = (text) => (/unplug|30 seconds/i.test(text) ? "plug" : /provider|company|technician/i.test(text) ? "call" : /light|power/i.test(text) ? "lights" : /closer|higher|open place/i.test(text) ? "closer" : "wait");
-const room = (...inside) => el("svg", { viewBox: "0 0 360 216", "aria-hidden": "true" }, el("path", { d: "M-400 0h1160v216h-1160z", fill: "var(--room)" }), el("path", { d: "M-400 168h1160v48h-1160z", fill: "var(--room-low)" }), ...inside);
-const use = (id, x, y, w, h = w) => el("use", { href: `#${id}`, x, y, width: w, height: h });
-const line = (d, color, width) => el("path", { d, fill: "none", stroke: color, "stroke-width": width, "stroke-linecap": "round", "stroke-linejoin": "round" });
-const shelf = (x, w) => el("path", { d: `M${x} 168h${w}v9h-${w}z`, fill: "var(--wood)" });
-const ART = {
-  plug: () => room(shelf(150, 180), use("d-router", 176, 60, 124), line("M176 150c-30 0-34 34-62 34S92 140 96 122", "var(--wire)", 6), el("path", { d: "M82 96h28v24a14 14 0 01-28 0z", fill: "#17264a" }), line("M89 96V84M103 96V84", "#17264a", 5),
-    el("rect", { x: 62, y: 22, width: 68, height: 44, rx: 6, fill: "#fff", stroke: "#17264a", "stroke-width": 3 }), el("circle", { cx: 86, cy: 44, r: 5, fill: "#17264a" }), el("circle", { cx: 106, cy: 44, r: 5, fill: "#17264a" })),
-  lights: () => room(shelf(40, 280), use("d-router", 60, 22, 156), el("circle", { cx: 95.8, cy: 132.5, r: 9, fill: "#c3203f" }), use("zajil", 220, 92, 92, 77)),
-  call: () => room(use("d-phone", 70, 28, 156), line("M184 74a40 40 0 010 60M204 56a66 66 0 010 96", "var(--tile-a)", 8), el("path", { d: "M228 168h100v9H228z", fill: "var(--wood)" }), use("zajil", 232, 92, 92, 77)),
-  closer: () => room(shelf(220, 120), use("d-router", 228, 66, 104), use("d-phone", 20, 96, 92), el("path", { d: "M118 138h62m-20-20l22 20-22 20", fill: "none", stroke: "var(--tile-a)", "stroke-width": 9, "stroke-linecap": "round", "stroke-linejoin": "round" })),
-  settings: () => room(use("d-phone", 70, 28, 156), el("rect", { x: 132, y: 76, width: 32, height: 16, rx: 8, fill: "#0f8c94" }), el("circle", { cx: 156, cy: 84, r: 6, fill: "#fff" }), el("rect", { x: 132, y: 104, width: 32, height: 16, rx: 8, fill: "#5d6f8f" }), el("circle", { cx: 140, cy: 112, r: 6, fill: "#fff" }),
-    el("path", { d: "M228 168h100v9H228z", fill: "var(--wood)" }), use("zajil", 232, 92, 92, 77)),
-  wait: () => room(shelf(70, 220), use("zajil", 80, 62, 128, 107), use("d-router", 200, 92, 78)),
-};
-/* Counts the 30 seconds without power and the 2 minutes of starting. */
+/* The drawing of a step. The engine says which one; a name that this page doesn't know has none. */
+const drawingOf = (step) => { const name = String(step && step.picture || ""); return /^[a-z_]+$/.test(name) && $(`do-${name}`) ? name : null; };
+const drawing = (name) => name && pic(`do-${name}`, "drawing");
+/** What is done in the phone's settings. These steps have the button that leads there. */
+const IN_SETTINGS = ["switch", "airplane", "wifi_list"];
+/** Steps in a sheet or under the verdict: no place of their own, so the drawing stands under its step. */
+const stepList = (steps) => el("ol", { class: "sheet-steps" }, steps.map((s, i) => el("li", {}, el("b", { "aria-hidden": "true" }, String(i + 1)), el("div", {}, el("span", {}, say(s)), drawing(drawingOf(s))))));
+/* Counts the 30 seconds without power, and the 2 minutes of starting. */
 let clock = null;
 function stopClock() {
   clearInterval(clock && clock.timer);
   clock = null;
 }
-function clockBox() {
+function clockBox(step) {
+  const out = step.picture === "plug_out", left = out ? 30 : step.picture === "wait" && /2 minutes/.test(step.en) ? 120 : 0;
+  if (!left) {
+    return null;
+  }
   if (!clock) {
-    return second(t("count"), () => { clock = { left: 30, plugged: false, timer: setInterval(tick, 1000) }; draw(); });
+    return second(t("count"), () => { clock = { left, timer: setInterval(tick, 1000) }; draw(); }, { k: "count" });
   }
   const over = clock.left <= 0;
-  return el("div", { class: "clock", role: "status" }, el("b", { id: "left", "aria-hidden": "true" }, over ? "0:00" : clockText()), el("span", {}, over ? t("counted") : t(clock.plugged ? "plug" : "unplug")));
+  return el("div", { class: "clock", role: "status" }, el("b", { id: "left", "aria-hidden": "true" }, clockText()), el("span", {}, t(over ? "counted" : out ? "unplug" : "starting")));
 }
 const clockText = () => `${Math.floor(clock.left / 60)}:${String(clock.left % 60).padStart(2, "0")}`;
 function tick() {
@@ -1630,12 +1629,7 @@ function tick() {
   }
   clock.left -= 1;
   if (clock.left <= 0) {
-    if (clock.plugged) {
-      clearInterval(clock.timer);
-    } else {
-      clock.plugged = true;
-      clock.left = 120;
-    }
+    clearInterval(clock.timer);
     return draw();
   }
   if ($("left")) {
@@ -1658,6 +1652,9 @@ setInterval(() => {
 function drawSheet() {
   if (login && login.drawn === lang && $("sheet").open) {
     return; // Somebody may be typing. Nothing in this sheet changes by itself.
+  }
+  if (!question && sheet && sheet.name === "company" && document.activeElement === typedCompany && company()) {
+    return; // Nor in this one while the name is being typed.
   }
   const box = $("sheet"), nodes = question ? questionSheet() : sheet ? SHEETS[sheet.name](sheet) : null;
   if (!nodes) {
@@ -1722,7 +1719,7 @@ function questionSheet() {
   const q = question, kind = q.kind || (q.undo ? "undo" : "change"), p = fixing && problem(fixing);
   return [el("p", { class: "count" }, t({ visit: "ask_visit", undo: "ask_undo" }[kind] || "ask")), heading(say(q.text)), kind !== "undo" && p && para(say(p.meaning)),
     kind === "visit" && q.steps && q.steps.length > 0 && el("h2", { class: "group" }, t("there")),
-    kind === "visit" && q.steps && el("ol", { class: "sheet-steps" }, q.steps.map((s, i) => el("li", {}, el("b", { "aria-hidden": "true" }, String(i + 1)), el("span", {}, say(s))))),
+    kind === "visit" && q.steps && stepList(q.steps),
     kind === "change" && el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("ask_why"))),
     big(say(q.yes) || t(kind === "undo" ? "yes_undo" : "yes"), () => answer(true), { icon: kind === "visit" ? "i-out" : null }), second(t(kind === "visit" ? "later" : "no"), () => answer(false))];
 }
@@ -1735,7 +1732,7 @@ const SHEETS = {
     const path = way(), value = stops(path)[id], f = (state && state.report && state.report.facts) || {}, top = unsolved()[0], fault = faultOf(path);
     const mine = top && !isBusy() && !isOld() && isAbout(top, fault) && ({ phone: ["phone"], router: ["link", "router"], company: ["internet"], internet: ["websites"] }[id]).includes(fault);
     const facts = { phone: [["address", f.local_ip]], router: [["wifi", f.wifi], ["band", f.wifi_band], ["address", f.router]], company: [["speed", f.download_mbps && `${f.download_mbps} Mbps`]], internet: [] }[id].filter(([, v]) => v);
-    return [el("div", { class: "row" }, sign(value), el("div", {}, heading(stopName(id)))), para(t("at")[id][value] || t("at")[id].unknown), mine && actionButton(top), id === "company" && companyRow(),
+    return [el("div", { class: "row" }, sign(value), el("div", {}, heading(stopName(id)))), para(t("at")[id][value] || t("at")[id].unknown), mine && actionButton(top), id === "company" && !onMobile() && companyRow(),
       id === "router" && phone && phone.connection === "wifi" && ["ask", "blocked"].includes((phone.permissions || {}).wifi_name) && [el("h2", { class: "group" }, t("p_wifi")), para(t("p_wifi_text")),
         second(t((phone.permissions || {}).wifi_name === "blocked" ? "app_settings" : "allow"), () => send({ do: "ask_permission", what: "wifi_name" }), { k: "allow-name" })],
       id === "router" && state && state.map && state.map.router && value !== "left_out" && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
@@ -1849,8 +1846,8 @@ function advice(p) {
     end: () => (messageOf(p) ? big(t("message"), () => go("message", { id: p.finding_id }), { k: "message" }) : big(t("send"), () => go("share"), { k: "send" })),
     ask: () => el("div", { class: "choice answers", role: "group", "aria-label": say(q.text) }, q.answers.map((o) => el("button", { "data-k": `answer-${q.id}-${o.id}`, click: () => tell(q.id, o.id) }, say(o.text)))),
   }[a.kind];
-  return el("section", { class: "next", "data-next": a.kind }, a.head && el("p", { class: "group" }, say(a.head)), el("h2", {}, say(a.title)), para(say(a.text)), q && para(say(q.about), "soft"),
-    a.steps.length > 0 && el("ol", { class: "sheet-steps" }, a.steps.map((s, i) => el("li", {}, el("b", { "aria-hidden": "true" }, String(i + 1)), el("span", {}, say(s))))), main && main());
+  return el("section", { class: "next", "data-next": a.kind }, a.head && el("p", { class: "group" }, say(a.head)), el("h2", {}, say(a.title)), q && q.id === "light" && drawing("los_light"), para(say(a.text)), q && para(say(q.about), "soft"),
+    a.steps.length > 0 && stepList(a.steps), main && main());
 }
 
 /* ---- The auto fix run. The steps and the words come from the engine. ---- */
@@ -1861,11 +1858,52 @@ const runPanel = () => null;
 EVENTS.run = (e) => { if (state) { state.run = e.run; } };
 
 /* ---- The internet company: its name, and "Is this your company?" ---- */
-Object.assign(WORDS.en, {});
-Object.assign(WORDS.ar, {});
-/** Under the company's place on the way. Nothing until the engine has a name or asks for one. */
-const companyRow = () => null;
-SHEETS.company = () => { sheet = null; return null; };
+Object.assign(WORDS.en, { co_ask: "Is this your company?", co_from: "Your internet address belongs to it. If you pay a shop or an agent, it's the company they get the internet from.", co_yes: "Yes, that's it", co_other: "No, another one",
+  co_which: "Who is your internet company?", co_why: "The name stands in the ready message and stays on this phone.", co_yours: "Your internet company. Tap to change it.", co_none: "Tap to say which one it is",
+  co_typed: "Or type its name", co_save: "Save", co_unknown: "I don't know", co_forget: "Forget what I said", co_saved: "Saved" });
+Object.assign(WORDS.ar, { co_ask: "هل هذه شركتك؟", co_from: "عنوان الإنترنت عندك تابع لها. إذا كنت تدفع لمحل أو وكيل، فهي الشركة التي يأخذ منها الإنترنت.", co_yes: "نعم، هذه هي", co_other: "لا، شركة أخرى",
+  co_which: "ما هي شركة الإنترنت عندك؟", co_why: "يظهر الاسم في الرسالة الجاهزة، ويبقى على هذا الهاتف.", co_yours: "شركة الإنترنت عندك. اضغط لتغييرها.", co_none: "اضغط لتخبر زاجل ما هي",
+  co_typed: "أو اكتب اسمها", co_save: "احفظ", co_unknown: "لا أعرف", co_forget: "انسَ ما قلته", co_saved: "تم الحفظ" });
+/** What the engine knows of the company behind this Wi-Fi, or null if it can't be asked about now. */
+const company = () => (state && state.isp && Array.isArray(state.isp.choices) ? state.isp : null);
+/** A name can be in the letters of the other language. */
+const companyName = () => { const c = company(); return c && c.name ? tidy(say(c.name), 40) : ""; };
+const asksCompany = () => Boolean(companyName()) && company().from === "address";
+/** Under the company's place on the way, and above the ready message. Nothing if there's no network at home to ask about. */
+const companyRow = () => {
+  const name = companyName();
+  return company() && row(pic("p-company", "pic"), name ? el("bdi", {}, name) : t("company"), t(asksCompany() ? "co_ask" : name ? "co_yours" : "co_none"), () => showSheet({ name: "company" }), "company");
+};
+/** Once for each network: as soon as the person has answered, the name is theirs. */
+const askCompany = () => (asksCompany() && !isBusy() && !isOld() ? companyRow() : null);
+const typedCompany = el("input", { type: "text", class: "field", id: "company-name", "data-k": "company-name", maxlength: 40, dir: "auto", enterkeyhint: "done", autocomplete: "off", spellcheck: "false" });
+function sayCompany(said) {
+  sheet = null;
+  typedCompany.value = "";
+  send({ do: "isp", ...said });
+  toast(t("co_saved"));
+  draw();
+}
+const typeCompany = () => { const name = tidy(typedCompany.value, 40); if (name) { sayCompany({ name }); } };
+typedCompany.addEventListener("input", () => { $("company-save").disabled = !tidy(typedCompany.value); });
+typedCompany.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); typeCompany(); } });
+SHEETS.company = (view) => {
+  const c = company(), name = companyName();
+  if (!c) {
+    sheet = null;
+    return null;
+  }
+  const its = c.name && c.choices.find((x) => x.en === c.name.en && x.ar === c.name.ar);
+  if (asksCompany() && its && !view.others) {
+    return [heading(t("co_ask")), el("p", { class: "its" }, pic("p-company", "pic device"), el("bdi", {}, name)), para(t("co_from")), para(t("co_why"), "soft"),
+      big(t("co_yes"), () => sayCompany({ id: its.id }), { k: "company-yes" }), second(t("co_other"), () => showSheet({ name: "company", others: true }), { k: "company-other" }), link(t("close"), goBack)];
+  }
+  const save = el("button", { class: "second", id: "company-save", "data-k": "company-save", disabled: !tidy(typedCompany.value), click: typeCompany }, t("co_save"));
+  return [heading(t("co_which")), para(t("co_why"), "soft"),
+    el("div", { class: "choice answers companies", role: "group", "aria-label": t("co_which") }, c.choices.map((x) => el("button", { "data-k": `company-${x.id}`, "aria-pressed": String(c.from === "person" && x === its), click: () => sayCompany({ id: x.id }) }, el("bdi", {}, tidy(say(x), 40))))),
+    el("label", { for: "company-name" }, t("co_typed")), el("div", { class: "typed" }, typedCompany, save), second(t("co_unknown"), () => sayCompany({ id: "another" }), { k: "company-unknown" }),
+    c.from === "person" && link(t("co_forget"), () => sayCompany({ id: null })), link(t("close"), goBack)];
+};
 
 /* ---- The model: its page, which isn't built. The row that leads here only shows if the engine has one. ---- */
 Object.assign(WORDS.en, { ai: "Smart helper" });
