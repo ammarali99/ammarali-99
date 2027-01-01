@@ -104,8 +104,10 @@ pub const NO_FAULT: [&str; 14] = [
     "slow_not_now",
     "drops_any",
 ];
-/// These cards only ask, and their questions are choices of their own.
-const ONLY_ASK: [&str; 5] = ["choose_goal", "ask_at_home", "ask_home_seen", "ask_light", "exam_ask"];
+/// These cards only ask, and their questions are choices of their own. Or they say that the app
+/// sees nothing wrong, which isn't a step.
+const ONLY_ASK: [&str; 7] =
+    ["choose_goal", "ask_at_home", "ask_home_seen", "ask_light", "exam_ask", "slow_not_now", "drops_any"];
 /// The phone itself keeps the app offline, so nothing is known about what comes after it. The
 /// first two never let it through.
 const PHONE_BLOCKS: [&str; 3] = ["problem:phone_vpn_lock", "problem:phone_app_blocked", "problem:vpn_active"];
@@ -274,24 +276,26 @@ fn whom_to_call(s: &Situation) -> Option<&'static str> {
 pub fn choices(s: &Situation) -> Vec<String> {
     let mut first: Vec<String> = Vec::new();
     let light_is_known = ["told_red", "told_no_red", "told_no_light", "told_dark", "told_dish"];
-    // Somebody's page answers, or the router is connected: then light arrives. One with a SIM card
-    // has no such light.
-    let light_says_nothing = ["hotspot", "portal", "wan_up", "sim_router"];
+    // Somebody's page answers, the router is connected, or the company refused it: then light arrives.
+    // One with a SIM card has no such light.
+    let light_says_nothing =
+        ["hotspot", "portal", "wan_up", "line_login_refused", "lan_clash", "sim_router", "router_no_sim"];
     let line_is_down = ["on_wifi", "router_answers", "internet_down"].iter().all(|sign| s.holds(sign));
     if line_is_down && ![&light_is_known[..], &light_says_nothing, &PHONE_BLOCKS].iter().any(|signs| s.any(signs)) {
         first.push("ask:light".into());
     }
     if s.holds("off_wifi") && s.holds("goal_home") {
-        if !s.any(&["told_at_home", "told_away"]) {
+        // Whoever sees the Wi-Fi is there.
+        let in_sight = s.any(&["home_visible", "told_home_seen"]);
+        let joined = ["told_password", "told_no_ip", "told_join_other"];
+        if !in_sight && !s.any(&["told_at_home", "told_away"]) && !s.any(&joined) {
             first.push("ask:at_home".into());
         }
         // The app has looked by itself.
         if !s.any(&["told_home_seen", "told_home_unseen", "home_visible", "home_missing"]) {
             first.push("ask:home_seen".into());
         }
-        if s.any(&["home_visible", "told_home_seen"])
-            && !s.any(&["told_password", "told_no_ip", "told_join_other", "wifi_off"])
-        {
+        if in_sight && !s.any(&joined) && !s.holds("wifi_off") {
             first.push("ask:join".into());
         }
     }
@@ -300,6 +304,7 @@ pub fn choices(s: &Situation) -> Vec<String> {
     let others = ["told_others_out", "told_only_mine", "told_others_unknown"];
     // These say already where the fault is, or that there's no line to ask about.
     let known_cause = [
+        "link_down",
         "line_cable_out",
         "line_login_refused",
         "router_no_sim",
@@ -354,7 +359,7 @@ pub fn pick(s: &Situation, choices: &[String]) -> Option<(String, Sure)> {
     let guess = |pick: Option<String>| pick.map(|pick| (pick, Sure::Medium));
 
     // A question or a repair that's left comes first, and a repair doesn't need an answer first.
-    let first = ["ask:light", "ask:at_home", "ask:home_seen", "ask:join", "do:", "ask:others", "ask:paid"];
+    let first = ["ask:light", "ask:at_home", "ask:home_seen", "ask:join", "do:"];
     if let Some(best) = sure(first_of(&first)) {
         return Some(best);
     }
@@ -362,6 +367,9 @@ pub fn pick(s: &Situation, choices: &[String]) -> Option<(String, Sure)> {
     if matches!(s.end_of("restart_router"), Some("not-yet" | "unconfirmed"))
         && let Some(best) = guess(first_of(&["card:just_started", "card:router_starting"]))
     {
+        return Some(best);
+    }
+    if let Some(best) = sure(first_of(&["ask:others", "ask:paid"])) {
         return Some(best);
     }
     // Look properly, unless a repair has already shown that it's no slip.

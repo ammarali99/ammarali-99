@@ -10,7 +10,7 @@
                                               the trial of a model that train/train.py trained, with the faults that
                                               train/simulate.py held out. Writes whether it's good enough. Needs ai1_advisor too
 
-There are two sets. Situations 1 to 40 serve to choose the way of asking (WAYS). H1 to H20 are held out: they were
+There are two sets, and a third one that only `--rules` and `--check` use. Situations 1 to 40 serve to choose the way of asking (WAYS). H1 to H20 are held out: they were
 written and judged before any of these ways was tried, and only their numbers say how good the model is.
 The model runs in a process of its own, as on the phone: if it crashes or hangs, that's a result and not the end of the
 trial. The results go out as GitHub's annotations. The exit code of a trial is always 0: how good it is, people judge.
@@ -229,8 +229,15 @@ MOST_CHOICES = 12
 # If one of the second is there, the first can't be so, and the other way round.
 OPPOSITES = {
     "off_wifi": "on_wifi hotspot router_answers router_silent router_absent waited just_started wifi_weak wifi_strong "
-    "link_up link_down wan_up wan_down",
-    "on_wifi": "goal_home goal_mobile goal_open wifi_off",
+    "link_up link_down wan_up wan_down on_5ghz on_24ghz router_slow many_devices sim_router dhcp_other line_just_back "
+    "mobile_dead mobile_works known_home router_moved router_reset drops_often",
+    "on_wifi": "goal_home goal_mobile goal_open wifi_off on_mobile",
+    "exam_hours": "mobile_works",
+    "on_5ghz": "on_24ghz",
+    "told_others_out": "told_only_mine",
+    "told_ended": "told_paid",
+    # Of the fibre box no light can be seen, or there's none.
+    "told_dark": "link_up wan_up",
     "router_answers": "router_silent router_absent waited",
     "router_silent": "just_started link_up link_down wan_up wan_down",
     "wan_up": "wan_down link_down",
@@ -254,24 +261,36 @@ OPPOSITES = {one: set(others.split()) for one, others in OPPOSITES.items()}
 # Every check knows these for certain. If one isn't there, it isn't so.
 ALWAYS_KNOWN = set(
     "on_wifi off_wifi goal_home goal_mobile goal_open wifi_off home_visible others_visible home_missing sky_empty "
-    "internet_down portal android_happy data_off sim_absent sim_locked".split()
+    "internet_down portal android_happy data_off sim_absent sim_locked on_mobile on_5ghz on_24ghz other_band_near "
+    "stronger_near line_slow far_slow router_slow many_devices sim_router dhcp_other line_just_back phone_busy "
+    "battery_saver roaming mobile_dead mobile_works exam_hours known_home router_moved router_reset drops_often".split()
 )
 ANSWERS = {
     "goal": {"goal_home", "goal_mobile"},
     "at_home": {"told_at_home", "told_away"},
     "home_seen": {"told_home_seen", "told_home_unseen"},
-    "light": {"told_red", "told_no_red", "told_no_light"},
+    "light": {"told_red", "told_no_red", "told_no_light", "told_dark", "told_dish"},
+    "join": {"told_password", "told_no_ip", "told_join_other"},
+    "others": {"told_others_out", "told_only_mine", "told_others_unknown"},
+    "paid": {"told_ended", "told_paid", "told_paid_unknown"},
 }
 # The phone itself keeps the app offline, so nothing is known about what comes after it.
 PHONE_BLOCKS = {"problem:phone_vpn_lock", "problem:phone_app_blocked", "problem:vpn_active"}
 # These cards only ask, and their questions are choices of their own.
-ONLY_ASK = {"choose_goal", "ask_at_home", "ask_home_seen", "ask_light"}
+ONLY_ASK = {"choose_goal", "ask_at_home", "ask_home_seen", "ask_light", "exam_ask", "slow_not_now", "drops_any"}
 NO_CASE = {"choose_goal", "ask_at_home", "ask_home_seen", "away", "home_in_sight", "used_before_in_sight", "home_wifi_off"}
-NO_CASE |= {"airplane", "just_started", "router_starting"}
+NO_CASE |= {"airplane", "just_started", "router_starting", "exam_ask", "maybe_shutdown", "slow_not_now", "drops_any"}
+# These say already where the fault is, or that there's no line to ask about.
+KNOWN_CAUSE = set(
+    "link_down line_cable_out line_login_refused router_no_sim lan_clash router_reset told_ended hotspot portal".split()
+)
 
 
 # Only a look inside the router tells these, so without one nothing speaks for them.
-ONLY_INSIDE = set("line_cable_out line_login_refused line_no_answer router_dns_bad company_dns_bad router_dhcp_off".split())
+ONLY_INSIDE = set(
+    "line_cable_out line_login_refused line_no_answer router_dns_bad company_dns_bad router_dhcp_off router_no_sim "
+    "lan_clash wifi_schedule wifi_filter".split()
+)
 
 
 def could_be_so(sign, signs, router):
@@ -311,12 +330,24 @@ def nearly(cards, situation):
 def choices(cards, situation):
     signs = set(situation["signs"])
     first = []
-    useless = ANSWERS["light"] | PHONE_BLOCKS | {"hotspot", "portal", "wan_up"}
-    if {"on_wifi", "router_answers", "internet_down"} <= signs and not signs & useless:
+    useless = ANSWERS["light"] | PHONE_BLOCKS | {"hotspot", "portal", "wan_up", "sim_router"}
+    useless |= {"line_login_refused", "lan_clash", "router_no_sim"}
+    line_is_down = {"on_wifi", "router_answers", "internet_down"} <= signs
+    if line_is_down and not signs & useless:
         first.append("ask:light")
     if {"off_wifi", "goal_home"} <= signs:
-        first += [] if signs & ANSWERS["at_home"] else ["ask:at_home"]
+        in_sight = signs & {"home_visible", "told_home_seen"}
+        first += [] if in_sight or signs & (ANSWERS["at_home"] | ANSWERS["join"]) else ["ask:at_home"]
         first += [] if signs & (ANSWERS["home_seen"] | {"home_visible", "home_missing"}) else ["ask:home_seen"]
+        first += ["ask:join"] if in_sight and not signs & (ANSWERS["join"] | {"wifi_off"}) else []
+    seen = signs & {"told_no_red", "told_no_light", "told_dish", "wan_up", "sim_router"}
+    if line_is_down and seen and not signs & (ANSWERS["others"] | KNOWN_CAUSE | PHONE_BLOCKS):
+        first.append("ask:others")
+    about_the_bill = line_is_down and signs & {"told_only_mine", "line_login_refused"}
+    about_the_bill = about_the_bill or {"on_wifi", "portal", "known_home"} <= signs
+    no_bill = ANSWERS["paid"] | PHONE_BLOCKS | {"told_red", "told_dark", "hotspot", "line_cable_out"}
+    if about_the_bill and not signs & no_bill:
+        first.append("ask:paid")
     done = {t["what"] for t in situation["tried"] if t["end"] != "failed"}
     first += [f"do:{action}" for action in situation["offers"] if action not in done]
     # If it's certain, or if the phone keeps the app offline, a whole check sees no more.
@@ -339,8 +370,8 @@ def is_asked(cards, situation, allowed):
 def check(picks, cards):
     """What's wrong with picks.json."""
     wrong = []
-    both = picks["situations"] + picks["held_out"]
-    for part, many in (("situations", 40), ("held_out", 20)):
+    both = picks["situations"] + picks["held_out"] + picks["added"]
+    for part, many in (("situations", 40), ("held_out", 20), ("added", 12)):
         if len(picks[part]) != many:
             wrong.append(f"{part}: {len(picks[part])}, not {many}")
     for key in ("name", "signs"):
@@ -543,12 +574,14 @@ def by_hand(s):
         return next((c for want in wanted for c in offered if c == want or want == "do:" and c.startswith(want)), None)
 
     # A question or a repair that's left comes first, and a repair doesn't need an answer first.
-    if best := first_of("ask:light", "ask:at_home", "ask:home_seen", "do:"):
+    if best := first_of("ask:light", "ask:at_home", "ask:home_seen", "ask:join", "do:"):
         return best
     # A router that was restarted a moment ago gets its two minutes.
     if ends.get("restart_router") in ("not-yet", "unconfirmed") and (
         best := first_of("card:just_started", "card:router_starting")
     ):
+        return best
+    if best := first_of("ask:others", "ask:paid"):
         return best
     # Look properly, unless a repair has already shown that it's no slip.
     if "no-help" not in ends.values() and (best := first_of("check:full")):
@@ -580,22 +613,24 @@ BASELINES = [
 ]
 
 
-def sets(picks):
-    """The two sets with their numbers, without the situations in which nobody is asked."""
-    for title, part, mark in (("Situations 1-40", "situations", ""), ("HELD OUT H1-H20", "held_out", "H")):
+def sets(picks, added=False):
+    """The two sets with their numbers, without the situations in which nobody is asked. `added`: the third one too."""
+    both = [("Situations 1-40", "situations", ""), ("HELD OUT H1-H20", "held_out", "H")]
+    for title, part, mark in both + [("Added A1-A12", "added", "A")] * added:
         yield title, [(f"{mark}{n}", s) for n, s in enumerate(picks[part], 1) if s["choices"]]
 
 
 def picks_by_hand(picks):
-    """What the rule picks in all 60 situations, for the test of the Rust rule."""
-    lines = [json.dumps([s["name"], by_hand(s)], ensure_ascii=False) for s in picks["situations"] + picks["held_out"]]
+    """What the rule picks in all 72 situations, for the test of the Rust rule."""
+    every = [s for part in ("situations", "held_out", "added") for s in picks[part]]
+    lines = [json.dumps([s["name"], by_hand(s)], ensure_ascii=False) for s in every]
     return "[\n" + ",\n".join(lines) + "\n]\n"
 
 
 def rules():
     """What needs no model."""
     picks, _ = load()
-    for title, numbered in sets(picks):
+    for title, numbered in sets(picks, added=True):
         lines = [f"{len(numbered)} are asked. In the others the rules are sure, or only `none` is left"]
         lines.append(f"Choices, on average: {mean([len(s['choices']) for _, s in numbered]):.1f}")
         for name, pick in BASELINES:
@@ -883,7 +918,7 @@ def main():
         return 0
     if args.show:
         picks, cards = load()
-        s = next((s for _, numbered in sets(picks) for number, s in numbered if number == args.show), None)
+        s = next((s for _, numbered in sets(picks, added=True) for number, s in numbered if number == args.show), None)
         if not s:
             sys.exit("There's no such situation, or nobody is asked in it")
         for way in WAYS:
