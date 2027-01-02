@@ -2883,6 +2883,18 @@ pub mod lan {
         notes
     }
 
+    /// Names that come with the free programs in cheap routers. Thousands of routers have them, so they tell nothing.
+    fn is_everyones(udn: &str) -> bool {
+        const SHIPPED: [&str; 4] = [
+            "12342409-1234-1234-5678-ee1234cc5678",
+            "fc4ec57e-b051-11db-88f8-0060085db3f6",
+            "75802409-bccb-40e7-8e6c-fa095ecce13e",
+            "00000000-0000-0000-0000-000000000000",
+        ];
+        let udn = udn.trim().to_lowercase();
+        SHIPPED.contains(&udn.strip_prefix("uuid:").unwrap_or(&udn))
+    }
+
     /// The first 16 hex digits of the SHA-256.
     fn short_hash(text: &str) -> String {
         use sha2::{Digest, Sha256};
@@ -2910,7 +2922,7 @@ pub mod lan {
                 "model_name": field("modelName").map(|name| super::router::clean(&name)),
                 "model_number": field("modelNumber").map(|number| super::router::clean(&number)),
                 // The name itself can hold the hardware address.
-                "udn_hash": field("UDN").map(|udn| short_hash(&udn)),
+                "udn_hash": field("UDN").filter(|udn| !is_everyones(udn)).map(|udn| short_hash(&udn)),
             }))
         };
         let devices: Vec<Value> = parallel_map(&locations, 8, describe).into_iter().flatten().collect();

@@ -605,6 +605,7 @@ const EVENTS = {
     state = e;
     told = -Infinity;
     lang = e.settings && e.settings.lang === "ar" ? "ar" : "en";
+    savedLogin();
     if (forgot && !(e.router_check && e.router_check.saved)) {
       toast(t("rs_forgotten"));
       forgot = false;
@@ -1753,6 +1754,10 @@ function notes() {
   if (news) {
     all.unshift(el("div", { class: "note", "data-k": "news" }, sign("weak"), el("div", {}, el("p", {}, say(news)))));
   }
+  const same = homeQuestion();
+  if (same) {
+    all.push(same);
+  }
   if (state && state.notice) {
     all.unshift(el("div", { class: "note" }, sign("weak"), el("div", {}, el("p", {}, say(state.notice)), link(t("close"), () => send({ do: "close_notice" })))));
   }
@@ -1906,6 +1911,7 @@ function live() {
 function deviceFacts(d) {
   const kind = kindOf(d), known = kind || d.name, facts = [["name", d.name], ["address", d.ip], ["maker", d.vendor], ["hardware", d.mac], ["ports", (d.ports || []).join(", ")]].filter(([, v]) => v);
   return [para(d.this ? t("me_text") : d.router ? t("router_text") : known ? t("known_text") : t("stranger_text")), d.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
+    !d.this && d.ip && second(t(loginAt(d.ip) ? "pw_device_open" : "pw_device_add"), () => { sheet = null; openLogin(loginAt(d.ip) || null, { device: d.ip, name: d.router ? "" : tidy(d.name, 40) || "" }); }, { k: "device-login" }),
     facts.length > 0 && fold(t("technical"), "device", el("dl", {}, facts.flatMap(([k, v]) => [el("dt", {}, t(k)), el("dd", {}, el("bdi", {}, tidy(v, 200)))])))];
 }
 const devicePanel = (d) => [head(el("bdi", {}, nameOf(d))), ...deviceFacts(d)];
@@ -2045,7 +2051,7 @@ const PAGES = {
       : !devices.length ? inner(big(t("check"), check, { disabled: isBusy() })) : null;
     return [el("div", { id: "devices" }, heading(few ? t("building_empty") : t("building")), para(few ? t("building_empty_text") : t("building_text")(devices.length), "soft"), front,
       devices.length > 0 && el("ul", { class: "windows" }, shown.map((d) => el("li", {}, el("button", { "data-k": `device-${d.ip}`, click: () => showSheet({ name: "device", device: d }) }, windowOf(d), el("b", {}, el("bdi", {}, nameOf(d)))))),
-        shown.length < devices.length && el("li", {}, el("button", { class: "text", click: () => { manyDevices = true; draw(); } }, t("more_devices")(devices.length - shown.length)))))];
+        shown.length < devices.length && el("li", {}, el("button", { class: "text", click: () => { manyDevices = true; draw(); } }, t("more_devices")(devices.length - shown.length))))), homeRouters()];
   },
   more() {
     if (!state) {
@@ -2063,6 +2069,7 @@ const PAGES = {
       el("ul", { class: "rows", style: "margin-top:.5rem" }, el("li", {}, row(pic("p-diary", "pic"), t("history"), t("history_text"), () => go("history"), "history")),
         state.report && el("li", {}, row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share")),
         knowsRouters() && el("li", {}, row(pic("d-router", "pic"), t("rk"), t("rk_why"), () => go("routers"), "routers")),
+        el("li", {}, row(pic("p-lock", "pic"), t("pw"), t("pw_why"), () => go("passwords"), "passwords")),
         el("li", {}, row(pic("d-router", "pic"), t("rc"), t("rc_why"), () => go("router"), "router")),
         state.help && el("li", {}, row(pic("p-learn", "pic"), t("help"), t("help_why"), () => { go("help"); send({ do: "show" }); }, "help")), modelRow()),
       (permission("nearby", "", "") || permission("wifi_name", "", "")) && el("h2", {}, t("permissions")),
@@ -2232,6 +2239,84 @@ const SHEETS = {
     return [el("div", { class: "row" }, pic(known ? `d-${kind || "other"}` : "d-other", "pic"), el("div", {}, heading(el("bdi", {}, nameOf(d))))), ...deviceFacts(d), link(t("close"), goBack)];
   },
 };
+
+/* ---- Passwords of every router and device, and which routers belong to this home ---- */
+Object.assign(WORDS.en, { pw: "Passwords", pw_why: "For your router and every other device you sign in to", pw_text: "They are kept locked on this phone and never leave it. If a device gets another address, the app finds it again at its next check.",
+  pw_none: "No password is saved yet.", pw_add: "Add a password", pw_new: "A new password", pw_here: "your router now", pw_follows: "The app knows this device again, even with another address.", pw_fixed: "This device doesn't say who it is. If its address changes, change it here too.",
+  pw_name: "What is it? (for example: Router upstairs)", pw_device: "Address", pw_user: "User name (if it has one)", pw_word: "Password", pw_word_old: "Password (leave it empty to keep the saved one)", pw_save: "Save", pw_remove: "Delete this login", pw_look: "Show the password", pw_saved: "Saved", pw_gone: "Deleted", pw_broken: "The saved passwords can't be opened right now.",
+  pw_device_add: "Save its password", pw_device_open: "Its saved password", same_q: (here, home) => [iso(here), " and ", iso(home), ": are they in the same home?"], same_why: "Many homes have several routers. Then the app keeps them together.", same_yes: "Yes, same home", same_no: "No",
+  also: "Routers in this home", also_here: "you're connected here", also_leave: "Not in this home" });
+Object.assign(WORDS.ar, { pw: "كلمات المرور", pw_why: "للراوتر ولكل جهاز آخر تدخل إليه", pw_text: "تُحفظ مقفلة على هذا الهاتف ولا تخرج منه أبداً. إذا حصل جهاز على عنوان آخر، يجده التطبيق من جديد في الفحص التالي.",
+  pw_none: "لا توجد كلمة مرور محفوظة بعد.", pw_add: "أضف كلمة مرور", pw_new: "كلمة مرور جديدة", pw_here: "الراوتر الحالي", pw_follows: "يعرف التطبيق هذا الجهاز من جديد حتى لو تغيّر عنوانه.", pw_fixed: "هذا الجهاز لا يعرّف بنفسه. إذا تغيّر عنوانه، فغيّره هنا أيضاً.",
+  pw_name: "ما هو؟ (مثلاً: راوتر الطابق العلوي)", pw_device: "العنوان", pw_user: "اسم المستخدم (إن وجد)", pw_word: "كلمة المرور", pw_word_old: "كلمة المرور (اتركها فارغة لإبقاء المحفوظة)", pw_save: "حفظ", pw_remove: "احذف هذا الدخول", pw_look: "أظهر كلمة المرور", pw_saved: "تم الحفظ", pw_gone: "تم الحذف", pw_broken: "لا يمكن فتح كلمات المرور المحفوظة الآن.",
+  pw_device_add: "احفظ كلمة مروره", pw_device_open: "كلمة مروره المحفوظة", same_q: (here, home) => [iso(here), " و", iso(home), ": هل هما في المنزل نفسه؟"], same_why: "في بيوت كثيرة أكثر من راوتر. عندها يجمعها التطبيق معاً.", same_yes: "نعم، المنزل نفسه", same_no: "لا",
+  also: "أجهزة الراوتر في هذا المنزل", also_here: "أنت متصل هنا", also_leave: "ليس في هذا المنزل" });
+const iso = (text) => el("bdi", {}, tidy(text, 32));
+const logins = () => (state && Array.isArray(state.logins) ? state.logins : []);
+const loginAt = (ip) => logins().find((l) => l.device === ip);
+/** Opens a saved login, or an empty one for a device. Its fields are made once, so that drawing again never touches what is typed. */
+function openLogin(saved, more = {}) {
+  const plain = { class: "field", autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false", enterkeyhint: "next" }, its = saved || more;
+  const field = (k, type, label, options = {}) => { const input = el("input", { ...plain, type, id: `pw-${k}`, "data-k": `pw-${k}`, ...options }); input.value = its[k] || ""; return [el("label", { for: `pw-${k}` }, label), input]; };
+  const fields = { name: field("name", "text", t("pw_name"), { dir: "auto", maxlength: 40 }), device: field("device", "text", t("pw_device"), { dir: "ltr", maxlength: 15, inputmode: "decimal" }),
+    username: field("username", "text", t("pw_user"), { dir: "ltr", maxlength: 200 }), password: field("password", "password", t(saved ? "pw_word_old" : "pw_word"), { dir: "ltr", maxlength: 200 }) };
+  go("password", { id: saved ? saved.id : null, fields });
+}
+let saving = null; // What the engine was asked for, until its next state.
+function saveLogin({ id, fields }) {
+  const value = (k) => fields[k][1].value, before = errors.length;
+  saving = { word: "pw_saved", before };
+  errors = [];
+  send({ do: "save_login", ...(id ? { id } : {}), device: value("device").trim(), name: value("name").trim(), username: value("username").trim(), password: value("password") });
+}
+/** The state after a change: back to the list, unless something was wrong. */
+function savedLogin() {
+  const word = saving && saving.word;
+  saving = null;
+  if (word && !errors.length) {
+    toast(t(word));
+    if (pages.length && pages[pages.length - 1].name === "password") { goBack(); }
+  }
+}
+Object.assign(EVENTS, { password(e) {
+  const top = pages[pages.length - 1];
+  if (top && top.name === "password" && top.id === e.id) {
+    const field = top.fields.password[1];
+    [field.type, field.value] = ["text", e.password];
+  }
+} });
+document.addEventListener("visibilitychange", () => { // The picture of the app in the phone's list of apps.
+  const top = pages[pages.length - 1];
+  if (document.hidden && top && top.name === "password") { top.fields.password[1].type = "password"; }
+});
+Object.assign(PAGES, {
+  passwords() {
+    const all = logins(), broken = state && state.logins && state.logins.error;
+    return [topbar(), inner(heading(t("pw")), ...notes(), para(t("pw_text")), broken ? para(t("pw_broken")) : !all.length && para(t("pw_none"), "soft"),
+      all.length > 0 && el("ul", { class: "rows" }, all.map((l) => el("li", {}, row(pic(l.router ? "d-router" : "d-other", "pic"), l.name ? iso(l.name) : l.router ? t("router") : iso(l.device), [el("bdi", {}, l.device), l.here && ` · ${t("pw_here")}`], () => openLogin(l), `login-${l.id}`)))),
+      big(t("pw_add"), () => openLogin(null, { device: loginAt(state && state.map && state.map.router) ? "" : (state && state.map && state.map.router) || "" }), { k: "pw-add" }))];
+  },
+  password(top) {
+    const { id, fields } = top, its = id && logins().find((l) => l.id === id);
+    if (id && !its && !saving) {
+      return gone();
+    }
+    return [topbar(), inner(heading(its ? (its.name ? iso(its.name) : t("pw_word")) : t("pw_new")), ...notes(), ...Object.values(fields).flat(), its && second(t("pw_look"), () => send({ do: "show_login", id }), { k: "pw-look" }),
+      big(t("pw_save"), () => saveLogin(top), { k: "pw-save" }), its && para(t(its.follows ? "pw_follows" : "pw_fixed"), "soft"),
+      its && second(t("pw_remove"), () => { saving = { word: "pw_gone" }; errors = []; send({ do: "remove_login", id }); }, { k: "pw-remove" }))];
+  },
+});
+/** Is this Wi-Fi a part of a home that the app knows? Only asked if it isn't sure by itself. */
+function homeQuestion() {
+  const ask = state && state.home && state.home.ask;
+  return ask && !isBusy() && el("div", { class: "note", "data-k": "same-home" }, sign("unknown"), el("div", {}, el("p", {}, t("same_q")(ask.here, ask.home)), para(t("same_why"), "soft"),
+    el("div", { class: "pair" }, second(t("same_yes"), () => send({ do: "home", same: true }), { k: "same-yes" }), second(t("same_no"), () => send({ do: "home", same: false }), { k: "same-no" }))));
+}
+function homeRouters() {
+  const all = (state && state.home && state.home.routers) || [];
+  return all.length > 1 && !isOld() && inner(el("h2", {}, t("also")), el("ul", { class: "rows" }, all.map((r) => el("li", { class: "row" }, pic("d-router", "pic"), el("div", {}, el("b", {}, iso(r.wifi || r.name || r.ip)), el("small", {}, el("bdi", {}, [r.name, r.ip].filter(Boolean).join(" · "))), r.here && el("small", {}, t("also_here")),
+    !r.here && link(t("also_leave"), () => send({ do: "home", leave: r.place })))))));
+}
 
 /* ---- Helping others (A7): what helped, and whether it may be sent. The rows of a case come from the engine, so nothing is sent that isn't here. ---- */
 Object.assign(WORDS.en, { help: "Help the app learn", help_why: "What you share with us, if you want to",

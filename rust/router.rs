@@ -3655,7 +3655,11 @@ pub fn key(gateway: &str, router: &Value) -> String {
 /// router doesn't always tell it. Enough for the limits, but not for a password.
 pub fn is_same(a: &str, b: &str) -> bool {
     let (a, b): (Vec<&str>, Vec<&str>) = (a.split('|').collect(), b.split('|').collect());
-    a.len() == 4 && b.len() == 4 && a[..3] == b[..3] && (a[3] == b[3] || a[3] == "-" || b[3] == "-")
+    if a.len() != 4 || b.len() != 4 || a[1..3] != b[1..3] {
+        return false;
+    }
+    // With its number it's the same one also after it got another address.
+    if a[3] != "-" && b[3] != "-" { a[3] == b[3] } else { a[0] == b[0] }
 }
 
 /// Whether this key can tell the router from every other one of its model.
@@ -4861,9 +4865,15 @@ mod tests {
             assert!(!is_surely(&known, other) && !is_surely(other, &known), "{other}");
         }
         assert!(!is_surely(&nameless, &nameless), "two of the same model look like that");
-        for other in
-            [with("id", json!("f")), with("model", Value::Null), with("model", json!("a|b")), key("10.0.0.1", &router)]
-        {
+        assert!(is_surely(&known, &key("10.0.0.1", &router)), "it got another address");
+        let mut nameless_one = router.clone();
+        nameless_one["id"] = Value::Null;
+        for other in [
+            with("id", json!("f")),
+            with("model", Value::Null),
+            with("model", json!("a|b")),
+            key("10.0.0.1", &nameless_one),
+        ] {
             assert!(other.matches('|').count() == 3 && !is_same(&known, &other) && !is_same(&other, &known), "{other}");
         }
         assert!(!is_same("", "") && name(&Value::Null).is_empty() && !asks_name(&Value::Null));

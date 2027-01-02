@@ -837,6 +837,48 @@ const TESTS = {
     await p.waitForSelector("#panel >> text=Huawei HG8245W5");
     return p;
   },
+  async "passwords: saved, looked at, changed and deleted"() {
+    const p = await open({ scenario: "good", checked: true });
+    await p.click("nav button:last-child");
+    await p.key("passwords");
+    await p.says("Passwords");
+    await p.waitForSelector("text=No password is saved yet");
+    await p.key("big-pw-add");
+    assert.equal(await p.inputValue("#pw-device"), "192.168.1.1", "the router is the first one that somebody needs");
+    await p.fill("#pw-device", "8.8.8.8");
+    await p.fill("#pw-password", "geheim ");
+    await p.key("big-pw-save");
+    await p.waitForSelector("text=That isn't the address of a device at home");
+    assert.equal(await p.inputValue("#pw-password"), "geheim ", "what was typed is still there");
+    await p.fill("#pw-device", "192.168.1.1");
+    await p.fill("#pw-name", "Upstairs");
+    await p.key("big-pw-save");
+    await p.says("Passwords");
+    await p.waitForSelector("text=your router now");
+    assert(!(await p.evaluate(() => JSON.stringify(state) + document.body.innerHTML)).includes("geheim"), "nowhere on the page");
+    await p.click("[data-k^=login-]");
+    await p.says("Upstairs");
+    await p.waitForSelector("text=even with another address");
+    assert.equal(await p.inputValue("#pw-password"), "");
+    await p.key("second-pw-look");
+    await p.waitForFunction(() => document.querySelector("#pw-password").value === "geheim ");
+    await p.key("second-pw-remove");
+    await p.waitForSelector("text=No password is saved yet");
+    return p;
+  },
+  async "the same home: asked once, and its routers stand together"() {
+    const here = { place: "upstairs", wifi: "Upstairs", ip: "192.168.1.1", name: "TP-Link Archer C6", here: true };
+    const p = await open({ scenario: "good", checked: true, home: { ask: { here: "Upstairs", home: "Ahmed Home" }, routers: [here] } });
+    await p.waitForSelector("text=are they in the same home?");
+    await p.key("second-same-yes");
+    await p.waitForFunction(() => !document.querySelector("[data-k=same-home]"));
+    await p.click("nav button:nth-child(2)");
+    await p.waitForSelector("text=Routers in this home");
+    await p.waitForSelector("text=Ahmed Home");
+    await p.click("text=Not in this home");
+    await p.waitForFunction(() => !document.body.innerText.includes("Routers in this home"));
+    return p;
+  },
   async "a small thing in the router is repaired with its button"() {
     const p = await open({ scenario: "small", checked: true, speed: 12 });
     await p.says("Everything works");

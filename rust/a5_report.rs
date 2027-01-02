@@ -1373,9 +1373,9 @@ pub fn describe_restart_end(reason: &str) -> Text {
             "لم يعد الراوتر للعمل بعد. انتظر دقيقتين. إذا بقيت أضواؤه مطفأة، افصله عن الكهرباء 30 ثانية.",
         ),
         "other_network" => t(
-            "It looks like the phone isn't on your Wi-Fi, so the app can't see whether it helped. Join it and check \
-             again.",
-            "يبدو أن الهاتف ليس على شبكتك، لذلك لا يعرف التطبيق إن أفاد ذلك. اتصل بها ثم افحص مرة أخرى.",
+            "It looks like the phone isn't on that router's Wi-Fi, so the app can't see whether it helped. Join it and \
+             check again.",
+            "يبدو أن الهاتف ليس على شبكة ذلك الراوتر، لذلك لا يعرف التطبيق إن أفاد ذلك. اتصل بها ثم افحص مرة أخرى.",
         ),
         "vpn_on" => t(
             "A VPN is on, so the app can't see whether it helped. Turn the VPN off and check again.",
@@ -2627,8 +2627,8 @@ pub fn describe_run_end(kind: &str, word: &str) -> Text {
         ),
         ("stopped", _) => t("You stopped the auto fix.", "أوقفت الإصلاح التلقائي."),
         (_, "other_network") => t(
-            "It looks like the phone isn't on your Wi-Fi any more, so the app stopped. Join it and check again.",
-            "يبدو أن الهاتف لم يعد على شبكتك، لذلك توقف التطبيق. اتصل بها ثم افحص مرة أخرى.",
+            "It looks like the phone isn't on that router's Wi-Fi any more, so the app stopped. Join it and check again.",
+            "يبدو أن الهاتف لم يعد على شبكة ذلك الراوتر، لذلك توقف التطبيق. اتصل بها ثم افحص مرة أخرى.",
         ),
         (_, "vpn_on") => t(
             "A VPN is on now, so the app can't see your router and stopped. Turn the VPN off and check again.",

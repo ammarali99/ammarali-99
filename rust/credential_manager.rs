@@ -36,7 +36,7 @@ pub const VERSION: &str = "0.3.0";
 
 pub const DEFAULT_FILE: &str = "credentials.vault";
 
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct Login {
     /// The device's address, such as 192.168.1.1.
     pub device: String,
@@ -45,6 +45,18 @@ pub struct Login {
     /// Which router this is for, more exactly than its address. Only on a phone.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub router: String,
+    /// What the person calls it, and how it's known again when it has another address: `upnp:` with its number or
+    /// `name:` with its own name. Only on a phone, like the next two.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub known_by: String,
+    /// The home it's in: names of devices are only certain there.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub home: String,
+    /// Any number, by which the page names this login.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
 }
 
 /// So that a password never ends up in a message by accident.
@@ -207,6 +219,15 @@ impl Vault {
         })
     }
 
+    pub fn all(&self) -> &[Login] {
+        &self.logins
+    }
+
+    /// Changes the list in one step. What `change` returns is returned.
+    pub fn edit<T>(&mut self, change: impl FnOnce(&mut Vec<Login>) -> T) -> Result<T, String> {
+        self.change(change)
+    }
+
     /// The login of a router. `is_its` knows its name in `Login::router`.
     pub fn of_router(&self, is_its: impl Fn(&str) -> bool) -> Option<&Login> {
         self.logins.iter().find(|l| !l.router.is_empty() && is_its(&l.router))
@@ -323,12 +344,7 @@ fn run(args: &Args) -> Result<(), String> {
         let mut password = String::new();
         std::io::stdin().read_line(&mut password).map_err(|e| e.to_string())?;
         let password = password.trim_end_matches(['\r', '\n']).to_string();
-        vault.set(Login {
-            device: device.clone(),
-            username: args.username.clone(),
-            password,
-            router: String::new(),
-        })?;
+        vault.set(Login { device: device.clone(), username: args.username.clone(), password, ..Login::default() })?;
         println!("Saved the login for {device}.");
     }
     if let Some(device) = &args.remove {
@@ -412,7 +428,7 @@ mod tests {
     use super::*;
 
     fn login(device: &str, password: &str) -> Login {
-        Login { device: device.into(), username: "admin".into(), password: password.into(), router: String::new() }
+        Login { device: device.into(), username: "admin".into(), password: password.into(), ..Login::default() }
     }
 
     #[test]

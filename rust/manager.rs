@@ -585,16 +585,24 @@ impl Manager {
     /// Keeps the login of this check's router, or removes it. Without any the files go too.
     fn save_router_login(&self, scan: &Value, login: Option<&router::Login>) -> Result<(), String> {
         let Some(key) = router_key(scan) else { return Ok(()) };
+        let earlier =
+            self.phone_vault().and_then(|vault| vault.of_router(|saved| router::is_same(saved, &key)).cloned());
         let login = login.map(|login| Login {
             device: scan["gateway"].as_str().unwrap_or_default().into(),
             username: login.username.clone(),
             password: login.password.clone(),
             router: key.clone(),
+            ..earlier.unwrap_or_default()
         });
         if login.is_none() && !Vault::exists(&self.vault_file()) {
             return Ok(());
         }
-        let mut vault = match self.vault() {
+        // Android may only be busy for a moment, and there can be more logins in it than this one.
+        let again = || {
+            std::thread::sleep(Duration::from_millis(300));
+            self.vault()
+        };
+        let mut vault = match self.vault().or_else(|_| again()).or_else(|_| again()) {
             Ok(vault) => vault,
             // It holds nothing that can't be typed again, so it makes room for the new one.
             Err(_) => {
@@ -608,6 +616,138 @@ impl Manager {
         vault.set_router(|saved| router::is_same(saved, &key), login)?;
         if vault.list().next().is_none() {
             Vault::erase(&self.vault_file())?;
+        }
+        Ok(())
+    }
+
+    /// The logins on a phone, for every router and every other device of the home. `password` only leaves the
+    /// vault for A3, and for the person who taps "Show".
+    fn logins_for_page(&self, scan: &Value) -> Value {
+        if !Vault::exists(&self.vault_file()) {
+            return json!([]);
+        }
+        let vault = match self.vault() {
+            Ok(vault) => vault,
+            Err(e) => return json!({"error": e}),
+        };
+        let key = router_key(scan);
+        let here = |login: &Login| key.as_ref().is_some_and(|key| router::is_surely(&login.router, key));
+        let follows = |login: &Login| router::has_id(&login.router) || !login.known_by.is_empty();
+        let one = |login: &Login| {
+            json!({"id": login_id(login), "name": login.name, "device": login.device, "username": login.username,
+                   "router": !login.router.is_empty(), "here": here(login), "follows": follows(login)})
+        };
+        json!(vault.all().iter().map(one).collect::<Vec<_>>())
+    }
+
+    /// Saves what the person typed for a device: a new login, or with `id` a change of that one. Without a
+    /// password the earlier one stays.
+    fn save_phone_login(&self, command: &Value) -> Done {
+        let word = |key: &str| command[key].as_str().unwrap_or_default().trim();
+        let wrong =
+            |en: &'static str, ar: &'static str, why: &str| Problem { plain: text(en, ar), technical: why.into() };
+        let ip = word("device").parse::<std::net::Ipv4Addr>().ok().filter(|ip| ip.is_private());
+        let Some(ip) = ip else {
+            return Err(wrong(
+                "That isn't the address of a device at home. It looks like 192.168.1.1.",
+                "هذا ليس عنوان جهاز في المنزل. يكون شكله مثل 192.168.1.1.",
+                "no private address",
+            ));
+        };
+        // A space at the end of a password may be meant.
+        let password = command["password"].as_str().unwrap_or_default();
+        let name: String = router::clean(word("name")).chars().take(40).collect();
+        if password.len() > 256 || word("username").len() > 256 {
+            return Err("the login is too long".to_string().into());
+        }
+        let cache = self.cache()?;
+        let scan = cache.scans(1)?.pop().map(|scan| scan.discovery).unwrap_or_default();
+        let home = place_of(&cache, &scan, &Value::Null, &[])?.unwrap_or_default();
+        let (router, known_by) = match router_key(&scan).filter(|_| scan["gateway"] == ip.to_string()) {
+            Some(key) => (key, String::new()),
+            None => (String::new(), sign_of(&scan, &ip.to_string()).unwrap_or_default()),
+        };
+        let id = command["id"].as_str();
+        let new_id = format!("{:016x}", getrandom::u64().map_err(|e| e.to_string())?);
+        let saved = self.vault()?.edit(|all| {
+            let earlier = match id {
+                Some(id) => Some(all.remove(all.iter().position(|login| login_id(login) == id)?)),
+                None => None,
+            };
+            let mut login = Login {
+                device: ip.to_string(),
+                username: word("username").into(),
+                password: password.into(),
+                router,
+                name,
+                known_by,
+                home,
+                id: new_id,
+            };
+            if let Some(earlier) = earlier {
+                if password.is_empty() {
+                    login.password = earlier.password;
+                }
+                // The phone may be somewhere else now.
+                if login.router.is_empty() && login.known_by.is_empty() && login.device == earlier.device {
+                    (login.router, login.known_by, login.home) = (earlier.router, earlier.known_by, earlier.home);
+                }
+            }
+            if login.password.is_empty() || all.len() >= LOGINS {
+                return None;
+            }
+            let same = |its: &Login| match (its.router.is_empty(), login.router.is_empty()) {
+                (false, false) => router::is_same(&its.router, &login.router),
+                (true, true) => its.device == login.device && its.home == login.home,
+                _ => false,
+            };
+            all.retain(|its| !same(its));
+            all.push(login);
+            Some(())
+        })?;
+        saved.ok_or_else(|| {
+            wrong("It needs a password too.", "تحتاج إلى كلمة مرور أيضاً.", "no password, no such login, or too many")
+        })
+    }
+
+    /// The commands "remove_login" and "show_login" on a phone.
+    fn one_login(&self, command: &Value, show: bool) -> Done {
+        let gone = || Problem::from("there's no such login any more".to_string());
+        let id = command["id"].as_str().ok_or_else(gone)?;
+        let mut vault = self.vault()?;
+        if show {
+            let login = vault.all().iter().find(|login| login_id(login) == id).ok_or_else(gone)?;
+            self.show(json!({"type": "password", "id": id, "password": login.password}));
+            return Ok(());
+        }
+        vault.edit(|all| all.retain(|login| login_id(login) != id))?;
+        if vault.all().is_empty() {
+            Vault::erase(&self.vault_file())?;
+        }
+        Ok(())
+    }
+
+    /// Devices get new addresses. A login whose device is surely known again gets the address that it has now.
+    fn follow_logins(&self, cache: &Cache, scan: &Value) -> Result<(), String> {
+        let Some(mut vault) = self.phone_vault().filter(|_| history::is_on_wifi(scan)) else { return Ok(()) };
+        let homes = cache.kept(HOMES)?.unwrap_or_default();
+        let home = place_in(&homes, scan, &Value::Null, &[]).unwrap_or_default();
+        let (key, gateway) = (router_key(scan), scan["gateway"].as_str().unwrap_or_default());
+        let id = scan["router"]["id"].as_str();
+        let now = |login: &Login| {
+            let mut login = login.clone();
+            let was_known = id.is_some_and(|id| login.known_by.strip_prefix(UPNP) == Some(id));
+            if let Some(key) = key.as_ref().filter(|key| router::is_surely(&login.router, key) || was_known) {
+                (login.device, login.router, login.known_by) = (gateway.into(), key.clone(), String::new());
+            } else if login.known_by.starts_with(UPNP) || homes::name(&homes, &login.home) == home {
+                if let Some(ip) = address_of(scan, &login.known_by) {
+                    login.device = ip;
+                }
+            }
+            login
+        };
+        if vault.all().iter().any(|login| now(login) != *login) {
+            vault.edit(|all| all.iter_mut().for_each(|login| *login = now(login)))?;
         }
         Ok(())
     }
@@ -738,6 +878,8 @@ impl Manager {
             // So that nobody is told to do it again.
             cache.write_answer(scan_id, a2_rules::RESTARTED, Some("yes"))?;
         }
+        self.aside(|| self.learn_home(&cache, &scan));
+        self.aside(|| self.follow_logins(&cache, &scan));
         self.aside(|| self.write_history(&cache, scan_id, &scan));
         self.aside(|| self.keep_answers(&cache, scan_id, restarted));
         self.aside(|| self.keep_look(&cache, scan_id, &scan));
@@ -779,6 +921,36 @@ impl Manager {
         }
         self.after_report(scan_id);
         Ok(())
+    }
+
+    /// `home` in the state. Null on a computer, and where the phone isn't at a home.
+    fn home_for_page(&self, cache: &Cache) -> Result<Value, String> {
+        let Some(scan) = cache.scans(1)?.pop().filter(|_| self.on_phone()) else { return Ok(Value::Null) };
+        Ok(homes::for_page(&cache.kept(HOMES)?.unwrap_or_default(), &scan.discovery))
+    }
+
+    /// Notes which home this network belongs to.
+    fn learn_home(&self, cache: &Cache, scan: &Value) -> Result<(), String> {
+        let Some(seen) = homes::seen(scan, &self.machine.now().to_rfc3339()).filter(|_| self.on_phone()) else {
+            return Ok(());
+        };
+        let mut all = cache.kept(HOMES)?.unwrap_or_default();
+        let joined = homes::learn(&mut all, &seen);
+        cache.keep(HOMES, &all)?;
+        joined.map_or(Ok(()), |(old, home)| one_home(cache, &old, &home))
+    }
+
+    /// The command "home": the answer to "Is this the same home?", or `leave`: this Wi-Fi isn't a part of it.
+    fn home_command(&self, command: &Value) -> Done {
+        let cache = self.cache()?;
+        let mut all = cache.kept(HOMES)?.unwrap_or_default();
+        let joined = match (&command["same"], command["leave"].as_str()) {
+            (Value::Bool(same), None) => homes::answer(&mut all, *same),
+            (Value::Null, Some(place)) if homes::leave(&mut all, place) => None,
+            _ => return Err(Problem::from("no such home".to_string())),
+        };
+        cache.keep(HOMES, &all)?;
+        Ok(joined.map_or(Ok(()), |(old, home)| one_home(&cache, &old, &home))?)
     }
 
     /// The small things in the router that the app does by itself (Ammar, 2027-01-02): only if the
@@ -1401,7 +1573,7 @@ impl Manager {
         let cache = self.cache()?;
         let checks: Vec<Value> =
             cache.scan_times(30)?.into_iter().map(|(id, at)| json!({"id": id, "at": at})).collect();
-        let (mut report, mut map, mut router_check) = (Value::Null, Value::Null, Value::Null);
+        let (mut report, mut map, mut router_check, mut latest) = (Value::Null, Value::Null, Value::Null, Value::Null);
         let os = self.machine.os();
         if let Some(scan) = cache.scans(1)?.pop() {
             // Missing if the app was closed in the middle of a check.
@@ -1447,6 +1619,7 @@ impl Manager {
                 first["advice"] = advice;
             }
             map = network_map(&scan.discovery);
+            latest = scan.discovery.clone();
             router_check = router::for_page(&scan.discovery, &self.app_name(), last_trouble(&cache, &scan.discovery)?);
             if router_check.is_object() {
                 router_check["saved"] = json!(self.has_router_login(&scan.discovery));
@@ -1462,7 +1635,7 @@ impl Manager {
         let text = json!({"en": text(Lang::En), "ar": text(Lang::Ar)});
         let phone = self.on_phone();
         let logins = if phone {
-            json!([]) // Only the router's, which `restart.saved` tells.
+            self.logins_for_page(&latest)
         } else {
             match self.vault() {
                 Ok(vault) => json!(vault.list().map(|(d, u)| json!({"device": d, "username": u})).collect::<Vec<_>>()),
@@ -1498,6 +1671,7 @@ impl Manager {
             "routers": self.aside(|| self.routers_for_page(&cache)),
             "run": self.aside(|| self.run_for_page(&cache)),
             "isp": self.aside(|| self.company_for_page(&cache)),
+            "home": self.aside(|| self.home_for_page(&cache)),
         }))
     }
 
@@ -1652,7 +1826,10 @@ impl Manager {
         let word = |key: &str| command[key].as_str().unwrap_or_default();
         let number = |key: &str| command[key].as_i64().ok_or_else(|| Problem::from(format!("{key} is missing")));
         match word("do") {
-            "restore" | "save_login" | "remove_login" if self.on_phone() => Err(Problem {
+            "save_login" if self.on_phone() => self.save_phone_login(command),
+            "remove_login" if self.on_phone() => self.one_login(command, false),
+            "show_login" if self.on_phone() => self.one_login(command, true),
+            "restore" if self.on_phone() => Err(Problem {
                 plain: text("This isn't possible on a phone.", "هذا غير ممكن على الهاتف."),
                 technical: format!("{} on a phone", word("do")),
             }),
@@ -1680,6 +1857,7 @@ impl Manager {
             "ai" if self.on_phone() => self.ai_command(command),
             "routers" if self.on_phone() => self.routers_command(command),
             "auto" if self.on_phone() => self.auto_fix(word("finding_id")),
+            "home" if self.on_phone() => self.home_command(command),
             "isp" if self.on_phone() => self.company_command(command),
             "close_notice" => {
                 *locked(&self.notice) = None;
@@ -1689,8 +1867,7 @@ impl Manager {
                 let word = |key: &str| word(key).trim().to_string();
                 // A space at the end of a password may be meant.
                 let password = command["password"].as_str().unwrap_or_default().to_string();
-                let login =
-                    Login { device: word("device"), username: word("username"), password, router: String::new() };
+                let login = Login { device: word("device"), username: word("username"), password, ..Login::default() };
                 Ok(self.vault()?.set(login)?)
             }
             "remove_login" => Ok(self.vault()?.remove(word("device")).map(drop)?),
@@ -2018,7 +2195,7 @@ impl Manager {
             return Ok(());
         }
         let (answers, usual) = (cache.answers(scan_id)?, usual_wifi(&cache, &scan)?);
-        let Some(place) = a2_rules::place(&scan.discovery, &answers, &usual) else { return Ok(()) };
+        let Some(place) = place_of(&cache, &scan.discovery, &answers, &usual)? else { return Ok(()) };
         let library = verdict["library"].as_u64().and_then(|n| u32::try_from(n).ok());
         let seen = a7_sync::cases::Seen {
             scan: scan_id,
@@ -2044,7 +2221,7 @@ impl Manager {
             return Ok(());
         }
         let usual = usual_wifi(&cache, &scan)?;
-        let Some(place) = a2_rules::place(&scan.discovery, &cache.answers(scan_id)?, &usual) else { return Ok(()) };
+        let Some(place) = place_of(&cache, &scan.discovery, &cache.answers(scan_id)?, &usual)? else { return Ok(()) };
         self.with_store(|store| a7_sync::cases::note_repair(store, &place, action, status.name()))
     }
 
@@ -2087,7 +2264,7 @@ impl Manager {
         let Some(scan) = cache.scans(1)?.pop() else { return Ok(false) };
         let Some(verdict) = cache.verdict(scan.id)? else { return Ok(false) };
         let usual = usual_wifi(cache, &scan)?;
-        let place = a2_rules::place(&scan.discovery, &cache.answers(scan.id)?, &usual);
+        let place = place_of(cache, &scan.discovery, &cache.answers(scan.id)?, &usual)?;
         let same = question["kind"] == "is_it_back" && place.is_some_and(|place| question["place"] == *place);
         Ok(!same || a7_sync::cases::NO_CASE.iter().any(|card| verdict["card"] == *card))
     }
@@ -2225,7 +2402,7 @@ impl Manager {
             return Ok(());
         }
         let usual = usual_wifi(&cache, &scan)?;
-        let Some(place) = a2_rules::place(&scan.discovery, &cache.answers(scan_id)?, &usual) else { return Ok(()) };
+        let Some(place) = place_of(&cache, &scan.discovery, &cache.answers(scan_id)?, &usual)? else { return Ok(()) };
         self.with_store(|store| a7_sync::cases::note_advice(store, &place, &advice))
     }
 
@@ -2238,7 +2415,7 @@ impl Manager {
         }
         let (answers, usual) = (cache.answers(scan.id)?, usual_wifi(cache, scan)?);
         let signs = a2_rules::signs_of(&scan.discovery, &answers, &usual);
-        let place = a2_rules::place(&scan.discovery, &answers, &usual);
+        let place = place_of(cache, &scan.discovery, &answers, &usual)?;
         let past = place.as_ref().map_or(Ok(Past::default()), |place| self.past_of(cache, scan, place, &usual))?;
 
         let its = |fix: &Fix| {
@@ -2328,11 +2505,12 @@ impl Manager {
         let run = self.latest_run(cache)?;
         let mut in_run: Vec<i64> = run["scans"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
         in_run.retain(|id| Some(*id) != run["scans"].as_array().and_then(|all| all.last()?.as_i64()));
+        let homes = cache.kept(HOMES)?.unwrap_or_default();
         for earlier in cache.scans(many as u32)?.into_iter().filter(|earlier| earlier.id < scan.id) {
             if !within(&earlier.scanned_at, &scan.scanned_at, SAME_FAULT) {
                 break;
             }
-            if a2_rules::place(&earlier.discovery, &cache.answers(earlier.id)?, usual).as_deref() != Some(place) {
+            if place_in(&homes, &earlier.discovery, &cache.answers(earlier.id)?, usual).as_deref() != Some(place) {
                 continue; // Another network says nothing about this one.
             }
             let Some(verdict) = cache.verdict(earlier.id)? else { break };
@@ -2364,7 +2542,8 @@ impl Manager {
         let Some((now, earlier)) = checks.split_first() else { return Ok(()) };
         cache.write_answer(scan_id, ROUTER_HISTORY, history::of_router(now, earlier))?;
 
-        let place = |scan: &Scan| a2_rules::place(&scan.discovery, &Value::Null, &[]);
+        let homes = cache.kept(HOMES)?.unwrap_or_default();
+        let place = |scan: &Scan| place_in(&homes, &scan.discovery, &Value::Null, &[]);
         let Some(here) = place(now) else { return Ok(()) };
         let today = |scan: &&Scan| within(&scan.scanned_at, &now.scanned_at, SAME_FAULT);
         let checks: Vec<&Scan> =
@@ -2386,8 +2565,8 @@ impl Manager {
         }
         let (now, then) = (cache.answers(scan_id)?, cache.answers(last.id)?);
         let usual = usual_wifi(cache, &scan)?;
-        let its = a2_rules::place(&scan.discovery, &now, &usual);
-        if its.is_none() || its != a2_rules::place(&last.discovery, &then, &usual) {
+        let its = place_of(cache, &scan.discovery, &now, &usual)?;
+        if its.is_none() || its != place_of(cache, &last.discovery, &then, &usual)? {
             return Ok(());
         }
         // The phone was somewhere else in between.
@@ -2496,6 +2675,257 @@ fn more_inside(told: &Value) -> Option<&'static str> {
     words.into_iter().find(|(is, _)| *is).map(|(_, word)| word)
 }
 
+/// Which Wi-Fi networks belong to one home. Houses have several routers, each with a network of its own, and all
+/// of them get the internet from one box. The phone moving from one to the other is still at home.
+///
+/// A6 keeps it as "homes": `{"homes": [home], "apart": [[place, place]], "ask": {"here", "home"} | null}`. A
+/// home is `{"name", "places", "routers", "ids", "things", "front", "public", "at"}`. A place is what
+/// `a2_rules::place` says, and the home's name is its first place.
+mod homes {
+    use super::a1_discovery::isp;
+    use super::{a2_rules, history, router};
+    use chrono::{DateTime, TimeDelta};
+    use serde_json::{Value, json};
+
+    const KEPT: usize = 12;
+    /// Of routers and of names of devices, in one home.
+    const MOST: usize = 20;
+    /// The phone joined the other Wi-Fi so soon after this one that it can't have gone far.
+    const NEXT_DOOR: TimeDelta = TimeDelta::minutes(5);
+    /// So long a public address says something.
+    const SAME_LINE: TimeDelta = TimeDelta::hours(24);
+
+    fn list(value: &Value) -> &[Value] {
+        value.as_array().map_or(&[], Vec::as_slice)
+    }
+
+    fn within(a: &Value, b: &Value, limit: TimeDelta) -> bool {
+        let at = |v: &Value| DateTime::parse_from_rfc3339(v.as_str()?).ok();
+        matches!((at(a), at(b)), (Some(a), Some(b)) if (a - b).abs() <= limit)
+    }
+
+    /// The home that this place belongs to, by its name. A place that isn't known is its own.
+    pub fn name(store: &Value, place: &str) -> String {
+        home_of(store, place).and_then(|home| home["name"].as_str()).unwrap_or(place).into()
+    }
+
+    pub fn home_of<'a>(store: &'a Value, place: &str) -> Option<&'a Value> {
+        list(&store["homes"]).iter().find(|home| list(&home["places"]).iter().any(|its| its == place))
+    }
+
+    /// What this check says about where the phone is. None if the place has no name of its own, such as
+    /// one that is only known by an address that a million routers have, and for another phone's hotspot.
+    pub fn seen(scan: &Value, at: &str) -> Option<Value> {
+        let name = scan["wifi_connection"]["ssid"].as_str().filter(|name| !name.is_empty());
+        let id = scan["router"]["id"].as_str();
+        let hotspot = scan["phone"]["metered"] == true || scan["gateway"] == "172.20.10.1";
+        if !history::is_on_wifi(scan) || hotspot || name.or(id).is_none() {
+            return None;
+        }
+        let place = a2_rules::place(scan, &Value::Null, &[])?;
+        let is_router = |d: &Value| {
+            let kind = d["device_type"].as_str().unwrap_or_default();
+            ["InternetGateway", "AccessPoint", "WFADevice"].iter().any(|k| kind.contains(k))
+        };
+        let (routers, things): (Vec<&Value>, Vec<&Value>) =
+            list(&scan["upnp_devices"]).iter().take(100).partition(|d| is_router(d));
+        let ids = |all: Vec<&Value>| all.into_iter().map(|d| d["udn_hash"].clone()).filter(Value::is_string).collect();
+        let (mut routers, things): (Vec<Value>, Vec<Value>) = (ids(routers), ids(things));
+        routers.extend(id.map(Value::from));
+        let public = [&scan["nat_type"]["public_ip"], &scan["upnp_gateway"]["external_ip"]]
+            .into_iter()
+            .find(|ip| ip.as_str().and_then(|ip| ip.parse().ok()).is_some_and(isp::is_public));
+        let named = |router: &Value| Some(router::name(router)).filter(|name| !name.is_empty());
+        let front = &scan["front_box"];
+        Some(json!({
+            "place": place, "ids": routers, "things": things, "public": public, "at": at,
+            "front": front["ip"].is_string().then(|| json!({"ip": front["ip"], "name": named(&front["router"])})),
+            "router": {"place": place, "wifi": name, "ip": scan["gateway"], "name": named(&scan["router"]), "id": id, "at": at},
+        }))
+    }
+
+    /// How sure it is that what was seen now is in this home: 2 is enough, 1 is worth a question.
+    fn strength(home: &Value, now: &Value) -> usize {
+        let both = |key: &str| list(&now[key]).iter().filter(|its| list(&home[key]).contains(its)).count();
+        if both("ids") > 0 {
+            return 2; // The same router is seen from both.
+        }
+        // One box is in front of the other: the second router is connected to the first.
+        let is_front = |front: &Value, routers: &[Value]| {
+            let is = |r: &Value| front["name"].is_string() && front["ip"] == r["ip"] && front["name"] == r["name"];
+            front.is_object() && routers.iter().any(is)
+        };
+        let signs = [
+            now["front"].is_object() && now["front"]["name"].is_string() && now["front"] == home["front"],
+            is_front(&now["front"], list(&home["routers"]))
+                || is_front(&home["front"], std::slice::from_ref(&now["router"])),
+            now["public"].is_string() && now["public"] == home["public"] && within(&home["at"], &now["at"], SAME_LINE),
+            within(&home["at"], &now["at"], NEXT_DOOR),
+        ];
+        both("things").min(2) + signs.into_iter().filter(|is| *is).count()
+    }
+
+    /// The newest first, each only once.
+    fn add(to: &mut Value, new: &[Value], same: impl Fn(&Value, &Value) -> bool) {
+        let old: Vec<Value> = list(to).iter().filter(|old| !new.iter().any(|new| same(old, new))).cloned().collect();
+        *to = new.iter().cloned().chain(old).take(MOST).collect();
+    }
+
+    fn same_router(a: &Value, b: &Value) -> bool {
+        // With its number it's the same one wherever it is now.
+        if a["id"].is_string() && b["id"].is_string() {
+            a["id"] == b["id"]
+        } else {
+            a["place"] == b["place"] && a["ip"] == b["ip"]
+        }
+    }
+
+    fn update(home: &mut Value, now: &Value) {
+        add(&mut home["places"], &[now["place"].clone()], |a, b| a == b);
+        for key in ["ids", "things"] {
+            add(&mut home[key], list(&now[key]), |a, b| a == b);
+        }
+        add(&mut home["routers"], std::slice::from_ref(&now["router"]), same_router);
+        for key in ["front", "public"] {
+            if !now[key].is_null() {
+                home[key] = now[key].clone();
+            }
+        }
+        home["at"] = now["at"].clone();
+    }
+
+    fn join(into: &mut Value, other: &Value) {
+        for key in ["places", "ids", "things"] {
+            add(&mut into[key], list(&other[key]), |a, b| a == b);
+        }
+        add(&mut into["routers"], list(&other["routers"]), same_router);
+    }
+
+    fn are_apart(store: &Value, a: &str, b: &Value) -> bool {
+        let pair = |one: &Value| {
+            let is = |place: &Value| *place == a || list(&b["places"]).contains(place);
+            list(one).len() == 2 && is(&one[0]) && is(&one[1]) && (one[0] == a || one[1] == a)
+        };
+        list(&store["apart"]).iter().any(pair)
+    }
+
+    /// Takes in what a check saw. If that shows that two homes are one, it returns the name that is no
+    /// longer used and the home's.
+    pub fn learn(store: &mut Value, now: &Value) -> Option<(String, String)> {
+        if !store.is_object() {
+            *store = json!({"homes": [], "apart": [], "ask": null});
+        }
+        store["ask"] = Value::Null;
+        let place = now["place"].as_str()?.to_string();
+        let mut homes = list(&store["homes"]).to_vec();
+        let own = homes.iter().position(|home| list(&home["places"]).iter().any(|its| *its == *place));
+        let is_new = own.is_none();
+        let mut own = own.map_or_else(
+            || json!({"name": place, "places": [], "routers": [], "ids": [], "things": []}),
+            |i| homes.remove(i),
+        );
+        let others = homes.iter().enumerate().filter(|(_, home)| !are_apart(store, &place, home));
+        let best =
+            others.map(|(i, home)| (strength(home, now), i)).max_by_key(|(sure, i)| (*sure, std::cmp::Reverse(*i)));
+        update(&mut own, now);
+        let joined = match best {
+            Some((2.., i)) => {
+                let mut home = homes.remove(i);
+                join(&mut home, &own);
+                update(&mut home, now);
+                let names = (text(&own["name"]), text(&home["name"]));
+                own = home;
+                Some(names)
+            }
+            // Asked when the phone comes to a place that it doesn't know yet, and until there's an answer.
+            Some((1, i)) if is_new || own["ask"] == homes[i]["name"] => {
+                own["ask"] = homes[i]["name"].clone();
+                store["ask"] = json!({"here": place, "home": homes[i]["name"]});
+                None
+            }
+            _ => None,
+        };
+        homes.insert(0, own);
+        homes.truncate(KEPT);
+        store["homes"] = json!(homes);
+        joined
+    }
+
+    fn text(value: &Value) -> String {
+        value.as_str().unwrap_or_default().into()
+    }
+
+    /// The person's answer to the question, or what they say about a place later.
+    pub fn answer(store: &mut Value, same: bool) -> Option<(String, String)> {
+        let ask = store["ask"].take();
+        let (here, home) = (ask["here"].as_str()?, ask["home"].as_str()?);
+        let mut homes = list(&store["homes"]).to_vec();
+        let at =
+            |homes: &[Value], place: &str| homes.iter().position(|h| list(&h["places"]).iter().any(|its| its == place));
+        if !same {
+            part(store, here, home);
+            return None;
+        }
+        let other = homes.remove(at(&homes, here)?);
+        let i = at(&homes, home)?;
+        join(&mut homes[i], &other);
+        homes[i]["at"] = other["at"].clone();
+        let names = (text(&other["name"]), text(&homes[i]["name"]));
+        store["homes"] = json!(homes);
+        Some(names)
+    }
+
+    fn part(store: &mut Value, a: &str, b: &str) {
+        let pair = json!([a, b]);
+        add(&mut store["apart"], &[pair], |a, b| a == b);
+        for home in store["homes"].as_array_mut().into_iter().flatten() {
+            home["ask"] = Value::Null;
+        }
+    }
+
+    /// The person says that this place isn't a part of the home it's in.
+    pub fn leave(store: &mut Value, place: &str) -> bool {
+        let Some(home) = home_of(store, place).filter(|home| list(&home["places"]).len() > 1) else { return false };
+        let others: Vec<String> = list(&home["places"]).iter().map(text).filter(|its| its != place).collect();
+        let name = home["name"].clone();
+        for other in &others {
+            part(store, place, other);
+        }
+        for home in store["homes"].as_array_mut().into_iter().flatten().filter(|home| home["name"] == name) {
+            for key in ["places", "routers"] {
+                let all = home[key].as_array_mut().into_iter();
+                all.for_each(|all| all.retain(|one| *one != place && one["place"] != place));
+            }
+            if name == place {
+                home["name"] = json!(others[0]);
+            }
+            // What was seen from there would bring them together again.
+            (home["ids"], home["things"]) = (json!([]), json!([]));
+        }
+        true
+    }
+
+    /// For the page: `{"ask": {"here", "home"} | null, "routers": [{"place", "wifi", "ip", "name", "here"}]}`.
+    pub fn for_page(store: &Value, scan: &Value) -> Value {
+        let Some(place) = a2_rules::place(scan, &Value::Null, &[]) else { return Value::Null };
+        let Some(home) = home_of(store, &place) else { return Value::Null };
+        let called = |place: &Value| {
+            let home = home_of(store, place.as_str().unwrap_or_default());
+            let its = home.and_then(|home| list(&home["routers"]).iter().find(|r| r["place"] == *place));
+            its.map(|r| r["wifi"].clone()).filter(Value::is_string).unwrap_or_else(|| place.clone())
+        };
+        let ask = Some(&store["ask"]).filter(|ask| ask["here"] == *place);
+        let routers = list(&home["routers"]).iter().map(|r| {
+            let here = r["place"] == *place && r["ip"] == scan["gateway"];
+            json!({"place": r["place"], "wifi": r["wifi"], "ip": r["ip"], "name": r["name"], "here": here})
+        });
+        json!({
+            "ask": ask.map(|ask| json!({"here": called(&ask["here"]), "home": called(&ask["home"])})),
+            "routers": routers.collect::<Vec<_>>(),
+        })
+    }
+}
+
 /// Signs that no single check can have. All lists are newest first.
 mod history {
     use super::a1_discovery::util::re;
@@ -2533,6 +2963,11 @@ mod history {
         let good: Vec<&&Scan> = earlier.iter().filter(|scan| name(scan) == Some(here) && works(scan)).collect();
         let usual: Vec<&Value> = good.iter().take(3).map(|scan| &scan.discovery["gateway"]).collect();
         // One check alone is no habit.
+        let its = |scan: &Scan| scan.discovery["router"]["id"].as_str().map(String::from);
+        let another = its(now).is_some_and(|id| good.iter().take(3).any(|scan| its(scan).is_some_and(|its| its != id)));
+        if another {
+            return None; // A second router of the home can have the same name.
+        }
         if usual.len() >= 2 && usual.iter().all(|at| *at == usual[0]) && now.discovery["gateway"] != *usual[0] {
             return Some("moved");
         }
@@ -2749,6 +3184,9 @@ fn is_elsewhere(home: &Value, scan: &Value) -> bool {
     let here = home_of(scan);
     let names = [home["ssid"].as_str(), here["ssid"].as_str()].map(|name| name.map(a2_rules::family));
     let differ = |key: &str| home[key].is_string() && here[key].is_string() && home[key] != here[key];
+    if home["id"].is_string() && home["id"] == here["id"] {
+        return false; // The same router, over an access point with another name or after it got another address.
+    }
     home["gateway"].is_string() && differ("gateway")
         || matches!(&names, [Some(a), Some(b)] if a != b)
         || differ("id")
@@ -3592,7 +4030,7 @@ impl Manager {
     fn company_place(&self, cache: &Cache, scan_id: i64) -> Result<Option<String>, String> {
         let Some(scan) = cache.scan(scan_id)? else { return Ok(None) };
         let (answers, usual) = (cache.answers(scan_id)?, usual_wifi(cache, &scan)?);
-        Ok(a2_rules::place(&scan.discovery, &answers, &usual).filter(|place| place != "mobile"))
+        Ok(place_of(cache, &scan.discovery, &answers, &usual)?.filter(|place| place != "mobile"))
     }
 
     /// What A5 needs for the ready message of this check.
@@ -3659,6 +4097,15 @@ fn company_name(entry: &Value) -> Option<(Value, &'static str)> {
         return typed.or_else(|| known(&said["id"])).map(|name| (name, "person"));
     }
     known(&entry["id"]).map(|name| (name, "address"))
+}
+
+/// Two homes turned out to be one: what the person said about the company goes with them.
+fn one_home(cache: &Cache, old: &str, home: &str) -> Result<(), String> {
+    let mut all = cache.kept("isp")?.filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let Some(entry) = all.as_object_mut().and_then(|all| all.remove(old)) else { return Ok(()) };
+    let its = &all[home];
+    let keep = if its["said"].is_null() && !entry["said"].is_null() || its.is_null() { entry } else { its.clone() };
+    keep_company(cache, &mut all, home.into(), keep)
 }
 
 /// Writes one network's entry into A6, and lets the oldest ones go.
@@ -4347,6 +4794,18 @@ fn off_wifi(scan: &Value) -> bool {
     phone["vpn"] != true && ["mobile", "none"].iter().any(|c| phone["checked"] == **c)
 }
 
+/// The name in A6 under which the networks of each home are kept.
+const HOMES: &str = "homes";
+
+/// The home that a check was about: every Wi-Fi of one house has the same name here.
+fn place_in(homes: &Value, scan: &Value, answers: &Value, usual: &[String]) -> Option<String> {
+    a2_rules::place(scan, answers, usual).map(|place| homes::name(homes, &place))
+}
+
+fn place_of(cache: &Cache, scan: &Value, answers: &Value, usual: &[String]) -> Result<Option<String>, String> {
+    Ok(place_in(&cache.kept(HOMES)?.unwrap_or_default(), scan, answers, usual))
+}
+
 /// The Wi-Fi that this phone was on before this check. Only needed when it isn't on one.
 fn usual_wifi(cache: &Cache, scan: &Scan) -> Result<Vec<String>, String> {
     if !off_wifi(&scan.discovery) {
@@ -4368,6 +4827,39 @@ fn can_remember(scan: &Value) -> bool {
 /// Why the last restart of this check's router didn't happen.
 fn last_trouble(cache: &Cache, scan: &Value) -> Result<Option<router::Trouble>, String> {
     router_key(scan).map_or(Ok(None), |key| a3_fix::last_trouble(cache, &key))
+}
+
+/// So many logins are kept on a phone.
+const LOGINS: usize = 60;
+const UPNP: &str = "upnp:";
+const NAME: &str = "name:";
+
+/// What the page calls a login. One from before they had a number is named by what it's for.
+fn login_id(login: &Login) -> String {
+    if login.id.is_empty() { format!("{}|{}", login.device, login.router) } else { login.id.clone() }
+}
+
+/// By what the device at this address can be known again: its number, or a name that nobody else has here.
+fn sign_of(scan: &Value, ip: &str) -> Option<String> {
+    let all = |key: &str| scan[key].as_array().into_iter().flatten().filter(|d| d["ip"] == ip);
+    let number = all("upnp_devices").find_map(|d| d["udn_hash"].as_str()).map(|id| format!("{UPNP}{id}"));
+    let name = || {
+        let name = all("devices").find_map(|d| d["hostname"].as_str())?;
+        Some(format!("{NAME}{name}")).filter(|_| !name.is_empty() && name.to_lowercase() != "unknown")
+    };
+    number.or_else(name).filter(|sign| address_of(scan, sign).is_some())
+}
+
+/// Where the device with this sign is now. None if it isn't here, or if more than one has it.
+fn address_of(scan: &Value, sign: &str) -> Option<String> {
+    let (list, key, is) = match (sign.strip_prefix(UPNP), sign.strip_prefix(NAME)) {
+        (Some(id), _) => ("upnp_devices", "udn_hash", id),
+        (_, Some(name)) => ("devices", "hostname", name),
+        _ => return None,
+    };
+    let its = scan[list].as_array()?.iter().filter(|d| d[key] == is).filter_map(|d| d["ip"].as_str());
+    let all: std::collections::BTreeSet<&str> = its.collect();
+    all.first().filter(|_| all.len() == 1).map(|ip| ip.to_string())
 }
 
 /// Which router this check saw. None if none was.
@@ -5137,13 +5629,15 @@ mod tests {
     impl Machine for HomePhone {
         fn scan(&self, skip: Skip, _: &dyn Fn(&'static str)) -> Value {
             self.0.is_slow();
-            let gateway = if self.0.elsewhere.load(Ordering::SeqCst) { "10.0.0.1" } else { "192.168.1.1" };
+            let elsewhere = self.0.elsewhere.load(Ordering::SeqCst);
+            let gateway = if elsewhere { "10.0.0.1" } else { "192.168.1.1" };
+            let id = self.0.id.lock().unwrap().map(|id| if elsewhere { "eeeeeeeeeeeeeeee" } else { id });
             let received = if self.0.is_starting() { 0 } else { 4 };
             // Like most routers it tells its model only over UPnP.
             let model = (!skip.upnp).then_some(*self.0.model.lock().unwrap());
             let router = json!({"brand": "TP-Link", "model": model, "firmware": null,
                                 "family": "tplink_gdpr", "kind": "pkcs1", "certain": true, "evidence": [],
-                                "supported": model.is_some(), "id": *self.0.id.lock().unwrap()});
+                                "supported": model.is_some(), "id": id});
             let works = self.0.has_internet();
             let mut scan = json!({"gateway": gateway, "gateway_latency": {"received": received}, "router": router,
                    "dns_servers": ["192.168.1.1"],
@@ -6531,10 +7025,10 @@ mod tests {
     #[test]
     fn ten_networks_keep_their_company() {
         let h = Street::new("places");
-        let wifi = |name: &str| json!({"wifi_connection": {"ssid": name}});
+        let wifi = |name: &str| json!({"wifi_connection": {"ssid": name}, "router": {"id": format!("{name:0>16}")}});
         h.check(EARTHLINK, wifi("first"));
         for i in 0..COMPANIES_KEPT - 1 {
-            h.check(ZAIN, wifi(&format!("street {i}")));
+            h.check(&format!("45.153.116.{}", 20 + i), wifi(&format!("street {i}")));
         }
         assert_eq!(h.check("", wifi("first"))["name"]["en"], "EarthLink");
         h.check(ZAIN, wifi("one more"));
@@ -6664,15 +7158,20 @@ mod tests {
             let its = &state["help"]["question"];
             (its["kind"].as_str().unwrap_or_default().to_string(), its["under"].clone())
         };
+        // Another network has another router, too.
+        let go_to = |name: &str, id: &'static str| {
+            *h.home.wifi.lock().unwrap() = name.into();
+            *h.home.id.lock().unwrap() = Some(id);
+        };
         h.check(false);
         h.later(21);
         assert_eq!(question(&h.m.state().unwrap()), ("is_it_back".into(), json!(false)), "it's about this fault");
-        *h.home.wifi.lock().unwrap() = "Office".into();
+        go_to("Office", "fedcba9876543210");
         assert_eq!(question(&h.check(true)), ("is_it_back".into(), json!(false)), "no fault here");
         assert_eq!(question(&h.check(false)), ("is_it_back".into(), json!(true)));
-        *h.home.wifi.lock().unwrap() = "MarkerWifi".into();
+        go_to("MarkerWifi", "0123456789abcdef");
         h.check(true);
-        *h.home.wifi.lock().unwrap() = "Office".into();
+        go_to("Office", "fedcba9876543210");
         assert_eq!(question(&h.check(false)), ("what_helped".into(), json!(true)));
         assert!(!h.m.state().unwrap()["help"].to_string().contains("MarkerWifi"), "the place stays in the engine");
         h.end();
@@ -7416,6 +7915,153 @@ mod tests {
         close(&folder, m);
     }
 
+    /// What a phone sees from each of the routers of one house.
+    fn from_router(ssid: &str, ip: &str, id: Option<&str>, more: Value) -> Value {
+        let mut scan = json!({
+            "gateway": ip, "wifi_connection": {"ssid": ssid}, "internet": {"reachable": true},
+            "phone": {"checked": "wifi", "vpn": false, "metered": false},
+            "router": {"brand": "Tenda", "maker": "Tenda", "model": "AC10", "family": "tenda_ac", "id": id, "certain": true},
+        });
+        scan.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        scan
+    }
+
+    #[test]
+    fn every_router_of_a_house_is_the_same_home() {
+        let box_in_front =
+            json!({"front_box": {"ip": "192.168.100.1", "router": {"maker": "Huawei", "model": "HG8245"}}});
+        let upstairs = |more| from_router("Upstairs", "192.168.5.1", Some("bbbbbbbbbbbbbbbb"), more);
+        let first = || from_router("Home", "192.168.0.1", Some("aaaaaaaaaaaaaaaa"), box_in_front.clone());
+        let after = |second: Value, minutes: i64| {
+            let (mut store, start) = (Value::Null, Utc::now());
+            let at = |m: i64| (start + chrono::Duration::minutes(m)).to_rfc3339();
+            assert!(homes::learn(&mut store, &homes::seen(&first(), &at(0)).unwrap()).is_none());
+            let joined = homes::learn(&mut store, &homes::seen(&second, &at(minutes)).unwrap());
+            (joined.is_some(), !store["ask"].is_null(), store)
+        };
+        let tv = |ids: &[&str]| json!({"upnp_devices": ids.iter().map(|id| json!({"udn_hash": id, "device_type": "TV"})).collect::<Vec<_>>()});
+        let access_point =
+            json!({"upnp_devices": [{"udn_hash": "aaaaaaaaaaaaaaaa", "device_type": "urn:x:InternetGatewayDevice:1"}]});
+        let behind = json!({"front_box": {"ip": "192.168.0.1", "router": {"brand": "Tenda", "maker": "Tenda", "model": "AC10"}}});
+        for (name, second, minutes, joined, asked) in [
+            ("the same box in front, a moment later", upstairs(box_in_front.clone()), 3, true, false),
+            ("the same box in front, a day later", upstairs(box_in_front.clone()), 1500, false, true),
+            ("it sees the first router too", upstairs(access_point), 1500, true, false),
+            ("it's connected to the first router", upstairs(behind), 2, true, false),
+            ("only a moment later", upstairs(json!({})), 3, false, true),
+            ("nothing tells", upstairs(json!({})), 600, false, false),
+            ("the same name", from_router("home-5G", "192.168.5.1", None, json!({})), 600, false, false),
+        ] {
+            let is = after(second, minutes);
+            assert_eq!((is.0, is.1), (joined, asked), "{name}: {}", is.2);
+            let one = homes::name(&is.2, "upstairs") == "home" || name == "the same name";
+            assert_eq!(one, joined || name == "the same name", "{name}");
+        }
+        // Two TVs that were also seen there.
+        let (mut store, now) = (Value::Null, Utc::now().to_rfc3339());
+        let old = "2026-01-01T10:00:00Z";
+        homes::learn(
+            &mut store,
+            &homes::seen(&from_router("Home", "192.168.0.1", None, tv(&["1", "2"])), old).unwrap(),
+        );
+        assert!(homes::learn(&mut store, &homes::seen(&upstairs(tv(&["2", "1"])), &now).unwrap()).is_some());
+
+        // The person's word. A no is never asked about again, and a place can leave its home.
+        let (_, _, mut store) = after(upstairs(json!({})), 3);
+        assert_eq!(homes::answer(&mut store, true), Some(("upstairs".into(), "home".into())));
+        let page = homes::for_page(&store, &upstairs(json!({})));
+        assert_eq!((&page["ask"], page["routers"].as_array().unwrap().len()), (&Value::Null, 2), "{page}");
+        assert!(homes::leave(&mut store, "upstairs") && homes::name(&store, "upstairs") == "upstairs");
+        let seen = homes::seen(&upstairs(box_in_front.clone()), &now).unwrap();
+        assert!(homes::learn(&mut store, &seen).is_none() && store["ask"].is_null(), "{store}");
+        let (_, _, mut store) = after(upstairs(json!({})), 3);
+        assert!(homes::answer(&mut store, false).is_none() && homes::answer(&mut store, true).is_none());
+        assert!(homes::learn(&mut store, &seen).is_none() && store["ask"].is_null(), "{store}");
+
+        // Nothing is learned where a place has no name of its own, or on another phone's hotspot.
+        let nameless = json!({"gateway": "192.168.1.1", "phone": {"checked": "wifi", "vpn": false}, "router": {}});
+        assert!(homes::seen(&nameless, &now).is_none());
+        let hotspot = json!({"phone": {"checked": "wifi", "vpn": false, "metered": true}});
+        assert!(homes::seen(&upstairs(hotspot), &now).is_none());
+    }
+
+    #[test]
+    fn logins_follow_their_devices() {
+        let (folder, home, m, events) = faulty("logins", quick_home(true), false, None);
+        home.internet.store(true, Ordering::SeqCst);
+        let (router, id) = ("aaaaaaaaaaaaaaaa", "cccccccccccccccc");
+        let see = |more: Value| {
+            *home.more.lock().unwrap() = more;
+            m.check(true, false).ok().unwrap();
+            m.state().unwrap()
+        };
+        let camera = |ip: &str| {
+            json!({"upnp_devices": [{"ip": ip, "udn_hash": id, "device_type": "Camera"}],
+                                       "devices": [{"ip": "192.168.0.30", "hostname": "printer"}]})
+        };
+        see(from_router("Home", "192.168.0.1", Some(router), camera("192.168.0.20")));
+        for (ip, name) in [
+            ("192.168.0.1", "Router"),
+            ("192.168.0.20", "Camera"),
+            ("192.168.0.30", "Printer"),
+            ("192.168.0.40", "Box"),
+        ] {
+            m.run(&json!({"do": "save_login", "device": ip, "name": name, "username": "admin", "password": SECRET}))
+                .ok()
+                .unwrap();
+        }
+        let state = see(from_router(
+            "Home",
+            "192.168.7.1",
+            Some(router),
+            json!({
+            "upnp_devices": [{"ip": "192.168.7.21", "udn_hash": id}], "devices": [{"ip": "192.168.7.31", "hostname": "printer"}]}),
+        ));
+        let at = |state: &Value| -> Vec<String> {
+            state["logins"].as_array().unwrap().iter().map(|l| l["device"].as_str().unwrap().into()).collect()
+        };
+        assert_eq!(at(&state), ["192.168.7.1", "192.168.7.21", "192.168.7.31", "192.168.0.40"], "{state}");
+        let its = |i: usize| state["logins"][i].clone();
+        assert_eq!(
+            (&its(0)["here"], &its(0)["follows"], &its(3)["follows"]),
+            (&json!(true), &json!(true), &json!(false))
+        );
+        assert!(!state.to_string().contains(SECRET), "a password is never in the state");
+
+        // In another home a device with the same name is another one.
+        let away = from_router(
+            "Friend",
+            "192.168.9.1",
+            None,
+            json!({"devices": [{"ip": "192.168.9.9", "hostname": "printer"}]}),
+        );
+        assert_eq!(at(&see(away))[2], "192.168.7.31");
+
+        drain(&events);
+        m.run(&json!({"do": "show_login", "id": its(1)["id"]})).ok().unwrap();
+        assert_eq!(wait_for(&events, "password")["password"], SECRET);
+        // Without a password the earlier one stays.
+        m.run(&json!({"do": "save_login", "id": its(1)["id"], "device": "192.168.7.21", "name": "Door", "username": "me"})).ok().unwrap();
+        let state = m.state().unwrap();
+        let door = state["logins"].as_array().unwrap().iter().find(|l| l["name"] == "Door").unwrap().clone();
+        assert_eq!((&door["username"], &door["follows"]), (&json!("me"), &json!(true)));
+        m.run(&json!({"do": "show_login", "id": door["id"]})).ok().unwrap();
+        assert_eq!(wait_for(&events, "password")["password"], SECRET);
+        for wrong in [
+            json!({"do": "save_login", "device": "8.8.8.8", "password": "x"}),
+            json!({"do": "save_login", "device": "192.168.0.50", "password": ""}),
+            json!({"do": "save_login", "device": "192.168.0.50", "password": "x", "id": "gone"}),
+            json!({"do": "show_login", "id": "gone"}),
+        ] {
+            assert!(m.run(&wrong).is_err(), "{wrong}");
+        }
+        for login in state["logins"].as_array().unwrap() {
+            m.run(&json!({"do": "remove_login", "id": login["id"]})).ok().unwrap();
+        }
+        assert!(m.state().unwrap()["logins"].as_array().unwrap().is_empty() && !Vault::exists(&m.vault_file()));
+        close(&folder, m);
+    }
+
     /// A problem that only the person has seen, such as another device that can't join: the app looks
     /// inside the router, and a check after it doesn't forget what the person said.
     #[test]
@@ -7732,7 +8378,7 @@ mod tests {
             let run = said.iter().rfind(|event| event["type"] == "run").unwrap()["run"].clone();
             holds_together(&run);
             assert_eq!(run["end"]["kind"], "cut_off", "{at}: {run}");
-            assert!(run["end"]["text"]["en"].as_str().unwrap().contains("isn't on your Wi-Fi"));
+            assert!(run["end"]["text"]["en"].as_str().unwrap().contains("isn't on that router's Wi-Fi"));
             close(&folder, m);
         }
     }

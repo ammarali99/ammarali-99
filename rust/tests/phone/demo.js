@@ -243,7 +243,7 @@
     type: "state", busy, admin: true, windows: false, notice: options.notice || null, platform: "android", version: "0.1.0", features: { restore: false, logins: false, auto_check: false, save: true, share: true }, settings: { ...settings }, now,
     report, report_text: report ? Object.fromEntries(["en", "ar"].map((l) => [l, `${report.headline[l]}\n${report.summary[l]}\n\n${report.problems.map((p) => `${p.title[l]}\n${p.meaning[l]}\n${p.steps.map((s, i) => `${i + 1}. ${s[l]}`).join("\n")}`).join("\n\n")}\n\n${iso("192.168.1.1")}`])) : { en: "", ar: "" },
     map: report && { local_ip: "192.168.1.5", router: report.facts.router, internet: report.facts.internet, wifi: phone.wifi, second_router: Boolean(story.front), front: story.front || null, devices: (story.devices || few).map((d) => ({ mac: null, router: false, this: false, ...d })) },
-    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: [], help: helpState(), ai: ai && { ...ai }, isp: ispState(),
+    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: logins.map(({ password, ...l }) => l), home: homes, help: helpState(), ai: ai && { ...ai }, isp: ispState(),
   });
   /** The internet company, in the words of manager.rs. options.isp: { address: the table's id, said: what the person said before }, or null: not a network at home. */
   const COMPANIES = [["earthlink", "EarthLink", "ايرثلنك"], ["zain", "Zain", "زين"], ["newroz", "Newroz Telecom", "Newroz Telecom"], ["jazeera", "Al-Jazeera Al-Arabiya", "الجزيرة العربية"], ["korek", "Korek Telecom", "كورك تيليكوم"]].map(([id, en, ar]) => ({ id, en, ar }));
@@ -412,7 +412,23 @@
     }
     return null;
   }
+  /** The saved logins, and what is known of the home. options.logins and options.home: as in the state, a login with its password. */
+  let logins = options.logins || [], homes = options.home || null;
+  const wrong = (en, ar) => { emit({ type: "error", text: T(en, ar), technical: "login" }); emit(state()); };
   const COMMANDS = {
+    save_login({ id, device, name, username, password }) {
+      const old = logins.find((l) => l.id === id);
+      if (!/^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.[\d.]+$/.test(device)) { return wrong("That isn't the address of a device at home.", "هذا ليس عنوان جهاز في المنزل."); }
+      if (!password && !old) { return wrong("It needs a password too.", "تحتاج إلى كلمة مرور أيضاً."); }
+      logins = [...logins.filter((l) => l !== old && l.device !== device), { id: `${device}-id`, device, name, username, password: password || old.password, router: device === "192.168.1.1", here: device === "192.168.1.1", follows: device === "192.168.1.1" }];
+      return emit(state());
+    },
+    remove_login({ id }) { logins = logins.filter((l) => l.id !== id); emit(state()); },
+    show_login({ id }) { emit({ type: "password", id, password: logins.find((l) => l.id === id).password }); emit(state()); },
+    home({ same, leave }) {
+      homes = { ask: null, routers: same ? [...homes.routers, { place: "home", wifi: homes.ask.home, ip: "192.168.0.1", name: "Tenda AC10", here: false }] : homes.routers.filter((r) => r.place !== leave) };
+      emit(state());
+    },
     show() { emit(state()); emit({ type: "phone", ...phone }); },
     check, fix, undo,
     tell({ scan_id, question, answer: given }) {
