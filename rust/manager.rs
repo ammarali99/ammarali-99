@@ -7532,7 +7532,10 @@ mod tests {
             for key in ["scan_id", "scanned_at", "created_at"] {
                 report.as_object_mut().unwrap().shift_remove(key);
             }
-            report["problems"][0]["verdict"]["message"] = Value::Null;
+            // The time of the check is in it.
+            for part in ["verdict", "advice"] {
+                assert!(report["problems"][0][part]["message"].take().is_object(), "{part}");
+            }
             report.to_string()
         };
         let normal = report(h.check(false));
