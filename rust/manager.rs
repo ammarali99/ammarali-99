@@ -4445,8 +4445,19 @@ fn network_map(scan: &Value) -> Value {
         "wifi": scan["wifi_connection"]["ssid"],
         // A router whose own internet address is private sits behind another one.
         "second_router": external.is_some_and(|ip| ip.is_private() || (ip.octets()[0] == 100 && ip.octets()[1] & 0xC0 == 64)),
+        "front": front_part(&scan["front_box"]),
         "devices": devices,
     })
+}
+
+/// The box in front of the router, for the picture. Null if there's none.
+fn front_part(found: &Value) -> Value {
+    if !found.is_object() {
+        return Value::Null;
+    }
+    let its = router::for_case(&found["router"]);
+    let name = [&its["brand"], &its["model"]].into_iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+    json!({"ip": found["ip"], "name": Some(name).filter(|name| !name.is_empty())})
 }
 
 // ---- The program: options and printing ----
@@ -4591,6 +4602,16 @@ mod tests {
 
     fn problem<'a>(state: &'a Value, rule: &str) -> &'a Value {
         state["report"]["problems"].as_array().unwrap().iter().find(|p| p["rule_id"] == rule).unwrap()
+    }
+
+    #[test]
+    fn the_map_shows_the_box_in_front_of_the_router() {
+        let front = |found: Value| network_map(&json!({"front_box": found}))["front"].clone();
+        assert!(front(Value::Null).is_null());
+        assert_eq!(front(json!({"ip": null, "router": null})), json!({"ip": null, "name": null}));
+        let its = json!({"brand": "Huawei", "model": "HG8245W5"});
+        assert_eq!(front(json!({"ip": "192.168.100.1", "router": its}))["ip"], "192.168.100.1");
+        assert!(front(json!({"ip": "192.168.100.1", "router": its}))["name"].as_str().unwrap().starts_with("Huawei"));
     }
 
     #[test]

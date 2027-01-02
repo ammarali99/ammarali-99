@@ -878,6 +878,11 @@ pub fn identify(gateway: Ipv4Addr, upnp: &Value) -> Value {
     look(Site { ip: gateway, port: 80, until: Instant::now() + TIME }, upnp)
 }
 
+/// The same for a box in front of the router. UPnP doesn't reach that far.
+pub fn identify_at(ip: Ipv4Addr, port: u16) -> Value {
+    look(Site { ip, port, until: Instant::now() + TIME }, &Value::Null)
+}
+
 /// Which router of this model it is: the number that A1 made from its UPnP name. Only
 /// from the part of it that is a router; TVs and boxes behind it have names too.
 fn id_in(its: &[&Value]) -> Option<String> {
@@ -3968,9 +3973,10 @@ pub fn in_network(scan: &Value) -> Vec<Known> {
         let name = [Some(maker), model].into_iter().flatten().collect::<Vec<_>>().join(" ");
         Some(Known { maker: maker.into(), model: model.map(plain_model), name })
     };
-    let its = for_case(&scan["router"]);
-    let mut all: Vec<Known> =
-        its["brand"].as_str().and_then(|maker| known(maker, its["model"].as_str())).into_iter().collect();
+    let mut all: Vec<Known> = Vec::new();
+    for its in [&scan["router"], &scan["front_box"]["router"]].map(for_case) {
+        all.extend(its["brand"].as_str().and_then(|maker| known(maker, its["model"].as_str())));
+    }
     for device in scan["upnp_devices"].as_array().into_iter().flatten().take(50) {
         let field = |key: &str| device[key].as_str().map(clean).unwrap_or_default();
         let kind = field("device_type");

@@ -828,6 +828,15 @@ const TESTS = {
     await p.says("Send the ready message");
     return p;
   },
+  async "the box in front of the router is a part of the picture"() {
+    const p = await open({ scenario: "boxed", checked: true });
+    await p.waitForSelector("#at-front >> text=Box in front");
+    await p.waitForTimeout(2500);
+    await p.click("#at-front");
+    await p.waitForSelector("#panel >> text=a fibre box or a second router");
+    await p.waitForSelector("#panel >> text=Huawei HG8245W5");
+    return p;
+  },
   async "a small thing in the router is repaired with its button"() {
     const p = await open({ scenario: "small", checked: true, speed: 12 });
     await p.says("Everything works");

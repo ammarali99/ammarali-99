@@ -12,7 +12,7 @@
 //! that A7_SERVER and A7_KEYS name when this starts. Without them there is none, as in an app without a server.
 
 use super::*;
-use router::{Again, ChangeEnd, Channel, Dns};
+use router::{Again, ChangeEnd, Channel, Dns, Turn};
 use std::io::{BufRead, Write};
 
 /// A router for the script and for the tests in phone.rs. What A1 finds in `facts.found.router` is what
@@ -158,6 +158,8 @@ pub mod driver {
                 json!({"old": {"Channel": from.to_string()}, "ours": {"Channel": to.to_string()}})
             }
             Job::Channel(Channel::Back { old, ours }) => json!({"old": old, "ours": ours}),
+            Job::Switch(Turn::Use(_)) => json!({"old": {"wpsEn": "1"}, "ours": {"wpsEn": "0"}}),
+            Job::Switch(Turn::Back { old, ours, .. }) => json!({"old": old, "ours": ours}),
             _ => Value::Null,
         };
         if !signed_in(&noted) {
@@ -177,9 +179,15 @@ pub mod driver {
             }
             Job::Channel(Channel::Use { .. }) => (ask(phone, "channel"), false),
             Job::Channel(Channel::Back { .. }) => (ask(phone, "channel_back"), true),
+            Job::Switch(Turn::Use(_)) => (ask(phone, "switch"), false),
+            Job::Switch(Turn::Back { .. }) => (ask(phone, "switch_back"), true),
         };
         trouble(&word)?;
-        let change = |end| if matches!(job, Job::Channel(_)) { Did::Channel(end) } else { Did::Dns(end) };
+        let change = |end| match job {
+            Job::Channel(_) => Did::Channel(end),
+            Job::Switch(_) => Did::Switch(end),
+            _ => Did::Dns(end),
+        };
         Ok(match word.as_str() {
             "line" => Did::Line(Again::Line),
             "restart" => Did::Line(Again::Restart),

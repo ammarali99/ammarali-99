@@ -398,6 +398,9 @@ fn pool_usage(scan: &Value) -> Findings {
 /// Passes on A1's own notes about answers from the router that can't be right
 /// (double NAT, impossible uptime), rather than judging them twice.
 fn upnp_notes(scan: &Value) -> Findings {
+    if scan["phone"].is_object() {
+        return vec![]; // The phone's picture shows the box in front of the router, and the rest helps nobody there.
+    }
     let mut router = object(&scan["upnp_gateway"]);
     let notes = router.as_object_mut().and_then(|r| r.shift_remove("notes")).unwrap_or_default();
     let notes = list(&notes).iter().enumerate().filter_map(|(i, note)| Some((i, note.as_str()?)));

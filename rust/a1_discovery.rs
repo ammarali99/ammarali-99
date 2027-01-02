@@ -5559,6 +5559,7 @@ pub mod phone {
         if router.is_some() && !skip.upnp {
             let (told, errors) = lan::upnp_gateway(router);
             (scan["upnp_gateway"], scan["upnp_errors"]) = (told, json!(errors));
+            scan["front_box"] = front_box(&scan["upnp_gateway"], router, 80);
         }
         // Also in a short check, but a silent one isn't asked.
         let awake = scan["gateway_latency"]["answers_tcp"] == true;
@@ -5566,6 +5567,19 @@ pub mod phone {
             scan["router"] = router::identify(ip, &scan["upnp_devices"]);
         }
         scan
+    }
+
+    /// The box that the router gets its internet from, if it has a private address there: a fibre box or a
+    /// second router. `{"ip", "router"}`, both null if it isn't found. It's only looked for where such a box
+    /// at home is: an internet company uses the other private addresses for its own network too.
+    pub(super) fn front_box(told: &Value, router: Option<Ipv4Addr>, port: u16) -> Value {
+        let outside = told["external_ip"].as_str().and_then(|ip| ip.trim().parse::<Ipv4Addr>().ok());
+        let Some(outside) = outside.filter(|ip| ip.is_private()) else { return Value::Null };
+        let [a, b, c, own] = outside.octets();
+        let here = router.is_some_and(|r| r.octets()[..3] == [a, b, c]);
+        let maybe = [1, 254].into_iter().filter(|last| *last != own).map(|last| Ipv4Addr::from([a, b, c, last]));
+        let found = if (a, b) == (192, 168) && !here { maybe.into_iter().find(|ip| answers_tcp(*ip)) } else { None };
+        json!({"ip": found, "router": found.map(|ip| router::identify_at(ip, port))})
     }
 
     fn latency(router: Ipv4Addr) -> Value {
@@ -5680,6 +5694,7 @@ pub mod phone {
             "dns_resolution": {"servers_tested": [], "any_working": null, "raw_working": null},
             "firewall_rules": [],
             "upnp_gateway": {},
+            "front_box": null,
             "upnp_errors": [],
             "vpn_interfaces": if facts["vpn"] == true { json!([{"name": "VPN"}]) } else { json!([]) },
             "routing_table": [],
@@ -6060,6 +6075,23 @@ pub mod phone {
             assert_eq!(judge(Value::Null, false, 204, false), (false, true), "1.1.1.1 is blocked, the rest works");
             assert_eq!(judge(json!(true), false, 204, false), (false, true));
             assert_eq!(judge(json!(false), false, 204, false), (false, false), "anybody could send this answer");
+        }
+
+        #[test]
+        fn a_box_in_front_of_the_router() {
+            let at = |ip: &str| front_box(&json!({"external_ip": ip}), Some(Ipv4Addr::new(192, 168, 0, 1)), 80);
+            let unseen = json!({"ip": null, "router": null});
+            for (outside, found) in [
+                ("93.184.216.34", &Value::Null),
+                ("100.64.3.2", &Value::Null), // That's the company's own.
+                ("0.0.0.0", &Value::Null),
+                ("", &Value::Null),
+                ("10.20.30.40", &unseen), // Maybe the company's: it isn't asked.
+                ("192.168.0.7", &unseen), // The phone can't tell it from its own network.
+            ] {
+                assert_eq!(&at(outside), found, "{outside}");
+            }
+            assert!(front_box(&json!({}), None, 80).is_null());
         }
 
         #[test]

@@ -344,6 +344,7 @@ dialog[open] { animation: rise .26s cubic-bezier(.2, .8, .3, 1); }
   <symbol id="d-camera" viewBox="0 0 24 24"><circle cx="12" cy="10" r="6.5"/><circle cx="12" cy="10" r="2.2"/><path d="M8 20.500h8M12 16.500v4"/></symbol>
   <symbol id="d-printer" viewBox="0 0 24 24"><path d="M7 8V3.500h10V8M7 16.500H5.500a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v4.500a2 2 0 0 1-2 2H17M7 13.500h10v7H7z"/></symbol>
   <symbol id="d-speaker" viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="11" height="19" rx="3"/><circle cx="12" cy="14.5" r="3.2"/><path d="M12 6.800h.01"/></symbol>
+  <symbol id="d-front" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="10" rx="2.5"/><path d="M8 11.500h.01M11 11.500h.01M14 11.500h.01M12 15v2.500a2.500 2.500 0 0 0 2.500 2.500H19"/></symbol>
   <symbol id="d-storage" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.500h.01M8 16.500h.01"/></symbol>
   <symbol id="d-other" viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="3.5"/><path d="M8.5 12h.01M12 12h.01M15.5 12h.01"/></symbol>
   <symbol id="i-done" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M7.2 12.400l3.3 3.3 6.4-7"/></symbol>
@@ -448,6 +449,7 @@ const WORDS = {
       company: { good: "The line from your place to the internet works.", weak: "The line works, but slowly.", bad: "No internet comes in here. If restarting the router doesn't help, call your internet company.", unclear: "The internet stops here. That isn't always the company's fault.", unknown: "This is the line from your place to the internet company. It's checked once your router answers." },
       internet: { good: "Websites open and answer.", weak: "Websites answer slowly.", bad: "The line works, but websites can't be found.", unknown: "This is everything outside: WhatsApp, YouTube, your bank. It can be checked once the line works." },
     },
+    front: "Box in front", front_text: "Your router gets its internet from this box: a fibre box or a second router. That's common and usually harmless. If the internet stops, switch this box off and on too.",
     w_meet: "Your network, in light", w_meet_text: "When your internet stops, one part turns red. Tap it, and the app fixes it or shows you what to do.",
     w_facts: ["It explains everything in plain words", "It asks before anything changes", "It works without internet too"], w_next: "Let's start",
     w_allow: "May the app look around your network?", w_start: "Start the first check", ask_soon: "Android asks you now",
@@ -530,6 +532,7 @@ const WORDS = {
       company: { good: "الخط من مكانك إلى الإنترنت يعمل.", weak: "الخط يعمل، لكنه بطيء.", bad: "لا يصل الإنترنت من هنا. إذا لم تنفع إعادة تشغيل الراوتر، فاتصل بشركة الإنترنت.", unclear: "يتوقف الإنترنت هنا، لكن الشركة ليست السبب دائماً.", unknown: "هذا هو الخط من مكانك إلى شركة الإنترنت. يُفحص عندما يستجيب الراوتر." },
       internet: { good: "المواقع تفتح وتستجيب.", weak: "المواقع تستجيب ببطء.", bad: "الخط يعمل، لكن لا يمكن العثور على المواقع.", unknown: "هذا كل ما في الخارج: واتساب ويوتيوب والبنك. يُفحص عندما يعمل الخط." },
     },
+    front: "جهاز قبل الراوتر", front_text: "يأخذ الراوتر الإنترنت من هذا الجهاز: جهاز فايبر أو راوتر ثانٍ. هذا شائع وغير ضار عادةً. إذا توقف الإنترنت، فأطفئ هذا الجهاز وشغّله أيضاً.",
     w_meet: "شبكتك، مرسومة بالضوء", w_meet_text: "عندما يتوقف الإنترنت عندك، يصبح جزء منها أحمر. اضغط عليه، فيصلحه التطبيق أو يريك ماذا تفعل.",
     w_facts: ["يشرح لك بكلمات بسيطة", "يسألك قبل أن يتغير أي شيء", "يعمل حتى بدون إنترنت"], w_next: "هيا نبدأ",
     w_allow: "هل تسمح للتطبيق أن ينظر حوله في شبكتك؟", w_start: "ابدأ أول فحص", ask_soon: "سيسألك أندرويد الآن",
@@ -1039,8 +1042,10 @@ function drawNav(name) {
 /* ---- The picture: the network, drawn in sparks on #cv ----
    scene() says what is true now, drawPicture() gives it to the names and the sparks, and frame() draws it, again and again. */
 const STAGES = ["computer", "devices", "wifi", "internet", "firewall", "router", "rules", "repairs"];
-const MAIN = ["phone", "router", "company", "internet"], LEAVES = ["leaf0", "leaf1", "leaf2", "leaf3", "leaf4"], ALL = [...MAIN, ...LEAVES];
-const ICONS = { phone: "d-phone", router: "d-router", company: "p-company", internet: "p-internet" };
+const MAIN = ["phone", "router", "company", "internet"], LEAVES = ["leaf0", "leaf1", "leaf2", "leaf3", "leaf4"], ALL = [...MAIN, "front", ...LEAVES];
+/** The box that the router gets its internet from, if there is one: a fibre box or a second router. */
+const front = () => (state && state.map && !onMobile() && !isOld() && state.map.front) || null;
+const ICONS = { phone: "d-phone", router: "d-router", company: "p-company", internet: "p-internet", front: "d-front" };
 const toggle = (node, name, on) => node.classList.toggle(name, on);
 /** The part that stands for each place on the way. */
 const PART = { phone: "phone", link: "router", router: "router", internet: "company", websites: "internet" };
@@ -1085,7 +1090,8 @@ function scene() {
   const value = { good: fine ? "won" : "ok", weak: fine ? "won" : "weak", bad: "bad", left_out: mobile ? "gone" : "off" };
   const at = Object.fromEntries(MAIN.map((id) => [id, value[known[id]] || "off"]));
   // A cross would say that somebody is at fault. If that isn't clear, only the wire before it is cut.
-  const after = { phone: "phone", router: "router", company: "company" }, before = { link: "phone", router: "phone", internet: mobile ? "phone" : "router", websites: "company" };
+  const last = front() ? "front" : "router", after = { phone: "phone", router: "router", company: "company" }, before = { link: "phone", router: "phone", internet: mobile ? "phone" : last, websites: "company" };
+  at.front = ["bad", "off"].includes(at.router) ? "off" : at.router === "weak" ? "ok" : at.router;
   const bad = MAIN.find((id) => at[id] === "bad"), cut = hurt ? (bad ? after[bad] || null : before[fault]) : null;
   const shown = whole(tone, at, { cut, leaf: path.link === "bad" || path.router === "bad" ? "off" : fine ? "won" : "ok", sore: bad || (hurt ? null : fault && !fine ? PART[fault] : null) });
   if (view) {
@@ -1097,7 +1103,8 @@ function scene() {
 
 let shown = { tone: "blue", form: null, cut: null, at: {}, leaf: "ok" }, shownAt = 0;
 function drawPicture() {
-  const next = scene(), hidden = welcoming(), others = leaves(), known = stops(way()), top = broken();
+  const next = scene(), hidden = welcoming(), others = leaves(), known = stops(way()), box = front(), top = broken();
+  known.front = ["bad", "unclear"].includes(known.router) ? "unknown" : known.router === "weak" ? "good" : known.router;
   if (view && (isBusy() || outcome || (view.name === "ways" && !top))) {
     view = null;
     return drawPicture();
@@ -1107,14 +1114,14 @@ function drawPicture() {
   }
   shown = next;
   toneOf(next.tone === "grey" ? "blue" : next.tone);
-  const facts = (state && state.report && !isOld() && state.report.facts) || {}, more = { phone: facts.local_ip, router: facts.router, company: facts.download_mbps && `${facts.download_mbps} Mbps` };
+  const facts = (state && state.report && !isOld() && state.report.facts) || {}, more = { phone: facts.local_ip, router: facts.router, front: box && box.ip, company: facts.download_mbps && `${facts.download_mbps} Mbps` };
   const fixed = top && !next.form && !view, where = next.cut && !next.sore ? "break" : next.sore;
   for (const id of ALL) {
     const n = N[id], i = LEAVES.indexOf(id), device = others[i], s = i < 0 ? next.at[id] || "off" : next.leaf, known_ = i < 0 ? known[id] : null;
     n.state = s;
     n.device = device;
     n.icon = i < 0 ? ICONS[id] : device ? `d-${kindOf(device) || "other"}` : n.icon;
-    n.el.hidden = hidden || (i >= 0 && !device);
+    n.el.hidden = hidden || (i >= 0 && !device) || (id === "front" && !box);
     const name = i >= 0 ? device && nameOf(device) : id === "company" && !onMobile() && companyName() || stopName(id), pill = fixed && where === id && fixLabel(top);
     n.el.className = `n ${i < 0 ? "" : "leaf "}${s}${held === id ? " held" : ""}`;
     const label = el("bdi", { "data-more": (i < 0 ? more[id] : device && device.ip) || "" }, name || "");
@@ -1218,13 +1225,14 @@ for (const id of [...ALL, "break"]) {
   N[id] = { id, el: node, label, size: SIZES[id] || 38, x: null, y: null, bx: null, by: null, ox: 0, oy: 0, vx: 0, vy: 0, c: [200, 205, 220], o: 0, state: "off", icon: ICONS[id] || "d-other", wide: 0 };
 }
 /** The wires, always from the phone outwards. Null if there's none there now. */
-const wires = () => [shown.mobile ? ["phone", "company"] : ["phone", "router"], shown.mobile ? null : ["router", "company"], ["company", "internet"], ...LEAVES.map((id) => (shown.mobile || !N[id].device ? null : ["router", id]))];
+const wires = () => [shown.mobile ? ["phone", "company"] : ["phone", "router"], shown.mobile ? null : ["router", hasFront() ? "front" : "company"], ["company", "internet"], ...LEAVES.map((id) => (shown.mobile || !N[id].device ? null : ["router", id])), hasFront() ? ["front", "company"] : null];
+const hasFront = () => !shown.mobile && !N.front.el.hidden;
 const SPARKS = [];
 for (const id of ALL) {
   for (let i = 0, n = { router: 250, phone: 190 }[id] || (LEAVES.includes(id) ? 120 : 160); i < n; i += 1) { SPARKS.push({ part: id, i }); }
 }
-for (let w = 0; w < 3 + LEAVES.length; w += 1) {
-  for (let i = 0, n = w < 3 ? 40 : 20; i < n; i += 1) { SPARKS.push({ wire: w, o: i / n + Math.random() * .02 }); }
+for (let w = 0; w < 4 + LEAVES.length; w += 1) {
+  for (let i = 0, n = w < 3 || w === 3 + LEAVES.length ? 40 : 20; i < n; i += 1) { SPARKS.push({ wire: w, o: i / n + Math.random() * .02 }); }
 }
 SPARKS.forEach((p, k) => Object.assign(p, { k, s: Math.random(), x: Math.random() * 400, y: Math.random() * 400, u: 0, v: 0, w: 0 }));
 const GREY = [196, 202, 218], DIM = [104, 110, 130], HUES = { red: [255, 42, 60], blue: [84, 146, 255], green: [0, 214, 118], amber: [255, 168, 46], grey: [120, 128, 155] };
@@ -1246,20 +1254,23 @@ function size() {
 }
 /** How far from the phone and in which direction, for "Around you". */
 const AROUND = { router: [112, -40], company: [186, -66], internet: [214, -108], leaf0: [108, 40], leaf1: [108, 140], leaf2: [112, 192], leaf3: [122, 88], leaf4: [132, 232] };
+/** With a box in front of the router, the others move a little to make room. */
+const AROUND_BOX = { router: [104, -22], front: [158, -54], company: [214, -82], internet: [214, -114] };
 const AWAY = { company: [140, -58], internet: [222, -104], router: [106, 142] }; // On mobile data the way doesn't go through the router.
 const TREE = { phone: [0, .83], router: [0, .6], company: [0, .35], internet: [0, .11], leaf0: [-.38, .83], leaf1: [-.2, .83], leaf2: [.2, .83], leaf3: [.38, .83], leaf4: [.32, .62] };
+const TREE_BOX = { router: [0, .65], front: [0, .47], company: [0, .29], internet: [0, .1] };
 const TREE_AWAY = { phone: [0, .8], company: [0, .45], internet: [0, .12], router: [-.32, .8] };
 function place(id, t) {
   const d = lang === "ar" ? -1 : 1, w = Math.min(W, 520);
   if (layout() === "tree") {
-    const [x, y] = (shown.mobile && TREE_AWAY[id]) || TREE[id];
+    const [x, y] = (shown.mobile && TREE_AWAY[id]) || (hasFront() && TREE_BOX[id]) || TREE[id] || TREE_BOX[id];
     return [W / 2 + d * w * x, H * y];
   }
   const k = Math.min(w / 390, H / 400), y = H * .64;
   if (id === "phone") {
     return [W / 2, y];
   }
-  const [r, a] = (shown.mobile && AWAY[id]) || AROUND[id], b = (a + 3.5 * Math.sin(t / 2600 + r)) * Math.PI / 180;
+  const [r, a] = (shown.mobile && AWAY[id]) || (hasFront() && AROUND_BOX[id]) || AROUND[id] || AROUND_BOX[id], b = (a + 3.5 * Math.sin(t / 2600 + r)) * Math.PI / 180;
   return [W / 2 + d * Math.cos(b) * r * k, y + Math.sin(b) * r * k];
 }
 const layout = () => (state && state.settings && state.settings.look === "tree" ? "tree" : "around");
@@ -1536,7 +1547,7 @@ function moveParts(t, k, still) {
     } else {
       const a = id === "phone" ? 0 : rings[Math.max(0, MAIN.indexOf(id) - 1)], dx = n.bx - me.bx, dy = n.by - me.by, s = stateOf(id);
       [n.x, n.y] = [me.bx + dx * Math.cos(a) - dy * Math.sin(a) + n.ox, me.by + dx * Math.sin(a) + dy * Math.cos(a) + n.oy];
-      const c = s === "ok" ? GREY : ["off", "gone", "wait"].includes(s) ? DIM : hue, o = (LEAVES.includes(id) && !n.device) || s === "wait" ? 0 : s === "gone" ? .35 : s === "off" ? .6 : 1;
+      const c = s === "ok" ? GREY : ["off", "gone", "wait"].includes(s) ? DIM : hue, o = (LEAVES.includes(id) && !n.device) || (id === "front" && !hasFront()) || s === "wait" ? 0 : s === "gone" ? .35 : s === "off" ? .6 : 1;
       n.c = n.c.map((v, i) => ease(v, c[i], .1));
       n.o = ease(n.o, o, .1);
     }
@@ -1545,7 +1556,7 @@ function moveParts(t, k, still) {
       continue;
     }
     // In thirds of a pixel, so that a name stands still while nothing moves.
-    const X = Math.round((n.x * cam.s + cam.x) * 3) / 3, Y = Math.round((n.y * cam.s + cam.y) * 3) / 3, side = tree && MAIN.includes(id) && id !== "phone";
+    const X = Math.round((n.x * cam.s + cam.x) * 3) / 3, Y = Math.round((n.y * cam.s + cam.y) * 3) / 3, side = tree && !LEAVES.includes(id) && id !== "phone";
     n.el.style.transform = `translate(${X}px, ${Y}px)`;
     n.wide = n.wide || n.label.offsetWidth;
     const half = n.wide / 2, left = side ? d * (n.size / 2 * cam.s + 14) - (d < 0 ? n.wide : 0) : cam.s > 1.05 ? -half : Math.max(6 - X, Math.min(W - 6 - X - n.wide, -half)); // Never over the edge
@@ -1645,7 +1656,7 @@ function drawLines(x, t, h) {
 function inNetwork(p, t, linked, cut) {
   if (p.part) {
     const n = N[p.part], points = shape(n.icon), g = points[p.i % points.length], s = stateOf(p.part);
-    if (s === "wait" || (LEAVES.includes(p.part) && !n.device)) { // Not found yet: around the phone.
+    if (s === "wait" || (LEAVES.includes(p.part) && !n.device) || (p.part === "front" && !hasFront())) { // Not found yet: around the phone.
       const b = p.s * 40 + t / 700, r = 30 + 10 * Math.sin(p.s * 90);
       return { x: N.phone.x + Math.cos(b) * r, y: N.phone.y + Math.sin(b) * r, c: hue, a: s === "wait" ? .3 : 0, z: 1 + p.s * .9, hard: .05 };
     }
@@ -1875,10 +1886,10 @@ function waysPanel(p) {
 }
 /** What is known of one place on the way. */
 function partPanel(id) {
-  const path = way(), value = stops(path)[id], f = (state.report && !isOld() && state.report.facts) || {}, top = unsolved()[0], fault = faultOf(path), may = (phone && phone.permissions) || {};
-  const mine = top && !isOld() && isAbout(top, fault) && ({ phone: ["phone"], router: ["link", "router"], company: ["internet"], internet: ["websites"] }[id]).includes(fault);
-  const facts = { phone: [["address", f.local_ip]], router: [["wifi", f.wifi], ["band", f.wifi_band], ["address", f.router]], company: [["speed", f.download_mbps && `${f.download_mbps} Mbps`]], internet: [] }[id].filter(([, v]) => v);
-  return [head(stopName(id)), el("p", { class: "blame" }, sign(value), el("span", {}, t("at")[id][value] || t("at")[id].unknown)), id === "phone" && live(), mine && actionButton(top), id === "company" && !onMobile() && companyRow(),
+  const path = way(), box = front(), value = id === "front" ? "unknown" : stops(path)[id], f = (state.report && !isOld() && state.report.facts) || {}, top = unsolved()[0], fault = faultOf(path), may = (phone && phone.permissions) || {};
+  const mine = top && !isOld() && isAbout(top, fault) && ({ phone: ["phone"], router: ["link", "router"], company: ["internet"], internet: ["websites"], front: [] }[id]).includes(fault);
+  const facts = { phone: [["address", f.local_ip]], router: [["wifi", f.wifi], ["band", f.wifi_band], ["address", f.router]], company: [["speed", f.download_mbps && `${f.download_mbps} Mbps`]], internet: [], front: [["name", box && box.name], ["address", box && box.ip]] }[id].filter(([, v]) => v);
+  return [head(stopName(id)), id === "front" ? para(t("front_text")) : el("p", { class: "blame" }, sign(value), el("span", {}, t("at")[id][value] || t("at")[id].unknown)), id === "phone" && live(), mine && actionButton(top), id === "company" && !onMobile() && companyRow(),
     facts.length > 0 && el("dl", {}, facts.flatMap(([k, v]) => [el("dt", {}, t(k)), el("dd", {}, el("bdi", {}, tidy(v)))])),
     ...(id === "router" && phone && phone.connection === "wifi" && ["ask", "blocked"].includes(may.wifi_name) ? [el("h2", { class: "group" }, t("p_wifi")), para(t("p_wifi_text")),
       second(t(may.wifi_name === "blocked" ? "app_settings" : "allow"), () => send({ do: "ask_permission", what: "wifi_name" }), { k: "allow-name" })] : []),
