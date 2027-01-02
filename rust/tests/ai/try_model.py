@@ -912,6 +912,10 @@ def phone_trial(path, library, called):
         took += [a["said"].get("answer_ms", 0) / 1000 for a in answers]
         odd = [shown(json.dumps(a["said"])) for a in answers if not a["pick"]][:3]
         notice(f"{called}, {title}, as on the phone", "\n".join([row("The model", kinds, len(rows)), row("The rule", rule, len(rows)), *odd, done.stderr[-300:]]))
+        if "EXAM" not in title:  # Nobody looks at what was missed there.
+            for a, (asked, _), kind in zip(answers, rows, kinds):
+                if kind != "fine":
+                    print(f"{kind}: {a['pick']}, the rule: {a['rule']} <- {shown(json.dumps(asked), 400)}")
         good = good and len(answers) == len(rows) and "not allowed" not in kinds
     notice(f"{called}: {'works in the app' if good else 'does NOT work in the app'}", f"{mean(took):.1f} s for an answer here, {max(took, default=0):.1f} s at most")
     return 0 if good else 1

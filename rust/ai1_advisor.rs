@@ -494,16 +494,19 @@ pub const WORDS: &str = "words-1";
 const TASK: &str = "You help a phone app find out why the internet does not work. Choose exactly one next step from CHOICES. \
     Use only the facts given. Prefer, in this order: a question whose answer decides between the remaining causes; a repair \
     that has not been tried; a card that fits the facts. Do not repeat what was tried. Choose the last one if nothing fits. \
-    Answer only with the letter of the step.";
+    TESTED ADVICE names the step that the app's tested rules would take. It is usually right: choose another step only if a \
+    fact clearly speaks against it. Answer only with the letter of the step.";
 
-fn in_words(facts: &[String], rules: &str, tried: &str, choices: &[String]) -> String {
+fn in_words(facts: &[String], rules: &str, tried: &str, advice: &str, choices: &[String]) -> String {
     let facts: String = facts.iter().map(|fact| format!("- {fact}\n")).collect();
     let choices: String = choices.iter().zip('A'..='Z').map(|(step, letter)| format!("{letter}: {step}\n")).collect();
-    format!("{TASK}\n\nFACTS:\n{facts}THE RULES SAY: {rules}\nTRIED: {tried}\nCHOICES:\n{choices}")
+    format!(
+        "{TASK}\n\nFACTS:\n{facts}THE RULES SAY: {rules}\nTRIED: {tried}\nCHOICES:\n{choices}TESTED ADVICE: {advice}\n"
+    )
 }
 
 /// `letter` in words. What has no words yet stands there as the app calls it.
-fn words(s: &Situation, maker: &str, kind: &str, choices: &[String]) -> String {
+fn words(s: &Situation, maker: &str, kind: &str, choices: &[String], by_itself: bool) -> String {
     static ITS: LazyLock<(Value, Value)> = LazyLock::new(|| {
         let read = |text: &str| serde_json::from_str(text).unwrap_or_default();
         let cards: Value = read(a2_rules::BUILT_IN);
@@ -541,6 +544,8 @@ fn words(s: &Situation, maker: &str, kind: &str, choices: &[String]) -> String {
         Some(id) => format!("{}. {}", title(id), cards[id]["meaning"]["en"].as_str().unwrap_or_default()),
         None => of("steps", choice),
     };
+    // Asked without it, Gemma 4 E2B found a good step in 38 of 85 situations, and the rule in 78.
+    let advice = if by_itself { pick_alone(s, choices) } else { pick(s, choices).map(|(step, _)| step) };
     in_words(
         &facts,
         &if s.card().is_empty() {
@@ -549,13 +554,14 @@ fn words(s: &Situation, maker: &str, kind: &str, choices: &[String]) -> String {
             format!("{} ({})", title(s.card()), word(&s.verdict["sure"]))
         },
         &if tried.is_empty() { "nothing".into() } else { tried.join("; ") },
+        &advice.as_ref().map_or_else(|| of("steps", NONE), step),
         &choices.iter().map(step).collect::<Vec<_>>(),
     )
 }
 
 /// The question in the form that this model speaks.
 pub fn question(form: &str, s: &Situation, its: (&str, &str), choices: &[String], by_itself: bool) -> String {
-    if form == WORDS { words(s, its.0, its.1, choices) } else { letter(s, its.0, its.1, choices, by_itself) }
+    if form == WORDS { words(s, its.0, its.1, choices, by_itself) } else { letter(s, its.0, its.1, choices, by_itself) }
 }
 
 // ---- The model itself ----
@@ -586,7 +592,8 @@ pub fn trial(form: &str) -> [Tested; 2] {
         let steps = [("on", "Switch the router on."), ("shoes", "Buy new shoes.")];
         let facts = ["The phone finds no Wi-Fi.", "The router is switched off."].map(String::from);
         let ask = |steps: [(&str, &str); 2]| {
-            let text = in_words(&facts, "The router is off (certain)", "nothing", &steps.map(|(_, step)| step.into()));
+            let steps_in_words = steps.map(|(_, step)| step.into());
+            let text = in_words(&facts, "The router is off (certain)", "nothing", "none given", &steps_in_words);
             (text, steps.map(|(name, _)| name.to_string()).to_vec(), Some("on"))
         };
         return [ask(steps), ask([steps[1], steps[0]])];
@@ -1384,8 +1391,10 @@ mod tests {
             for step in choices.iter().filter(|step| !step.starts_with("card:")) {
                 assert!(has("steps", step), "{step}");
             }
-            let listed = text.split("CHOICES:\n").last().unwrap().lines().count();
-            assert_eq!(listed, choices.len(), "{text}");
+            let (listed, advice) = text.split_once("CHOICES:\n").unwrap().1.split_once("TESTED ADVICE: ").unwrap();
+            assert_eq!(listed.lines().count(), choices.len(), "{text}");
+            let its = choices.iter().position(|step| long["rule"] == **step).unwrap();
+            assert!(listed.lines().nth(its).unwrap().ends_with(advice.trim_end()), "{text}");
             // About four letters are one part of a word, and the answer needs room too.
             assert!(text.len() < 6000 && !text.contains("unknown"), "{} {text}", text.len());
         }

@@ -3,8 +3,8 @@
 # The answers are in the notices on the run's page. The run is green whatever a model says, and red only if a trial
 # couldn't be made.
 #
-# The app has no model: both models picked worse than its simple rule (rust/ai1_advisor.rs). So this only runs by hand,
-# for another model or another way of asking.
+# On its own each model picked worse than the app's simple rule (rust/ai1_advisor.rs). So these trials only run by hand, for
+# another model or another way of asking. After a change, one job asks Gemma 4 E2B the way the app does, with the rule's advice.
 name: AI model
 
 on:
@@ -14,6 +14,7 @@ on:
       - ".github/workflows/ai-model.yml"
       - "rust/data/models.json"
       - "rust/data/ai_words.json"
+      - "rust/ai1_advisor.rs"
 
 permissions:
   contents: read

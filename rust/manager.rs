@@ -8319,10 +8319,9 @@ mod tests {
         m.synchronize();
         assert_eq!(jobs().len(), 1);
         // Later somebody has changed the DNS. What isn't told this time is no change.
-        let cache = m.cache().unwrap();
-        let mut old = cache.kept(BACKUPS).unwrap().unwrap();
+        let mut old = m.cache().unwrap().kept(BACKUPS).unwrap().unwrap();
         old[0]["at"] = json!("2026-01-01T10:00:00Z");
-        cache.keep(BACKUPS, &old).unwrap();
+        m.cache().unwrap().keep(BACKUPS, &old).unwrap();
         *home.told.lock().unwrap() = json!({"kind": "pppoe", "dns": ["6.6.6.6"], "lan_dhcp": null, "channel": 6});
         m.wants_backup();
         m.synchronize();
