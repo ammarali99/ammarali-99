@@ -1375,6 +1375,7 @@ def a_model():
             say(pid() != "", "its memory is free again")
         sh("svc data disable")
         cut()
+        check()  # Only a check asks Android to look again.
         android_notices()
         report = check()
         problem = report["problems"][0]["finding_id"]
