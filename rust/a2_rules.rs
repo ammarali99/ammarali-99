@@ -19,6 +19,7 @@
 //! VERSION: 0.19.0
 //!
 //! CHANGELOG
+//! 0.19.1 -- On a phone: no note about the router's odd answers any more, the box in front is in the picture.
 //! 0.19.0 -- 40 more cards, for faults that had no steps of their own: slow or cut-out internet,
 //!          a device that can't join, a whole quarter without internet, a subscription that ended,
 //!          a dish on the roof, a router with a SIM card, a router that was reset, and others.
@@ -78,7 +79,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
-pub const VERSION: &str = "0.19.0";
+pub const VERSION: &str = "0.19.1";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";

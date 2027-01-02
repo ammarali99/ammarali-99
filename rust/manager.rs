@@ -27,6 +27,8 @@
 //! VERSION: 0.11.0
 //!
 //! CHANGELOG
+//! 0.12.0 -- On a phone: which routers belong to one home, a page for all passwords, and while the app is open the
+//!          backup of the router's settings and the look for new devices. Small repairs in the router go by themselves.
 //! 0.11.0 -- The model comes by itself and can't be switched off any more. Its loading and its trial go on while
 //!          the app isn't on the screen, if Android lets them. "ready" only after it answered two questions on this
 //!          phone; too little memory, too slow and a failure are told apart, and the first is tried again.
@@ -125,7 +127,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.9.0";
+pub const VERSION: &str = "0.12.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -582,11 +584,27 @@ impl Manager {
         })
     }
 
+    /// The same, if the person was told that the app then goes in by itself.
+    fn login_for_itself(&self, scan: &Value) -> Option<router::Login> {
+        let (key, vault) = (router_key(scan)?, self.phone_vault()?);
+        vault.of_router(|saved| router::is_surely(saved, &key)).filter(|login| login.by_itself)?;
+        self.router_login(scan)
+    }
+
     /// Whether a login is saved that may be for this check's router, so that it can be
     /// deleted also when the router doesn't say which one it is.
     fn has_router_login(&self, scan: &Value) -> bool {
         let Some(key) = router_key(scan) else { return false };
         self.phone_vault().is_some_and(|vault| vault.of_router(|saved| router::is_same(saved, &key)).is_some())
+    }
+
+    /// Removes the saved login of this check's router if the router has just refused this very one. The person
+    /// may have saved the right one meanwhile.
+    fn drop_refused(&self, scan: &Value, refused: &router::Login) {
+        let same = |now: router::Login| now.password == refused.password && now.username == refused.username;
+        if self.router_login(scan).is_some_and(same) {
+            let _ = self.save_router_login(scan, None); // If not, A3 stops after a few tries.
+        }
     }
 
     /// Keeps the login of this check's router, or removes it. Without any the files go too.
@@ -599,6 +617,7 @@ impl Manager {
             username: login.username.clone(),
             password: login.password.clone(),
             router: key.clone(),
+            by_itself: true, // Said beside "Remember it".
             ..earlier.unwrap_or_default()
         });
         if login.is_none() && !Vault::exists(&self.vault_file()) {
@@ -609,17 +628,8 @@ impl Manager {
             std::thread::sleep(Duration::from_millis(300));
             self.vault()
         };
-        let mut vault = match self.vault().or_else(|_| again()).or_else(|_| again()) {
-            Ok(vault) => vault,
-            // It holds nothing that can't be typed again, so it makes room for the new one.
-            Err(_) => {
-                Vault::erase(&self.vault_file())?;
-                if login.is_none() {
-                    return Ok(());
-                }
-                self.vault()?
-            }
-        };
+        // One that stays shut is only deleted by the person, see "forget_logins".
+        let mut vault = self.vault().or_else(|_| again()).or_else(|_| again())?;
         vault.set_router(|saved| router::is_same(saved, &key), login)?;
         if vault.list().next().is_none() {
             Vault::erase(&self.vault_file())?;
@@ -691,13 +701,19 @@ impl Manager {
                 known_by,
                 home,
                 id: new_id,
+                by_itself: true, // Said on the page where it was typed.
             };
             if let Some(earlier) = earlier {
+                let as_before = login.device == earlier.device;
                 if password.is_empty() {
-                    login.password = earlier.password;
+                    // The phone may be somewhere else now, where another router has the same address. That one never
+                    // gets a password that wasn't typed for it.
+                    if !as_before && !login.router.is_empty() && !router::is_surely(&earlier.router, &login.router) {
+                        return None;
+                    }
+                    (login.password, login.by_itself) = (earlier.password, earlier.by_itself);
                 }
-                // The phone may be somewhere else now.
-                if login.router.is_empty() && login.known_by.is_empty() && login.device == earlier.device {
+                if as_before && (password.is_empty() || login.router.is_empty() && login.known_by.is_empty()) {
                     (login.router, login.known_by, login.home) = (earlier.router, earlier.known_by, earlier.home);
                 }
             }
@@ -744,10 +760,12 @@ impl Manager {
         let id = scan["router"]["id"].as_str();
         let now = |login: &Login| {
             let mut login = login.clone();
-            let was_known = id.is_some_and(|id| login.known_by.strip_prefix(UPNP) == Some(id));
+            let at_home = homes::name(&homes, &login.home) == home;
+            // Anybody can call themselves by a number that devices tell everybody.
+            let was_known = at_home && id.is_some_and(|id| login.known_by.strip_prefix(UPNP) == Some(id));
             if let Some(key) = key.as_ref().filter(|key| router::is_surely(&login.router, key) || was_known) {
                 (login.device, login.router, login.known_by) = (gateway.into(), key.clone(), String::new());
-            } else if login.known_by.starts_with(UPNP) || homes::name(&homes, &login.home) == home {
+            } else if login.known_by.starts_with(UPNP) || at_home {
                 if let Some(ip) = address_of(scan, &login.known_by) {
                     login.device = ip;
                 }
@@ -974,7 +992,7 @@ impl Manager {
         let found = &scan.discovery;
         let findings = a3_fix::findings_of(cache, scan_id)?;
         let fine = found["internet"]["reachable"] == true && findings.iter().all(|f| f["severity"] == a2_rules::INFO);
-        let Some(login) = self.router_login(found).filter(|_| fine) else { return Ok(vec![]) };
+        let Some(login) = self.login_for_itself(found).filter(|_| fine) else { return Ok(vec![]) };
         let mut done = vec![];
         for finding in &findings {
             let offers = self.offers_for(cache, &scan, finding)?;
@@ -1239,7 +1257,10 @@ impl Manager {
         let accepted = || {
             taken.set(true);
             if key.typed && can_remember(found) {
-                let _ = self.save_router_login(found, key.remember.then_some(&key.login));
+                let saved = self.save_router_login(found, key.remember.then_some(&key.login));
+                if saved.is_err() && key.remember {
+                    *locked(&self.notice) = Some(a5_report::describe_not_saved());
+                }
             }
         };
         let say = |progress: Progress| self.say(&finding["finding_id"], progress);
@@ -1269,16 +1290,15 @@ impl Manager {
                 a3_fix::ROUTER_DHCP => engine.router_switch(a3_fix::ROUTER_DHCP, finding, found, login, accepted),
                 other => Err(format!("nothing in the router is called {other}")),
             })?;
-        self.forget_wrong(found, key, reason)?;
+        self.forget_wrong(found, key, reason);
         Ok((status, reason))
     }
 
     /// Removes a saved login that the router didn't take.
-    fn forget_wrong(&self, found: &Value, key: &RouterKey, reason: &str) -> Result<(), String> {
+    fn forget_wrong(&self, found: &Value, key: &RouterKey, reason: &str) {
         if !key.typed && reason == router::Trouble::WrongPassword.name() {
-            self.save_router_login(found, None)?;
+            self.drop_refused(found, &key.login);
         }
-        Ok(())
     }
 
     /// Notes how a job in the router ended, for the page and for the engines that wait for it. The
@@ -1373,6 +1393,11 @@ impl Manager {
         Engine { pc: computer.as_ref(), cache, ask: &|_| false, say: &say, stop }.resume_restart(fix)
     }
 
+    /// Deletes every saved login, also if they can't be opened any more.
+    fn forget_logins(&self) -> Done {
+        Ok(Vault::erase(&self.vault_file())?)
+    }
+
     /// Removes the saved password of the latest check's router.
     fn forget_router(&self) -> Done {
         match self.cache()?.scans(1)?.pop() {
@@ -1444,7 +1469,7 @@ impl Manager {
         let finding = json!({"finding_id": fix.finding_id, "rule_id": fix.rule_id});
         let job = |engine: &Engine, accepted: &dyn Fn()| engine.put_back_in_router(fix_id, found, &key.login, accepted);
         let ((status, reason), _) = self.with_key(&cache, &finding, found, &key, &|| false, &job)?;
-        self.forget_wrong(found, &key, reason)?;
+        self.forget_wrong(found, &key, reason);
         *locked(&self.notice) = None; // It may be about this one.
         self.after_router(&cache, &finding["finding_id"], &found["gateway"], action, status, reason, lock)
     }
@@ -1840,6 +1865,7 @@ impl Manager {
         match word("do") {
             "save_login" if self.on_phone() => self.save_phone_login(command),
             "remove_login" if self.on_phone() => self.one_login(command, false),
+            "forget_logins" if self.on_phone() => self.forget_logins(),
             "show_login" if self.on_phone() => self.one_login(command, true),
             "restore" if self.on_phone() => Err(Problem {
                 plain: text("This isn't possible on a phone.", "هذا غير ممكن على الهاتف."),
@@ -2705,7 +2731,7 @@ struct Synchronizing {
 
 /// The names in A6: devices that came after the last check, and the routers' settings.
 const NEWCOMERS: &str = "newcomers";
-const BACKUPS: &str = "backups";
+const BACKUPS: &str = a3_fix::BACKUPS;
 /// A router lets only one person in at a time, so it isn't asked at every opening.
 const BACKUP_EVERY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 const BACKUPS_KEPT: usize = 10;
@@ -2814,19 +2840,28 @@ impl Manager {
         self.syncing.wanted.store(false, Ordering::SeqCst);
         let cache = self.cache()?;
         let Some(found) = cache.scans(1)?.pop().map(|scan| scan.discovery) else { return Ok(()) };
-        let (Some(key), Some(login)) = (router_key(&found), self.router_login(&found)) else { return Ok(()) };
+        let (Some(key), Some(login)) = (router_key(&found), self.login_for_itself(&found)) else { return Ok(()) };
         let mut all = cache.kept(BACKUPS)?.filter(Value::is_array).unwrap_or_else(|| json!([]));
         let list = all.as_array_mut().ok_or("the backups aren't a list")?;
         let its = list.iter().position(|one| router::is_surely(one["key"].as_str().unwrap_or_default(), &key));
         let before = its.map(|i| list.remove(i)).unwrap_or_default();
-        let (at, now) = (DateTime::parse_from_rfc3339(before["at"].as_str().unwrap_or_default()), self.machine.now());
-        let is_new = at.is_ok_and(|at| now.signed_duration_since(at).abs() < BACKUP_EVERY);
-        if is_new
+        let now = self.machine.now();
+        let soon = |at: &Value| {
+            let at = DateTime::parse_from_rfc3339(at.as_str().unwrap_or_default());
+            at.is_ok_and(|at| now.signed_duration_since(at).abs() < BACKUP_EVERY)
+        };
+        if soon(&before["at"])
             || !router::can_look(&found["router"])
+            || soon(&before["tried"])
             || a3_fix::blocked(&cache, &found)?.is_some_and(|why| why != "twice")
         {
             return Ok(());
         }
+        // Also a try that fails counts: a router locks itself after a few.
+        let mut its = before.clone();
+        (its["key"], its["tried"]) = (json!(key), json!(now.to_rfc3339()));
+        list.insert(0, its);
+        cache.keep(BACKUPS, &all)?;
         let told = {
             let _signed_in = locked(&self.syncing.signed_in);
             self.syncing.stop.store(false, Ordering::SeqCst);
@@ -2839,13 +2874,21 @@ impl Manager {
         };
         let told = match told {
             Ok(told) => told,
-            Err(router::Trouble::WrongPassword) => {
-                // Once is enough: a router locks itself after a few wrong ones.
-                self.save_router_login(&found, None)?;
-                *locked(&self.notice) = Some(a5_report::describe_backup_refused());
+            Err(router::Trouble::Stopped) => {
+                all[0]["tried"] = Value::Null; // The next time.
+                return cache.keep(BACKUPS, &all);
+            }
+            Err(trouble) => {
+                let misses = all[0]["misses"].as_array().cloned().unwrap_or_default();
+                let now = json!({"at": now.to_rfc3339(), "reason": trouble.name()});
+                all[0]["misses"] = json!([now].into_iter().chain(misses).take(5).collect::<Vec<_>>());
+                cache.keep(BACKUPS, &all)?;
+                if trouble == router::Trouble::WrongPassword {
+                    self.drop_refused(&found, &login);
+                    *locked(&self.notice) = Some(a5_report::describe_backup_refused());
+                }
                 return Ok(());
             }
-            Err(_) => return Ok(()), // The next time.
         };
         let settings: Value = SETTINGS.iter().map(|key| (key.to_string(), told[*key].clone())).collect();
         // One that isn't told this time isn't a change.
@@ -2859,7 +2902,8 @@ impl Manager {
             .map(|key| json!({"key": key, "old": before["settings"][*key], "new": settings[*key], "at": now.to_rfc3339()}))
             .collect();
         let changes = if changes.is_empty() { before["changes"].clone() } else { json!(changes) };
-        list.insert(0, json!({"key": key, "at": now.to_rfc3339(), "settings": settings, "changes": changes}));
+        let list = all.as_array_mut().ok_or("the backups aren't a list")?;
+        list[0] = json!({"key": key, "at": now.to_rfc3339(), "settings": settings, "changes": changes});
         list.truncate(BACKUPS_KEPT);
         cache.keep(BACKUPS, &all)
     }
@@ -2870,7 +2914,7 @@ impl Manager {
         let Some(key) = router_key(scan).filter(|_| self.on_phone() && history::is_on_wifi(scan)) else {
             return Ok(Value::Null);
         };
-        let can = match (router::can_look(&scan["router"]), router::has_id(&key), self.router_login(scan)) {
+        let can = match (router::can_look(&scan["router"]), router::has_id(&key), self.login_for_itself(scan)) {
             (true, true, Some(_)) => "yes",
             (true, true, None) => "password",
             _ => "no",
@@ -2954,7 +2998,9 @@ mod homes {
         }))
     }
 
-    /// How sure it is that what was seen now is in this home: 2 is enough, 1 is worth a question.
+    /// How sure it is that what was seen now is in this home: 2 is enough, 1 is worth a question. Only what nobody
+    /// else has can be enough, or the same box in front only minutes later. Friends with the same company can have its
+    /// same box and public address too.
     fn strength(home: &Value, now: &Value) -> usize {
         let both = |key: &str| list(&now[key]).iter().filter(|its| list(&home[key]).contains(its)).count();
         if both("ids") > 0 {
@@ -2972,7 +3018,9 @@ mod homes {
             now["public"].is_string() && now["public"] == home["public"] && within(&home["at"], &now["at"], SAME_LINE),
             within(&home["at"], &now["at"], NEXT_DOOR),
         ];
-        both("things").min(2) + signs.into_iter().filter(|is| *is).count()
+        let [same_box, behind, _, next_door] = signs;
+        let sure = next_door && (same_box || behind);
+        both("things").min(2) + usize::from(signs.contains(&true)) + usize::from(sure)
     }
 
     /// The newest first, each only once.
@@ -3838,7 +3886,7 @@ impl Manager {
         let told = match told {
             Ok(told) => told,
             Err(reason) => {
-                self.forget_wrong(found, login, reason)?;
+                self.forget_wrong(found, login, reason);
                 if !taken {
                     *key = None;
                 }
@@ -4725,10 +4773,14 @@ impl Manager {
         let mut seconds = 0.0;
         // The very first start takes longer: the library prepares the file for this phone.
         let mut load_s = 3 * m.load_s;
-        for (text, choices) in ai1_advisor::trial() {
-            match self.ask_model(m, &text, load_s, Duration::MAX, stop) {
+        for (text, choices, right) in ai1_advisor::trial(&m.speaks) {
+            let good = |word: &str| {
+                let pick = ai1_advisor::read_letter(word, &choices);
+                pick.is_some_and(|pick| right.is_none_or(|right| pick == right))
+            };
+            match self.ask_model(m, (&text, choices.len()), load_s, Duration::MAX, stop) {
                 Said::Stopped => return Trial::Stopped,
-                Said::Word(word, took) if ai1_advisor::read_letter(&word, &choices).is_some() => seconds = took,
+                Said::Word(word, took) if good(&word) => seconds = took,
                 Said::Word(word, _) => {
                     return Trial::Failed(format!("the answer was {:?}", word.chars().take(40).collect::<String>()));
                 }
@@ -4743,14 +4795,21 @@ impl Manager {
 
     /// Asks the model, in the other process. `load_s`: so many seconds more if it isn't in the memory yet. `most`: no
     /// longer than this, whatever the model may take.
-    fn ask_model(&self, m: &model::Model, text: &str, load_s: u64, most: Duration, stop: &dyn Fn() -> bool) -> Said {
+    fn ask_model(
+        &self,
+        m: &model::Model,
+        asked: (&str, usize),
+        load_s: u64,
+        most: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Said {
         let _one = locked(&self.thinking.asking);
         let Some(strength) = self.machine.strength() else { return Said::Died };
         let cache = self.folder.join(model::FOLDER).join("cache");
         let _ = std::fs::create_dir_all(&cache);
         let job = json!({
             "library": strength["library"], "model": model::path(&self.folder, m).to_string_lossy(),
-            "cache": cache.to_string_lossy(), "text": text,
+            "cache": cache.to_string_lossy(), "text": asked.0, "form": m.speaks, "choices": asked.1,
         });
         let was_loaded = self.thinking.loaded.load(Ordering::SeqCst);
         let most_of = |load_s: u64| Duration::from_secs(m.answer_s + load_s).min(most);
@@ -4816,10 +4875,10 @@ impl Manager {
             return None; // Not its fault, and the next time there may be more.
         }
         let (maker, kind) = router_for_model(its_router);
-        let text = ai1_advisor::letter(s, &maker, kind, choices, by_itself);
+        let text = ai1_advisor::question(&m.speaks, s, (&maker, kind), choices, by_itself);
         let left = self.thinking.left.load(Ordering::SeqCst);
         let most = (RUN_LIMIT - self.age_of(&locked(&self.running.run).clone())).to_std().unwrap_or_default();
-        let said = self.ask_model(&m, &text, m.load_s, most, &|| {
+        let said = self.ask_model(&m, (&text, choices.len()), m.load_s, most, &|| {
             self.run_stopped() || !left && self.thinking.left.load(Ordering::SeqCst)
         });
         let pick = match said {
@@ -6258,10 +6317,10 @@ mod tests {
         remove(&folder);
     }
 
-    /// A password that Android's key can't open any more is asked for again, and the new
-    /// one takes its place.
+    /// Passwords that Android's key can't open now are asked for again. Only the person deletes them: there can be
+    /// many, and Android may only be busy.
     #[test]
-    fn a_saved_password_that_cannot_be_opened_makes_room() {
+    fn saved_passwords_that_cannot_be_opened_stay_until_the_person_deletes_them() {
         for remember in [true, false] {
             let folder = folder(&format!("restart-lost-{remember}"));
             let home = Home::new(true);
@@ -6273,8 +6332,18 @@ mod tests {
             home.lock.store(8, Ordering::SeqCst);
             let (question, said) = press(&m, &events, json!({"password": SECRET, "remember": remember}));
             assert_eq!((question["saved"].clone(), visited(&said).0), (json!(false), "fixed"));
-            assert_eq!(Vault::exists(&folder.join("credentials.vault")), remember);
-            assert_eq!(m.router_login(&scan).map(|login| login.password), remember.then(|| SECRET.to_string()));
+            let password = || m.router_login(&scan).map(|login| login.password);
+            assert_eq!(password(), None);
+            assert_eq!(m.state().unwrap()["logins"]["error"].is_string(), true);
+            let told = said.iter().any(|e| e["notice"].to_string().contains("couldn't be saved"));
+            assert_eq!(told, remember);
+            home.lock.store(7, Ordering::SeqCst);
+            assert_eq!(password().as_deref(), Some("an old one"), "nothing is lost");
+            home.lock.store(8, Ordering::SeqCst);
+            m.run(&json!({"do": "forget_logins"})).ok().unwrap();
+            assert!(!Vault::exists(&folder.join("credentials.vault")));
+            m.save_router_login(&scan, Some(&old)).unwrap();
+            assert_eq!(password().as_deref(), Some("an old one"));
             drop(m);
             remove(&folder);
         }
@@ -8276,6 +8345,24 @@ mod tests {
         m.synchronize();
         assert_eq!(m.state().unwrap()["map"]["router"], "10.0.0.1");
 
+        // A friend's router has the same address. The password of the home stays the home's, whatever is changed.
+        *home.glance.lock().unwrap() = Value::Null;
+        home.elsewhere.store(false, Ordering::SeqCst);
+        *home.id.lock().unwrap() = Some("cccccccccccccccc");
+        m.check(true, false).ok().unwrap();
+        let tries = || home.logins.lock().unwrap().len();
+        let (before_it, login) = (tries(), m.state().unwrap()["logins"][0].clone());
+        let change = json!({"do": "save_login", "id": login["id"], "device": "192.168.1.1", "name": "Mine", "username": "admin", "password": ""});
+        m.run(&change).ok().unwrap();
+        m.synchronize();
+        assert_eq!((m.state().unwrap()["sync"]["can"].clone(), tries()), (json!("password"), before_it));
+        *home.id.lock().unwrap() = Some("0123456789abcdef");
+        m.check(true, false).ok().unwrap();
+        assert_eq!(m.state().unwrap()["sync"]["can"], "yes", "and at home it's still there");
+        // Whoever wasn't told about it has no app that goes in by itself.
+        m.vault().unwrap().edit(|all| all[0].by_itself = false).unwrap();
+        assert_eq!(m.state().unwrap()["sync"]["can"], "password");
+
         // A password that is wrong is tried once.
         home.elsewhere.store(false, Ordering::SeqCst);
         m.check(true, false).ok().unwrap();
@@ -8289,6 +8376,16 @@ mod tests {
         m.wants_backup();
         m.synchronize();
         assert_eq!(home.logins.lock().unwrap().len(), tries);
+        // Three wrong ones are enough for a day, also if each was typed anew. A try that fails isn't made again at once.
+        for n in 1..5 {
+            m.run(&json!({"do": "save_login", "device": "192.168.1.1", "password": "wrong"})).ok().unwrap();
+            m.synchronize();
+            assert_eq!(home.logins.lock().unwrap().len(), tries, "{n}: not within the hour");
+            let mut old = m.cache().unwrap().kept(BACKUPS).unwrap().unwrap();
+            old[0]["tried"] = Value::Null;
+            old[0]["misses"] = json!(vec![json!({"at": Utc::now().to_rfc3339(), "reason": "wrong_password"}); 3]);
+            m.cache().unwrap().keep(BACKUPS, &old).unwrap();
+        }
         close(&folder, m);
     }
 
@@ -9459,7 +9556,7 @@ mod tests {
         assert!(!asked.concat().contains("192.168."), "{asked:?}");
         let facts = h.m.state().unwrap()["routers"]["facts"].clone();
         assert!(facts["lights"].as_array().is_some_and(|lights| !lights.is_empty()), "{facts}");
-        assert!(h.events.try_iter().any(|event| event["type"] == "routers"));
+        wait_for(&h.events, "routers"); // It comes a moment after the state.
 
         // Another one, which nobody has read about: everything of its maker.
         *h.home.model.lock().unwrap() = "Archer C9999";
@@ -9650,7 +9747,7 @@ mod tests {
         let c = Clever::new("three", 1000).loaded();
         for (state, why) in [("ready", Value::Null), ("too_slow", json!("failed"))] {
             c.brain.says(|job| {
-                let trial = ai1_advisor::trial().iter().any(|(text, _)| job["text"] == **text);
+                let trial = ai1_advisor::trial("letter-1").iter().any(|(text, ..)| job["text"] == **text);
                 trial.then(|| json!({"answer": "B", "load_ms": 1, "answer_ms": 1}).to_string())
             });
             c.m.note_model(|kept| kept["failures"] = json!(MOST_FAILURES - 1)).unwrap();
@@ -9731,7 +9828,7 @@ mod tests {
         std::fs::write(model::path(&c.folder, &model::all(&c.folder)[0]), b"short").unwrap();
         assert_eq!(pick(&three), None);
         c.end();
-        assert_eq!(ai1_advisor::SPEAKS, model::SPEAKS);
+        assert_eq!([ai1_advisor::SPEAKS, ai1_advisor::WORDS], model::SPEAKS);
     }
 
     /// The window waits for a "state" after every command. Without one it stays

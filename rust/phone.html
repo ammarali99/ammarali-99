@@ -458,7 +458,7 @@ const WORDS = {
     message: "Message for the company", message_text: "Read it first. It has no address and no password in it.",
     will_router: "The app signs in to your router and changes this one setting. You can put it back in History.", will_restart: "The app signs in to your router and restarts it once. It asks you first.",
     rs_what: "For this, the app signs in to your router.", rs_password: "Password of the router's settings page", rs_help: "Look at the sticker under the router. It can be different from the Wi-Fi password.",
-    show: "Show", hide: "Hide", rs_name: "User name (usually admin)", rs_remember: "Remember it on this phone", rs_small: "Then the app also repairs small things in the router by itself. History shows each of them.", rs_safe: "The app sends it only to your router. Like on the router's own page, someone else on this Wi-Fi might be able to read it.", rs_wifi: "Do this only on a Wi-Fi that has a password.", rs_unknown: "I don't know the password",
+    show: "Show", hide: "Hide", rs_name: "User name (usually admin)", rs_remember: "Remember it on this phone", rs_small: "Then the app also backs up the router's settings and repairs small things in it by itself. History shows each repair.", rs_safe: "The app sends it only to your router. Like on the router's own page, someone else on this Wi-Fi might be able to read it.", rs_wifi: "Do this only on a Wi-Fi that has a password.", rs_unknown: "I don't know the password",
     rs_saved: "The router's password is saved on this phone.", rs_forget: "Forget the password", rs_forgotten: "The password was deleted.", rs_can: "The app can restart this router.", rs_retype: "Type it again", so_far: "so far", open_wifi: "Open Wi-Fi settings", rs_check: "Show the router check",
     trouble: "Something went wrong", menu: "Main menu",
   },
@@ -541,7 +541,7 @@ const WORDS = {
     message: "رسالة إلى الشركة", message_text: "اقرأها أولاً. لا يوجد فيها عنوان ولا كلمة مرور.",
     will_router: "يدخل التطبيق إلى الراوتر ويغيّر هذا الإعداد وحده. يمكنك إعادته كما كان من السجل.", will_restart: "يدخل التطبيق إلى الراوتر ويعيد تشغيله مرة واحدة. ويسألك أولاً.",
     rs_what: "لهذا يدخل التطبيق إلى الراوتر.", rs_password: "كلمة مرور صفحة إعدادات الراوتر", rs_help: "انظر إلى الملصق أسفل الراوتر. قد تختلف عن كلمة مرور الواي فاي.",
-    show: "إظهار", hide: "إخفاء", rs_name: "اسم المستخدم (غالباً admin)", rs_remember: "احفظها في هذا الهاتف", rs_small: "عندها يصلح التطبيق أيضاً الأمور الصغيرة في الراوتر بنفسه، ويعرض السجل كل واحد منها.", rs_safe: "لا يرسلها التطبيق إلا إلى الراوتر. وكما في صفحة الراوتر نفسها، قد يتمكن شخص آخر على هذه الشبكة من قراءتها.", rs_wifi: "افعل ذلك فقط على شبكة واي فاي لها كلمة مرور.", rs_unknown: "لا أعرف كلمة المرور",
+    show: "إظهار", hide: "إخفاء", rs_name: "اسم المستخدم (غالباً admin)", rs_remember: "احفظها في هذا الهاتف", rs_small: "عندها يحفظ التطبيق أيضاً نسخة من إعدادات الراوتر ويصلح الأمور الصغيرة فيه بنفسه، ويعرض السجل كل واحد منها.", rs_safe: "لا يرسلها التطبيق إلا إلى الراوتر. وكما في صفحة الراوتر نفسها، قد يتمكن شخص آخر على هذه الشبكة من قراءتها.", rs_wifi: "افعل ذلك فقط على شبكة واي فاي لها كلمة مرور.", rs_unknown: "لا أعرف كلمة المرور",
     rs_saved: "كلمة مرور الراوتر محفوظة في هذا الهاتف.", rs_forget: "احذف كلمة المرور", rs_forgotten: "حُذفت كلمة المرور.", rs_can: "يستطيع التطبيق إعادة تشغيل هذا الراوتر.", rs_retype: "اكتبها مرة أخرى", so_far: "حتى الآن", open_wifi: "افتح إعدادات الواي فاي", rs_check: "أظهر فحص الراوتر",
     trouble: "حدث خطأ ما", menu: "القائمة الرئيسية",
   },
@@ -970,7 +970,7 @@ function tellShell() {
   const colour = (node) => (getComputedStyle(node).backgroundColor.match(/[\d.]+/g) || []).slice(0, 3).map(Number), open = $("sheet").open, menu = document.querySelector("nav");
   const top = colour(document.body).map((v) => v * (open ? .35 : 1)); // Behind a sheet everything is darker: see dialog::backdrop.
   const hex = (c) => `#${c.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}`;
-  window.ipc.drawn(hex(top), hex(colour(open ? $("sheet") : menu.hidden ? document.body : menu)), canClose(), Boolean(question && asksKey(question) && !question.saved));
+  window.ipc.drawn(hex(top), hex(colour(open ? $("sheet") : menu.hidden ? document.body : menu)), canClose(), Boolean((question && asksKey(question) && !question.saved) || (pages.length && pages[pages.length - 1].name === "password")));
 }
 
 /* ---- Drawing ---- */
@@ -993,7 +993,7 @@ function draw() {
     drawPicture();
     drawPanel();
   } else {
-    $("page").replaceChildren(...(PAGES[name](top || {}) || []));
+    $("page").replaceChildren(...(PAGES[name](top || {}) || []).filter(Boolean));
   }
   drawNav(name);
   drawSheet();
@@ -2053,7 +2053,7 @@ const PAGES = {
       : !devices.length ? inner(big(t("check"), check, { disabled: isBusy() })) : null;
     return [el("div", { id: "devices" }, heading(few ? t("building_empty") : t("building")), para(few ? t("building_empty_text") : t("building_text")(devices.length), "soft"), front,
       devices.length > 0 && el("ul", { class: "windows" }, shown.map((d) => el("li", {}, el("button", { "data-k": `device-${d.ip}`, click: () => showSheet({ name: "device", device: d }) }, windowOf(d), el("b", {}, el("bdi", {}, nameOf(d)))))),
-        shown.length < devices.length && el("li", {}, el("button", { class: "text", click: () => { manyDevices = true; draw(); } }, t("more_devices")(devices.length - shown.length))))), homeRouters()];
+        shown.length < devices.length && el("li", {}, el("button", { class: "text", click: () => { manyDevices = true; draw(); } }, t("more_devices")(devices.length - shown.length))))), homeRouters()].filter(Boolean);
   },
   more() {
     if (!state) {
@@ -2245,14 +2245,16 @@ const SHEETS = {
 /* ---- Passwords of every router and device, and which routers belong to this home ---- */
 Object.assign(WORDS.en, { pw: "Passwords", pw_why: "For your router and every other device you sign in to", pw_text: "They are kept locked on this phone and never leave it. If a device gets another address, the app finds it again at its next check.",
   pw_none: "No password is saved yet.", pw_add: "Add a password", pw_new: "A new password", pw_here: "your router now", pw_follows: "The app knows this device again, even with another address.", pw_fixed: "This device doesn't say who it is. If its address changes, change it here too.",
-  pw_name: "What is it? (for example: Router upstairs)", pw_device: "Address", pw_user: "User name (if it has one)", pw_word: "Password", pw_word_old: "Password (leave it empty to keep the saved one)", pw_save: "Save", pw_remove: "Delete this login", pw_look: "Show the password", pw_saved: "Saved", pw_gone: "Deleted", pw_broken: "The saved passwords can't be opened right now.",
+  pw_name: "What is it? (for example: Router upstairs)", pw_device: "Address", pw_user: "User name (if it has one)", pw_word: "Password", pw_word_old: "Password (leave it empty to keep the saved one)", pw_save: "Save", pw_remove: "Delete this login", pw_look: "Show the password", pw_saved: "Saved", pw_gone: "Deleted", pw_broken: "The saved passwords can't be opened right now.", pw_erase: "Delete them all and start again", pw_erase_yes: "Yes, delete all passwords",
+  pw_small: "If this is your router, the app then backs up its settings and repairs small things in it by itself. History shows each repair.",
   pw_device_add: "Save its password", pw_device_open: "Its saved password", same_q: (here, home) => [iso(here), " and ", iso(home), ": are they in the same home?"], same_why: "Many homes have several routers. Then the app keeps them together.", same_yes: "Yes, same home", same_no: "No",
-  also: "Routers in this home", also_here: "you're connected here", also_leave: "Not in this home" });
+  home_routers: "Routers in this home", also_here: "you're connected here", also_leave: "Not in this home" });
 Object.assign(WORDS.ar, { pw: "كلمات المرور", pw_why: "للراوتر ولكل جهاز آخر تدخل إليه", pw_text: "تُحفظ مقفلة على هذا الهاتف ولا تخرج منه أبداً. إذا حصل جهاز على عنوان آخر، يجده التطبيق من جديد في الفحص التالي.",
   pw_none: "لا توجد كلمة مرور محفوظة بعد.", pw_add: "أضف كلمة مرور", pw_new: "كلمة مرور جديدة", pw_here: "الراوتر الحالي", pw_follows: "يعرف التطبيق هذا الجهاز من جديد حتى لو تغيّر عنوانه.", pw_fixed: "هذا الجهاز لا يعرّف بنفسه. إذا تغيّر عنوانه، فغيّره هنا أيضاً.",
-  pw_name: "ما هو؟ (مثلاً: راوتر الطابق العلوي)", pw_device: "العنوان", pw_user: "اسم المستخدم (إن وجد)", pw_word: "كلمة المرور", pw_word_old: "كلمة المرور (اتركها فارغة لإبقاء المحفوظة)", pw_save: "حفظ", pw_remove: "احذف هذا الدخول", pw_look: "أظهر كلمة المرور", pw_saved: "تم الحفظ", pw_gone: "تم الحذف", pw_broken: "لا يمكن فتح كلمات المرور المحفوظة الآن.",
+  pw_name: "ما هو؟ (مثلاً: راوتر الطابق العلوي)", pw_device: "العنوان", pw_user: "اسم المستخدم (إن وجد)", pw_word: "كلمة المرور", pw_word_old: "كلمة المرور (اتركها فارغة لإبقاء المحفوظة)", pw_save: "حفظ", pw_remove: "احذف هذا الدخول", pw_look: "أظهر كلمة المرور", pw_saved: "تم الحفظ", pw_gone: "تم الحذف", pw_broken: "لا يمكن فتح كلمات المرور المحفوظة الآن.", pw_erase: "احذفها كلها وابدأ من جديد", pw_erase_yes: "نعم، احذف كل كلمات المرور",
+  pw_small: "إذا كان هذا هو الراوتر، يحفظ التطبيق عندها نسخة من إعداداته ويصلح الأمور الصغيرة فيه بنفسه. يعرض السجل كل إصلاح.",
   pw_device_add: "احفظ كلمة مروره", pw_device_open: "كلمة مروره المحفوظة", same_q: (here, home) => [iso(here), " و", iso(home), ": هل هما في المنزل نفسه؟"], same_why: "في بيوت كثيرة أكثر من راوتر. عندها يجمعها التطبيق معاً.", same_yes: "نعم، المنزل نفسه", same_no: "لا",
-  also: "أجهزة الراوتر في هذا المنزل", also_here: "أنت متصل هنا", also_leave: "ليس في هذا المنزل" });
+  home_routers: "أجهزة الراوتر في هذا المنزل", also_here: "أنت متصل هنا", also_leave: "ليس في هذا المنزل" });
 const iso = (text) => el("bdi", {}, tidy(text, 32));
 
 /* ---- While the app is open: new devices appear, and the router's settings are kept ---- */
@@ -2287,6 +2289,7 @@ function openLogin(saved, more = {}) {
     username: field("username", "text", t("pw_user"), { dir: "ltr", maxlength: 200 }), password: field("password", "password", t(saved ? "pw_word_old" : "pw_word"), { dir: "ltr", maxlength: 200 }) };
   go("password", { id: saved ? saved.id : null, fields });
 }
+let erasing = false; // "Delete them all" was tapped once.
 let saving = null; // What the engine was asked for, until its next state.
 function saveLogin({ id, fields }) {
   const value = (k) => fields[k][1].value, before = errors.length;
@@ -2317,7 +2320,7 @@ document.addEventListener("visibilitychange", () => { // The picture of the app 
 Object.assign(PAGES, {
   passwords() {
     const all = logins(), broken = state && state.logins && state.logins.error;
-    return [topbar(), inner(heading(t("pw")), ...notes(), para(t("pw_text")), broken ? para(t("pw_broken")) : !all.length && para(t("pw_none"), "soft"),
+    return [topbar(), inner(heading(t("pw")), ...notes(), para(t("pw_text")), broken ? [para(t("pw_broken")), second(t(erasing ? "pw_erase_yes" : "pw_erase"), () => { if (erasing) { send({ do: "forget_logins" }); } erasing = !erasing; draw(); }, { k: "pw-erase" })] : !all.length && para(t("pw_none"), "soft"),
       all.length > 0 && el("ul", { class: "rows" }, all.map((l) => el("li", {}, row(pic(l.router ? "d-router" : "d-other", "pic"), l.name ? iso(l.name) : l.router ? t("router") : iso(l.device), [el("bdi", {}, l.device), l.here && ` · ${t("pw_here")}`], () => openLogin(l), `login-${l.id}`)))),
       big(t("pw_add"), () => openLogin(null, { device: loginAt(state && state.map && state.map.router) ? "" : (state && state.map && state.map.router) || "" }), { k: "pw-add" }))];
   },
@@ -2327,7 +2330,7 @@ Object.assign(PAGES, {
       return gone();
     }
     return [topbar(), inner(heading(its ? (its.name ? iso(its.name) : t("pw_word")) : t("pw_new")), ...notes(), ...Object.values(fields).flat(), its && second(t("pw_look"), () => send({ do: "show_login", id }), { k: "pw-look" }),
-      big(t("pw_save"), () => saveLogin(top), { k: "pw-save" }), its && para(t(its.follows ? "pw_follows" : "pw_fixed"), "soft"),
+      para(t("pw_small"), "soft"), big(t("pw_save"), () => saveLogin(top), { k: "pw-save" }), its && para(t(its.follows ? "pw_follows" : "pw_fixed"), "soft"),
       its && second(t("pw_remove"), () => { saving = { word: "pw_gone" }; errors = []; send({ do: "remove_login", id }); }, { k: "pw-remove" }))];
   },
 });
@@ -2339,7 +2342,7 @@ function homeQuestion() {
 }
 function homeRouters() {
   const all = (state && state.home && state.home.routers) || [];
-  return all.length > 1 && !isOld() && inner(el("h2", {}, t("also")), el("ul", { class: "rows" }, all.map((r) => el("li", { class: "row" }, pic("d-router", "pic"), el("div", {}, el("b", {}, iso(r.wifi || r.name || r.ip)), el("small", {}, el("bdi", {}, [r.name, r.ip].filter(Boolean).join(" · "))), r.here && el("small", {}, t("also_here")),
+  return all.length > 1 && !isOld() && inner(el("h2", {}, t("home_routers")), el("ul", { class: "rows" }, all.map((r) => el("li", { class: "row" }, pic("d-router", "pic"), el("div", {}, el("b", {}, iso(r.wifi || r.name || r.ip)), el("small", {}, el("bdi", {}, [r.name, r.ip].filter(Boolean).join(" · "))), r.here && el("small", {}, t("also_here")),
     !r.here && link(t("also_leave"), () => send({ do: "home", leave: r.place })))))));
 }
 
@@ -2608,7 +2611,7 @@ Object.assign(WORDS.en, { ai: "AI", ai_why: "Picks the next step of the auto fix
   ai_wifi: "Waiting for a Wi-Fi without a data limit and without a VPN.", ai_offline: "The file can't be reached now. The app tries again by itself.",
   ai_any: "Load it over this connection", ai_any_ask: "Load it over this connection?", ai_any_text: (size) => `${size} are still missing. With mobile data that can use up your bundle or cost money.`, ai_any_yes: (size) => `Yes, load ${size}`,
   ai_checking: "Checking the file…", ai_loaded: "The whole file is here", ai_memory: "The app tries it as soon as the phone has enough free memory. It helps to close other apps.", ai_trying: "Testing whether it really works on this phone…", ai_trying_why: "The first time takes a few minutes.",
-  ai_ready: "Loaded successfully", ai_works: (s) => `It works: it answered two test questions on this phone${typeof s === "number" ? `, the last one in ${s} seconds` : ""}.`,
+  ai_ready: "Loaded successfully", ai_works: "It's ready to be used.",
   ai_slow: "It doesn't work on this phone", ai_because: { slow: "It's too slow here.", memory: "Android closed it because the phone has too little free memory. Close other apps and try again.", failed: "It couldn't be started, or its answers made no sense." }, ai_rules: "Until it works, the app's own tested rules pick the steps.",
   ai_broken: "It couldn't be loaded.", ai_again: "Try again", ai_terms: "Terms of use", ai_gemma_yes: "By using it you agree to Google's terms for Gemma. They also say what nobody may use it for, and that holds for you too.",
   ai_gemma: "Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms", ai_changed: "We changed this file: trained to choose the next step of a network repair",
@@ -2622,7 +2625,7 @@ Object.assign(WORDS.ar, { ai: "الذكاء الاصطناعي", ai_why: "يخت
   ai_wifi: "بانتظار شبكة واي فاي غير محدودة البيانات وبدون VPN.", ai_offline: "لا يمكن الوصول إلى الملف الآن. يحاول التطبيق مرة أخرى بنفسه.",
   ai_any: "نزّله عبر هذا الاتصال", ai_any_ask: "هل تريد تنزيله عبر هذا الاتصال؟", ai_any_text: (size) => `بقي ${size}. مع بيانات الهاتف قد ينتهي رصيد الباقة أو يكلفك ذلك مالاً.`, ai_any_yes: (size) => `نعم، نزّل ${size}`,
   ai_checking: "جارٍ التحقق من الملف…", ai_loaded: "اكتمل تنزيل الملف", ai_memory: "يجرّبه التطبيق عندما تتوفر ذاكرة كافية في الهاتف. إغلاق التطبيقات الأخرى يساعد.", ai_trying: "جارٍ التجربة: هل يعمل فعلاً على هذا الهاتف؟", ai_trying_why: "تستغرق المرة الأولى بضع دقائق.",
-  ai_ready: "تم التنزيل بنجاح", ai_works: (s) => `إنه يعمل: أجاب عن سؤالي تجربة على هذا الهاتف${typeof s === "number" ? `، والأخير خلال ${s} ثانية` : ""}.`,
+  ai_ready: "تم التحميل بنجاح", ai_works: "وهو جاهز للاستخدام.",
   ai_slow: "لا يعمل على هذا الهاتف", ai_because: { slow: "هو بطيء جداً هنا.", memory: "أغلقه أندرويد لأن الذاكرة الفارغة في الهاتف قليلة جداً. أغلق التطبيقات الأخرى وحاول مرة أخرى.", failed: "تعذر تشغيله، أو لم تكن أجوبته مفهومة." }, ai_rules: "إلى أن يعمل، تختار قواعد التطبيق المجرّبة الخطوات.",
   ai_broken: "تعذر تنزيله.", ai_again: "حاول مرة أخرى", ai_terms: "شروط الاستخدام", ai_gemma_yes: "باستخدامه توافق على شروط Google الخاصة بـ Gemma. وهي تقول أيضاً ما لا يجوز لأحد استخدامه فيه، وهذا يشملك أنت أيضاً.",
   ai_gemma: "يُقدَّم Gemma وفق شروط استخدام Gemma الموجودة في ai.google.dev/gemma/terms", ai_changed: "غيّرنا هذا الملف: درّبناه على اختيار الخطوة التالية في إصلاح الشبكة",
@@ -2663,7 +2666,7 @@ function modelPanel(ai) {
     case "paused":
       return [el("h2", {}, t("ai_paused")), bar, amount, big(t("ai_on_with"), askModel("get"), { k: "ai-get" })];
     case "ready": // Only after its trial on this phone.
-      return [status("good", t("ai_ready")), para(t("ai_works")(ai.took_s))];
+      return [status("good", t("ai_ready")), para(t("ai_works"))];
     case "too_slow":
       return [status("unknown", t("ai_slow")), para(t("ai_because")[why] || t("ai_because").failed), ai.said && el("p", { class: "soft" }, el("bdi", { dir: "ltr" }, tidy(ai.said, 200))), para(t("ai_rules")), again];
     default:

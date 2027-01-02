@@ -30,6 +30,7 @@
 //! VERSION: 0.4.0
 //!
 //! CHANGELOG
+//! 0.5.0 -- A model says which form of the question it speaks.
 //! 0.4.0 -- Loads a pack for each router model of the network, or for its whole maker, and drops
 //!          it once that router wasn't seen for 30 days.
 //! 0.3.0 -- The new signs, questions and steps as fixed words of a case. Cases of older apps, with
@@ -61,7 +62,7 @@ use std::process::ExitCode;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 
 /// To connect, and for one request with its answer.
 const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
@@ -1115,7 +1116,7 @@ pub(crate) mod tests {
         for model in all {
             assert!(model.urls.iter().all(|url| url.starts_with("https://") && url.ends_with(&model.file)));
             assert!(model.is_complete() || model.shown == model::Shown::Nobody, "{}: it has no file yet", model.id);
-            assert_eq!((&*model.runtime, &*model.speaks), (model::RUNTIME, model::SPEAKS));
+            assert!(model.runtime == model::RUNTIME && model::SPEAKS.contains(&&*model.speaks));
             // Only once it has shown that it's good enough.
             assert!(model.shown != model::Shown::Everybody);
         }
@@ -1211,7 +1212,7 @@ pub(crate) mod tests {
         serde_json::from_value(json!({
             "id": "test-1", "name": "Test", "file": "test-1.litertlm", "size": file.len(), "sha256": sha256,
             "urls": ports.iter().map(|port| format!("http://127.0.0.1:{port}/test-1.litertlm")).collect::<Vec<_>>(),
-            "runtime": model::RUNTIME, "speaks": model::SPEAKS, "ram_mb": 2000, "free_ram_mb": 500, "api": 29,
+            "runtime": model::RUNTIME, "speaks": model::SPEAKS[0], "ram_mb": 2000, "free_ram_mb": 500, "api": 29,
             "spare_mb": 100, "load_s": 2, "answer_s": 1, "licence": "apache-2.0", "shown": "everybody",
         }))
         .unwrap()
@@ -2480,8 +2481,8 @@ pub mod model {
 
     /// LiteRT-LM's version, for which android.yml has the hash. Each file was made for and tried with it.
     pub const RUNTIME: &str = "0.21.0";
-    /// The form of the question that AI1 writes, `ai1_advisor::SPEAKS`. manager.rs compares the two.
-    pub const SPEAKS: &str = "letter-1";
+    /// The forms of the question that AI1 writes, `ai1_advisor::SPEAKS` and `WORDS`. manager.rs compares them.
+    pub const SPEAKS: [&str; 2] = ["letter-1", "words-1"];
     /// So much is asked for at once.
     pub const PART: u64 = 4 * 1024 * 1024;
     /// Without a single byte for so long the connection is dead.
@@ -2606,7 +2607,8 @@ pub mod model {
                 && plain(&self.file)
                 && !self.urls.is_empty()
                 && self.urls.iter().all(|url| is_allowed(url))
-                && (self.runtime.as_str(), self.speaks.as_str()) == (RUNTIME, SPEAKS)
+                && self.runtime == RUNTIME
+                && SPEAKS.contains(&self.speaks.as_str())
                 && self.licence.texts().iter().all(|(_, text)| text.len() > SHORTEST_LICENCE)
         }
 

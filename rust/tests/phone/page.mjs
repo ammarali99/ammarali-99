@@ -382,7 +382,7 @@ const TESTS = {
     await p.key("big-ai-get");
     await p.waitForSelector("text=Testing whether it really");
     await p.waitForSelector("text=Loaded successfully");
-    await p.waitForSelector("text=the last one in 3.2 seconds");
+    await p.waitForSelector("text=ready to be used");
     assert.equal(await p.locator('.loads, [data-k="second-ai-pause"], [data-k="big-ai-get"]').count(), 0, "nothing is left of the loading");
     assert.deepEqual((await p.sent()).filter((c) => c.do === "ai").map((c) => c.what), ["terms", "pause", "get"]);
     await p.key("nav-more");
@@ -845,6 +845,7 @@ const TESTS = {
     await p.waitForSelector("text=No password is saved yet");
     await p.key("big-pw-add");
     assert.equal(await p.inputValue("#pw-device"), "192.168.1.1", "the router is the first one that somebody needs");
+    await p.waitForSelector("text=repairs small things in it by itself"); // Nobody agrees to what isn't said.
     await p.fill("#pw-device", "8.8.8.8");
     await p.fill("#pw-password", "geheim ");
     await p.key("big-pw-save");
@@ -864,6 +865,13 @@ const TESTS = {
     await p.waitForFunction(() => document.querySelector("#pw-password").value === "geheim ");
     await p.key("second-pw-remove");
     await p.waitForSelector("text=No password is saved yet");
+    // Passwords that can't be opened are only deleted after a second tap.
+    await p.evaluate(() => window.receive({ ...state, logins: { error: "x" } }));
+    await p.key("second-pw-erase");
+    assert(!(await p.sent()).some((m) => m.do === "forget_logins"));
+    await p.waitForSelector("text=Yes, delete all passwords");
+    await p.key("second-pw-erase");
+    assert.deepEqual((await p.sent()).slice(-1), [{ do: "forget_logins" }]);
     return p;
   },
   async "synchronizing: said while it runs, and the router's backup stands in its panel"() {
@@ -907,7 +915,7 @@ const TESTS = {
     assert.equal(await p.textContent("#page .big"), "Switch WPS off");
     await p.click("#page .big");
     await p.says("Switch WPS off in the router?");
-    await p.waitForSelector("dialog >> text=repairs small things in the router by itself");
+    await p.waitForSelector("dialog >> text=repairs small things in it by itself");
     await p.fill('[data-k="router-password"]', "wrong one");
     await p.click("dialog .big");
     await p.says("The app stopped here");

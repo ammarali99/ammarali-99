@@ -8,7 +8,12 @@
 name: AI model
 
 on:
-  workflow_dispatch: # Only by hand.
+  workflow_dispatch: # All of it, only by hand.
+  push: # Only whether the real model works in the app: after a change of it or of how it's asked.
+    paths:
+      - ".github/workflows/ai-model.yml"
+      - "rust/data/models.json"
+      - "rust/data/ai_words.json"
 
 permissions:
   contents: read
@@ -23,8 +28,48 @@ env:
   ENGINE: "litert-lm-api==0.21.0 --hash=sha256:abd1741a9236016f6d43d0ee64a5bc9e40752181021a314eaac48e2879656709"
 
 jobs:
+  # The very file that a phone loads, asked by the app's own code with Google's own library.
+  app:
+    name: Gemma 4 E2B in the app
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/ai-model
+          key: ai-model-181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c
+      - name: Get the model and the library
+        run: |
+          url=$(jq -r '.models[] | select(.id == "gemma-4-e2b-1").urls[0]' rust/data/models.json)
+          sum=$(jq -r '.models[] | select(.id == "gemma-4-e2b-1").sha256' rust/data/models.json)
+          mkdir -p ~/ai-model
+          [ -s ~/ai-model/model.litertlm ] || curl --fail --location --proto =https --proto-redir =https --silent --show-error \
+            --retry 5 --retry-all-errors --connect-timeout 30 --max-time 1200 --output ~/ai-model/model.litertlm "$url"
+          echo "$sum  $HOME/ai-model/model.litertlm" | sha256sum -c
+          rust/tests/phone/litert.sh linux "$RUNNER_TEMP/litert"
+      - name: Build AI1
+        working-directory: rust
+        run: cargo build --locked --no-default-features --bin ai1_advisor 2>&1 | tail -3
+      - name: Ask it
+        run: |
+          python3 rust/tests/ai/try_model.py --way phone --called "Gemma 4 E2B" --model ~/ai-model/model.litertlm \
+            --library "$RUNNER_TEMP/litert/liblitert-lm.so"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: ~/ai-model
+          key: ai-model-181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c
+
   rules:
     name: What needs no model
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     defaults:

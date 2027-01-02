@@ -7,6 +7,7 @@
 //! VERSION: 0.22.2
 //!
 //! CHANGELOG
+//! 0.23.0 -- On a phone: the box in front of the router is a part of the scan, and a short look for who is new.
 //! 0.22.2 -- A clock that stands before the day on which the app was made is wrong, also without internet
 //!           to compare it with. Knows the internet company by its addresses (isp.rs).
 //! 0.22.1 -- Only in the app for our tests on an emulator: the question who speaks UPnP can also
@@ -66,7 +67,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use util::{Errors, Os};
 
-pub const VERSION: &str = "0.22.2";
+pub const VERSION: &str = "0.23.0";
 
 /// Which optional steps to leave out.
 #[derive(Default, Clone, Copy)]

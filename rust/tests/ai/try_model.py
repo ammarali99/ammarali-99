@@ -111,6 +111,8 @@ WAYS = {
 # Not a way of asking, but another model: it was trained with the text that `ai1_advisor --prompt` writes, and answers with
 # one letter.
 LETTER = "letter"
+# The very question and the very code of the phone app, for a model that wasn't trained by us: WORDS in ai1_advisor.rs.
+PHONE = "phone"
 # Every trial makes these runs, the most important first in case the time isn't enough: name, order of the choices.
 RUNS = [("as listed", "listed"), ("shuffled", "shuffled")]
 
@@ -889,6 +891,32 @@ def letter_trial(path, data, called, minutes, gate):
         gate.write_text(json.dumps(told, indent=1) + "\n", encoding="utf-8")
 
 
+def phone_trial(path, library, called):
+    """Whether this model works in the app: its trial there, and every answer one of the letters. How good the picks are
+    is only told, next to the rule's."""
+    sys.path.insert(0, str(HERE / "train"))
+    import simulate
+
+    asks = [simulate.ADVISOR, "--form", "words-1", "--model", path, "--library", library]
+    tried = subprocess.run([*asks, "--trial"], capture_output=True, encoding="utf-8")
+    notice(f"{called}: the trial in the app", f"{'passed' if not tried.returncode else 'FAILED'}\n{tried.stdout}{tried.stderr}"[:2000])
+    good, took = not tried.returncode, []
+    every = [("Situations 1-40", simulate.of_picks("situations")), ("HELD OUT H1-H20", simulate.of_picks("held_out"))]
+    every += [("New, open", simulate.of_new("open")), ("New, EXAM", simulate.of_new("exam"))]
+    for title, rows in every:
+        lines = "".join(json.dumps(s) + "\n" for s, _ in rows)
+        done = subprocess.run([*asks, "--prompt", "-"], input=lines, capture_output=True, encoding="utf-8")
+        answers = [json.loads(line) for line in done.stdout.splitlines()]
+        kinds = [worth(judged, a["pick"]) if a["pick"] else "not allowed" for a, (_, judged) in zip(answers, rows)]
+        rule = [worth(judged, a["rule"]) for a, (_, judged) in zip(answers, rows)]
+        took += [a["said"].get("answer_ms", 0) / 1000 for a in answers]
+        odd = [shown(json.dumps(a["said"])) for a in answers if not a["pick"]][:3]
+        notice(f"{called}, {title}, as on the phone", "\n".join([row("The model", kinds, len(rows)), row("The rule", rule, len(rows)), *odd, done.stderr[-300:]]))
+        good = good and len(answers) == len(rows) and "not allowed" not in kinds
+    notice(f"{called}: {'works in the app' if good else 'does NOT work in the app'}", f"{mean(took):.1f} s for an answer here, {max(took, default=0):.1f} s at most")
+    return 0 if good else 1
+
+
 def load():
     picks = json.loads((HERE / "picks.json").read_text(encoding="utf-8"))
     cards = {card["id"]: card for card in json.loads(CARDS.read_text(encoding="utf-8"))["cards"]}
@@ -902,7 +930,8 @@ def main():
     args.add_argument("--write", action="store_true", help="make by_hand.json again")
     args.add_argument("--show", metavar="N")
     args.add_argument("--model", metavar="FILE")
-    args.add_argument("--way", choices=[*WAYS, LETTER], default="plain")
+    args.add_argument("--way", choices=[*WAYS, LETTER, PHONE], default="plain")
+    args.add_argument("--library", metavar="FILE", help="for --way phone: liblitert-lm.so")
     args.add_argument("--data", type=Path, metavar="DIR", help="for --way letter: what train/simulate.py made")
     args.add_argument("--gate", type=Path, metavar="FILE", help="for --way letter: writes the result here")
     args.add_argument("--called", default="The model", help="its name in the results")
@@ -938,6 +967,8 @@ def main():
         return 0
     if not args.model:
         sys.exit("Say what to do: --check, --rules, --show N or --model FILE")
+    if args.way == PHONE:
+        return phone_trial(args.model, args.library, args.called)
     if args.way == LETTER:
         if not args.data:
             sys.exit("--way letter needs --data")

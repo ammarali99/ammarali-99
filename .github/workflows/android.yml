@@ -72,6 +72,9 @@ jobs:
           target/debug/ai1_advisor --prompt "$RUNNER_TEMP/asked.jsonl" --model tests/ai/tiny.litertlm \
             --library "$RUNNER_TEMP/litert-linux/liblitert-lm.so" | tee "$RUNNER_TEMP/said.jsonl" | cut -c1-200
           [ "$(grep -c '"answer":"B"' "$RUNNER_TEMP/said.jsonl")" = 3 ]
+          # With only one choice it can't say "B", as far as the library holds a model like Gemma 4 to the letters.
+          echo '{"signs":["android_happy","on_wifi"]}' | target/debug/ai1_advisor --prompt - --form words-1 \
+            --model tests/ai/tiny.litertlm --library "$RUNNER_TEMP/litert-linux/liblitert-lm.so" | grep '"answer":"A"' > /dev/null
       - name: Build the engines
         working-directory: rust
         run: |

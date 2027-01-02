@@ -110,9 +110,9 @@ WAN path, DNS, and now the deeper quality/interception picture are up.
 That's a decided, repeatedly-revisited carve-out rather than an unnoticed
 rule break. No other module gets this exception.
 
-A7 has its own three ways out, never needed for a fix. Two only after the person's yes:
-sharing finished cases and fetching cards, and loading the file of a model. The third goes by
-itself (Ammar, 2027-01-02) and can be switched off: small files about the router models of this network.
+A7 has its own three ways out, never needed for a fix. Sharing finished cases and fetching cards only
+after the person's yes. Two go by themselves (Ammar, 2027-01-02): the file of a model, on a Wi-Fi that costs
+nothing, and small files about the router models of this network, which can be switched off.
 
 **Credential Manager** lives locally inside the Core Engine (not the cloud) —
 device/router login credentials, encrypted at rest, never leave the device.
@@ -147,18 +147,18 @@ running anywhere yet. The app is in `rust/`, one file per engine, the server in
 
 | File | Version | What it is |
 |---|---|---|
-| `a1_discovery.rs` | 0.22.2 | A1 |
-| `router.rs` | 0.7.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Knows the lights of over 120 kinds of routers from their manuals (`data/routers.json`). For A3 on a phone, with its password: looks inside, lets it connect again, changes its DNS or Wi-Fi channel and puts it back, restarts it. Only tried with pretend routers |
-| `a2_rules.rs` | 0.19.0 | A2, 27 rules, and 12 more that only a phone needs. On a phone also the verdict: who is at fault, from the 84 cards in `data/cards.json` |
-| `a3_fix.rs` | 0.9.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and does five things in the router |
+| `a1_discovery.rs` | 0.23.0 | A1 |
+| `router.rs` | 0.8.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Knows the lights of over 120 kinds of routers from their manuals (`data/routers.json`). For A3 on a phone, with its password: looks inside, lets it connect again, changes its DNS, Wi-Fi channel, WPS or DHCP and puts it back, restarts it. Only tried with pretend routers |
+| `a2_rules.rs` | 0.19.1 | A2, 27 rules, and 12 more that only a phone needs. On a phone also the verdict: who is at fault, from the 84 cards in `data/cards.json` |
+| `a3_fix.rs` | 0.10.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and does several things in the router |
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
-| `a5_report.rs` | 0.9.0 | A5, English and Arabic |
+| `a5_report.rs` | 0.10.0 | A5, English and Arabic |
 | `a6_cache.rs` | 0.10.0 | A6 |
-| `a7_sync.rs` | 0.4.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address. Also loads a model's file (`data/models.json`), and what is known about the routers of this network (`data/packs`) |
-| `ai1_advisor.rs` | 0.5.0 | AI1, only on a phone: picks the next step to try, by rules. Can ask a model for it during an auto fix |
-| `credential_manager.rs` | 0.3.0 | Encrypted router logins. The phone uses them in the router |
+| `a7_sync.rs` | 0.5.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address. Also loads a model's file (`data/models.json`), and what is known about the routers of this network (`data/packs`) |
+| `ai1_advisor.rs` | 0.6.0 | AI1, only on a phone: picks the next step to try, by rules. Can ask a model for it during an auto fix |
+| `credential_manager.rs` | 0.4.0 | Encrypted logins of the router and every other device. The phone uses the router's in the router |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
-| `phone.rs` + `phone.html` | 0.8.0 | The Android app: the same engines as one library, and the page the customer sees |
+| `phone.rs` + `phone.html` | 0.10.0 | The Android app: the same engines as one library, and the page the customer sees |
 
 **Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
 app is a small Java shell in `android/` around `phone.rs`. Its look is
@@ -201,8 +201,14 @@ DNS is saved first, put back by itself if it didn't help, and with "Undo" in the
 history later. Names, passwords and serial numbers in the router's answers are
 dropped at once. Which of the 11 families can do what is a table in `rust/README.md`
 under "In the router"; where a write would be a guess, it isn't done. **Only tried
-with pretend routers.** No other router setting is changed, and none is to be built
-before Ammar says so.
+with pretend routers.** Since 2027-01-02 Ammar wants almost everything repaired by the app unless it needs hands: it
+also switches WPS off, moves the Wi-Fi to a quieter channel (both by themselves once the password is saved) and switches DHCP on.
+What stays with the person, and why, is a table there.
+
+**From Ammar's first try on a real phone (2027-01-02):** the box in front of the router is in the picture, several routers
+count as one home, one page holds all passwords and follows devices to new addresses, and while the app is open it
+"synchronizes": new devices appear, and the router's settings are kept as a list. See "Passwords, homes and
+synchronizing" in `rust/README.md`.
 
 **A7 and the server (step 3, 2026-12-31: "i want you to build all").** After a yes,
 a finished fault goes to our server as fixed words only, never a name, address,
@@ -222,12 +228,13 @@ A7 loads the file of exactly the router models that it saw, or that of the whole
 repository (`data/packs`). A router that wasn't seen for a month loses its file. The built-in
 list stays for outages. See "What is loaded for a router" in `rust/README.md`.
 
-**A model on the phone.** The app can load a language model after a yes: FunctionGemma 270M,
+**A model on the phone.** The app loads a language model by itself (Ammar: it must not be optional): FunctionGemma 270M,
 which we train, or Gemma 4 E2B on strong phones. It only picks the next step of an auto fix
 from the rules' own list; any other answer, or none, and the rule picks. **No customer is
 offered one yet**: the 270M didn't pass its test (2027-01-02: 14 of 20 situations judged by
 hand, the rule gets 18), and with
-the corrected examples even a perfect one would gain only 0.6 of 100 points on the rule. E2B shows only in the test app. Tried with a tiny stand-in, never on a real phone. See
+the corrected examples even a perfect one would gain only 0.6 of 100 points on the rule. E2B shows only in the test app. On the first real phone E2B loaded, but answered
+in words instead of a letter; now only the letters are let through, and GitHub asks the real file through the app's own code. See
 "A model on the phone" in `rust/README.md`.
 
 `rust/README.md` says how to run, build and test them, which problem gets which

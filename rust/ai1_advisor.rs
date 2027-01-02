@@ -22,6 +22,8 @@
 //! VERSION: 0.5.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- A question in words for a model that wasn't trained by us, which can only answer with one of the letters.
+//!          On the first real phone Gemma 4 E2B answered the other form with "Based".
 //! 0.5.0 -- Three more questions: what happens on joining the Wi-Fi, whether others near have
 //!          internet, and whether the subscription still runs. Two more steps in the router for a
 //!          run, once A3 offers them: another Wi-Fi channel, and its DHCP server. No wait for a line
@@ -56,7 +58,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 /// Who picks, for A6 and for a case. Another way of picking gets another name.
 pub const PICKER: &str = "rules-2";
 
@@ -485,13 +487,85 @@ pub fn letter(s: &Situation, maker: &str, kind: &str, choices: &[String], by_its
     )
 }
 
+/// The same for a model that wasn't trained by us, such as Gemma 4 E2B: in whole sentences, with what it has to do.
+/// It would answer `letter` with a sentence, so the library is also told to let only the letters through.
+pub const WORDS: &str = "words-1";
+
+const TASK: &str = "You help a phone app find out why the internet does not work. Choose exactly one next step from CHOICES. \
+    Use only the facts given. Prefer, in this order: a question whose answer decides between the remaining causes; a repair \
+    that has not been tried; a card that fits the facts. Do not repeat what was tried. Choose the last one if nothing fits. \
+    Answer only with the letter of the step.";
+
+fn in_words(facts: &[String], rules: &str, tried: &str, choices: &[String]) -> String {
+    let facts: String = facts.iter().map(|fact| format!("- {fact}\n")).collect();
+    let choices: String = choices.iter().zip('A'..='Z').map(|(step, letter)| format!("{letter}: {step}\n")).collect();
+    format!("{TASK}\n\nFACTS:\n{facts}THE RULES SAY: {rules}\nTRIED: {tried}\nCHOICES:\n{choices}")
+}
+
+/// `letter` in words. What has no words yet stands there as the app calls it.
+fn words(s: &Situation, maker: &str, kind: &str, choices: &[String]) -> String {
+    static ITS: LazyLock<(Value, Value)> = LazyLock::new(|| {
+        let read = |text: &str| serde_json::from_str(text).unwrap_or_default();
+        let cards: Value = read(a2_rules::BUILT_IN);
+        let card = |card: &Value| Some((card["id"].as_str()?.to_string(), card["text"].clone()));
+        let cards = cards["cards"].as_array().into_iter().flatten().filter_map(card).collect();
+        (read(include_str!("data/ai_words.json")), Value::Object(cards))
+    });
+    let (all, cards) = &*ITS;
+    let plain = |word: &str| word.replace(['_', ':'], " ");
+    let of = |list: &str, word: &str| all[list][word].as_str().map_or_else(|| plain(word), String::from);
+    let title = |id: &str| cards[id]["title"]["en"].as_str().map_or_else(|| plain(id), String::from);
+    let is_router = |sign: &str| sign.starts_with("brand:") || sign.starts_with("family:");
+    let mut facts: Vec<String> = Vec::new();
+    for sign in s.signs.iter().filter(|sign| !is_router(sign)) {
+        let fact = match sign.split_once(':') {
+            Some((_, rule)) if all["signs"][sign].is_null() => format!("Seen: {}.", plain(rule)),
+            _ => of("signs", sign),
+        };
+        if !facts.contains(&fact) {
+            facts.push(fact);
+        }
+    }
+    if maker != UNKNOWN {
+        facts.push(format!("Router: {maker} ({}).", plain(kind)));
+    }
+    let word = |value: &Value| value.as_str().unwrap_or(UNKNOWN).to_string();
+    let tried = s
+        .tried
+        .iter()
+        .map(|t| format!("{} ({})", of("steps", &format!("do:{}", word(&t["what"]))), of("ends", &word(&t["end"]))));
+    let tried =
+        tried.chain(s.picked.iter().map(|step| format!("{} (suggested, nothing came of it)", of("steps", step))));
+    let tried: Vec<String> = tried.collect();
+    let step = |choice: &String| match choice.strip_prefix("card:") {
+        Some(id) => format!("{}. {}", title(id), cards[id]["meaning"]["en"].as_str().unwrap_or_default()),
+        None => of("steps", choice),
+    };
+    in_words(
+        &facts,
+        &if s.card().is_empty() {
+            "nothing".into()
+        } else {
+            format!("{} ({})", title(s.card()), word(&s.verdict["sure"]))
+        },
+        &if tried.is_empty() { "nothing".into() } else { tried.join("; ") },
+        &choices.iter().map(step).collect::<Vec<_>>(),
+    )
+}
+
+/// The question in the form that this model speaks.
+pub fn question(form: &str, s: &Situation, its: (&str, &str), choices: &[String], by_itself: bool) -> String {
+    if form == WORDS { words(s, its.0, its.1, choices) } else { letter(s, its.0, its.1, choices, by_itself) }
+}
+
 // ---- The model itself ----
 // A file that the person has loaded, and Google's LiteRT-LM that reads it. On a phone this runs in a
 // process of its own (AiService.java): if the library crashes, only that process ends. A model never
 // sees or says anything but the text of `letter` and one of its letters.
 
-/// How many parts of a word, at most, the question and the answer can have. The model's file is made for it.
+/// How many parts of a word, at most, the question and the answer can have. Our own model's file is made for it.
 const MODEL_TOKENS: i32 = 1024;
+const WORDS_TOKENS: i32 = 2048;
 const MODEL_THREADS: i32 = 4;
 
 /// The pick that this answer stands for. None: it isn't exactly one letter of the list.
@@ -502,9 +576,21 @@ pub fn read_letter(answer: &str, choices: &[String]) -> Option<String> {
     choices.get(place).cloned()
 }
 
-/// Two questions to see whether a model works on this phone, with their choices. They are about the
-/// line, at home.
-pub fn trial() -> [(String, Vec<String>); 2] {
+/// One question of the trial: its text, its choices, and the only right one if there's just one.
+pub type Tested = (String, Vec<String>, Option<&'static str>);
+
+/// Two questions to see whether a model works on this phone. One that can only answer with a letter has to find
+/// the right one in both orders, or its letters would say nothing.
+pub fn trial(form: &str) -> [Tested; 2] {
+    if form == WORDS {
+        let steps = [("on", "Switch the router on."), ("shoes", "Buy new shoes.")];
+        let facts = ["The phone finds no Wi-Fi.", "The router is switched off."].map(String::from);
+        let ask = |steps: [(&str, &str); 2]| {
+            let text = in_words(&facts, "The router is off (certain)", "nothing", &steps.map(|(_, step)| step.into()));
+            (text, steps.map(|(name, _)| name.to_string()).to_vec(), Some("on"))
+        };
+        return [ask(steps), ask([steps[1], steps[0]])];
+    }
     let signs = ["internet_down", "on_wifi", "router_answers", "told_no_light", "wifi_strong"].map(String::from);
     let s = Situation {
         signs: &signs,
@@ -519,16 +605,19 @@ pub fn trial() -> [(String, Vec<String>); 2] {
     let choices = alone(&s);
     let mut other_way = choices.clone();
     other_way.reverse();
-    [choices, other_way].map(|choices| (letter(&s, "huawei", "fibre_box", &choices, true), choices))
+    [choices, other_way].map(|choices| (letter(&s, "huawei", "fibre_box", &choices, true), choices, None))
 }
 
-/// Asks a model: {"library","model","cache","text"}. The library is the path of liblitert-lm.so, the
+/// Asks a model: {"library","model","cache","text","form","choices"}, where `choices` says how many there are. The library is the path of liblitert-lm.so, the
 /// cache a folder in which it keeps what makes the next start quicker. Gives
 /// {"answer":"B","load_ms":850,"answer_ms":120}, or {"error"}. The model stays loaded for the next question.
 pub fn think(job: &str) -> String {
     let ask = |job: &Value| -> Result<Value, String> {
         let word = |key: &str| job[key].as_str().ok_or(format!("{key} is missing"));
-        litert::ask(word("library")?, word("model")?, word("cache")?, word("text")?)
+        let most = job["choices"].as_u64().unwrap_or(0).clamp(1, 26) as u8;
+        // A regular expression.
+        let only = (job["form"] == WORDS).then(|| format!("[A-{}]", char::from(b'A' + most - 1)));
+        litert::ask(word("library")?, word("model")?, word("cache")?, word("text")?, only.as_deref())
     };
     let said = serde_json::from_str(job).map_err(|e| e.to_string()).and_then(|job| ask(&job));
     said.unwrap_or_else(|e| json!({"error": e})).to_string()
@@ -536,7 +625,7 @@ pub fn think(job: &str) -> String {
 
 #[cfg(not(unix))]
 mod litert {
-    pub fn ask(_: &str, _: &str, _: &str, _: &str) -> Result<serde_json::Value, String> {
+    pub fn ask(_: &str, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<serde_json::Value, String> {
         Err("there is no library for this system".into())
     }
 }
@@ -546,7 +635,7 @@ mod litert {
 /// Google's Python package of the same version.
 #[cfg(unix)]
 mod litert {
-    use super::{MODEL_THREADS, MODEL_TOKENS};
+    use super::{MODEL_THREADS, MODEL_TOKENS, WORDS_TOKENS};
     use serde_json::{Value, json};
     use std::ffi::{CStr, CString, c_char, c_float, c_int, c_void};
     use std::ptr::null_mut;
@@ -560,6 +649,9 @@ mod litert {
     const NOW: c_int = 2;
     const SILENT: c_int = 1000;
     const TOP_K: c_int = 1;
+    /// What holds an answer to a form, and that the form is a regular expression.
+    const LL_GUIDANCE: c_int = 1;
+    const REGEX: c_int = 1;
 
     type Handle = *mut c_void;
 
@@ -642,7 +734,7 @@ mod litert {
 
     static LOADED: Mutex<Option<Engine>> = Mutex::new(None);
 
-    fn load(library: &str, model: &str, cache: &str) -> Result<Engine, String> {
+    fn load(library: &str, model: &str, cache: &str, tokens: c_int) -> Result<Engine, String> {
         let library = Library::open(library)?;
         call!(library, "litert_lm_set_min_log_level", SILENT => c_int)?;
         let (path, cpu, cache) = (text(model)?, text("cpu")?, text(cache)?);
@@ -650,7 +742,7 @@ mod litert {
         call!(library, "litert_lm_engine_settings_create", path.as_ptr() => *const c_char, cpu.as_ptr() => *const c_char,
             none => *const c_char, none => *const c_char, &mut settings => *mut Handle)?;
         let settings = library.made(settings, "litert_lm_engine_settings_delete")?;
-        call!(library, "litert_lm_engine_settings_set_max_num_tokens", settings.its => Handle, MODEL_TOKENS => c_int)?;
+        call!(library, "litert_lm_engine_settings_set_max_num_tokens", settings.its => Handle, tokens => c_int)?;
         call!(library, "litert_lm_engine_settings_set_num_threads", settings.its => Handle, MODEL_THREADS => c_int)?;
         call!(library, "litert_lm_engine_settings_set_cache_dir", settings.its => Handle, cache.as_ptr() => *const c_char)?;
         let mut engine = null_mut();
@@ -660,8 +752,8 @@ mod litert {
 
     impl Engine {
         /// One question in the user's turn of the model's own form, and the likeliest answer. Like the trial in
-        /// rust/tests/ai/try_model.py: one part of a word at most, and nothing that holds it to a form.
-        fn answer(&self, question: &str) -> Result<String, String> {
+        /// rust/tests/ai/try_model.py: one part of a word at most. `only`: nothing else may be said.
+        fn answer(&self, question: &str, only: Option<&str>) -> Result<String, String> {
             let library = self.library;
             let mut sampler = null_mut();
             call!(library, "litert_lm_sampler_params_create", TOP_K => c_int, &mut sampler => *mut Handle)?;
@@ -676,6 +768,10 @@ mod litert {
             call!(library, "litert_lm_conversation_config_create", &mut config => *mut Handle)?;
             let config = library.made(config, "litert_lm_conversation_config_delete")?;
             call!(library, "litert_lm_conversation_config_set_session_config", config.its => Handle, session.its => Handle)?;
+            if only.is_some() {
+                call!(library, "litert_lm_conversation_config_set_enable_constrained_decoding", config.its => Handle, true => bool)?;
+                call!(library, "litert_lm_conversation_config_set_constraint_provider", config.its => Handle, LL_GUIDANCE => c_int)?;
+            }
             let mut talk = null_mut();
             call!(library, "litert_lm_conversation_create", self.its.its => Handle, config.its => Handle, &mut talk => *mut Handle)?;
             let talk = library.made(talk, "litert_lm_conversation_delete")?;
@@ -683,6 +779,11 @@ mod litert {
             call!(library, "litert_lm_conversation_optional_args_create", &mut limits => *mut Handle)?;
             let limits = library.made(limits, "litert_lm_conversation_optional_args_delete")?;
             call!(library, "litert_lm_conversation_optional_args_set_max_output_tokens", limits.its => Handle, 1 => c_int)?;
+            if let Some(only) = only {
+                let only = text(only)?;
+                call!(library, "litert_lm_conversation_optional_args_set_constraint", limits.its => Handle, REGEX => c_int,
+                    only.as_ptr() => *const c_char)?;
+            }
 
             let message = json!({"role": "user", "content": [{"type": "text", "text": question}]});
             let (message, context) = (text(&message.to_string())?, text("{}")?);
@@ -703,17 +804,17 @@ mod litert {
         }
     }
 
-    pub fn ask(library: &str, model: &str, cache: &str, question: &str) -> Result<Value, String> {
+    pub fn ask(library: &str, model: &str, cache: &str, question: &str, only: Option<&str>) -> Result<Value, String> {
         let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
         let start = Instant::now();
         if loaded.as_ref().is_none_or(|engine| engine.model != model) {
             *loaded = None; // Never two in the memory.
-            *loaded = Some(load(library, model, cache)?);
+            *loaded = Some(load(library, model, cache, if only.is_some() { WORDS_TOKENS } else { MODEL_TOKENS })?);
         }
         let ready = Instant::now();
         let engine = loaded.as_ref().ok_or("no model")?;
         // It was trained without the last new line.
-        let answer = engine.answer(question.trim())?;
+        let answer = engine.answer(question.trim(), only)?;
         let ms = |from: Instant, to: Instant| to.duration_since(from).as_millis() as u64;
         Ok(json!({"answer": answer, "load_ms": ms(start, ready), "answer_ms": ms(ready, Instant::now())}))
     }
@@ -727,7 +828,7 @@ mod litert {
 struct Args {
     /// Pick for {"signs":[...],"cards":"/path/of/cards.json"} in this file, or in another
     /// program's output with "-". Prints {"pick":"card:company_up","sure":"high"}, or null for both
-    #[arg(long, value_name = "PATH", required_unless_present = "prompt", conflicts_with = "prompt")]
+    #[arg(long, value_name = "PATH", required_unless_present_any = ["prompt", "trial"], conflicts_with = "prompt")]
     ask: Option<String>,
 
     /// For training a model: reads situations, one a line, from this file or with "-" from another
@@ -737,12 +838,20 @@ struct Args {
     prompt: Option<String>,
 
     /// With --prompt: also ask this model (a .litertlm file), as the app does on a phone. Adds {"said","pick"}
-    #[arg(long, value_name = "FILE", requires = "prompt", requires = "library")]
+    #[arg(long, value_name = "FILE", requires = "library")]
     model: Option<String>,
 
     /// LiteRT-LM for this computer: liblitert-lm.so from the Python package litert-lm-api 0.21.0
     #[arg(long, value_name = "FILE", requires = "model")]
     library: Option<String>,
+
+    /// With --prompt: the form of the question, as `speaks` in data/models.json
+    #[arg(long, value_name = "FORM", default_value = SPEAKS, value_parser = [SPEAKS, WORDS])]
+    form: String,
+
+    /// Ask --model the two questions with which the app finds out whether it's ready. Fails if it isn't
+    #[arg(long, requires = "model", conflicts_with_all = ["ask", "prompt"])]
+    trial: bool,
 }
 
 /// A situation as `--prompt` reads it. Only the signs have to be there.
@@ -786,7 +895,7 @@ struct AskedStep {
 }
 
 /// One line of `--prompt`. The cards are those that this program was built with.
-fn prompt(line: &str) -> Result<Value, String> {
+fn prompt(line: &str, form: &str) -> Result<Value, String> {
     static SURE: LazyLock<Vec<(String, Value)>> = LazyLock::new(|| {
         let library: Value = serde_json::from_str(a2_rules::BUILT_IN).unwrap_or_default();
         let cards = library["cards"].as_array().into_iter().flatten();
@@ -851,22 +960,38 @@ fn prompt(line: &str) -> Result<Value, String> {
         }
         choices = order;
     }
-    let text = letter(&s, maker, kind, &choices, asked.alone);
+    let text = question(form, &s, (maker, kind), &choices, asked.alone);
     Ok(json!({"card": card, "choices": choices, "rule": rule.as_deref().unwrap_or(NONE), "text": text}))
+}
+
+/// The model's trial, as `Manager::try_model` makes it on a phone.
+fn try_out(form: &str, model: &str, library: &str) -> Result<(), String> {
+    for (text, choices, right) in trial(form) {
+        let job = json!({"library": library, "model": model, "cache": ":nocache", "text": text, "form": form,
+            "choices": choices.len()});
+        let said: Value = serde_json::from_str(&think(&job.to_string())).unwrap_or_default();
+        println!("{said}");
+        let pick = said["answer"].as_str().and_then(|letter| read_letter(letter, &choices));
+        if pick.is_none() || right.is_some_and(|right| pick.as_deref() != Some(right)) {
+            return Err("it isn't ready: that's the wrong answer".into());
+        }
+    }
+    Ok(())
 }
 
 /// Answers each line at once, so that another program can ask one after the other. `model`: the file
 /// and the library.
-fn prompts(lines: impl BufRead, model: Option<(&str, &str)>) -> Result<(), String> {
+fn prompts(lines: impl BufRead, form: &str, model: Option<(&str, &str)>) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
     for (n, line) in lines.lines().enumerate() {
         let line = line.map_err(|e| format!("nothing to read: {e}"))?;
-        let mut answer = prompt(&line).map_err(|e| format!("line {}: {e}", n + 1))?;
+        let mut answer = prompt(&line, form).map_err(|e| format!("line {}: {e}", n + 1))?;
         if let Some((model, library)) = model {
-            // ":nocache": nothing is written next to the model.
-            let job = json!({"library": library, "model": model, "cache": ":nocache", "text": answer["text"]});
-            let said: Value = serde_json::from_str(&think(&job.to_string())).unwrap_or_default();
             let choices: Vec<String> = serde_json::from_value(answer["choices"].clone()).unwrap_or_default();
+            // ":nocache": nothing is written next to the model.
+            let job = json!({"library": library, "model": model, "cache": ":nocache", "text": answer["text"],
+                "form": form, "choices": choices.len()});
+            let said: Value = serde_json::from_str(&think(&job.to_string())).unwrap_or_default();
             answer["pick"] = json!(said["answer"].as_str().and_then(|letter| read_letter(letter, &choices)));
             answer["said"] = said;
         }
@@ -907,6 +1032,9 @@ fn answer(question: &str) -> Result<Value, String> {
 }
 
 fn run(args: &Args) -> Result<(), String> {
+    if let (true, Some(model), Some(library)) = (args.trial, &args.model, &args.library) {
+        return try_out(&args.form, model, library);
+    }
     let path = args.prompt.as_deref().or(args.ask.as_deref()).unwrap_or("-");
     let input: Box<dyn Read> = match path {
         "-" => Box::new(std::io::stdin()),
@@ -914,7 +1042,7 @@ fn run(args: &Args) -> Result<(), String> {
     };
     let mut input = BufReader::new(input);
     if args.prompt.is_some() {
-        return prompts(input, args.model.as_deref().zip(args.library.as_deref()));
+        return prompts(input, &args.form, args.model.as_deref().zip(args.library.as_deref()));
     }
     let mut question = String::new();
     input.read_to_string(&mut question).map_err(|e| format!("nothing to read: {e}"))?;
@@ -964,7 +1092,7 @@ mod tests {
         for answer in ["", " ", "D", "Z", "a", "AB", "A B", "A.", "1", "\u{0391}", "card:a", "<A>"] {
             assert_eq!(read(answer), None, "{answer:?}");
         }
-        for (text, choices) in super::trial() {
+        for (text, choices, _) in super::trial(SPEAKS) {
             assert!(choices.len() > 2, "{choices:?}");
             assert!(text.len() < 2000 && choices.iter().all(|choice| text.contains(choice)));
         }
@@ -1235,6 +1363,37 @@ mod tests {
         assert_eq!(advise(&Situation { offers: &["visit_vpn"], ..at_home(&signs, &vpn, &failed, &[]) }), None);
     }
 
+    /// A model that wasn't trained by us gets sentences. Nothing that the app can say is without words.
+    #[test]
+    fn a_question_in_words() {
+        let words: Value = serde_json::from_str(include_str!("data/ai_words.json")).unwrap();
+        let has = |list: &str, word: &str| words[list][word].is_string();
+        for sign in a2_rules::SIGNS {
+            assert!(has("signs", sign), "{sign}");
+        }
+        for step in ALONE.into_iter().chain([NONE]) {
+            assert!(has("steps", step), "{step}");
+        }
+        for line in include_str!("tests/ai/prompts.jsonl").lines() {
+            let its: Value = serde_json::from_str(line).unwrap();
+            let (short, long) =
+                (prompt(&its["in"].to_string(), SPEAKS).unwrap(), prompt(&its["in"].to_string(), WORDS).unwrap());
+            let text = long["text"].as_str().unwrap();
+            assert_eq!((&short["choices"], &short["rule"]), (&long["choices"], &long["rule"]));
+            let choices: Vec<&str> = long["choices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            for step in choices.iter().filter(|step| !step.starts_with("card:")) {
+                assert!(has("steps", step), "{step}");
+            }
+            let listed = text.split("CHOICES:\n").last().unwrap().lines().count();
+            assert_eq!(listed, choices.len(), "{text}");
+            // About four letters are one part of a word, and the answer needs room too.
+            assert!(text.len() < 6000 && !text.contains("unknown"), "{} {text}", text.len());
+        }
+        let [(one, steps, right), (other, back, _)] = super::trial(WORDS);
+        assert!(one != other && steps == ["on", "shoes"] && back == ["shoes", "on"] && right == Some("on"));
+        assert!(super::trial(SPEAKS).iter().all(|(.., right)| right.is_none()));
+    }
+
     #[test]
     fn knows_whom_to_call() {
         let cards = cards();
@@ -1264,7 +1423,7 @@ mod tests {
         let (mut seen, mut texts) = (0, std::collections::HashSet::new());
         for line in include_str!("tests/ai/prompts.jsonl").lines() {
             let its: Value = serde_json::from_str(line).unwrap();
-            let (name, answer) = (&its["name"], prompt(&its["in"].to_string()).unwrap());
+            let (name, answer) = (&its["name"], prompt(&its["in"].to_string(), SPEAKS).unwrap());
             assert_eq!(answer, its["out"], "{name}");
             let text = answer["text"].as_str().unwrap();
             assert!(text.is_ascii() && text.ends_with("ANSWER\n") && !text.contains("brand:"), "{name}");
@@ -1289,7 +1448,7 @@ mod tests {
             (json!({"signs": [], "tried": [{"what": "retest", "end": "no help"}]}), "isn't a word"),
             (json!({"signs": [], "choices": ["wait:line", "none"]}), "the choices here are"),
         ] {
-            let e = prompt(&asked.to_string()).unwrap_err();
+            let e = prompt(&asked.to_string(), SPEAKS).unwrap_err();
             assert!(e.contains(why), "{asked}: {e}");
         }
     }

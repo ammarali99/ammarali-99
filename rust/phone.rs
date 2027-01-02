@@ -26,6 +26,7 @@
 //! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.10.0 -- The box in front of the router, the passwords, the routers of the home and "Synchronizing".
 //! 0.9.0 -- The AI is loaded by itself and in the background. "Loaded successfully" only after it answered on this
 //!          phone, and then there's no bar any more.
 //! 0.8.0 -- The page has a new look: the network drawn in sparks, red where the fault is, blue at work and green
@@ -99,7 +100,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.8.0";
+pub const VERSION: &str = "0.10.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// The drawings for what a person does by hand. They go where the page has its other ones.

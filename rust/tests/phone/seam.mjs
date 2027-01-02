@@ -1242,8 +1242,8 @@ const TESTS = {
     await p.key("big-main");
     await restart(p, SECRET);
     const end = await p.engine.until((e) => e.type === "visited");
-    assert.deepEqual([end.status, end.text.ar.includes("الهاتف ليس على شبكتك")], ["unconfirmed", true]);
-    await p.waitForSelector("text=الهاتف ليس على شبكتك");
+    assert.deepEqual([end.status, end.text.ar.includes("الهاتف ليس على شبكة ذلك الراوتر")], ["unconfirmed", true]);
+    await p.waitForSelector("text=الهاتف ليس على شبكة ذلك الراوتر");
     return p;
   },
   async "restart the router: another Wi-Fi before the password is sent"() {
@@ -1471,7 +1471,7 @@ const TESTS = {
     await p.says(FINE);
     await p.key("nav-more");
     await p.key("ai");
-    await p.waitForSelector("text=تم التنزيل بنجاح");
+    await p.waitForSelector("text=تم التحميل بنجاح");
     assert.deepEqual([asked.map(([, from]) => from).slice(0, 3), p.engine.thinks.length], [[0, 100_000, 200_000], 2]);
     await p.key("ai-terms");
     await p.waitForSelector("text=TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION");
@@ -1498,7 +1498,7 @@ const TESTS = {
     const { folder } = await withModel(), p = await checked(phone(STRONG), { folder });
     await p.key("nav-more");
     await p.key("ai");
-    await p.waitForSelector("text=تم التنزيل بنجاح");
+    await p.waitForSelector("text=تم التحميل بنجاح");
     await p.end();
     const q = await checked(merge(stuck({}, false), { ...STRONG, thinks: null }), { folder });
     await q.key("answer-light-fine");

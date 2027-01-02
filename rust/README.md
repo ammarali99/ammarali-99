@@ -9,23 +9,23 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.22.1 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.7.0, which [recognises the router](#recognising-the-router), and for A3 [does things in it](#in-the-router), and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
-| A2 Rule Engine | `a2_rules.rs` v0.18.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
-| A3 Fix Engine | `a3_fix.rs` v0.8.0 | New, no Python version. See below |
+| A1 Discovery | `a1_discovery.rs` v0.23.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.8.0, which [recognises the router](#recognising-the-router), and for A3 [does things in it](#in-the-router), and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
+| A2 Rule Engine | `a2_rules.rs` v0.19.1 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
+| A3 Fix Engine | `a3_fix.rs` v0.10.0 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A5 Report Generator | `a5_report.rs` v0.8.0 | New. Explains everything in plain English and Arabic |
+| A5 Report Generator | `a5_report.rs` v0.10.0 | New. Explains everything in plain English and Arabic |
 | A6 Encrypted Cache | `a6_cache.rs` v0.10.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers, verdicts, finished faults and newer cards |
-| A7 Sync | `a7_sync.rs` v0.4.0 | New, only on a phone. [Learning from cases](#learning-from-cases), off until there's a server. It also loads the file of [a model](#a-model-on-the-phone) and [what is known about this router](#what-is-loaded-for-a-router) |
-| AI1 Advisor | `ai1_advisor.rs` v0.4.0 | New, only on a phone. [What to try next](#what-to-try-next), by rules written by hand. During an auto fix [a model](#a-model-on-the-phone) can pick |
-| Credential Manager | `credential_manager.rs` v0.3.0 | New. Keeps router logins. Only the phone uses them, [in the router](#in-the-router) |
-| Manager | `manager.rs` v0.8.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
+| A7 Sync | `a7_sync.rs` v0.5.0 | New, only on a phone. [Learning from cases](#learning-from-cases), off until there's a server. It also loads the file of [a model](#a-model-on-the-phone) and [what is known about this router](#what-is-loaded-for-a-router) |
+| AI1 Advisor | `ai1_advisor.rs` v0.6.0 | New, only on a phone. [What to try next](#what-to-try-next), by rules written by hand. During an auto fix [a model](#a-model-on-the-phone) can pick |
+| Credential Manager | `credential_manager.rs` v0.4.0 | New. Keeps router logins. Only the phone uses them, [in the router](#in-the-router), and it has [a page for them](#passwords-homes-and-synchronizing) |
+| Manager | `manager.rs` v0.12.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
-| Phone app | `phone.rs` + `phone.html` v0.8.0 | New. The same on Android |
+| Phone app | `phone.rs` + `phone.html` v0.10.0 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `data/drawings.svg`, a drawing for each step;
 `data/isp.json`, the internet companies; `data/routers.json`, [what is known about routers](#what-is-known-about-a-model);
-`data/models.json` and the licence texts, for [a model](#a-model-on-the-phone); `Cargo.toml`, which lists the libraries; and the tests. Engines that
+`data/models.json`, `data/ai_words.json` and the licence texts, for [a model](#a-model-on-the-phone); `Cargo.toml`, which lists the libraries; and the tests. Engines that
 need another one load its file instead of copying it, so keep all the files together.
 
 The server that A7 talks to is in `../server`, with a guide of its own. It isn't running anywhere yet.
@@ -182,7 +182,7 @@ honestly how it ended. Nothing is ever sent twice. If Android ends the app meanw
 
 ### In the router
 
-In an [auto fix](#auto-fix) the app signs in to the router with the password that the person typed or saved, and does up to five
+In an [auto fix](#auto-fix) the app signs in to the router with the password that the person typed or saved, and does a few
 things there. **All of it has only been tried with pretend routers, never with a real one.** There is no lock for that: Ammar
 wants it for every router whose family the app is certain about.
 
@@ -197,7 +197,8 @@ wants it for every router whose family the app is certain about.
 | `tenda_stok` | only its address and DHCP | no | no | yes |
 
 A "no" means that we don't know for sure how that family wants it, and a guess that changes a setting isn't tried.
-Another Wi-Fi channel: only `tenda_ac`, `tenda_n_old`, `tplink_cgi` and `tplink_gdpr`.
+Another Wi-Fi channel: only `tenda_ac`, `tenda_n_old`, `tplink_cgi` and `tplink_gdpr`. WPS off: only `tenda_ac` and
+`tplink_luci`. The DHCP server on: every family that can get another DNS.
 
 - **Look** (`look:router`) is always first. It changes nothing, and reads only fixed things: whether the line is up, whether
   something is plugged in, whether the company refused the login or didn't answer, the kind of the address, the DNS servers,
@@ -215,11 +216,40 @@ Another Wi-Fi channel: only `tenda_ac`, `tenda_n_old`, `tplink_cgi` and `tplink_
   helped, "Undo" in the history does that later, unless somebody else has changed it since.
 - **Another Wi-Fi channel**, only if the phone is on a crowded one of 2.4 GHz and its Wi-Fi suffers from it. Of 1, 6 and 11 it takes
   the emptiest. The Wi-Fi is measured before and after, and unless it's clearly better the earlier channel comes back.
+- **WPS off and a quieter channel also go by themselves** after a whole check, if nothing serious is wrong, the router's password is
+  saved and the person was told so where it was saved (`by_itself` in the vault). At most once a week for each router, never again
+  after an "Undo", and the history shows them. For anybody else there's a button.
+- **The DHCP server on**, only if the router said that it's off and this phone has a typed address.
 - **If the router answers strangely after a change**, the app tries once to put the earlier DNS back. If it can't tell what is
   in it now, it says so, and the history offers the way back.
 - **Each of these is a sign-in of its own**, with all rules of the [restart](#restarting-the-router): one try, never a second guess
   of a password, only the router's private address, a fixed list of paths. They share its limits: 3 sign-ins that didn't get in, and
   2 restarts a day, also those after another DNS.
+
+**What stays with the person**, because no app can or may do it:
+
+| What | Why |
+|---|---|
+| Cables, plugs, the fibre, an empty or missing SIM card, a router that hangs or is off, going closer | It needs hands |
+| A line that the company cut, refused or has a fault on, the bundle, the subscription | Only the company can. The app writes the message |
+| The phone's own switches: Wi-Fi, airplane mode, VPN, private DNS, date, data saver | Android forbids it to apps. The app opens the right screen |
+| A forgotten Wi-Fi or router password, the PPPoE login of a router that was reset | Nobody but the person or the company knows it |
+| The router's list of allowed devices, its Wi-Fi timetable, Telnet, its MTU, two boxes with the same addresses | We found no certain way to change it in any family. A guess could shut people out |
+
+### Passwords, homes and synchronizing
+
+- **Passwords** (More > Passwords) has one place for the router and every other device. They stay in the vault, and the page gets
+  one only after "Show". A login knows its device by the number that it tells (UPnP) or by its name at home, so a
+  new address is noticed at the next check. A device that tells nothing keeps the address that was typed. A saved password never goes to
+  a router that it wasn't typed for. If Android can't open the vault nothing is deleted, only the person can do that.
+- **One home, several routers** (`homes` in `manager.rs`): two Wi-Fi networks count as one home if the same router or two of the same devices
+  are seen from both, or if the same box is in front of both and the phone changed within 5 minutes. If there's only a hint, such as the same public
+  address, the app asks once. So moving to another router in the house isn't "another network" any more.
+- **The box in front of the router** is a part of the picture. A1 finds it through the router's own address (UPnP) and asks only at 192.168.x.1 and .254.
+- **Synchronizing**, only while the app is open: once a minute a short look for new devices, without a check. On another router the
+  app makes a quick check by itself. At most once an hour it signs in to the router and keeps how it's set: kind of line, DNS, DHCP, channel,
+  WPS, filter and timetable, and what changed since. That's a list to read, not a file of the router, and **nothing is put back from it**. A
+  failed sign-in counts for the limits, and every other job goes first.
 
 ### Auto fix
 
@@ -325,27 +355,30 @@ of what's possible (`choices`) and picks one (`pick`). It works on every phone, 
 
 ### A model on the phone
 
-A person can load a small language model in the app (More > Smart helper). During an [auto fix](#auto-fix) it picks the next step in
+The app loads a language model by itself after the first check, on a Wi-Fi that costs nothing (More > AI). During an [auto fix](#auto-fix) it picks the next step in
 place of the rule. **No customer is offered one yet**, and where none is offered the page says nothing about it.
 
 - **It only picks.** It gets the text of `ai1_advisor --prompt` (fixed words, no names) and answers with one letter of the rules' own
-  list. Anything else, no answer, or one that comes too late: the rule picks. After three of those in a row it's switched off.
+  list. Our own model gets the form `letter-1` that it was trained with. Gemma 4 E2B gets `words-1`, whole sentences with what it has to do
+  (`data/ai_words.json`), and the library lets only the letters through: on the first real phone (2027-01-02) it had answered
+  `letter-1` with "Based". Anything else, no answer, or one that comes too late: the rule picks. After three of those in a row it's switched off.
 - **Which one:** `data/models.json` has the facts. `best_for` takes the largest that the phone can carry. FunctionGemma 270M, trained
   by us, didn't pass its test, so there's no file of it and the app refuses it. Gemma 4 E2B is only shown in the test app (feature `testers`).
   Nobody sees either until it says `everybody` there.
-- **Loading it is the app's second way into the internet besides the checks, and only after the person's yes.** Nothing needs it.
+- **Loading it is the app's second way into the internet besides the checks.** Nothing needs it.
   It's a plain request for one file, from a fixed https address, in parts of 4 MB: no name, number or cookie. The website that keeps the
   file sees the phone's internet address, as every website does. It waits for a Wi-Fi that costs nothing and has no VPN, or for a second
   yes that names the size. It stops for every check and repair, goes on where it was cut, and is used only if its SHA-256 is right.
 - **Running it:** Google's LiteRT-LM 0.21.0, one file (`liblitert-lm.so`, 20 MB, 9 MB in the APK) that `tests/phone/litert.sh` takes from
   the package on PyPI by its hash. It runs in a process of its own (`AiService.java`), so its crash isn't the app's. First comes a
-  trial of two questions. Too slow: it's never used there. After each run the process ends and its memory is free.
+  trial of two questions with one right answer each, and only then the page says "Loaded successfully". Too slow: it's never used there. After each run the process ends and its memory is free.
 - **Only phones with 64-bit ARM** have the library. The signed app gets it once there's a model for everybody (`android-release.yml`).
 - **The terms** can be read in the app, offline. Those of Gemma are in `data/gemma-terms.txt` and
   `data/gemma-prohibited-use.txt` (as of 2027-01-01). `gemma-terms.yml` says whether Google's pages still say the same. Without
   them the app offers no model that needs them.
 - **Guesses:** how much memory and storage a phone needs and the seconds that it may take (`data/models.json`). Only the 270M's memory was
-  measured, on a computer: 832 MB. Neither model has run on a real phone. `tests/ai/tiny.litertlm`, which always says "B", stands for
+  measured, on a computer: 832 MB. Gemma 4 E2B has loaded and answered on one real phone, in the wrong form. The workflow `AI model` asks the real
+  file through the app's own code whenever `models.json` or `ai_words.json` changes. `tests/ai/tiny.litertlm`, which always says "B", stands for
   one in the tests.
 
 ### Learning from cases
@@ -562,7 +595,7 @@ it on all three systems. It needs `cargo build --features self-test`, which is n
 - A3's automatic put-back after a lost connection is tested with a pretend computer only, not by really losing one.
 - If Administrator rights come from another person's account, the Windows proxy A3 sees is that person's.
 - A4 can switch firewall rules off on Windows only, and can turn a Mac's proxy off but not on.
-- A4 covers this computer only. In the router only its DNS can be changed, by A3 on a phone, and put back.
+- A4 covers this computer only. In the router A3 changes a few things on a phone, and puts them back.
 - Nothing that the app does [in a router](#in-the-router) has been tried with a real one.
 - An app from before cards version 5 refuses newer cards, because it doesn't know their signs, and keeps its own.
 - The Wi-Fi radio switch hasn't been tried on a real Windows computer with Wi-Fi yet. Test it carefully.

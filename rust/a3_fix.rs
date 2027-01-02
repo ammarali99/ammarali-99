@@ -31,6 +31,8 @@
 //! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.10.0 -- On a phone: WPS off, the DHCP server on and a quieter channel, also by themselves where the person was
+//!          told. Reads the router's settings for a backup.
 //! 0.9.0 -- Can give the router's 2.4 GHz Wi-Fi a quieter channel, only if the phone's own one is
 //!          crowded and its Wi-Fi suffers. The earlier one comes back unless it's clearly better then.
 //! 0.8.0 -- Three more things in the router, on a phone: looking how its line is, ending and
@@ -90,7 +92,7 @@ use std::process::ExitCode;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.9.0";
+pub const VERSION: &str = "0.10.0";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;
@@ -734,6 +736,8 @@ pub const WPS_OFF_BACK: &str = "wps_off_back";
 /// Lets the router give out addresses, and not any more.
 pub const ROUTER_DHCP: &str = "router_dhcp";
 pub const ROUTER_DHCP_BACK: &str = "router_dhcp_back";
+/// Where A6 keeps the routers' settings, and when signing in for them failed: `[{"key", "misses": [{"at", "reason"}]}]`.
+pub const BACKUPS: &str = "backups";
 /// All that signs in to the router.
 pub const IN_ROUTER: [&str; 11] = [
     RESTART_ROUTER,
@@ -2788,10 +2792,28 @@ pub fn blocked(cache: &Cache, scan: &Value) -> Result<Option<&'static str>, Stri
     if its.iter().filter(|f| within(f, WINDOW_HOURS)).filter(sent).count() >= MAX_RESTARTS {
         return Ok(Some("twice"));
     }
-    if its.iter().filter(|f| within(f, WINDOW_HOURS)).filter(missed).count() >= MAX_MISSED {
+    let missed_now = its.iter().filter(|f| within(f, WINDOW_HOURS)).filter(missed).count();
+    if missed_now >= MAX_MISSED {
         return Ok(Some("tries"));
     }
     if its.iter().filter(|f| within(f, LOCKED_HOURS)).any(|f| ended(f, Trouble::Locked.name())) {
+        return Ok(Some("locked"));
+    }
+    // The backup signs in too, and notes it there.
+    let backups = cache.kept(BACKUPS)?.unwrap_or_default();
+    let here = router::key(text(scan, "gateway"), &scan["router"]);
+    let is_its = |one: &&Value| router::is_surely(text(one, "key"), &here);
+    let misses = backups.as_array().into_iter().flatten().find(is_its).map(|one| &one["misses"]);
+    let misses: Vec<&Value> = misses.and_then(Value::as_array).into_iter().flatten().collect();
+    let count = |trouble: Trouble, hours: i64| {
+        let limit = Duration::from_secs(hours as u64 * 3600);
+        let is = |m: &&&Value| m["reason"] == trouble.name() && age(text(m, "at"), now).is_some_and(|age| age < limit);
+        misses.iter().filter(is).count()
+    };
+    if count(Trouble::WrongPassword, WINDOW_HOURS) + missed_now >= MAX_MISSED {
+        return Ok(Some("tries"));
+    }
+    if count(Trouble::Locked, LOCKED_HOURS) > 0 {
         return Ok(Some("locked"));
     }
     // Until a check has seen it again.

@@ -29,7 +29,7 @@
         "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/2d74ac41a33d7da82f39f7d5720a04c68514a103/gemma-4-E2B-it.litertlm"
       ],
       "runtime": "0.21.0",
-      "speaks": "letter-1",
+      "speaks": "words-1",
       "ram_mb": 7000,
       "free_ram_mb": 900,
       "api": 31,

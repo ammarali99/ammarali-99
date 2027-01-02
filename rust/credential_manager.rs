@@ -13,6 +13,7 @@
 //! VERSION: 0.3.0
 //!
 //! CHANGELOG
+//! 0.4.0 -- On a phone: a login for every device, which can be known again at another address.
 //! 0.3.0 -- The file's key can be locked by something else than the computer's own
 //!          system, which is how a phone keeps the password of its router. A login can
 //!          belong to one certain router and not only to an address.
@@ -32,7 +33,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.4.0";
 
 pub const DEFAULT_FILE: &str = "credentials.vault";
 
@@ -57,6 +58,9 @@ pub struct Login {
     /// Any number, by which the page names this login.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// The person was told that the app then goes into this router by itself, for the backup and small repairs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_itself: bool,
 }
 
 /// So that a password never ends up in a message by accident.

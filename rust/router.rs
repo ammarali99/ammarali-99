@@ -43,6 +43,8 @@
 //! VERSION: 0.7.0
 //!
 //! CHANGELOG
+//! 0.8.0 -- Turns WPS off and the DHCP server on, and back, where the family's way is known. Reads the settings for
+//!          the phone's backup, and recognises the box in front of the router.
 //! 0.7.0 -- What was loaded about a model (`data/packs`) counts before the built-in list. Names every router
 //!          of a network that says it's one, not only the one that the phone uses.
 //! 0.6.0 -- Another Wi-Fi channel for four families, and back. The look inside also tells a missing SIM
@@ -79,7 +81,7 @@ use std::rc::Rc;
 use std::sync::{LazyLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
 
 /// For recognising it. A frozen router must not hold up a check.
 const TIME: Duration = Duration::from_secs(10);
@@ -7094,7 +7096,8 @@ mod tests {
                 let lines = router.fake.lock().unwrap().seen.lines.join("\n");
                 let what = format!("{story:?} {switch:?} {result:?} {lines}");
                 assert_eq!((result, router.done(), router.is_on(switch)), (done, [1, 0, 0, 1, 0], after), "{what}");
-                for word in SECRETS.into_iter().chain(["SSID", "ssid", "PreShared", "pin"]) {
+                // Three letters alone can also stand in something encrypted.
+                for word in SECRETS.into_iter().chain(["SSID", "ssid", "PreShared", "pin=", "\"pin\""]) {
                     assert!(!what.contains(word), "{word}: {what}");
                 }
                 let kept = noted.lock().unwrap().clone();

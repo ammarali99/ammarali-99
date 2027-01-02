@@ -11,6 +11,7 @@
 //! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.10.0 -- Words for those repairs and for the backup.
 //! 0.9.0 -- Words for the new questions, answers and signs, and for another Wi-Fi channel.
 //!          Seven more drawings.
 //! 0.8.0 -- The words for looking inside the router, for letting it connect again and for
@@ -59,7 +60,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.9.0";
+pub const VERSION: &str = "0.10.0";
 
 /// The same text in both languages.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1354,6 +1355,14 @@ pub fn describe_backup_refused() -> Text {
     t(
         "The router didn't take the saved password, so the app deleted it. Save the right one under More, Passwords.",
         "لم يقبل الراوتر كلمة المرور المحفوظة، لذلك حذفها التطبيق. احفظ الصحيحة من «المزيد» ثم «كلمات المرور».",
+    )
+}
+
+/// The app wasn't able to open its saved passwords, so it couldn't add one.
+pub fn describe_not_saved() -> Text {
+    t(
+        "The password couldn't be saved, because the saved passwords can't be opened right now. See More, Passwords.",
+        "لم تُحفظ كلمة المرور لأن كلمات المرور المحفوظة لا يمكن فتحها الآن. انظر «المزيد» ثم «كلمات المرور».",
     )
 }
 
