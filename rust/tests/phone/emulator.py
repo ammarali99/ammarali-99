@@ -1127,7 +1127,8 @@ def restart_tenda():
         say(question["saved"] is known and page.js("Boolean(isBusy() || now) || state.history[0].status === 'fixed'"), "opened again, it goes on")
         page.wait("the end of the restart", 420, f"{FREE} && state.history[0].status !== 'started'")
         say(page.js("state.history[0].status") == "fixed", "closed in the middle: fixed", page.js("state.history[0]"))
-        say(router.asked() == (1, 2, 2), "two logins and two restarts, never one more", router.asked())
+        # With a saved password the app has looked inside by itself before it said anything.
+        say(router.asked() == (1, 2 + known, 2), "one login for each restart and each look, and never one more", router.asked())
         nowhere()
 
         problem = cut_off_at_home()
@@ -1146,7 +1147,7 @@ def restart_tenda():
         mend()
         sh("cmd connectivity airplane-mode disable")
         ends("airplane mode in the middle", "fixed", "internet works again")
-        say(router.asked() == (1, 3, 3), "still one restart for each yes", router.asked())
+        say(router.asked() == (1, 3 + 2 * known, 3), "still one restart for each yes", router.asked())
         say(not page.js("state.router_check.saved"), "and the password isn't kept, as wished")
         nowhere()
 
@@ -1177,7 +1178,8 @@ def restart_tplink():
         ask_to_restart("no help", SECRET)
         restarted("no help", router, 0, works=False)
         ends("no help", "no-help", "still no internet")
-        say(router.asked() == (1, 1, 1), "one more login, and one restart", router.asked())
+        # It didn't help, so with the password that it now has the app has looked inside for the reason.
+        say(router.asked() == (1, 1 + known, 1), "one more login, one restart, and one look", router.asked())
         nowhere()
 
         sh(f"am force-stop {APP}")
@@ -1191,7 +1193,8 @@ def restart_tplink():
         restarted("the second time", router, 1)
         ends("the second time", "fixed", "internet works again")
         healthy("the internet after the restart", page.js("state.report"))
-        say(router.asked() == (1, 2, 2), "two logins and two restarts, never one more", router.asked())
+        # With a saved password the app has looked inside by itself before it said anything.
+        say(router.asked() == (1, 2 + 2 * known, 2), "one login for each restart and each look, and never one more", router.asked())
         nowhere()
 
 

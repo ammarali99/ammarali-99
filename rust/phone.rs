@@ -309,6 +309,8 @@ impl Phone {
         // The network whose silent router was already waited for, and how long. People
         // leave the app to look at the router, and that must not start the wait again.
         let mut waited: Option<(Value, Value)> = None;
+        // The fixed address with which a Wi-Fi was lost again. See below.
+        let mut lost: Option<Value> = None;
         for _ in 0..ATTEMPTS {
             self.wait_until(Instant::now() + VISIT_LIMIT, |life| life.visible);
             let breaks = locked(&self.life).breaks;
@@ -316,7 +318,10 @@ impl Phone {
             let facts = self.settled_facts(around).ok_or("Android didn't say what the network looks like")?;
             let before = waited.as_ref().filter(|(network, _)| *network == facts["network"]);
             let mut scan = {
-                let _bound = self.bind()?;
+                let _bound = match self.bind() {
+                    Err(_) if has_fixed_address(&facts) => continue, // Just lost.
+                    bound => bound?,
+                };
                 look_around(&facts, Skip { wait: skip.wait || before.is_some(), ..skip }, stage)
             };
             if let Some(latency) = scan["gateway_latency"].as_object_mut() {
@@ -335,6 +340,10 @@ impl Phone {
             drop(life);
             if !stopped && same_network(&after, &facts) {
                 a1_discovery::phone::settle(&mut scan, &after);
+                return Ok(scan);
+            }
+            if !stopped && lost_twice(&facts, &scan, &mut lost) {
+                a1_discovery::phone::settle(&mut scan, &facts);
                 return Ok(scan);
             }
         }
@@ -378,6 +387,22 @@ impl Phone {
 /// Whether a check began and ended on the same network.
 fn same_network(a: &Value, b: &Value) -> bool {
     ["network", "checked", "vpn"].iter().all(|key| a[*key] == b[*key])
+}
+
+fn has_fixed_address(facts: &Value) -> bool {
+    facts["checked"] == "wifi" && facts["vpn"] != true && facts["link"]["fixed_address"] == true
+}
+
+/// With a fixed address from another network the router never answers. Then many phones leave the Wi-Fi and join it
+/// again, without end, so a check that waits for a quiet moment would never find the reason. True when the Wi-Fi was
+/// lost a second time with the same address, and nothing had answered in both tries. Once can be a walk out of the house.
+fn lost_twice(facts: &Value, scan: &Value, lost: &mut Option<Value>) -> bool {
+    let silent = scan["gateway_latency"]["loss_percent"].as_f64() == Some(100.0);
+    if !has_fixed_address(facts) || !silent || scan["internet"]["reachable"] != false {
+        return false;
+    }
+    let address = facts["link"]["address"].clone();
+    lost.replace(address.clone()) == Some(address)
 }
 
 /// What the manager needs from the phone.
@@ -3221,6 +3246,19 @@ mod tests {
             }
         });
         assert_eq!((result.is_err(), *locked(&stages)), (true, ATTEMPTS));
+
+        // A wrong fixed address, with which the phone leaves the Wi-Fi and joins it again all the time.
+        let fixed = |address: &str| with(at_home(), json!({"link": {"fixed_address": true, "address": address}}));
+        let silent = || json!({"gateway_latency": {"loss_percent": 100.0}, "internet": {"reachable": false}});
+        let lost = |tries: &[(Value, Value)]| {
+            let mut lost = None;
+            tries.iter().map(|(facts, scan)| lost_twice(facts, scan, &mut lost)).collect::<Vec<_>>()
+        };
+        let (here, there) = (fixed("192.168.77.50/24"), fixed("10.0.0.50/24"));
+        assert_eq!(lost(&[(here.clone(), silent()), (here.clone(), silent())]), [false, true]);
+        assert_eq!(lost(&[(here.clone(), silent()), (there, silent())]), [false, false], "two Wi-Fis");
+        assert_eq!(lost(&[(here.clone(), silent()), (here, all_good())]), [false, false], "it answered");
+        assert_eq!(lost(&[(at_home(), silent()), (at_home(), silent())]), [false, false], "the router's own address");
 
         // Android says nothing: no scan rather than "not connected".
         let phone = Phone::new(Arc::new(Pretend::default()));

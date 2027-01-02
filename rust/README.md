@@ -149,6 +149,8 @@ person: the Wi-Fi that says "Connected", its details, "IP settings", DHCP, save,
   stops when the person comes back to the app or opens another one. What it reads is never kept, logged or sent.
 - It finds the buttons by the words of the phone's own settings app in the phone's language, and by Samsung's in English and Arabic. If it
   doesn't find them it changes nothing, and the steps with drawings are there as before.
+- With such an address some phones leave the Wi-Fi and join it again all the time. A check that finds nothing answering in two tries with the same
+  fixed address stops waiting for a quiet moment and says so (`lost_twice` in `phone.rs`).
 - **Only tried on GitHub's pretend phones with plain Android**, never on a Samsung. Some banking apps don't like it when such a
   service is on; it can be switched off again in Android's accessibility settings. Google looks closely at such apps in the Play Store, and this one's use has to be explained there.
 Hardware addresses, the firewall and the DHCP search can't be seen on Android; the scan leaves them out.
