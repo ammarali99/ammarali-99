@@ -158,7 +158,9 @@ async function open(facts, { folder, server, welcomed = true, lang, size = [360,
       await p.click('[data-k="big-ways"]');
     }
     const among = k === "big-main" ? ["big-main", "second-restart", "second-visit", "second-repair", "second-guide"] : k === "big-message" ? [k, "second-message"] : [k];
-    return p.locator(among.map((one) => `[data-k="${one}"]`).join(", ")).first().click();
+    const from = engine.events.length;
+    await p.locator(among.map((one) => `[data-k="${one}"]`).join(", ")).first().click();
+    if (k.startsWith("answer-")) { await engine.done(from); } // The title can stay the same, so nothing on the page tells when the next step is there.
   };
   p.says = (text) => p.waitForFunction((x) => [...document.querySelectorAll("dialog[open] h1, main:not([hidden]) h1")].some((h) => h.textContent.replaceAll("\u2060", "").includes(x)), text, { timeout: 30000 });
   p.panel = () => p.innerText("#panel");
