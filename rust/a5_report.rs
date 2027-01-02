@@ -11,6 +11,8 @@
 //! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.11.0 -- What the app says before it taps in the settings, and words for a speed below the
+//! subscription.
 //! 0.10.0 -- Words for those repairs and for the backup.
 //! 0.9.0 -- Words for the new questions, answers and signs, and for another Wi-Fi channel.
 //!          Seven more drawings.
@@ -60,7 +62,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.10.0";
+pub const VERSION: &str = "0.11.0";
 
 /// The same text in both languages.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -141,6 +143,28 @@ fn unplug_router() -> [Step; 3] {
         draw("plug_in", "Plug it back in.", "أعد توصيله بالكهرباء."),
         draw("wait", "Wait 2 minutes until it has started.", "انتظر دقيقتين حتى يكتمل تشغيله."),
     ]
+}
+
+/// For who said what they pay for.
+fn slower_than_paid(speed: &str, plan: &str) -> (Text, Text, Vec<Text>) {
+    (
+        t("The internet is slower than your subscription", "الإنترنت أبطأ من اشتراكك"),
+        t(
+            format!("The app measured {speed} Mbps. You pay for {plan} Mbps."),
+            format!("قاس التطبيق {speed} ميغابت في الثانية، وأنت تدفع ثمن {plan} ميغابت."),
+        ),
+        vec![
+            t(
+                "Pause large downloads and updates on all devices, then check again.",
+                "أوقف التحميلات والتحديثات الكبيرة في كل الأجهزة ثم افحص مرة أخرى.",
+            ),
+            restart_router(),
+            t(
+                "If it stays slow, tell your internet provider the measured speed.",
+                "إذا بقي بطيئاً، أخبر شركة الإنترنت بالسرعة المقاسة.",
+            ),
+        ],
+    )
 }
 
 fn restart_router() -> Text {
@@ -585,6 +609,12 @@ fn explain_for_all(finding: &Value) -> Explained {
                 "افتح إعدادات التاريخ والوقت وفعّل ضبط الوقت تلقائياً.",
             )],
         ),
+        "throughput_critically_low"
+            if evidence["throughput"]["plan_mbps"].is_number()
+                && evidence["throughput"]["mbps"].as_f64().is_some_and(|mbps| mbps >= 1.0) =>
+        {
+            slower_than_paid(&own(&evidence["throughput"]["mbps"]), &own(&evidence["throughput"]["plan_mbps"]))
+        }
         "throughput_critically_low" => {
             let speed = own(&evidence["throughput"]["mbps"]);
             (
@@ -2027,6 +2057,12 @@ pub fn describe_sign(sign: &str) -> Option<Text> {
         "other_band_near" => ("Your other Wi-Fi name is strong here.", "اسم شبكتك الآخر قوي هنا."),
         "stronger_near" => ("The same Wi-Fi is stronger from another device.", "نفس الشبكة أقوى من جهاز آخر."),
         "line_slow" => ("The download was slow in this check.", "كان التحميل بطيئاً في هذا الفحص."),
+        "below_plan" => ("It's much slower than what you pay for.", "السرعة أقل بكثير مما تدفع ثمنه."),
+        "link_slow" => (
+            "This phone's Wi-Fi connection is slower than your subscription.",
+            "اتصال هذا الهاتف بالواي فاي أبطأ من اشتراكك.",
+        ),
+        "old_port" => ("It stops just below 100 Mbps.", "تتوقف السرعة تحت 100 ميغابت بقليل."),
         "far_slow" => ("Far websites answer late.", "المواقع البعيدة ترد متأخرة."),
         "router_slow" => ("The router answers slowly.", "الراوتر يرد ببطء."),
         "many_devices" => ("Many devices are on this Wi-Fi.", "أجهزة كثيرة على هذه الشبكة."),
@@ -2249,10 +2285,13 @@ fn apply_verdict(report: &mut Value, verdict: &Value, company: Option<&Text>) {
     let card_id = field(verdict, "card");
     // How slow, for the company.
     let mut seen = signs.clone();
-    if ["line_slow", "mobile_slow"].contains(&card_id)
-        && let Some(mbps) = report["facts"]["download_mbps"].as_f64()
+    let (mbps, plan) = (report["facts"]["download_mbps"].as_f64(), &report["facts"]["plan_mbps"]);
+    if let Some(mbps) = mbps.filter(|_| ["line_slow", "mobile_slow"].contains(&card_id) || ids.contains(&"below_plan"))
     {
         seen.push(t(format!("Measured: {mbps:.1} Mbps."), format!("السرعة المقاسة: {mbps:.1} ميغابت في الثانية.")));
+        if plan.is_number() {
+            seen.push(t(format!("Subscription: {plan} Mbps."), format!("الاشتراك: {plan} ميغابت في الثانية.")));
+        }
     }
     let card = format!("card {}, library {}: {}", field(verdict, "card"), verdict["library"], ids.join(", "));
     first["technical"] = json!(match first["technical"].as_str() {
@@ -2862,6 +2901,9 @@ pub fn build(mut input: Input) -> Value {
             "download_mbps": scan["throughput"]["mbps"],
         },
     });
+    if scan["throughput"]["plan_mbps"].is_number() {
+        report["facts"]["plan_mbps"] = scan["throughput"]["plan_mbps"].clone();
+    }
     if scan["phone"].is_object() {
         let wifi = &scan["wifi_connection"];
         for (key, value) in [

@@ -2079,6 +2079,7 @@ const PAGES = {
       el("ul", { class: "rows", style: "margin-top:.5rem" }, el("li", {}, row(pic("p-diary", "pic"), t("history"), t("history_text"), () => go("history"), "history")),
         state.report && el("li", {}, row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share")),
         knowsRouters() && el("li", {}, row(pic("d-router", "pic"), t("rk"), t("rk_why"), () => go("routers"), "routers")),
+        speedRow(),
         el("li", {}, row(pic("p-lock", "pic"), t("pw"), t("pw_why"), () => go("passwords"), "passwords")),
         el("li", {}, row(pic("d-router", "pic"), t("rc"), t("rc_why"), () => go("router"), "router")),
         state.help && el("li", {}, row(pic("p-learn", "pic"), t("help"), t("help_why"), () => { go("help"); send({ do: "show" }); }, "help")), modelRow()),
@@ -2567,10 +2568,12 @@ SHEETS.company = (view) => {
 
 /* ---- What is known about the routers of this network. A7 loads it for exactly these, and drops it when a router is gone. ---- */
 Object.assign(WORDS.en, { rk: "What the app knows about your router", rk_why: "Its lights, and what they say", rk_text: "When the app sees a router, it loads a small file about exactly that model by itself. A router that wasn't there for a month is forgotten, and its file is deleted.",
+  rk_which: "Which files to keep", rk_own: "Only my routers", rk_all: "All routers", rk_files: (n) => `${n} files are on this phone.`, rk_text_all: "The app loads the files of all routers that it has one for, less than 1 MB together. So it also knows a router that you buy later, without internet.",
   rk_model: "Its file is here", rk_maker: (maker) => `No file for this model. The one for all of ${maker} is here.`, rk_none: "No file yet. The app uses what it knew from the start.", rk_nobody: "No router was recognised yet.", rk_off: "The app loads nothing. It uses what it knew from the start.",
   rk_on: "Load by itself", rk_rest: "Don't load, and delete the files", rk_lights: "The lights of your router", rk_good: "All right:", rk_bad: "Trouble:", rk_more: "Other signs", rk_start: (s) => `After it's switched on it needs about ${s < 90 ? `${s} seconds` : `${Math.round(s / 60)} minutes`}.`, rk_source: "From the maker's own manuals.", rk_light: "Its only light",
   rk_privacy: "The app also loads small files about the models of your routers from a public website. That website sees which model is asked for and this phone's internet address, and nothing else about you. You can switch that off." });
 Object.assign(WORDS.ar, { rk: "ما يعرفه التطبيق عن الراوتر", rk_why: "أضواؤه وما تعنيه", rk_text: "عندما يرى التطبيق راوتراً، ينزّل بنفسه ملفاً صغيراً عن هذا الطراز بالذات. والراوتر الذي يغيب شهراً ينساه التطبيق ويحذف ملفه.",
+  rk_which: "أي الملفات نحتفظ بها", rk_own: "راوتراتي فقط", rk_all: "كل الراوترات", rk_files: (n) => `عدد الملفات في هذا الهاتف: ${n}.`, rk_text_all: "ينزّل التطبيق ملفات كل الراوترات المتوفرة لديه، وحجمها معاً أقل من 1 ميغابايت. وهكذا يعرف أيضاً راوتراً تشتريه لاحقاً حتى بدون إنترنت.",
   rk_model: "ملفه موجود", rk_maker: (maker) => `لا يوجد ملف لهذا الطراز. الموجود هو ملف كل أجهزة ${maker}.`, rk_none: "لا يوجد ملف بعد. يستخدم التطبيق ما يعرفه من البداية.", rk_nobody: "لم يتعرف التطبيق على أي راوتر بعد.", rk_off: "التطبيق لا ينزّل شيئاً، ويستخدم ما يعرفه من البداية.",
   rk_on: "نزّل تلقائياً", rk_rest: "لا تنزّل، واحذف الملفات", rk_lights: "أضواء الراوتر", rk_good: "سليم:", rk_bad: "مشكلة:", rk_more: "علامات أخرى", rk_start: (s) => `بعد تشغيله يحتاج نحو ${s < 90 ? `${s} ثانية` : `${Math.round(s / 60)} دقائق`}.`, rk_source: "من كتيبات الشركة الصانعة نفسها.", rk_light: "ضوؤه الوحيد",
   rk_privacy: "وينزّل التطبيق أيضاً ملفات صغيرة عن طراز الراوتر من موقع عام. يرى ذلك الموقع أي طراز طُلب وعنوان الإنترنت لهذا الهاتف، ولا شيء آخر عنك. يمكنك إيقاف ذلك." });
@@ -2595,6 +2598,45 @@ function lightsOf(facts) {
     facts.faults.length > 0 && el("h2", {}, t("rk_more")), facts.faults.length > 0 && el("ul", { class: "rows lights-of" }, facts.faults.map((f) => el("li", { class: "row" }, el("div", {}, el("b", {}, signs(f.lights)), el("small", {}, meansSays(f.means)))))),
     facts.starts_s && para(t("rk_start")(facts.starts_s), "soft"), para(t("rk_source"), "soft")];
 }
+/* ---- The speed of the subscription ---- */
+Object.assign(WORDS.en, { sp: "Your internet speed", sp_why: "Compare it with what you pay for", sp_now: (plan, now) => `You pay for ${plan} Mbps. Last measured: ${now}.`, sp_only: (plan) => `You pay for ${plan} Mbps.`, sp_ask: "What speed do you pay for?",
+  sp_ask_text: "It's in your contract, or ask your company. The app can't read it anywhere. With it the app sees when you get less, and looks for the cause: the Wi-Fi, the router, another device or the line.", sp_field: "Mbps", sp_save: "Save and measure", sp_drop: "Forget it",
+  sp_good: "You get what you pay for", sp_low: "You get less than you pay for", sp_past: "Measured here", sp_data: "Each measurement takes about 7 seconds and loads up to 90 MB, only on Wi-Fi and only when you start a check.", sp_none: "Not measured yet" });
+Object.assign(WORDS.ar, { sp: "سرعة الإنترنت عندك", sp_why: "قارنها بما تدفع ثمنه", sp_now: (plan, now) => `تدفع ثمن ${plan} ميغابت. آخر قياس: ${now}.`, sp_only: (plan) => `تدفع ثمن ${plan} ميغابت.`, sp_ask: "ما السرعة التي تدفع ثمنها؟",
+  sp_ask_text: "تجدها في عقدك أو اسأل شركتك، فالتطبيق لا يستطيع قراءتها من أي مكان. وبها يعرف التطبيق متى تحصل على أقل منها، ويبحث عن السبب: الواي فاي أو الراوتر أو جهاز آخر أو الخط.", sp_field: "ميغابت", sp_save: "احفظ وقِس السرعة", sp_drop: "انسَ السرعة",
+  sp_good: "تحصل على ما تدفع ثمنه", sp_low: "تحصل على أقل مما تدفع ثمنه", sp_past: "قياسات هذا المكان", sp_data: "يستغرق كل قياس نحو 7 ثوانٍ وينزّل حتى 90 ميغابايت، على الواي فاي فقط وعندما تبدأ أنت الفحص فقط.", sp_none: "لم تُقَس بعد" });
+const speed = () => (state && state.speed && Array.isArray(state.speed.past) ? state.speed : null);
+const mbpsOf = (one) => (one ? `${Math.round(one.mbps * 10) / 10} Mbps` : t("sp_none"));
+const speedRow = () => { const s = speed(); return s && el("li", {}, row(pic("p-internet", "pic"), t("sp"), s.plan ? t("sp_now")(s.plan, mbpsOf(s.past[0])) : t("sp_why"), () => go("speed"), "speed")); };
+const typedPlan = el("input", { type: "text", class: "field", id: "plan", "data-k": "plan", inputmode: "numeric", maxlength: 5, dir: "ltr", enterkeyhint: "done", autocomplete: "off" });
+/** Arabic digits too. 0 if it's no speed. */
+const readPlan = () => { const n = Number(typedPlan.value.trim().replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d))); return Number.isInteger(n) && n >= 1 && n <= 10000 ? n : 0; };
+function savePlan() {
+  const mbps = readPlan();
+  if (!mbps || isBusy()) {
+    return;
+  }
+  typedPlan.value = "";
+  send({ do: "plan", mbps });
+  goHome();
+  check();
+}
+typedPlan.addEventListener("input", () => { $("plan-save").disabled = !readPlan() || isBusy(); });
+typedPlan.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); savePlan(); } });
+PAGES.speed = () => {
+  const s = speed();
+  if (!s) {
+    return gone();
+  }
+  const last = s.past[0], low = s.plan && last && last.mbps < s.plan * 0.6;
+  return [topbar(), inner(heading(t("sp")), ...notes(),
+    s.plan && el("div", { class: "note" }, sign(last ? (low ? "weak" : "good") : "unknown"), el("div", {}, el("p", {}, last ? t(low ? "sp_low" : "sp_good") : t("sp_none")), el("p", {}, t("sp_now")(s.plan, mbpsOf(last))))),
+    s.plan && big(t("check"), () => { goHome(); check(); }, { disabled: isBusy() }),
+    el("h2", {}, el("label", { for: "plan" }, t("sp_ask"))), para(t("sp_ask_text")), el("div", { class: "typed" }, typedPlan, el("span", { style: "align-self:center" }, t("sp_field"))),
+    el("button", { class: s.plan ? "second" : "big", id: "plan-save", "data-k": "plan-save", disabled: !readPlan() || isBusy(), click: savePlan }, t("sp_save")), para(t("sp_data"), "soft"),
+    s.past.length > 0 && el("h2", {}, t("sp_past")), s.past.length > 0 && el("ul", { class: "rows" }, s.past.map((one) => el("li", { class: "row" }, el("div", {}, el("b", {}, el("bdi", {}, mbpsOf(one))), el("small", {}, el("bdi", {}, when(one.at))))))),
+    s.plan && link(t("sp_drop"), () => send({ do: "plan", mbps: null })))];
+};
 PAGES.routers = () => {
   const k = knowsRouters(), facts = routerFacts();
   if (!k) {
@@ -2603,7 +2645,10 @@ PAGES.routers = () => {
   const has = (its) => (its.has === "model" ? t("rk_model") : its.has === "maker" ? t("rk_maker")(its.name.split(" ")[0]) : t("rk_none"));
   return [topbar(), inner(heading(t("rk")), ...notes(), k.seen.length ? el("ul", { class: "rows" }, k.seen.map((its) => el("li", { class: "row" }, pic("d-router", "pic"), el("div", {}, el("b", {}, el("bdi", {}, tidy(its.name, 60))), k.on && el("small", {}, has(its)))))) : para(t("rk_nobody")),
     facts && el("h2", {}, t("rk_lights"), ": ", el("bdi", {}, tidy(facts.name, 60))), facts && lightsOf(facts),
-    para(t(k.on ? "rk_text" : "rk_off")), para(t("rk_privacy"), "soft"), second(t(k.on ? "rk_rest" : "rk_on"), () => { send({ do: "routers", what: k.on ? "off" : "on" }); }, { k: "routers-switch" }))];
+    k.on && el("h2", { id: "l-rk" }, t("rk_which")), k.on && el("div", { class: "choice", role: "radiogroup", "aria-labelledby": "l-rk" }, [["on", "rk_own"], ["all", "rk_all"]].map(([what, name]) =>
+      el("button", { role: "radio", "aria-checked": String((what === "all") === Boolean(k.all)), "data-k": `rk-${what}`, click: () => { k.all = what === "all"; send({ do: "routers", what }); draw(); } }, el("span", {}, (what === "all") === Boolean(k.all) && pic("i-tick", "tick"), t(name))))),
+    k.on && k.all && k.files > 0 && para(t("rk_files")(k.files)),
+    para(t(k.on ? (k.all ? "rk_text_all" : "rk_text") : "rk_off")), para(t("rk_privacy"), "soft"), second(t(k.on ? "rk_rest" : "rk_on"), () => { send({ do: "routers", what: k.on ? "off" : "on" }); }, { k: "routers-switch" }))];
 };
 EVENTS.routers = (e) => {
   if (state) {

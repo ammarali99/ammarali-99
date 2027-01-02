@@ -26,6 +26,8 @@
 //! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.11.0 -- The app's hand in Android's settings (Hand.java). The page doesn't draw itself anew
+//! for every message of the download.
 //! 0.10.0 -- The box in front of the router, the passwords, the routers of the home and "Synchronizing".
 //! 0.9.0 -- The AI is loaded by itself and in the background. "Loaded successfully" only after it answered on this
 //!          phone, and then there's no bar any more.
@@ -100,7 +102,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.10.0";
+pub const VERSION: &str = "0.11.0";
 
 const PAGE: &str = include_str!("phone.html");
 /// The drawings for what a person does by hand. They go where the page has its other ones.
@@ -680,6 +682,7 @@ impl Computer for PhoneComputer {
             pmtu: true,
             captive_portal: false,
             throughput: rule != "throughput_critically_low",
+            plan: finding["evidence"]["throughput"]["plan_mbps"].as_u64().and_then(|plan| u32::try_from(plan).ok()),
             nat_type: true,
             wait: true,
             router: true,
@@ -2771,7 +2774,9 @@ mod tests {
         let (question, more) = press(json!({}));
         assert_eq!((question["saved"].clone(), ended(&more)), (json!(true), "fixed"));
         said.extend(more);
-        assert_eq!(*locked(&shell.router.log), ["login admin", "restart", "login admin", "restart"]);
+        // In between the check looked inside the router by itself.
+        let log = ["login admin", "restart", "login admin", "look", "login admin", "restart"];
+        assert_eq!(*locked(&shell.router.log), log);
 
         // Android's key is gone, so it's asked again.
         assert_eq!(app.manager.state().unwrap()["router_check"]["saved"], true);
@@ -2786,10 +2791,10 @@ mod tests {
         app.handle(r#"{"do":"share_router_check"}"#);
         app.handle(r#"{"do":"save_report"}"#);
         let end = Instant::now() + Duration::from_secs(5);
-        while locked(&shell.calls).len() < 7 && Instant::now() < end {
+        while locked(&shell.calls).len() < 9 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(locked(&shell.calls).len(), 7);
+        assert_eq!(locked(&shell.calls).len(), 9);
         clean("a call", &locked(&shell.calls).join("\n"));
         clean("the state", &app.manager.state().unwrap().to_string());
         let folder = std::env::temp_dir().join(format!("phone-{}-restart", std::process::id()));

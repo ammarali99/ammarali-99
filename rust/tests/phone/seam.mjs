@@ -827,7 +827,7 @@ const TESTS = {
     from = p.engine.events.length;
     await restart(p);
     await p.engine.until((e) => e.type === "visited" && e.status === "fixed", from);
-    assert.deepEqual(p.engine.router, ["login admin", "restart", "login admin", "restart"]);
+    assert.deepEqual(p.engine.router, ["login admin", "restart", "login admin", "look", "login admin", "restart"]); // In between the app looked by itself.
     await p.engine.done(from);
     await unseen(p);
     // The short check after it still knows the router, so its password can be deleted right away.
@@ -978,6 +978,7 @@ const TESTS = {
     const from = p.engine.events.length;
     await p.key("second-restart");
     await p.fill('[data-k="router-password"]', SECRET);
+    await p.key("router-remember"); // With a saved password the app would look inside by itself at the next check, and have more to try.
     await p.click("dialog .big");
     await p.engine.until((e) => e.type === "visited" && e.status === "no-help", from);
     await p.engine.done(from);
@@ -1084,6 +1085,7 @@ const TESTS = {
     await sees(p, "No internet reaches your router", RED, LIGHT);
     await p.key("second-restart");
     await p.fill('[data-k="router-password"]', SECRET);
+    await p.key("router-remember"); // With a saved password the app would look inside by itself at the next check, and have more to try.
     await p.click("dialog .big");
     await p.waitForSelector("text=The router is restarting");
     p.engine.write({ facts: { ...phone(ALONE), router_plays: { states: ["silent"] } } });
@@ -1135,7 +1137,7 @@ const TESTS = {
     const { newest, waiting, ask } = await help(p);
     assert.deepEqual([newest, waiting, ask], [null, [], false], "and the case is gone");
     await worksAgain(p, server, 24);
-    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=6"]]);
+    assert.deepEqual([server.got, server.asked], [[], ["/v1/cards?have=7"]]);
     return p;
   },
   async "helping: each answer, and one case taken out again"() {

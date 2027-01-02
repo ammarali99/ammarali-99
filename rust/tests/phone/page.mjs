@@ -389,6 +389,44 @@ const TESTS = {
     assert.equal(await p.locator('[data-k="ai"] small').textContent(), "Loaded successfully");
     return p;
   },
+  async "the speed that is paid for: typed once, measured, compared"() {
+    const p = await open({ scenario: "good", checked: true, lang: "ar" }), tell = (speed) => p.evaluate((speed) => window.receive({ ...state, speed }), speed);
+    await p.key("nav-more");
+    assert.equal(await p.locator('[data-k="speed"]').count(), 0, "not without the engine's word");
+    await tell({ plan: null, past: [] });
+    await p.key("speed");
+    assert.equal(await p.locator("#plan-save").isDisabled(), true);
+    for (const [typed, off] of [["0", true], ["abc", true], ["12.5", true], ["٥٠", false]]) {
+      await p.fill("#plan", typed);
+      assert.equal(await p.locator("#plan-save").isDisabled(), off, typed);
+    }
+    await p.key("plan-save");
+    assert.deepEqual((await p.sent()).slice(-2), [{ do: "plan", mbps: 50 }, { do: "check" }]);
+    await p.waitForFunction(() => state.report && !state.busy && !waiting, null, { timeout: 30000 });
+    const one = (mbps) => ({ at: "2027-01-02T10:00:00+00:00", mbps });
+    for (const [past, says] of [[[one(20.04), one(44)], "أقل مما تدفع ثمنه"], [[one(44)], "تحصل على ما تدفع ثمنه"], [[], "لم تُقَس بعد"]]) {
+      await tell({ plan: 50, past });
+      await p.evaluate(() => { goHome(); tab = "more"; draw(); });
+      await p.key("speed");
+      assert((await p.textContent("#page")).includes(says), says);
+    }
+    await tell({ plan: 50, past: [one(20.04), one(44)] });
+    return p;
+  },
+  async "router files: only one's own, or all"() {
+    const p = await open({ checked: true }), tell = (more) => p.evaluate((more) => window.receive({ ...state, routers: { on: true, all: false, files: 0, seen: [], facts: null, ...more } }), more);
+    await tell({});
+    await p.key("nav-more");
+    await p.key("routers");
+    assert.equal(await p.getAttribute('[data-k="rk-on"]', "aria-checked"), "true");
+    await p.key("rk-all");
+    assert.deepEqual((await p.sent()).at(-1), { do: "routers", what: "all" });
+    await tell({ all: true, files: 151 });
+    assert((await p.textContent("#page")).includes("151 files are on this phone"));
+    await tell({ on: false });
+    assert.equal(await p.locator('[data-k="rk-all"]').count(), 0, "nothing to choose while it's off");
+    return p;
+  },
   async "nothing flashes while a model loads, or when the same state comes again"() {
     const p = await open({ checked: true, calm: false, ai: { state: "getting", size_mb: 2589, have_mb: 10, goes_on: true } });
     await p.waitForTimeout(700);
@@ -1315,7 +1353,8 @@ const SCREENS = { home: [], start: [], problem: ["about"], guide: ["big-main"], 
   "auto fix": [OFFERED], "auto fix, its question": [OFFERED, ASKS], "auto fix, the password": [OFFERED, ASKS_KEY], "auto fix, running": [IN_RUN], "auto fix, over": [over("company"), "fold-run"], "auto fix, solved": [IN_RUN, over("solved")],
   company: ["company"], companies: ["company", "second-company-other"], "my company": ["#at-company", "company"], "next, own": [], "next, a card": [], "next, a repair": [], "next, the end": [],
   goal: ["big-check"], light: [], fibre: [], message: ["second-message"], fault: ["about"], list: [], helped: [], "helped, a sheet": ["helped"], "share a case": ["share-case", "fold-raw-newest"], helping: ["nav-more", "help", "fold-sent"], "not helping": ["nav-more", "help"],
-  "a model": ["nav-more", "ai"], "a model is loaded": ["nav-more", "ai"], "a model is there": ["nav-more", "ai"], "a model, its terms": ["nav-more", "ai", "ai-terms"], "a model, the second yes": ["nav-more", "ai", "second-ai-any"], "a model waits": ["nav-more", "ai"], "a model doesn't work": ["nav-more", "ai"] };
+  "a model": ["nav-more", "ai"], "a model is loaded": ["nav-more", "ai"], "a model is there": ["nav-more", "ai"], "a model, its terms": ["nav-more", "ai", "ai-terms"], "a model, the second yes": ["nav-more", "ai", "second-ai-any"], "a model waits": ["nav-more", "ai"], "a model doesn't work": ["nav-more", "ai"],
+  "the speed, empty": ["nav-more", "speed"], "the speed, compared": ["nav-more", "speed"], "all router files": ["nav-more", "routers"], "the app's hand": ["big-main"] };
 const CAN = { scenario: "restart", answers: { light: "fine" } };
 const PLAYED = { password: { ...CAN, router: { asks_name: true, wifi_unknown: true } }, saved: { ...CAN, router: { saved: true } }, restart: CAN, "restart question": { scenario: "restart" }, "restart blocked": { ...CAN, blocked: "tries" }, "router can": { router: { supported: true, saved: true } },
   waiting: { ...CAN, router: { saved: true }, speed: 1 }, join: { ...CAN, router: { saved: true } }, failed: { ...CAN, router: { saved: true }, after: "not_understood", speed: 100 }, "wrong password": { ...CAN, after: "wrong_password", router: { saved: true }, speed: 100 },
@@ -1324,6 +1363,8 @@ const PLAYED = { password: { ...CAN, router: { asks_name: true, wifi_unknown: tr
   "next, own": { scenario: "light", next: "own" }, "next, a card": { ...CAN, next: "card" }, "next, a repair": { ...CAN, next: "do" }, "next, the end": { ...CAN, next: "end" },
   ...Object.fromEntries(["", ", its question", ", the password", ", running", ", over", ", solved"].map((k) => [`auto fix${k}`, CAN])),
   company: { scenario: "good", isp: { address: "jazeera" } }, companies: { scenario: "good", isp: { address: "jazeera" } }, "my company": { isp: { said: { name: "Shabakat-Al-Hayy-Al-Jadeed-Al-Kabeer-123" } } },
+  "the speed, empty": { paid: { plan: null, past: [] } }, "the speed, compared": { paid: { plan: 100, past: [20.04, 81, 79.5].map((mbps) => ({ at: "2027-01-02T10:00:00+00:00", mbps })) } },
+  "all router files": { routers: { on: true, all: true, files: 151, seen: [{ name: "TP-Link Archer AX53", last: "2027-01-02T10:00:00+00:00", has: "model" }], facts: null } }, "the app's hand": { scenario: "nowifi", hand: true },
   question: { scenario: "nowifi" }, devices: { scenario: "many" }, "no router": { router: null }, goal: { scenario: "out", checked: false }, light: { scenario: "light" }, list: { scenario: "list", answers: { goal: "home" } },
   ...Object.fromEntries(["fibre", "message", "fault"].map((k) => [k, { scenario: "light", answers: { light: "red" } }])) };
 async function look(name, options) {

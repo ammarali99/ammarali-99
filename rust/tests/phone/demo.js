@@ -243,7 +243,7 @@
     type: "state", busy, admin: true, windows: false, notice: options.notice || null, platform: "android", version: "0.1.0", features: { restore: false, logins: false, auto_check: false, save: true, share: true }, settings: { ...settings }, now,
     report, report_text: report ? Object.fromEntries(["en", "ar"].map((l) => [l, `${report.headline[l]}\n${report.summary[l]}\n\n${report.problems.map((p) => `${p.title[l]}\n${p.meaning[l]}\n${p.steps.map((s, i) => `${i + 1}. ${s[l]}`).join("\n")}`).join("\n\n")}\n\n${iso("192.168.1.1")}`])) : { en: "", ar: "" },
     map: report && { local_ip: "192.168.1.5", router: report.facts.router, internet: report.facts.internet, wifi: phone.wifi, second_router: Boolean(story.front), front: story.front || null, devices: (story.devices || few).map((d) => ({ mac: null, router: false, this: false, ...d })) },
-    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: logins.map(({ password, ...l }) => l), home: homes, sync: options.sync || null, help: helpState(), ai: ai && { ...ai }, isp: ispState(),
+    router_check: report && routerCheck(), checks: report ? [{ id: 1, at: report.scanned_at }] : [], history: report ? changes : [], logins: logins.map(({ password, ...l }) => l), home: homes, sync: options.sync || null, speed: options.paid || null, routers: options.routers || null, help: helpState(), ai: ai && { ...ai }, isp: ispState(),
   });
   /** The internet company, in the words of manager.rs. options.isp: { address: the table's id, said: what the person said before }, or null: not a network at home. */
   const COMPANIES = [["earthlink", "EarthLink", "ايرثلنك"], ["zain", "Zain", "زين"], ["newroz", "Newroz Telecom", "Newroz Telecom"], ["jazeera", "Al-Jazeera Al-Arabiya", "الجزيرة العربية"], ["korek", "Korek Telecom", "كورك تيليكوم"]].map(([id, en, ar]) => ({ id, en, ar }));
@@ -349,7 +349,10 @@
     show({ type: "repair", finding_id, text: T("Checking the problem...", "جارٍ التحقق من المشكلة...") });
     await wait(1200);
     const isVisit = p.button && p.button.kind === "visit";
-    const { yes } = await ask(isVisit ? { type: "question", kind: "visit", undo: false, text: p.title.en.startsWith("Wi-Fi") ? T("Turn Wi-Fi on", "تشغيل الواي فاي") : p.button.label, steps: p.steps.filter((s) => !restart.includes(s)), yes: p.button.label }
+    const hand = options.hand && { type: "question", kind: "hand", undo: false, allowed: false, text: T("Let the router give the address", "اجعل الراوتر يعطي العنوان تلقائياً"), yes: T("I agree, switch it on", "أوافق، لنشغّلها"),
+      about: T("Android lets an app do this only through its accessibility service. With it the app can read and tap the screen of your phone's Settings.", "لا يسمح أندرويد للتطبيق بذلك إلا عبر «خدمة إمكانية الوصول». بها يستطيع التطبيق قراءة شاشة إعدادات هاتفك والضغط عليها."),
+      steps: [T("Find \"Network App\" in the list. On Samsung it's under \"Installed apps\".", "ابحث عن «تطبيق الشبكة» في القائمة. في سامسونج تجده تحت «التطبيقات المثبتة»."), T("Switch it on and allow it. The app does the rest.", "شغّله واسمح به. والتطبيق يكمل الباقي.")] };
+    const { yes } = await ask(hand ? hand : isVisit ? { type: "question", kind: "visit", undo: false, text: p.title.en.startsWith("Wi-Fi") ? T("Turn Wi-Fi on", "تشغيل الواي فاي") : p.button.label, steps: p.steps.filter((s) => !restart.includes(s)), yes: p.button.label }
       : { type: "question", kind: "change", undo: false, text: T("Turn off Wi-Fi power saving", "إيقاف توفير طاقة الواي فاي") });
     emit({ type: "question", text: null });
     let status = "needs-yes";
@@ -476,6 +479,7 @@
       },
     },
     forget_router() { its.saved = false; emit(state()); },
+    plan() {}, // The same.
     routers() {}, // The test itself says what comes of it.
     settings(c) { for (const k of ["lang", "check_every_hours", "welcomed", "look"]) { if (k in c) { settings[k] = c[k]; } } emit(state()); },
     close_notice() { options.notice = null; emit(state()); },

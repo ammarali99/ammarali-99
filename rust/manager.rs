@@ -27,6 +27,8 @@
 //! VERSION: 0.11.0
 //!
 //! CHANGELOG
+//! 0.13.0 -- On a phone: looks inside the router by itself when there's no internet and its
+//! password is saved, asks before the app taps in the settings, and keeps what the person pays for.
 //! 0.12.0 -- On a phone: which routers belong to one home, a page for all passwords, and while the app is open the
 //!          backup of the router's settings and the look for new devices. Small repairs in the router go by themselves.
 //! 0.11.0 -- The model comes by itself and can't be switched off any more. Its loading and its trial go on while
@@ -127,7 +129,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.12.0";
+pub const VERSION: &str = "0.13.0";
 
 /// A scan takes one to three minutes. After this long something is stuck.
 const SCAN_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -888,6 +890,7 @@ impl Manager {
         };
         // Mobile data says nothing about the internet at home. If the phone turns out
         // to be at home, the rest wasn't needed yet, and a real check follows.
+        let skip = Skip { plan: if skip.throughput { None } else { self.plan_at_last() }, ..skip };
         let look = Skip { internet: true, devices: true, upnp: true, mdns: true, wait: true, router: true, ..skip };
         let Some(mut scan) = self.scan(if goal == Some("home") { look } else { skip })? else { return Ok(()) };
         if goal == Some("home") && !off_wifi(&scan) {
@@ -895,6 +898,7 @@ impl Manager {
             scan = again;
         }
 
+        self.aside(|| self.compare_speed(&mut scan));
         self.show(json!({"type": "check", "stage": "rules"}));
         let (findings, errors) = a2_rules::evaluate(&scan);
         let mut cache = self.cache()?;
@@ -1727,6 +1731,7 @@ impl Manager {
             "isp": self.aside(|| self.company_for_page(&cache)),
             "home": self.aside(|| self.home_for_page(&cache)),
             "sync": self.aside(|| self.sync_for_page(&cache, &latest)),
+            "speed": self.aside(|| self.speed_for_page(&cache)),
         }))
     }
 
@@ -1915,6 +1920,7 @@ impl Manager {
             "auto" if self.on_phone() => self.auto_fix(word("finding_id")),
             "home" if self.on_phone() => self.home_command(command),
             "isp" if self.on_phone() => self.company_command(command),
+            "plan" if self.on_phone() => self.plan_command(command),
             "close_notice" => {
                 *locked(&self.notice) = None;
                 Ok(())
@@ -2022,12 +2028,17 @@ struct Knowing {
     noting: Mutex<()>,
 }
 
-/// Its name in A6.
+/// Their names in A6. The shelf is only read when it's needed: it's much larger.
 const ROUTERS: &str = "routers";
+const SHELF: &str = "router_shelf";
 
 impl Manager {
     fn known_routers(cache: &Cache) -> Result<packs::Kept, String> {
         Ok(cache.kept(ROUTERS)?.and_then(|kept| serde_json::from_value(kept).ok()).unwrap_or_default())
+    }
+
+    fn router_shelf(cache: &Cache) -> Result<packs::Shelf, String> {
+        Ok(cache.kept(SHELF)?.and_then(|kept| serde_json::from_value(kept).ok()).unwrap_or_default())
     }
 
     fn note_routers(&self, change: impl FnOnce(&mut packs::Kept)) -> Result<(), String> {
@@ -2039,17 +2050,23 @@ impl Manager {
         if kept != before {
             cache.keep(ROUTERS, &json!(kept))?;
         }
-        if kept.texts() != before.texts() {
-            router::use_packs(&kept.texts());
+        if before.all && !kept.all {
+            cache.keep(SHELF, &json!({}))?;
+        }
+        let none = packs::Shelf::new();
+        if kept.texts(&none) != before.texts(&none) || kept.all != before.all || kept.files != before.files {
+            router::use_packs(&kept.texts(&if kept.all { Manager::router_shelf(&cache)? } else { none }));
         }
         Ok(())
     }
 
     /// Takes what was loaded earlier, and starts the thread that loads what's missing.
     fn start_knowing(self: &Arc<Self>) -> Result<(), String> {
-        let kept = Manager::known_routers(&self.cache()?)?;
-        if !kept.texts().is_empty() {
-            router::use_packs(&kept.texts());
+        let cache = self.cache()?;
+        let kept = Manager::known_routers(&cache)?;
+        let shelf = if kept.all { Manager::router_shelf(&cache)? } else { packs::Shelf::new() };
+        if !kept.texts(&shelf).is_empty() {
+            router::use_packs(&kept.texts(&shelf));
         }
         let (bell, rings) = channel();
         *locked(&self.knowing.bell) = Some(bell);
@@ -2074,8 +2091,22 @@ impl Manager {
         let homes = packs::homes(&self.folder);
         let still = || Manager::known_routers(&cache).is_ok_and(|kept| !kept.off);
         // Silent without internet: the next check tries again.
-        if kept.load(&homes, proxy.as_deref(), self.machine.now(), &router::check_pack, &still) == Ok(true) {
-            self.note_routers(|now| now.take(kept))?;
+        let mut changed =
+            kept.load(&homes, proxy.as_deref(), self.machine.now(), &router::check_pack, &still) == Ok(true);
+        let mut files = None;
+        if kept.all {
+            let mut shelf = Manager::router_shelf(&cache)?;
+            let all = || Manager::known_routers(&cache).is_ok_and(|kept| kept.all);
+            if kept.fill(&mut shelf, &homes, proxy.as_deref(), &router::check_pack, &all) && all() {
+                cache.keep(SHELF, &json!(shelf))?;
+                (changed, files) = (true, Some(shelf.len()));
+            }
+        }
+        if changed {
+            self.note_routers(|now| {
+                now.take(kept);
+                now.files = files.filter(|_| now.all).unwrap_or(now.files);
+            })?;
             let routers = self.routers_for_page(&cache)?;
             self.show(json!({"type": "routers", "routers": routers}));
         }
@@ -2099,14 +2130,15 @@ impl Manager {
         }
     }
 
-    /// The command "routers": `what` is "on" or "off".
+    /// The command "routers": `what` is "on" (only the files for the routers that were seen), "all" or "off".
     fn routers_command(&self, command: &Value) -> Done {
-        let on = match command["what"].as_str() {
-            Some("on") => true,
-            Some("off") => false,
+        let (on, all) = match command["what"].as_str() {
+            Some("on") => (true, false),
+            Some("all") => (true, true),
+            Some("off") => (false, false),
             _ => return Err(format!("unknown command {} {}", command["do"], command["what"]).into()),
         };
-        self.note_routers(|kept| kept.switch(on))?;
+        self.note_routers(|kept| kept.switch(on, all))?;
         if on {
             self.ring_for_packs();
         }
@@ -2126,7 +2158,78 @@ impl Manager {
             let name = format!("{} {}", its.maker, scan["router"]["model"].as_str().unwrap_or_default());
             json!({"name": name, "lights": its.lights, "faults": its.faults, "starts_s": its.starts_s})
         });
-        Ok(json!({"on": !kept.off, "seen": kept.routers.values().map(one).collect::<Vec<_>>(), "facts": facts}))
+        Ok(
+            json!({"on": !kept.off, "all": kept.all, "files": kept.files, "seen": kept.routers.values().map(one).collect::<Vec<_>>(), "facts": facts}),
+        )
+    }
+}
+
+// ---- The speed of the subscription ----
+// Nothing on a phone says what the person pays for, so they type it once for each home. From then on a whole check
+// measures for some seconds, and A2 compares.
+
+/// Its name in A6: {"plans": {home: Mbps}, "past": [{"home", "at", "mbps"}]}, the newest first. Where the phone can't
+/// tell which home it is in, the home is "".
+const SPEED: &str = "speed";
+const FASTEST: u64 = 10_000;
+
+impl Manager {
+    fn home_now(cache: &Cache, scan: &Value) -> Result<String, String> {
+        Ok(place_in(&cache.kept(HOMES)?.unwrap_or_default(), scan, &Value::Null, &[]).unwrap_or_default())
+    }
+
+    fn plan_in(kept: &Value, home: &str) -> Option<u32> {
+        let plan = |home: &str| kept["plans"][home].as_u64().and_then(|plan| u32::try_from(plan).ok());
+        plan(home).or_else(|| plan(""))
+    }
+
+    /// What the person pays for where the last check was. The next one is most probably there too.
+    fn plan_at_last(&self) -> Option<u32> {
+        let cache = self.cache().ok().filter(|_| self.on_phone())?;
+        let scan = cache.scans(1).ok()?.pop()?;
+        Manager::plan_in(&cache.kept(SPEED).ok()??, &Manager::home_now(&cache, &scan.discovery).ok()?)
+    }
+
+    /// Writes into the check what is paid for in this home, and keeps what was measured.
+    fn compare_speed(&self, scan: &mut Value) -> Result<(), String> {
+        if !self.on_phone() || scan["throughput"]["full"] != true || !history::is_on_wifi(scan) {
+            return Ok(());
+        }
+        let cache = self.cache()?;
+        let mut kept = cache.kept(SPEED)?.unwrap_or_default();
+        let home = Manager::home_now(&cache, scan)?;
+        scan["throughput"]["plan_mbps"] = json!(Manager::plan_in(&kept, &home));
+        let now = json!({"home": home, "at": self.machine.now().to_rfc3339(), "mbps": scan["throughput"]["mbps"]});
+        let old = kept["past"].as_array().cloned().unwrap_or_default();
+        kept["past"] = [now].into_iter().chain(old).take(40).collect();
+        cache.keep(SPEED, &kept)
+    }
+
+    /// The command "plan": {"mbps": what the person pays for here, or null}.
+    fn plan_command(&self, command: &Value) -> Done {
+        let plan = match &command["mbps"] {
+            Value::Null => None,
+            its => Some(its.as_u64().filter(|mbps| (1..=FASTEST).contains(mbps)).ok_or("no such speed".to_string())?),
+        };
+        let cache = self.cache()?;
+        let scan = cache.scans(1)?.pop().map(|scan| scan.discovery).unwrap_or_default();
+        let (home, mut kept) = (Manager::home_now(&cache, &scan)?, cache.kept(SPEED)?.unwrap_or_default());
+        if let Some(plans) = kept["plans"].as_object_mut() {
+            plans.retain(|its, _| *its != home && (plan.is_some() || !its.is_empty()));
+        }
+        if let Some(plan) = plan {
+            kept["plans"][&home] = json!(plan);
+        }
+        Ok(cache.keep(SPEED, &kept)?)
+    }
+
+    /// `speed` in the state: {"plan": Mbps or null, "past": [{"at", "mbps"}]}, of this home and the newest first.
+    fn speed_for_page(&self, cache: &Cache) -> Result<Value, String> {
+        let Some(scan) = cache.scans(1)?.pop().filter(|_| self.on_phone()) else { return Ok(Value::Null) };
+        let (home, kept) = (Manager::home_now(cache, &scan.discovery)?, cache.kept(SPEED)?.unwrap_or_default());
+        let past = kept["past"].as_array().into_iter().flatten().filter(|one| one["home"] == *home).take(8);
+        let past: Vec<Value> = past.map(|one| json!({"at": one["at"], "mbps": one["mbps"]})).collect();
+        Ok(json!({"plan": Manager::plan_in(&kept, &home), "past": past}))
     }
 }
 
@@ -3308,7 +3411,7 @@ const RUN_AGE: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 /// Where the phone can do nothing by itself: a setting or a card in the phone, the distance to the
 /// router, the company's line, a network of somebody else. VPN: then nothing is seen of the router.
 /// Or a complaint about something that no step of the app can change.
-const NOT_ALONE: [&str; 49] = [
+const NOT_ALONE: [&str; 52] = [
     "kept_out",
     "fixed_address",
     "private_dns",
@@ -3354,6 +3457,9 @@ const NOT_ALONE: [&str; 49] = [
     "far",
     "phone_loads",
     "take_fast_wifi",
+    "link_slow",
+    "old_port",
+    "near_router",
     "busy_home",
     "some_apps",
     "one_place",
@@ -8445,6 +8551,41 @@ mod tests {
             old[0]["misses"] = json!(vec![json!({"at": Utc::now().to_rfc3339(), "reason": "wrong_password"}); 3]);
             m.cache().unwrap().keep(BACKUPS, &old).unwrap();
         }
+        close(&folder, m);
+    }
+
+    /// What the person pays for is theirs to say, once for each home. A check then compares, and keeps what it measured.
+    #[test]
+    fn the_speed_is_compared_with_the_subscription() {
+        let (folder, home, m, _events) = faulty("plan", quick_home(true), false, None);
+        home.internet.store(true, Ordering::SeqCst);
+        let speed = || m.state().unwrap()["speed"].clone();
+        let measured = |mbps: f64, full: bool| {
+            *home.more.lock().unwrap() = json!({"throughput": {"mbps": mbps, "full": full}});
+            m.check(false, false).ok().unwrap();
+            m.state().unwrap()["report"]["problems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["rule_id"] == "throughput_critically_low")
+        };
+        assert!(!measured(20.0, false));
+        assert_eq!(speed(), json!({"plan": null, "past": []}), "the short test isn't kept");
+        for wrong in [json!(0), json!(-5), json!("50"), json!(1.5), json!(1e9)] {
+            assert!(m.run(&json!({"do": "plan", "mbps": wrong})).is_err(), "{wrong}");
+        }
+        m.run(&json!({"do": "plan", "mbps": 100})).ok().unwrap();
+        assert!(measured(20.0, true), "{}", m.state().unwrap()["report"]);
+        let state = m.state().unwrap();
+        let problem = first(&state);
+        assert!(problem["verdict"]["signs"].to_string().contains("slower than what you pay"), "{problem}");
+        assert!(!problem["verdict"].to_string().contains("You say"), "nobody said it");
+        assert!(!measured(20.0, false), "a short test can't be compared");
+        assert!(!measured(81.0, true));
+        let past: Vec<Value> = speed()["past"].as_array().unwrap().iter().map(|one| one["mbps"].clone()).collect();
+        assert_eq!((&speed()["plan"], past), (&json!(100), vec![json!(81.0), json!(20.0)]));
+        m.run(&json!({"do": "plan", "mbps": null})).ok().unwrap();
+        assert!(speed()["plan"].is_null() && !measured(20.0, true));
         close(&folder, m);
     }
 

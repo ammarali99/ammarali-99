@@ -30,6 +30,7 @@
 //! VERSION: 0.4.0
 //!
 //! CHANGELOG
+//! 0.6.0 -- The files of all routers, if the person wants them.
 //! 0.5.0 -- A model says which form of the question it speaks.
 //! 0.4.0 -- Loads a pack for each router model of the network, or for its whole maker, and drops
 //!          it once that router wasn't seen for 30 days.
@@ -62,7 +63,7 @@ use std::process::ExitCode;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 
 /// To connect, and for one request with its answer.
 const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
@@ -482,7 +483,7 @@ pub mod cases {
     ];
     /// The words that A2 has too. This file doesn't load A2, and what may leave the phone
     /// should stand in one place. A test in manager.rs compares them.
-    pub const SIGNS: [&str; 88] = [
+    pub const SIGNS: [&str; 91] = [
         "on_wifi",
         "off_wifi",
         "hotspot",
@@ -551,6 +552,9 @@ pub mod cases {
         "other_band_near",
         "stronger_near",
         "line_slow",
+        "below_plan",
+        "link_slow",
+        "old_port",
         "far_slow",
         "router_slow",
         "many_devices",
@@ -2893,11 +2897,18 @@ pub mod packs {
         pub pack: Option<Loaded>,
     }
 
+    /// Every pack of the list, by its file, for whoever wants them all.
+    pub type Shelf = BTreeMap<String, Loaded>;
+
     /// What A6 keeps of all this.
     #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
     #[serde(default)]
     pub struct Kept {
         pub off: bool,
+        /// Not only the files for the routers that were seen, but all. They're in a place of their own (`Shelf`).
+        pub all: bool,
+        /// So many files of them all are here.
+        pub files: usize,
         index: Option<Index>,
         index_at: String,
         pub routers: BTreeMap<String, Router>,
@@ -2946,8 +2957,12 @@ pub mod packs {
             }
         }
 
-        pub fn switch(&mut self, on: bool) {
-            self.off = !on;
+        /// `all`: the files for every router, and not only for those that were seen.
+        pub fn switch(&mut self, on: bool, all: bool) {
+            (self.off, self.all) = (!on, on && all);
+            if !self.all {
+                self.files = 0;
+            }
             if self.off {
                 self.index = None;
                 self.routers.values_mut().for_each(|its| its.pack = None);
@@ -2955,8 +2970,9 @@ pub mod packs {
         }
 
         /// The texts of all packs, those for an exact model first.
-        pub fn texts(&self) -> Vec<&str> {
+        pub fn texts<'a>(&'a self, shelf: &'a Shelf) -> Vec<&'a str> {
             let mut all: Vec<&Loaded> = self.routers.values().filter_map(|its| its.pack.as_ref()).collect();
+            all.extend(shelf.values().filter(|_| self.all));
             all.sort_by_key(|pack| (!pack.exact, &pack.sha256));
             all.dedup_by_key(|pack| &pack.sha256);
             all.into_iter().map(|pack| pack.text.as_str()).collect()
@@ -2994,7 +3010,7 @@ pub mod packs {
             check: &dyn Fn(&str) -> Result<(), String>,
             still: &dyn Fn() -> bool,
         ) -> Result<bool, Trouble> {
-            if self.off || self.routers.is_empty() || homes.is_empty() {
+            if self.off || self.routers.is_empty() && !self.all || homes.is_empty() {
                 return Ok(false);
             }
             let before = self.clone();
@@ -3021,6 +3037,46 @@ pub mod packs {
                 }
             }
             Ok(*self != before)
+        }
+
+        /// Brings every pack of the list that isn't on the shelf yet, and takes away what the list doesn't have any
+        /// more. `load` has to come first, for the list. Returns whether anything changed.
+        pub fn fill(
+            &self,
+            shelf: &mut Shelf,
+            homes: &[String],
+            proxy: Option<&str>,
+            check: &dyn Fn(&str) -> Result<(), String>,
+            still: &dyn Fn() -> bool,
+        ) -> bool {
+            let Some(index) = self.index.as_ref().filter(|_| self.all && !self.off) else { return false };
+            let listed =
+                |file: &str, its: &Loaded| index.packs.iter().any(|p| p.file == file && p.sha256 == its.sha256);
+            let before = shelf.len();
+            shelf.retain(|file, its| listed(file, its));
+            let mut changed = shelf.len() != before;
+            for pack in &index.packs {
+                if shelf.contains_key(&pack.file) {
+                    continue;
+                }
+                if !still() {
+                    break;
+                }
+                let is_it = |text: &str| {
+                    let same = text.len() == pack.size && sha256(text) == pack.sha256;
+                    (same && check(text).is_ok()).then(|| text.to_string())
+                };
+                match ask(homes, proxy, &pack.file, is_it) {
+                    Ok(text) => {
+                        let exact = !pack.models.is_empty();
+                        shelf.insert(pack.file.clone(), Loaded { sha256: pack.sha256.clone(), exact, text });
+                        changed = true;
+                    }
+                    Err(Trouble::Offline) => break, // The next check goes on from here.
+                    Err(_) => {}
+                }
+            }
+            changed
         }
 
         /// Takes over what another copy of this loaded in the meantime.
@@ -3126,6 +3182,27 @@ pub mod packs {
         const ANY: &dyn Fn(&str) -> Result<(), String> = &|_| Ok(());
         const YES: &dyn Fn() -> bool = &|| true;
 
+        /// Ammar's choice (2027-01-02): the files of every router, or only of their own.
+        #[test]
+        fn all_files_or_only_ones_own() {
+            let (_web, home) = server(&[("Tenda", "AC10", "a"), ("Tenda", "", "b"), ("Huawei", "EG8145V5", "bad")]);
+            let check = |text: &str| if text == "bad" { Err("no".to_string()) } else { Ok(()) };
+            let (mut kept, mut shelf) = (Kept::default(), Shelf::new());
+            kept.load(&home, None, day(0), &check, YES).unwrap();
+            assert!(!kept.fill(&mut shelf, &home, None, &check, YES) && shelf.is_empty(), "only when it's wanted");
+            kept.switch(true, true);
+            kept.load(&home, None, day(0), &check, YES).unwrap();
+            assert!(!kept.fill(&mut shelf, &home, None, &check, &|| false), "the person changed their mind");
+            assert!(kept.fill(&mut shelf, &home, None, &check, YES), "also without any router in sight");
+            assert_eq!(kept.texts(&shelf), ["a", "b"], "and never one that the app doesn't understand");
+            assert!(!kept.fill(&mut shelf, &home, None, &check, YES), "nothing twice");
+            shelf.insert("gone.json".into(), Loaded { sha256: "x".into(), exact: true, text: "old".into() });
+            assert!(kept.fill(&mut shelf, &home, None, &check, YES) && shelf.len() == 2);
+            kept.files = 2;
+            kept.switch(true, false);
+            assert!(kept.texts(&shelf).is_empty() && kept.files == 0);
+        }
+
         #[test]
         fn each_router_gets_its_own_pack_or_that_of_its_maker() {
             let (web, home) =
@@ -3141,7 +3218,7 @@ pub mod packs {
             assert_eq!(of(&kept, "Tenda AC10"), Some(("ten".into(), true)));
             assert_eq!(of(&kept, "Tenda AC99"), Some(("all of Tenda".into(), false)));
             assert_eq!(of(&kept, "Cudy"), None);
-            assert_eq!(kept.texts(), ["ten", "all of Tenda"]);
+            assert_eq!(kept.texts(&Shelf::new()), ["ten", "all of Tenda"]);
             // What goes out is the name of a file and nothing else.
             let asked = web.got();
             assert_eq!(asked.len(), 3, "never ZTE's: {asked:?}");
@@ -3165,19 +3242,19 @@ pub mod packs {
             kept.saw(&[tenda.clone(), zte.clone()], day(0));
             kept.load(&home, None, day(0), ANY, YES).unwrap();
             kept.saw(std::slice::from_ref(&zte), day(29));
-            assert_eq!(kept.texts().len(), 2);
+            assert_eq!(kept.texts(&Shelf::new()).len(), 2);
             kept.saw(std::slice::from_ref(&zte), day(30));
-            assert_eq!(kept.texts(), ["zte"]);
+            assert_eq!(kept.texts(&Shelf::new()), ["zte"]);
             assert!(!serde_json::to_string(&kept.routers).unwrap().contains("ten"), "nothing of it stays");
             // It's back: loaded again by itself.
             kept.saw(std::slice::from_ref(&tenda), day(31));
             kept.load(&home, None, day(31), ANY, YES).unwrap();
-            assert_eq!(kept.texts(), ["zte", "ten"]);
+            assert_eq!(kept.texts(&Shelf::new()), ["zte", "ten"]);
             // A clock that was wrong removes nothing.
             kept.saw(&[], day(-400));
-            assert_eq!(kept.texts().len(), 2);
+            assert_eq!(kept.texts(&Shelf::new()).len(), 2);
             kept.saw(&[], day(-371));
-            assert_eq!(kept.texts().len(), 2);
+            assert_eq!(kept.texts(&Shelf::new()).len(), 2);
         }
 
         #[test]
@@ -3193,13 +3270,13 @@ pub mod packs {
                 assert!(kept.routers.contains_key("ZTE F660"));
             }
             kept.load(&home, None, day(5), ANY, YES).unwrap();
-            assert_eq!(kept.texts(), ["zte", "all"], "the same text only once");
+            assert_eq!(kept.texts(&Shelf::new()), ["zte", "all"], "the same text only once");
             // Switched off in the middle of it.
             let mut again = Kept::default();
             again.saw(std::slice::from_ref(&own), day(5));
             web.got();
             assert_eq!(again.load(&home, None, day(5), ANY, &|| false), Ok(true), "only the list");
-            assert!(again.texts().is_empty() && web.got().len() == 1);
+            assert!(again.texts(&Shelf::new()).is_empty() && web.got().len() == 1);
         }
 
         #[test]
@@ -3209,7 +3286,7 @@ pub mod packs {
             kept.saw(&[router("Tenda", Some("AC10"))], day(0));
             // One that the app doesn't understand.
             kept.load(&home, None, day(0), &|_| Err("no".into()), YES).unwrap();
-            assert!(kept.texts().is_empty());
+            assert!(kept.texts(&Shelf::new()).is_empty());
             // One that isn't the one of the list.
             let other = Web::new(|request| {
                 let list = json!({"format": 1, "packs": [
@@ -3218,7 +3295,7 @@ pub mod packs {
             });
             let mut wrong = Kept { routers: kept.routers.clone(), ..Kept::default() };
             wrong.load(&[format!("http://127.0.0.1:{}", other.port)], None, day(0), ANY, YES).unwrap();
-            assert!(wrong.texts().is_empty());
+            assert!(wrong.texts(&Shelf::new()).is_empty());
             // Lists that lead elsewhere.
             for file in ["../a.json", "a/b.json", "https://example.com/a.json", "A.json", "index"] {
                 let pack = json!({"maker": "Tenda", "models": [], "file": file, "size": 3, "sha256": "00"});
@@ -3227,7 +3304,7 @@ pub mod packs {
             // The first place is silent, and the second has it.
             let two = [String::from("http://127.0.0.1:1"), home[0].clone()];
             assert_eq!(kept.load(&two, None, day(8), ANY, YES), Ok(true));
-            assert_eq!(kept.texts(), ["ten"]);
+            assert_eq!(kept.texts(&Shelf::new()), ["ten"]);
             assert_eq!(
                 Kept { index: None, ..kept.clone() }.load(&two[..1], None, day(8), ANY, YES),
                 Err(Trouble::Offline)
@@ -3235,11 +3312,11 @@ pub mod packs {
 
             // Switched off: gone, and nothing is asked for.
             let loaded = kept.clone();
-            kept.switch(false);
-            assert!(kept.texts().is_empty());
+            kept.switch(false, false);
+            assert!(kept.texts(&Shelf::new()).is_empty());
             assert_eq!(kept.load(&home, None, day(9), ANY, YES), Ok(false));
             kept.take(loaded);
-            assert!(kept.texts().is_empty(), "also if it was just being loaded");
+            assert!(kept.texts(&Shelf::new()).is_empty(), "also if it was just being loaded");
         }
     }
 }

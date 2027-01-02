@@ -7,6 +7,8 @@
 //! VERSION: 0.22.2
 //!
 //! CHANGELOG
+//! 0.24.0 -- On a phone: tells the router's own "no internet" page from a café's, and measures
+//! the download for some seconds if the person said what they pay for.
 //! 0.23.0 -- On a phone: the box in front of the router is a part of the scan, and a short look for who is new.
 //! 0.22.2 -- A clock that stands before the day on which the app was made is wrong, also without internet
 //!           to compare it with. Knows the internet company by its addresses (isp.rs).
@@ -67,7 +69,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use util::{Errors, Os};
 
-pub const VERSION: &str = "0.23.0";
+pub const VERSION: &str = "0.24.0";
 
 /// Which optional steps to leave out.
 #[derive(Default, Clone, Copy)]
@@ -83,6 +85,9 @@ pub struct Skip {
     pub pmtu: bool,
     pub captive_portal: bool,
     pub throughput: bool,
+    /// Only on a phone: the speed in Mbps that the person pays for here. Then the download is measured for
+    /// some seconds over several connections, so that it can be compared.
+    pub plan: Option<u32>,
     pub nat_type: bool,
     /// Only on a phone: a short look at one problem doesn't need the devices.
     pub devices: bool,
@@ -4071,6 +4076,88 @@ filters ICMP outright -- both look identical from ping's output alone.";
         })
     }
 
+    /// The start of a download is slow, and says nothing about the line.
+    const WARM: Duration = Duration::from_millis(1500);
+    const LENGTH: Duration = Duration::from_secs(5);
+    /// So much is loaded at most, in bytes.
+    const MOST: u64 = 90_000_000;
+
+    /// The same test for the comparison with what the person pays for: one short download is over before the line is
+    /// at its full speed. Several at once for a few seconds aren't. It loads up to `MOST`, only on a Wi-Fi that costs nothing.
+    pub fn full_throughput(proxy_config: &Value, plan: u32) -> Value {
+        let agent = http_agent(Duration::from_secs(15), proxy_for("https", proxy_config));
+        let open = || -> Result<Box<dyn std::io::Read>, String> {
+            let url = "https://speed.cloudflare.com/__down?bytes=25000000";
+            let resp = agent.get(url).call().map_err(|e| format!("request failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("request failed: HTTP {}", resp.status()));
+            }
+            Ok(Box::new(resp.into_body().into_reader()))
+        };
+        let mut told = measure(&open, WARM, LENGTH, MOST);
+        if told["mbps"].is_null() {
+            told = throughput(proxy_config); // Maybe the line is so slow that only the small one gets through.
+        }
+        told["plan_mbps"] = json!(plan);
+        told
+    }
+
+    /// Loads from `open` over four connections, and counts only what comes after the start.
+    fn measure(
+        open: &(dyn Fn() -> Result<Box<dyn std::io::Read>, String> + Sync),
+        warm: Duration,
+        length: Duration,
+        most: u64,
+    ) -> Value {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let (loaded, over, error) = (AtomicU64::new(0), AtomicBool::new(false), std::sync::Mutex::new(None));
+        let count = || loaded.load(Ordering::Relaxed);
+        let began = Instant::now();
+        let (mut from, mut to) = ((0, began), (0, began));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut part = vec![0; 32 * 1024];
+                    while !over.load(Ordering::Relaxed) {
+                        let mut body = match open() {
+                            Ok(body) => body,
+                            Err(e) => {
+                                *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                                return;
+                            }
+                        };
+                        while !over.load(Ordering::Relaxed) {
+                            match body.read(&mut part) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => loaded.fetch_add(n as u64, Ordering::Relaxed),
+                            };
+                        }
+                    }
+                });
+            }
+            let wait = |until: Instant| {
+                while Instant::now() < until && count() < most {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            wait(began + warm);
+            from = (count(), Instant::now());
+            wait(began + warm + length);
+            to = (count(), Instant::now());
+            over.store(true, Ordering::Relaxed);
+        });
+        let (bytes, seconds) = (to.0 - from.0, (to.1 - from.1).as_secs_f64());
+        let known = bytes > 0 && seconds > 0.3;
+        let error = error.into_inner().unwrap_or_else(|p| p.into_inner());
+        json!({
+            "mbps": known.then(|| round_to(bytes as f64 * 8.0 / seconds / 1e6, 2)),
+            "bytes_received": to.0,
+            "elapsed_s": round_to(seconds, 3),
+            "error": (!known).then(|| error.unwrap_or_else(|| "nothing came".into())),
+            "full": known,
+        })
+    }
+
     const STUN_COOKIE: u32 = 0x2112_A442;
 
     fn stun_request() -> (Vec<u8>, [u8; 12]) {
@@ -4158,6 +4245,32 @@ filters ICMP outright -- both look identical from ping's output alone.";
     mod tests {
         use super::super::util::broken::Random;
         use super::*;
+
+        /// Four lines that each bring 1 MB a second, after a start that brings nothing.
+        #[test]
+        fn the_long_download_counts_only_after_its_start() {
+            struct Line(Instant, u64);
+            impl std::io::Read for Line {
+                fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let due = (self.0.elapsed().as_secs_f64() - 0.2).max(0.0) * 1e6;
+                    let n = (due as u64 - self.1).min(to.len() as u64);
+                    self.1 += n;
+                    Ok(if n == 0 { to.len().min(1) } else { n as usize })
+                }
+            }
+            let (warm, length) = (Duration::from_millis(300), Duration::from_millis(700));
+            let line = || Ok(Box::new(Line(Instant::now(), 0)) as Box<dyn std::io::Read>);
+            let told = measure(&line, warm, length, u64::MAX);
+            let mbps = told["mbps"].as_f64().unwrap();
+            assert!((22.0..42.0).contains(&mbps) && told["full"] == true && told["error"].is_null(), "{told}");
+            // It doesn't load more than it may, and says so if nothing comes.
+            let few = measure(&line, warm, Duration::from_secs(20), 1_500_000);
+            assert!(few["bytes_received"].as_u64().unwrap() < 2_200_000, "{few}");
+            let none = measure(&|| Err("request failed: no way".into()), warm, length, u64::MAX);
+            assert_eq!((&none["mbps"], &none["full"]), (&Value::Null, &json!(false)));
+            assert_eq!(none["error"], "request failed: no way");
+        }
 
         fn hop(hop: u32, ip: Option<&str>, rtts: &[f64]) -> Hop {
             Hop { hop, ip: ip.map(str::to_string), rtts_ms: rtts.to_vec() }
@@ -5643,7 +5756,10 @@ pub mod phone {
             if scan["internet"]["reachable"] == true {
                 // On paid data the phone's owner would pay for this one.
                 if !skip.throughput && facts["metered"] == false {
-                    scan["throughput"] = probes::throughput(&proxy);
+                    scan["throughput"] = match skip.plan {
+                        Some(plan) => probes::full_throughput(&proxy, plan),
+                        None => probes::throughput(&proxy),
+                    };
                 }
                 // The ping tool always takes the way the phone prefers.
                 if !skip.pmtu && is_at_home(facts) && facts["default"] == facts["checked"] {
@@ -6431,6 +6547,7 @@ fn main() -> ExitCode {
             pmtu: args.no_pmtu,
             captive_portal: args.no_captive_portal,
             throughput: args.no_throughput,
+            plan: None,
             nat_type: args.no_nat_type,
             wait: false,
             router: args.no_upnp,

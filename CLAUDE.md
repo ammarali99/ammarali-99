@@ -147,18 +147,18 @@ running anywhere yet. The app is in `rust/`, one file per engine, the server in
 
 | File | Version | What it is |
 |---|---|---|
-| `a1_discovery.rs` | 0.23.0 | A1 |
+| `a1_discovery.rs` | 0.24.0 | A1 |
 | `router.rs` | 0.8.0 | Part of A1: recognises a Tenda or TP-Link router without a password, and makes the "router check" text for testers. Knows the lights of over 120 kinds of routers from their manuals (`data/routers.json`). For A3 on a phone, with its password: looks inside, lets it connect again, changes its DNS, Wi-Fi channel, WPS or DHCP and puts it back, restarts it. Only tried with pretend routers |
-| `a2_rules.rs` | 0.19.1 | A2, 27 rules, and 12 more that only a phone needs. On a phone also the verdict: who is at fault, from the 84 cards in `data/cards.json` |
-| `a3_fix.rs` | 0.10.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and does several things in the router |
+| `a2_rules.rs` | 0.20.0 | A2, 27 rules, and 12 more that only a phone needs. On a phone also the verdict: who is at fault, from the 87 cards in `data/cards.json` |
+| `a3_fix.rs` | 0.11.0 | A3. Repairs this computer, asks before changing a setting, checks the result, puts it back if it did harm or no good, stops fixes that repeat, can undo each one. On a phone it opens the right settings screen and checks again, and does several things in the router |
 | `a4_rollback.rs` | 0.8.0 | A4. Does nothing on a phone |
-| `a5_report.rs` | 0.10.0 | A5, English and Arabic |
+| `a5_report.rs` | 0.11.0 | A5, English and Arabic |
 | `a6_cache.rs` | 0.10.0 | A6 |
-| `a7_sync.rs` | 0.5.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address. Also loads a model's file (`data/models.json`), and what is known about the routers of this network (`data/packs`) |
+| `a7_sync.rs` | 0.6.0 | A7, only on a phone: sends finished faults after a yes, brings newer signed cards. Off in an app built without a server's address. Also loads a model's file (`data/models.json`), and what is known about the routers of this network (`data/packs`) |
 | `ai1_advisor.rs` | 0.6.0 | AI1, only on a phone: picks the next step to try, by rules. Can ask a model for it during an auto fix |
 | `credential_manager.rs` | 0.4.0 | Encrypted logins of the router and every other device. The phone uses the router's in the router |
 | `app.rs` + `app.html` | 0.2.1 | The app window (WebView2 on Windows) |
-| `phone.rs` + `phone.html` | 0.10.0 | The Android app: the same engines as one library, and the page the customer sees |
+| `phone.rs` + `phone.html` | 0.11.0 | The Android app: the same engines as one library, and the page the customer sees |
 
 **Android (Ammar, 2026-12-30: "i want that app to work on android").** The phone
 app is a small Java shell in `android/` around `phone.rs`. Its look is
@@ -167,7 +167,8 @@ only the faulty part red, blue at work, green when fixed. A tap on the red part 
 auto fix (ready steps, then the AI by itself), do it yourself, and tell the company. Android lets no
 ordinary app change Wi-Fi, DNS, IP or proxy settings, so **a repair on a phone
 means: open the right settings screen, say what to press, check again on return
-and say honestly whether it's solved.** There is nothing to undo there. What it
+and say honestly whether it's solved.** One setting of the phone the app repairs with its own taps (Ammar, 2027-01-02): a wrong
+fixed Wi-Fi address, through an accessibility service (`Hand.java`) that the person allows once. There is nothing to undo there. What it
 does itself is in the router (below). MAC addresses,
 the firewall and other DHCP servers can't be seen there. `android.yml` builds
 the APK and runs the whole app on emulators with real faults;
@@ -209,6 +210,10 @@ What stays with the person, and why, is a table there.
 count as one home, one page holds all passwords and follows devices to new addresses, and while the app is open it
 "synchronizes": new devices appear, and the router's settings are kept as a list. See "Passwords, homes and
 synchronizing" in `rust/README.md`.
+
+**From Ammar's second test (2027-01-02, evening):** if there's no internet and the router's password is saved, the app signs in
+and looks for the cause before it says anything; guides come last. The person can type the speed they pay for, and a check then compares and looks for where it gets lost. The files
+about routers are loaded for one's own models or, if chosen, for all. Ammar wants the app to do the work itself, not to show steps.
 
 **A7 and the server (step 3, 2026-12-31: "i want you to build all").** After a yes,
 a finished fault goes to our server as fixed words only, never a name, address,

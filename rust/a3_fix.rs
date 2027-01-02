@@ -31,6 +31,7 @@
 //! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.11.0 -- On a phone: a wrong fixed address is repaired by the app's own taps in the settings.
 //! 0.10.0 -- On a phone: WPS off, the DHCP server on and a quieter channel, also by themselves where the person was
 //!          told. Reads the router's settings for a backup.
 //! 0.9.0 -- Can give the router's 2.4 GHz Wi-Fi a quieter channel, only if the phone's own one is
@@ -92,7 +93,7 @@ use std::process::ExitCode;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime};
 
-pub const VERSION: &str = "0.10.0";
+pub const VERSION: &str = "0.11.0";
 
 /// The same fix for the same problem is stopped after this many tries...
 const MAX_TRIES: usize = 3;

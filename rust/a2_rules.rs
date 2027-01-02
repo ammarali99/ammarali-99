@@ -19,6 +19,8 @@
 //! VERSION: 0.19.0
 //!
 //! CHANGELOG
+//! 0.20.0 -- On a phone: compares the speed with the subscription, and three more cards that
+//! say where it gets lost. The router's own page means that it has no internet.
 //! 0.19.1 -- On a phone: no note about the router's odd answers any more, the box in front is in the picture.
 //! 0.19.0 -- 40 more cards, for faults that had no steps of their own: slow or cut-out internet,
 //!          a device that can't join, a whole quarter without internet, a subscription that ended,
@@ -79,7 +81,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
-pub const VERSION: &str = "0.19.1";
+pub const VERSION: &str = "0.20.0";
 
 pub const FIX_AUTO: &str = "auto-fix";
 pub const FIX_GUIDED: &str = "guided-fix";
@@ -979,12 +981,31 @@ fn high_jitter(scan: &Value) -> Findings {
     )]
 }
 
-/// Under 1 Mbps is broken on any plan. Anything above might be what the
-/// customer pays for, which this app can't know.
+/// Under this part of what the person pays for, something is wrong. Wi-Fi and the time of day always take a part of it.
+const ENOUGH_OF_PLAN: f64 = 0.6;
+
+/// (measured, paid for) in Mbps, if the person said what they pay for and it was measured long enough to compare.
+fn with_plan(scan: &Value) -> Option<(f64, f64)> {
+    let its = &scan["throughput"];
+    let plan = its["plan_mbps"].as_f64().filter(|plan| *plan >= 1.0 && its["full"] == true)?;
+    Some((its["mbps"].as_f64()?, plan))
+}
+
+/// The cable or the router's socket lets through 100 Mbps and no more, and so a faster line stops a little below that.
+fn is_old_port(mbps: f64, plan: f64) -> bool {
+    plan >= 120.0 && (85.0..=97.0).contains(&mbps)
+}
+
+fn below_plan(scan: &Value) -> bool {
+    with_plan(scan).is_some_and(|(mbps, plan)| mbps < plan * ENOUGH_OF_PLAN || is_old_port(mbps, plan))
+}
+
+/// Under 1 Mbps is broken on any plan. Anything above might be what the customer pays for, unless they told that.
 fn throughput_low(scan: &Value) -> Findings {
     let throughput = &scan["throughput"];
     let mbps = &throughput["mbps"];
-    if mbps.as_f64().is_none_or(|m| m >= 1.0) {
+    let broken = mbps.as_f64().is_some_and(|m| m < 1.0);
+    if !broken && !below_plan(scan) {
         return vec![];
     }
     vec![finding(
@@ -992,10 +1013,15 @@ fn throughput_low(scan: &Value) -> Findings {
         "wan",
         WARNING,
         "throughput",
-        format!(
-            "Download speed measured at only {mbps} Mbps -- your internet connection is barely working right now, \
-             regardless of what speed you're paying for."
-        ),
+        if broken {
+            format!(
+                "Download speed measured at only {mbps} Mbps -- your internet connection is barely working right now, \
+                 regardless of what speed you're paying for."
+            )
+        } else {
+            let plan = &throughput["plan_mbps"];
+            format!("Download speed measured at {mbps} Mbps, far below the {plan} Mbps of the subscription.")
+        },
         throughput,
         FIX_NONE,
         json!({"throughput": throughput}),
@@ -1333,7 +1359,7 @@ const WEAK_WIFI: f64 = -75.0;
 /// Every sign that a card can ask for, besides four kinds with a word behind them:
 /// `problem:` and a rule means that this problem was found and is more than a note, `note:`
 /// that it's only a note. `brand:` and `family:` say which router it is.
-pub const SIGNS: [&str; 88] = [
+pub const SIGNS: [&str; 91] = [
     "on_wifi",
     "off_wifi",
     "hotspot",
@@ -1402,6 +1428,9 @@ pub const SIGNS: [&str; 88] = [
     "other_band_near",
     "stronger_near",
     "line_slow",
+    "below_plan",
+    "link_slow",
+    "old_port",
     "far_slow",
     "router_slow",
     "many_devices",
@@ -1727,7 +1756,7 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
 
     mark(told("light=dark"), "told_dark");
     mark(told("light=dish"), "told_dish");
-    mark(told("trouble=slow"), "told_slow");
+    mark(told("trouble=slow") || below_plan(scan), "told_slow");
     mark(told("trouble=drops"), "told_drops");
     mark(told("trouble=some"), "told_some");
     mark(told("trouble=phone"), "told_this_phone");
@@ -1766,7 +1795,15 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
     };
     mark(fresh && list(&scan["wifi_networks"]).iter().any(stronger), "stronger_near");
     let mbps = scan["throughput"]["mbps"].as_f64();
-    mark(mbps.is_some_and(|m| m < 5.0), "line_slow");
+    // Who pays for 4 Mbps and gets them has no fault. Who pays for 100 and gets 20 has one, also without saying it.
+    let (plan, below) = (with_plan(scan), below_plan(scan));
+    mark(below || plan.is_none() && mbps.is_some_and(|m| m < 5.0), "line_slow");
+    mark(below, "below_plan");
+    // The Wi-Fi itself carries a little more than half of the rate that it names.
+    let rate = [&wifi["rx_rate_mbps"], &wifi["tx_rate_mbps"]].into_iter().filter_map(Value::as_f64).reduce(f64::max);
+    let narrow = plan.zip(rate).is_some_and(|((_, plan), rate)| rate > 0.0 && rate * ENOUGH_OF_PLAN < plan * 0.8);
+    mark(on_wifi && below && narrow, "link_slow");
+    mark(on_wifi && below && !narrow && plan.is_some_and(|(mbps, plan)| is_old_port(mbps, plan)), "old_port");
     let (to_router, jitter) = (latency["avg_ms"].as_f64(), latency["jitter_ms"].as_f64());
     let reached: Vec<&Value> = list(&scan["internet"]["checks"]).iter().filter(|c| c["reachable"] == true).collect();
     let late = !reached.is_empty() && reached.iter().all(|c| c["latency_ms"].as_f64().is_some_and(|ms| ms > 250.0));
@@ -2197,7 +2234,7 @@ const ENOUGH: [&str; 8] = [
 
 /// Signs that every check of a phone knows for certain. If one isn't there, it isn't so, and
 /// no card may say otherwise.
-const ALWAYS_KNOWN: [&str; 38] = [
+const ALWAYS_KNOWN: [&str; 41] = [
     "on_wifi",
     "off_wifi",
     "goal_home",
@@ -2220,6 +2257,9 @@ const ALWAYS_KNOWN: [&str; 38] = [
     "other_band_near",
     "stronger_near",
     "line_slow",
+    "below_plan",
+    "link_slow",
+    "old_port",
     "far_slow",
     "router_slow",
     "many_devices",
@@ -2435,6 +2475,9 @@ pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value
         _ if holds("goal_mobile") => Some("mobile"),
         _ => None,
     };
+    // Nobody said that it's slow if the app has measured it.
+    let as_known = |s: &String| if s == "told_slow" && holds("below_plan") { "below_plan".into() } else { s.clone() };
+    let shown: Vec<String> = card.show.iter().filter(|s| holds(s) && true_words(s)).map(as_known).collect();
     // A card can need the answers to two questions, one after the other.
     let question = card.question.as_deref().filter(|question| !is_answered(question, &signs));
     let asks_for_a_name = card.question.as_deref() == Some("at_home") && holds("home_missing");
@@ -2445,7 +2488,7 @@ pub fn diagnose(scan: &Value, answers: &Value, usual: &[String]) -> Option<Value
         "sure": card.sure,
         "place": card.place,
         "severity": card.severity,
-        "signs": card.show.iter().filter(|s| holds(s) && true_words(s)).collect::<Vec<_>>(),
+        "signs": shown,
         "finding_id": finding,
         "button": button,
         "restart": restart,
@@ -2887,7 +2930,7 @@ mod tests {
         );
         // Every question that a card asks is among them.
         assert!(built_in().cards.iter().filter_map(|c| c.question.as_deref()).all(|q| QUESTIONS.contains(&q)));
-        assert_eq!((check(BUILT_IN.as_bytes()), library_version()), (Ok(6), 6));
+        assert_eq!((check(BUILT_IN.as_bytes()), library_version()), (Ok(7), 7));
         assert_eq!(words["pictures"], json!(PICTURES));
         assert!(check(b"{}").is_err() && check(&[0xFF]).is_err());
     }
@@ -2923,7 +2966,7 @@ mod tests {
     #[test]
     fn a_library_with_a_mistake_is_refused() {
         let good = include_str!("data/cards.json");
-        assert_eq!(Library::read(good).unwrap().cards.len(), 84);
+        assert_eq!(Library::read(good).unwrap().cards.len(), 87);
         let with = |change: &dyn Fn(&mut Value)| {
             let mut library: Value = serde_json::from_str(good).unwrap();
             change(&mut library);
@@ -3284,11 +3327,11 @@ mod tests {
         let shelf = Shelf::new(built_in());
         let version = |n: u32| changed(&|l| l["version"] = json!(n)).into_bytes();
         let before = shelf.now();
-        assert_eq!(shelf.put(&version(6), false), Ok(6));
-        assert_eq!(shelf.put(&version(5), false), Ok(6), "an older one changes nothing");
+        assert_eq!(shelf.put(&version(7), false), Ok(7));
+        assert_eq!(shelf.put(&version(6), false), Ok(7), "an older one changes nothing");
         assert_eq!(shelf.put(&version(8), false), Ok(8));
         assert_eq!(shelf.put(&version(7), false), Ok(8));
-        assert_eq!((before.version, shelf.now().version), (6, 8), "whoever began with the old one keeps it");
+        assert_eq!((before.version, shelf.now().version), (7, 8), "whoever began with the old one keeps it");
         for junk in [&b"{}"[..], b"", &[0xFF, 0xFE], &version(9)[..5000], &vec![b' '; LARGEST_LIBRARY + 1]] {
             assert!(shelf.put(junk, false).is_err() && shelf.put(junk, true).is_err());
         }
@@ -3298,7 +3341,7 @@ mod tests {
         assert_eq!(shelf.put(&version(99_999), false), Ok(99_999));
         assert_eq!(shelf.put(&version(7), true), Ok(7));
         assert_eq!(shelf.put(&version(99_999), false), Ok(99_999));
-        assert_eq!(shelf.put(&version(4), true), Ok(6));
+        assert_eq!(shelf.put(&version(5), true), Ok(7));
     }
 
     /// Every step has its drawing, and every drawing is in the page's file.
@@ -3469,7 +3512,7 @@ mod tests {
         std::fs::write(&situations, include_str!("tests/phone/cases_signs.json")).unwrap();
         let good = check_library(&cards, &situations);
         assert_eq!((&good["ok"], &good["problem"], &good["wrong"]), (&json!(true), &json!(null), &json!([])), "{good}");
-        assert_eq!((&good["version"], &good["cards"]), (&json!(6), &json!(84)));
+        assert_eq!((&good["version"], &good["cards"]), (&json!(7), &json!(87)));
 
         let line = ["router_answers", "internet_down"];
         let two = json!({"situations": [

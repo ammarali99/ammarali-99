@@ -1,6 +1,6 @@
 {
 "format": 4,
-"version": 6,
+"version": 7,
 "cards": [
   {"id": "airplane",
    "all": ["problem:phone_airplane_mode"], "any": [], "none": [],
@@ -809,6 +809,30 @@
      "steps": [
        {"en": "If your network has a second name with 5G, join that one.", "ar": "إذا كان لشبكتك اسم ثانٍ فيه 5G، فاتصل به.", "picture": "two_names"}
      ]}},
+  {"id": "link_slow",
+   "all": ["on_wifi", "told_slow", "link_slow"], "any": [], "none": ["internet_down", "portal"],
+   "finding": ["throughput_critically_low"], "who": "signal", "sure": "probably", "place": "link", "severity": "warning",
+   "show": ["told_slow", "link_slow", "on_24ghz"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "The slow part is probably the Wi-Fi, not your line", "ar": "البطء على الأغلب من الواي فاي وليس من الخط"},
+     "meaning": {"en": "This phone's Wi-Fi connection can't carry the speed that you pay for. Other devices can be faster.", "ar": "اتصال هذا الهاتف بالواي فاي لا يستطيع نقل السرعة التي تدفع ثمنها. قد تكون أجهزة أخرى أسرع."},
+     "steps": [
+       {"en": "Stand 2 meters from the router and check again.", "ar": "قف على بعد مترين من الراوتر وافحص من جديد.", "picture": "closer"},
+       {"en": "If your home has a Wi-Fi name with \"5G\", join that one. It's much faster near the router.", "ar": "إذا كانت في بيتك شبكة في اسمها «5G» فاتصل بها. هي أسرع بكثير قرب الراوتر.", "picture": "wifi_list"},
+       {"en": "If it's slow beside the router too, the router's Wi-Fi is too old for your subscription.", "ar": "إذا بقي بطيئاً بجانب الراوتر، فواي فاي الراوتر أقدم من أن يناسب اشتراكك.", "picture": "place_router"}
+     ]}},
+  {"id": "old_port",
+   "all": ["on_wifi", "told_slow", "old_port"], "any": [], "none": ["internet_down", "portal"],
+   "finding": ["throughput_critically_low"], "who": "router", "sure": "probably", "place": "router", "severity": "warning",
+   "show": ["told_slow", "old_port", "wifi_strong"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "A wire or socket probably holds your speed back", "ar": "سلك أو منفذ يحدّ على الأغلب من سرعتك"},
+     "meaning": {"en": "The speed stops just below 100 Mbps. An old or broken wire to the router does that, or a router with slow sockets.", "ar": "تتوقف السرعة تحت 100 ميغابت بقليل. يحدث هذا بسبب سلك قديم أو تالف إلى الراوتر، أو راوتر منافذه بطيئة."},
+     "steps": [
+       {"en": "Push both ends of the wire between the fibre box and the router in firmly, and check again.", "ar": "ثبّت طرفي السلك بين جهاز الفايبر والراوتر جيداً ثم افحص من جديد.", "picture": "cable_ends"},
+       {"en": "Try another wire that says \"Cat 5e\" or \"Cat 6\".", "ar": "جرّب سلكاً آخر مكتوباً عليه «Cat 5e» أو «Cat 6».", "picture": "cable_ends"},
+       {"en": "If it stays the same, the router's sockets are made for 100 Mbps. Your subscription needs a router with gigabit sockets.", "ar": "إذا بقي كما هو، فمنافذ الراوتر مصنوعة لـ100 ميغابت. يحتاج اشتراكك إلى راوتر بمنافذ غيغابت.", "picture": "place_router"}
+     ]}},
   {"id": "busy_home",
    "all": ["on_wifi", "told_slow", "many_devices"], "any": [], "none": ["internet_down", "portal"],
    "finding": [], "who": null, "sure": "unsure", "place": null, "severity": "warning",
@@ -897,6 +921,17 @@
        {"en": "Go near a window or to an open place.", "ar": "اقترب من نافذة أو اذهب إلى مكان مفتوح.", "picture": "open_place"},
        {"en": "Turn airplane mode on, wait 10 seconds, and turn it off again.", "ar": "شغّل وضع الطيران وانتظر 10 ثوانٍ ثم أطفئه.", "picture": "airplane"},
        {"en": "Ask your mobile company.", "ar": "اسأل شركة الاتصالات.", "picture": "call"}
+     ]}},
+  {"id": "near_router",
+   "all": ["on_wifi", "told_slow", "line_slow"], "any": [], "none": ["internet_down", "portal", "wifi_strong"],
+   "finding": ["throughput_critically_low"], "who": null, "sure": "unsure", "place": "internet", "severity": "warning",
+   "show": ["told_slow", "line_slow", "router_answers"], "button": false, "question": null, "tell": null,
+   "text": {
+     "title": {"en": "Slow here. Is it the Wi-Fi or the line?", "ar": "بطيء هنا. هل السبب الواي فاي أم الخط؟"},
+     "meaning": {"en": "One more check beside the router tells them apart.", "ar": "فحص واحد بجانب الراوتر يبيّن الفرق."},
+     "steps": [
+       {"en": "Stand 2 meters from the router and check again.", "ar": "قف على بعد مترين من الراوتر وافحص من جديد.", "picture": "closer"},
+       {"en": "If it's fast there, the Wi-Fi is too weak in the other place. If it's slow there too, it's the line.", "ar": "إذا كان سريعاً هناك، فالواي فاي ضعيف في المكان الآخر. وإذا بقي بطيئاً، فالسبب الخط.", "picture": "place_router"}
      ]}},
   {"id": "slow_not_now",
    "all": ["told_slow"], "any": [], "none": ["internet_down", "portal", "on_mobile"],

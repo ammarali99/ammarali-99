@@ -9,18 +9,18 @@ is also a complete program of its own, for testing:
 
 | Engine | File | Notes |
 |---|---|---|
-| A1 Discovery | `a1_discovery.rs` v0.23.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.8.0, which [recognises the router](#recognising-the-router), and for A3 [does things in it](#in-the-router), and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
-| A2 Rule Engine | `a2_rules.rs` v0.19.1 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
-| A3 Fix Engine | `a3_fix.rs` v0.10.0 | New, no Python version. See below |
+| A1 Discovery | `a1_discovery.rs` v0.24.0 | Everything `network_discovery_v0.15.0.py` does, plus the full device maker list. Loads `router.rs` v0.8.0, which [recognises the router](#recognising-the-router), and for A3 [does things in it](#in-the-router), and `isp.rs` v0.1.0, which [names the internet company](#the-internet-companys-name) |
+| A2 Rule Engine | `a2_rules.rs` v0.20.0 | The same 27 rules as `a2_rule_engine_v0.9.0.py`, and 11 problems that only a phone has. On a phone it also says [who is at fault](#who-is-at-fault) |
+| A3 Fix Engine | `a3_fix.rs` v0.11.0 | New, no Python version. See below |
 | A4 Snapshot/Rollback | `a4_rollback.rs` v0.8.0 | Everything `a4_snapshot_rollback_v0.4.0.py` does, plus what A3 needs |
-| A5 Report Generator | `a5_report.rs` v0.10.0 | New. Explains everything in plain English and Arabic |
+| A5 Report Generator | `a5_report.rs` v0.11.0 | New. Explains everything in plain English and Arabic |
 | A6 Encrypted Cache | `a6_cache.rs` v0.10.0 | Same file format as `a6_encrypted_cache_v0.3.0.py`, plus tables for fixes, reports, a person's answers, verdicts, finished faults and newer cards |
-| A7 Sync | `a7_sync.rs` v0.5.0 | New, only on a phone. [Learning from cases](#learning-from-cases), off until there's a server. It also loads the file of [a model](#a-model-on-the-phone) and [what is known about this router](#what-is-loaded-for-a-router) |
+| A7 Sync | `a7_sync.rs` v0.6.0 | New, only on a phone. [Learning from cases](#learning-from-cases), off until there's a server. It also loads the file of [a model](#a-model-on-the-phone) and [what is known about this router](#what-is-loaded-for-a-router) |
 | AI1 Advisor | `ai1_advisor.rs` v0.6.0 | New, only on a phone. [What to try next](#what-to-try-next), by rules written by hand. During an auto fix [a model](#a-model-on-the-phone) can pick |
 | Credential Manager | `credential_manager.rs` v0.4.0 | New. Keeps router logins. Only the phone uses them, [in the router](#in-the-router), and it has [a page for them](#passwords-homes-and-synchronizing) |
-| Manager | `manager.rs` v0.12.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
+| Manager | `manager.rs` v0.13.0 | New. Starts each engine when it's its turn, and runs the phone's [auto fix](#auto-fix) |
 | App window | `app.rs` + `app.html` v0.2.1 | New. What the customer sees |
-| Phone app | `phone.rs` + `phone.html` v0.10.0 | New. The same on Android |
+| Phone app | `phone.rs` + `phone.html` v0.11.0 | New. The same on Android |
 
 Some things can't go in an engine's own file: `data/oui.txt`, the list of 55,000 device makers A1 looks names up in;
 `data/app.ico` and `build.rs`, the program's icon; `data/cards.json`, the verdicts for a phone; `data/drawings.svg`, a drawing for each step;
@@ -135,9 +135,22 @@ app as `network-app-test`. By hand it needs the Android SDK and NDK 29:
 `android-release.yml` makes the signed app for customers. The beginning of that file says how.
 
 **What it can repair.** Android lets no app change network settings. So for 16 problems the app opens the right settings
-screen, says what to do there, and checks again when the person comes back. For the rest it shows the steps. It never
-changes a setting itself, so there's no undo and no going back to an earlier check. The one thing it does itself is
-[restarting the router](#restarting-the-router).
+screen, says what to do there, and checks again when the person comes back. For the rest it shows the steps. There's
+no undo and no going back to an earlier check. What it does itself is [in the router](#in-the-router), and the one thing below.
+
+**A wrong fixed address, with the app's own taps** (Ammar, 2027-01-02: "App taps the settings by itself"). Android has no
+call with which an app could change the address of a saved Wi-Fi. So `Hand.java` is an accessibility service that does the taps of a
+person: the Wi-Fi that says "Connected", its details, "IP settings", DHCP, save, back to the app, which then checks again.
+
+- It's always these same taps, and no AI is asked. They begin only after "Fix it for me" and a yes. Before the first time
+  the app says what the service can read and do, and the person switches it on in Android. For an app from outside the Play Store Android 13 and newer first
+  asks to "Allow restricted settings".
+- Without a job the service gets no events. With one it looks only at windows of `com.android.settings`, for at most 40 seconds, and
+  stops when the person comes back to the app or opens another one. What it reads is never kept, logged or sent.
+- It finds the buttons by the words of the phone's own settings app in the phone's language, and by Samsung's in English and Arabic. If it
+  doesn't find them it changes nothing, and the steps with drawings are there as before.
+- **Only tried on GitHub's pretend phones with plain Android**, never on a Samsung. Some banking apps don't like it when such a
+  service is on; it can be switched off again in Android's accessibility settings. Google looks closely at such apps in the Play Store, and this one's use has to be explained there.
 Hardware addresses, the firewall and the DHCP search can't be seen on Android; the scan leaves them out.
 
 **Router check.** More > Router check shows which router it is, whether the app can restart it, and the saved password's
@@ -251,6 +264,21 @@ Another Wi-Fi channel: only `tenda_ac`, `tenda_n_old`, `tplink_cgi` and `tplink_
   WPS, filter and timetable, and what changed since. That's a list to read, not a file of the router, and **nothing is put back from it**. A
   failed sign-in counts for the limits, and every other job goes first.
 
+- **It looks inside by itself** (Ammar, 2027-01-02, after pulling the cable out of their router): if a check finds no internet or no
+  names, and the router's password is saved, the app signs in once, asks how the line is, and only then says what's wrong. It changes nothing
+  by that, and the limits for signing in count. Many routers also show a page of their own in the place of every website while they have no internet.
+  A1 tells it from a café's sign-in page (`probes::is_answered_by`), and for A2 it means "the router has no internet".
+
+### The speed that is paid for
+
+Nothing on a phone knows the subscription, so the person types it once for each home (More > Your internet speed). From then on a whole check that
+the person starts measures over four connections for about 7 seconds, at most 90 MB and only on a Wi-Fi that costs nothing; the short
+2 MB test is over before a line is at its speed, and is never compared. Under 60% of the subscription is a problem, also if nobody complained, and
+A2 goes through the causes in this order: VPN, weak Wi-Fi, crowded channel, this phone's own downloads, a tired router, the slower Wi-Fi name, a Wi-Fi link
+that can't carry the speed, a wire or socket for 100 Mbps, many devices, and the line itself. The message for the company names both speeds.
+These are rules. The AI only picks among the steps of an auto fix, as always. The limits (60%, and that Wi-Fi carries 60% of the
+rate that it names) are estimates, never compared with real lines.
+
 ### Auto fix
 
 "Start auto fix" does, after one yes, everything that the app can do by itself for the fault on the screen, one step after
@@ -278,7 +306,7 @@ It's `auto_fix` in `manager.rs`. Which step is next comes from `ai1_advisor.rs` 
 After a check on a phone, the first thing people read is whose fault it is: the phone, the router, the line to the
 house, the internet company, the signal, the data bundle or the mobile company, and what to do about it. No AI is
 involved. A2 turns the scan and the person's answers into signs ("the router answers", "nothing behind it does", "the
-LOS light is red"), goes down the 84 cards in `data/cards.json`, and takes the first whose signs are all there.
+LOS light is red"), goes down the 87 cards in `data/cards.json`, and takes the first whose signs are all there.
 
 - **Certain, probably, or not clear.** Only a direct sign makes it certain, such as a red LOS light or airplane mode. If
   two causes fit, the app blames nobody and asks one question. The picture then shows a cut wire, and the company as
@@ -471,6 +499,8 @@ Ammar's wish: the knowledge about a router comes by itself, only for the models 
   After 30 days without the router its file goes, and if the router comes back, the file does too. The list is asked for again after a week.
 - **From where:** the public repository on GitHub, `master` first and then the branch of the pull request (take that out of `packs::HOMES` after the merge). GitHub sees
   which model is asked for and the phone's internet address. Unlike a case or a model this needs no yes, because nothing of the person goes out; the page says it, and it can be switched off.
+- **Or all of them** (Ammar, 2027-01-02): on that page the person can choose "All routers". Then A7 loads every file of the list, 151 of them and 0.7 MB
+  together, and keeps them apart from the others (`router_shelf` in A6). "Only my routers" is what an app begins with, and deletes them again.
 - **Why it's safe:** the app takes a file only if its SHA-256 is the one in the index and every word in it is on the app's own list
   (`read_checked`). So a changed file could at most say something wrong about a light, never a text, an address or a command.
 - **The built-in list stays** (78 KB, 9 KB in the APK). A phone in an outage can't load anything, and that's when the app is needed.
