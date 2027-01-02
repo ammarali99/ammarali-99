@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Network App</string>
+    <string name="share_title">Share the report</string>
+    <string name="open_again">Open again</string>
+    <string name="update">Update</string>
+    <string name="load_channel">Loading the AI</string>
+    <string name="hand_short">Repairs a wrong Wi-Fi address</string>
+    <string name="hand_about">After you tap \"Fix\" in the app, it opens your Wi-Fi settings and taps there for you, so that the router gives this phone its address again. It reads only the Settings app and only during such a repair. Nothing of it leaves this phone.</string>
+    <string name="hand_works">The app taps here for you. One moment…</string>
+</resources>

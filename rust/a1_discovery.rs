@@ -4,9 +4,30 @@
 //! the same keys in the same order, so A2 reads either version's export.
 //! It finds and reports; deciding what's wrong is A2's job.
 //!
-//! VERSION: 0.19.0
+//! VERSION: 0.22.2
 //!
 //! CHANGELOG
+//! 0.24.0 -- On a phone: tells the router's own "no internet" page from a café's, and measures
+//! the download for some seconds if the person said what they pay for.
+//! 0.23.0 -- On a phone: the box in front of the router is a part of the scan, and a short look for who is new.
+//! 0.22.2 -- A clock that stands before the day on which the app was made is wrong, also without internet
+//!           to compare it with. Knows the internet company by its addresses (isp.rs).
+//! 0.22.1 -- Only in the app for our tests on an emulator: the question who speaks UPnP can also
+//!           go straight to the emulator's router, because an emulator passes on none to everybody.
+//! 0.22.0 -- Recognises the router without a password (`router`, see router.rs), and
+//!           `--router-check` prints what it found. UPnP devices also tell their
+//!           model, and a number made from their unique name. New keys are at the
+//!           end, and no rule reads them.
+//! 0.21.0 -- Asks the router over UPnP whether its internet side has a wire and a
+//!           signal, and what kind of line it is. On a phone: a router that doesn't
+//!           answer may just be starting, so it gets up to 90 seconds, and the scan
+//!           says whether anything is at its address at all, and whether the phone
+//!           itself refuses to send anything there.
+//! 0.20.1 -- On a phone: an answer that isn't protected no longer proves that the
+//!           internet works or what time it is while Android doubts the network.
+//! 0.20.0 -- Runs on an Android phone too (`phone`): what Android says takes the
+//!           place of the system's tools, pings need no special rights, and
+//!           devices are found by whether they answer. No change on a computer.
 //! 0.19.0 -- Safer on networks with hostile or broken devices, and never endless:
 //!           a network larger than a /20 is searched only around this computer
 //!           and its router, tools are only started from the system's own
@@ -32,18 +53,23 @@
 
 #[path = "a6_cache.rs"]
 pub mod a6_cache;
+#[path = "isp.rs"]
+pub mod isp;
+#[path = "router.rs"]
+pub mod router;
 
 use a6_cache::to_ascii_json;
 use a6_cache::{Cache, DEFAULT_DB, DEFAULT_KEY};
 use clap::Parser;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use util::{Errors, Os};
 
-pub const VERSION: &str = "0.19.0";
+pub const VERSION: &str = "0.24.0";
 
 /// Which optional steps to leave out.
 #[derive(Default, Clone, Copy)]
@@ -59,7 +85,16 @@ pub struct Skip {
     pub pmtu: bool,
     pub captive_portal: bool,
     pub throughput: bool,
+    /// Only on a phone: the speed in Mbps that the person pays for here. Then the download is measured for
+    /// some seconds over several connections, so that it can be compared.
+    pub plan: Option<u32>,
     pub nat_type: bool,
+    /// Only on a phone: a short look at one problem doesn't need the devices.
+    pub devices: bool,
+    /// Only on a phone: don't give a silent router time to start.
+    pub wait: bool,
+    /// Don't find out which router it is.
+    pub router: bool,
 }
 
 fn warn(errors: &Errors) {
@@ -68,7 +103,8 @@ fn warn(errors: &Errors) {
     }
 }
 
-/// The stages of a scan, in order. Names for a progress display.
+/// The stages of a scan, in order. Names for a progress display. On a phone there
+/// is "starting" too, while it waits for a silent router.
 pub const STAGES: [&str; 6] = ["computer", "devices", "wifi", "internet", "firewall", "router"];
 
 /// Unwraps a (result, errors) pair after printing the errors.
@@ -281,7 +317,7 @@ pub fn run_discovery(os: Os, skip: Skip, stage: &dyn Fn(&'static str)) -> Value 
         (vec![], vec![])
     } else {
         println!("\nDiscovering mDNS/Bonjour devices...");
-        shown(lan::mdns_devices())
+        shown(lan::mdns_devices(Ipv4Addr::UNSPECIFIED))
     };
     for d in &mdns {
         println!("  {:<15} services={}", show(&d["ip"]), d["services"]);
@@ -420,6 +456,13 @@ pub fn run_discovery(os: Os, skip: Skip, stage: &dyn Fn(&'static str)) -> Value 
             println!("  {:<15} {} ({})", show(&d["ip"]), show(&d["friendly_name"]), show(&d["manufacturer"]));
         }
     }
+    let mut recognised = Value::Null;
+    if let (Some(ip), false) = (router_ip, skip.upnp || skip.router) {
+        println!("\nRecognising the router (no password needed)...");
+        recognised = router::identify(ip, &json!(upnp));
+        let sure = if recognised["certain"] == true { "" } else { " (not certain)" };
+        println!("  {} {}{sure}", show(&recognised["brand"]), show(&recognised["model"]));
+    }
 
     println!("\nReading IPv6 status...");
     let (ipv6, ipv6_errors) = shown(system::ipv6_status(os, !offline, &extra));
@@ -499,6 +542,7 @@ pub fn run_discovery(os: Os, skip: Skip, stage: &dyn Fn(&'static str)) -> Value 
         "clock_drift_errors": clock_errors,
         "dns_cache": dns_cache,
         "dns_cache_errors": dns_cache_errors,
+        "router": recognised,
     });
     if let (Value::Object(results), Value::Object(more)) = (&mut results, more) {
         results.extend(more);
@@ -526,10 +570,14 @@ pub mod util {
     /// value (not `#[cfg]`) so every parser compiles, and can be tested, on any
     /// machine.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[allow(clippy::enum_variant_names)] // MacOs ends in "Os".
     pub enum Os {
         Windows,
         Linux,
         MacOs,
+        /// The phone app. Android has no tools to ask: what it tells comes from
+        /// the app's own calls, see `phone`. Nothing here takes the Linux way.
+        Android,
     }
 
     impl Os {
@@ -538,11 +586,16 @@ pub mod util {
                 Os::Windows
             } else if cfg!(target_os = "macos") {
                 Os::MacOs
+            } else if cfg!(target_os = "android") {
+                Os::Android
             } else {
                 Os::Linux
             }
         }
     }
+
+    /// What a check says that an app on a phone isn't allowed to do.
+    pub const NOT_ON_A_PHONE: &str = "not available on a phone";
 
     /// Problems worth telling the user about. Nothing in A1 fails silently: a
     /// check that couldn't run says why.
@@ -654,7 +707,13 @@ pub mod util {
         path.is_file().then(|| Command::new(path))
     }
 
-    #[cfg(unix)]
+    /// Android keeps apps away from every network tool but this one.
+    #[cfg(target_os = "android")]
+    fn tool(name: &str) -> Option<Command> {
+        (name == "ping").then(|| Command::new("/system/bin/ping"))
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
     fn tool(name: &str) -> Option<Command> {
         unsafe extern "C" {
             safe fn geteuid() -> u32;
@@ -1127,12 +1186,13 @@ pub mod local {
                 let mask = cap(re!(r"netmask 0x([0-9a-fA-F]+)"), line)?;
                 Some(u32::from_str_radix(&mask, 16).ok()?.count_ones() as u8)
             }
+            Os::Android => None,
         }
     }
 
     fn interface_for_ip(os: Os, ip: Ipv4Addr) -> Option<String> {
         match os {
-            Os::Windows => None,
+            Os::Windows | Os::Android => None,
             Os::Linux => {
                 let out = run_quiet(&["ip", "-o", "-f", "inet", "addr", "show"], 10.0)?;
                 let line = out.lines().find(|l| l.contains(&format!("inet {ip}/")))?;
@@ -1153,6 +1213,7 @@ pub mod local {
             }
             Os::Linux => cap_ip(re!(r"default via (\d[\d.]+)"), &run_quiet(&["ip", "route", "show", "default"], 10.0)?),
             Os::MacOs => cap_ip(re!(r"gateway:\s*(\d[\d.]+)"), &run_quiet(&["route", "-n", "get", "default"], 10.0)?),
+            Os::Android => None,
         }
     }
 
@@ -1174,6 +1235,9 @@ pub mod local {
     pub fn dns_servers(os: Os) -> (Vec<String>, Errors) {
         let mut servers: Vec<String> = Vec::new();
         let mut errors = Errors::new();
+        if os == Os::Android {
+            return (servers, vec![NOT_ON_A_PHONE.into()]);
+        }
         if os == Os::Windows {
             let Some(out) = ipconfig_all(&mut errors) else { return (servers, errors) };
             let mut in_dns_block = false;
@@ -1263,6 +1327,10 @@ pub mod local {
     }
 
     fn ip_mode(os: Os, local_ip: Ipv4Addr, errors: &mut Errors) -> Option<&'static str> {
+        if os == Os::Android {
+            errors.push(NOT_ON_A_PHONE.into());
+            return None;
+        }
         if os == Os::Windows {
             let out = ipconfig_all(errors)?;
             let answer = block_with_ip(&out, local_ip).and_then(|b| cap(re!(r"DHCP Enabled[.\s]*:\s*(Yes|No)"), &b));
@@ -1411,6 +1479,7 @@ pub mod local {
                     errors.push("networksetup ran but no active hardware ports were found".into());
                 }
             }
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         (Value::Object(config), errors)
     }
@@ -1620,6 +1689,10 @@ pub mod interfaces {
             Os::Windows => windows_status(&mut errors),
             Os::Linux => linux_status(&mut errors),
             Os::MacOs => macos_status(&mut errors),
+            Os::Android => {
+                errors.push(NOT_ON_A_PHONE.into());
+                vec![]
+            }
         };
         (list, errors)
     }
@@ -1730,6 +1803,7 @@ pub mod interfaces {
             Os::Linux => re!(r"^(tun|tap|wg)\d+"),
             // Also used by Apple's own features, so not proof of a VPN.
             Os::MacOs => re!(r"^utun\d+"),
+            Os::Android => return json!([]),
         };
         interfaces
             .iter()
@@ -1812,6 +1886,7 @@ pub mod interfaces {
                     }
                 }
             }
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         (Value::Object(data), errors)
     }
@@ -1914,6 +1989,7 @@ pub mod interfaces {
                     }
                 }
             }
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         (Value::Object(data), errors)
     }
@@ -1979,11 +2055,12 @@ pub mod wifi {
                 }
             }
             Os::MacOs => {}
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         (json!({"hardware": hardware, "software": software}), errors)
     }
 
-    fn freq_to_channel(freq: &str) -> Option<i64> {
+    pub(super) fn freq_to_channel(freq: &str) -> Option<i64> {
         let f = to_int(freq)?;
         match f {
             2484 => Some(14),
@@ -2006,6 +2083,10 @@ pub mod wifi {
                 .find(|found| !found.is_empty())
                 .unwrap_or_default(),
             Os::MacOs => scan_macos(&mut errors),
+            Os::Android => {
+                errors.push(NOT_ON_A_PHONE.into());
+                vec![]
+            }
         };
         (networks, errors)
     }
@@ -2291,6 +2372,7 @@ pub mod wifi {
                 data["tx_rate_mbps"] = float(re!(r"(?:Tx|Transmit) Rate:\s*([\d.]+)"), block);
                 data["channel"] = int(re!(r"Channel:\s*(\d+)"), block);
             }
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         (data, errors)
     }
@@ -2381,6 +2463,9 @@ pub mod lan {
                 })
                 .collect();
         }
+        if os == Os::Android {
+            return BTreeMap::new(); // Closed for apps, so no MAC addresses on a phone.
+        }
         // Without -n, macOS looks up a name for every entry, which can take
         // minutes after sweeping a large network. Windows never does.
         let flag = if os == Os::MacOs { "-an" } else { "-a" };
@@ -2402,7 +2487,13 @@ pub mod lan {
     /// The IEEE's list of who makes which MAC addresses, sorted by prefix, from
     /// the `oui-data` package (see data/oui-data-LICENSE.txt).
     static VENDORS: LazyLock<Vec<(&str, &str)>> =
-        LazyLock::new(|| include_str!("data/oui.txt").lines().filter_map(|l| l.split_once('\t')).collect());
+        LazyLock::new(|| OUI.lines().filter_map(|l| l.split_once('\t')).collect());
+
+    #[cfg(not(target_os = "android"))]
+    const OUI: &str = include_str!("data/oui.txt");
+    /// Android hides every MAC address, so there it would be 1.7 MB of nothing.
+    #[cfg(target_os = "android")]
+    const OUI: &str = "";
 
     /// Brands this app's customers know by a shorter name than the registered one.
     const BRANDS: [(&str, &str); 6] = [
@@ -2529,6 +2620,11 @@ pub mod lan {
     /// For one whole UPnP check, however many devices answer.
     const UPNP_TIME: Duration = Duration::from_secs(15);
 
+    /// Only in the app for our tests on an emulator, and only while the door for them is open
+    /// (`close_wifi_of_emulator` in phone.rs): the emulator's router is asked at its address too.
+    #[cfg(feature = "test-server")]
+    pub static ASKS_EMULATORS_ROUTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     /// Asks the LAN "who speaks UPnP?" and returns who answered, with the address
     /// of its description.
     fn ssdp_locations(target: &str) -> Vec<(Ipv4Addr, String)> {
@@ -2538,6 +2634,10 @@ pub mod lan {
         let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else { return vec![] };
         if socket.send_to(request.as_bytes(), "239.255.255.250:1900").is_err() {
             return vec![];
+        }
+        #[cfg(feature = "test-server")]
+        if ASKS_EMULATORS_ROUTER.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = socket.send_to(request.as_bytes(), "10.0.2.2:1900");
         }
         read_ssdp(&listen(&socket, LAN_TIMEOUT))
     }
@@ -2706,18 +2806,31 @@ pub mod lan {
         }
         // A bonus not every router offers, so its absence isn't an error.
         if let Some(traffic) = find_service(&doc, &base, &["WANCommonInterfaceConfig"]) {
-            for (action, field, key) in [
-                ("GetTotalBytesSent", "NewTotalBytesSent", "total_bytes_sent"),
-                ("GetTotalBytesReceived", "NewTotalBytesReceived", "total_bytes_received"),
-            ] {
-                if let Some(value) = soap_call(&traffic, action, until).and_then(|r| r.get(field).cloned()) {
-                    info.insert(key.into(), json!(value));
-                }
-            }
+            read_internet_side(&traffic, until, &mut info);
         }
         let notes = sanity_notes(&info);
         info.insert("notes".into(), json!(notes));
         Some(info)
+    }
+
+    /// The router's internet side: its wire, the kind of line, and the traffic.
+    fn read_internet_side(service: &(String, String), until: Instant, info: &mut Map<String, Value>) {
+        for (action, fields) in [
+            ("GetTotalBytesSent", &[("NewTotalBytesSent", "total_bytes_sent")][..]),
+            ("GetTotalBytesReceived", &[("NewTotalBytesReceived", "total_bytes_received")]),
+            // Last, so that a slow router doesn't lose its traffic numbers over it.
+            (
+                "GetCommonLinkProperties",
+                &[("NewPhysicalLinkStatus", "link_status"), ("NewWANAccessType", "access_type")],
+            ),
+        ] {
+            let reply = soap_call(service, action, until).unwrap_or_default();
+            for (field, key) in fields {
+                if let Some(value) = reply.get(*field) {
+                    info.insert((*key).into(), json!(value));
+                }
+            }
+        }
     }
 
     /// Whether an address can only exist inside a private network.
@@ -2776,6 +2889,24 @@ pub mod lan {
         notes
     }
 
+    /// Names that come with the free programs in cheap routers. Thousands of routers have them, so they tell nothing.
+    fn is_everyones(udn: &str) -> bool {
+        const SHIPPED: [&str; 4] = [
+            "12342409-1234-1234-5678-ee1234cc5678",
+            "fc4ec57e-b051-11db-88f8-0060085db3f6",
+            "75802409-bccb-40e7-8e6c-fa095ecce13e",
+            "00000000-0000-0000-0000-000000000000",
+        ];
+        let udn = udn.trim().to_lowercase();
+        SHIPPED.contains(&udn.strip_prefix("uuid:").unwrap_or(&udn))
+    }
+
+    /// The first 16 hex digits of the SHA-256.
+    fn short_hash(text: &str) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text).iter().take(8).map(|b| format!("{b:02x}")).collect()
+    }
+
     /// Every UPnP device on the LAN: TVs, printers, media boxes, routers.
     pub fn upnp_devices() -> (Vec<Value>, Errors) {
         let until = Instant::now() + UPNP_TIME;
@@ -2794,6 +2925,10 @@ pub mod lan {
                 "device_type": field("deviceType"),
                 "friendly_name": field("friendlyName"),
                 "manufacturer": field("manufacturer"),
+                "model_name": field("modelName").map(|name| super::router::clean(&name)),
+                "model_number": field("modelNumber").map(|number| super::router::clean(&number)),
+                // The name itself can hold the hardware address.
+                "udn_hash": field("UDN").filter(|udn| !is_everyones(udn)).map(|udn| short_hash(&udn)),
             }))
         };
         let devices: Vec<Value> = parallel_map(&locations, 8, describe).into_iter().flatten().collect();
@@ -2905,7 +3040,10 @@ pub mod lan {
 
     /// Devices announcing themselves over mDNS (Bonjour): printers, Apple and
     /// Google devices, many smart-home gadgets.
-    pub fn mdns_devices() -> (Vec<Value>, Errors) {
+    ///
+    /// `from` is this device's address on the network to ask. Unspecified lets
+    /// the system choose, but a phone would choose mobile data if it prefers that.
+    pub fn mdns_devices(from: Ipv4Addr) -> (Vec<Value>, Errors) {
         const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
         let mut errors = Errors::new();
         let socket = match shared_udp_socket(5353) {
@@ -2914,8 +3052,7 @@ pub mod lan {
         };
         // Without turning loopback off we'd hear our own question and report
         // this machine as a device.
-        let joined =
-            socket.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED).and_then(|()| socket.set_multicast_loop_v4(false));
+        let joined = socket.join_multicast_v4(&GROUP, &from).and_then(|()| socket.set_multicast_loop_v4(false));
         if let Err(e) = joined {
             return (vec![], vec![format!("could not join the mDNS multicast group (224.0.0.251): {e}")]);
         }
@@ -3246,6 +3383,108 @@ pub mod lan {
             }
         }
 
+        /// What answers in the place of the test page while there's no internet.
+        #[test]
+        fn who_shows_the_page_in_between() {
+            use super::super::probes::is_answered_by;
+            use std::io::{Read, Write};
+            let router = Ipv4Addr::new(127, 0, 0, 9);
+            let (to, page) = (
+                |to: &str| format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\n"),
+                |text: &str| {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
+                },
+            );
+            for (answer, by_router) in [
+                (to("http://127.0.0.9/error.html"), true),
+                (to("http://127.0.0.9:8080/?wan=off"), true),
+                (to("http://10.5.50.1/login"), false),
+                (to("https://pay.company.example/renew?from=127.0.0.9"), false),
+                (to("/index.html"), false),
+                (page("<script>window.location.href = 'http://127.0.0.9/main.html';</script>"), true),
+                (page("<script>top.location.replace(\"http://127.0.0.9/\")</script>"), true),
+                (page("<meta http-equiv=refresh content='0; URL=http://127.0.0.9/noInternet.htm'>"), true),
+                (page("<form action=http://127.0.0.9/login>Your room number</form>"), false),
+                (page("<a href='http://127.0.0.9/'>here</a>"), false),
+                (page("<title>TP-LINK</title> Check your cable"), true),
+                ("nonsense".into(), false),
+            ] {
+                let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let at = format!("http://{}/generate_204", server.local_addr().unwrap());
+                let said = answer.clone();
+                let it = std::thread::spawn(move || {
+                    let (mut stream, _) = server.accept().unwrap();
+                    let _ = stream.read(&mut [0; 2000]);
+                    let end =
+                        if said.contains("\r\n\r\n") { "" } else { "Content-Length: 0\r\nConnection: close\r\n\r\n" };
+                    let _ = stream.write_all(format!("{said}{end}").as_bytes());
+                });
+                assert_eq!(is_answered_by(router, 80, "TP-Link", &at), by_router, "{answer}");
+                it.join().unwrap();
+            }
+            // The router gives its own address for every name.
+            assert!(is_answered_by(Ipv4Addr::LOCALHOST, 80, "", "http://localhost/generate_204"));
+        }
+
+        /// Routers that say it, that say something odd, that refuse, and that
+        /// talk nonsense.
+        #[test]
+        fn what_the_router_says_about_its_internet_side() {
+            use std::io::{Read, Write};
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.local_addr().unwrap());
+            let questions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let heard = questions.clone();
+            std::thread::spawn(move || {
+                for stream in server.incoming() {
+                    let mut stream = stream.unwrap();
+                    stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                    let (mut asked, mut buf) = (String::new(), [0; 2000]);
+                    while !asked.contains("</s:Envelope>") {
+                        match stream.read(&mut buf) {
+                            Ok(len) if len > 0 => asked.push_str(&String::from_utf8_lossy(&buf[..len])),
+                            _ => break,
+                        }
+                    }
+                    let link = |status: &str| {
+                        format!(
+                            "<R><NewWANAccessType> Ethernet </NewWANAccessType><NewPhysicalLinkStatus>{status}\
+                             </NewPhysicalLinkStatus></R>"
+                        )
+                    };
+                    let about_the_link = asked.contains("GetCommonLinkProperties");
+                    heard.lock().unwrap().push(about_the_link);
+                    let (code, body) = match asked.split(' ').nth(1).unwrap_or("") {
+                        _ if !about_the_link => ("200 OK", "<R><NewTotalBytesSent>7</NewTotalBytesSent></R>".into()),
+                        "/up" => ("200 OK", link(" Up\n")),
+                        "/odd" => ("200 OK", link("Perhaps")),
+                        "/empty" => ("200 OK", link(" ")),
+                        "/nonsense" => ("200 OK", "<R><New".into()),
+                        _ => ("500 Internal Server Error", "<R/>".into()),
+                    };
+                    let head =
+                        format!("HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all((head + &body).as_bytes());
+                }
+            });
+            for (page, link, access) in [
+                ("up", json!("Up"), json!("Ethernet")),
+                ("odd", json!("Perhaps"), json!("Ethernet")),
+                ("empty", json!(null), json!("Ethernet")),
+                ("nonsense", json!(null), json!(null)),
+                ("refuses", json!(null), json!(null)),
+            ] {
+                let mut info = Map::new();
+                read_internet_side(&(format!("{base}/{page}"), "x".into()), Instant::now() + UPNP_TIME, &mut info);
+                let info = Value::Object(info);
+                assert_eq!((&info["link_status"], &info["access_type"]), (&link, &access), "{page}");
+                assert_eq!(info["total_bytes_sent"], "7", "{page}: the rest is still asked");
+                assert!(link != json!(null) || info.get("link_status").is_none(), "missing, not null");
+            }
+            // A slow router runs out of time at the end, and that must not be the traffic.
+            assert_eq!(questions.lock().unwrap()[..3], [false, false, true]);
+        }
+
         #[test]
         fn a_device_that_redirects_or_never_stops_talking() {
             use std::io::{Read, Write};
@@ -3350,7 +3589,8 @@ pub mod lan {
 /// internet tests. Those seven are tests, not dependencies -- everything
 /// else in A1 works with no internet at all.
 pub mod probes {
-    use super::util::*;
+    use super::{icmp, util::*};
+    use chrono::{DateTime, FixedOffset};
     use serde::Serialize;
     use serde_json::{Value, json};
     use std::collections::HashSet;
@@ -3362,19 +3602,35 @@ pub mod probes {
     const TRACE_TARGET: &str = "1.1.1.1";
     const USER_AGENT: &str = "network_discovery-A1";
 
-    /// One ping through the OS tool, which needs no admin rights. Returns the
-    /// tool's output if the target itself answered.
-    fn ping_once(os: Os, ip: &str) -> Option<String> {
+    /// What answered a ping, and after how many milliseconds if that's known.
+    struct Pong(Option<f64>);
+
+    pub fn answers_ping(os: Os, ip: &str) -> bool {
+        ping_once(os, ip).is_some()
+    }
+
+    /// One ping through the OS tool, which needs no admin rights. None if the
+    /// target itself didn't answer.
+    fn ping_once(os: Os, ip: &str) -> Option<Pong> {
         let argv = match os {
             Os::Windows => ["ping", "-n", "1", "-w", "1000", ip],
             // -W is milliseconds on macOS, seconds on Linux.
             Os::MacOs => ["ping", "-c", "1", "-W", "1000", ip],
             Os::Linux => ["ping", "-c", "1", "-W", "1", ip],
+            Os::Android => {
+                // Our own ping stays on the network being checked. The tool
+                // would leave through whichever one the phone prefers.
+                if let Ok(answer) = icmp::echo(ip.parse().ok()?, Duration::from_secs(1)) {
+                    return answer.map(|time| Pong(Some(round_to(time.as_secs_f64() * 1000.0, 1))));
+                }
+                ["ping", "-c", "1", "-W", "1", ip]
+            }
         };
         let out = run_quiet(&argv, 3.0)?;
         // Windows also reports success for "Destination host unreachable";
         // only a real reply carries a TTL.
-        (os != Os::Windows || out.contains("TTL=")).then_some(out)
+        let answered = os != Os::Windows || out.contains("TTL=");
+        answered.then(|| Pong(cap_num(re!(r"(?i)time[=<]\s*([\d.]+)\s*ms"), &out)))
     }
 
     pub fn ping_sweep(os: Os, hosts: &[Ipv4Addr]) -> HashSet<Ipv4Addr> {
@@ -3390,15 +3646,50 @@ pub mod probes {
             });
         };
         const COUNT: usize = 4;
-        let replies: Vec<String> = (0..COUNT).filter_map(|_| ping_once(os, gateway)).collect();
-        let rtts: Vec<f64> = replies.iter().filter_map(|o| cap_num(re!(r"(?i)time[=<]\s*([\d.]+)\s*ms"), o)).collect();
+        latency_of(gateway, &(0..COUNT).map(|_| ping_once(os, gateway)).collect::<Vec<_>>())
+    }
+
+    /// The same for a phone. Its Wi-Fi dozes between packets and wakes up late,
+    /// so the first two pings only wake it, and some lost ones are asked again.
+    pub fn phone_latency(router: &str) -> Value {
+        let ping = || {
+            std::thread::sleep(Duration::from_millis(100));
+            ping_once(Os::Android, router)
+        };
+        let awake: Vec<_> = (0..2).map(|_| ping()).collect();
+        let mut pings: Vec<_> = (0..2).map(|_| ping()).collect();
+        if awake.iter().chain(&pings).all(Option::is_none) {
+            return latency_of(router, &pings); // Four in a row: it doesn't answer.
+        }
+        pings.extend((0..8).map(|_| ping()));
+        let lost = |pings: &[Option<Pong>]| pings.iter().filter(|p| p.is_none()).count();
+        if lost(&pings) * 5 >= pings.len() {
+            pings.extend((0..20).map(|_| ping()));
+        }
+        latency_of(router, &pings)
+    }
+
+    /// Twenty pings that say how good the phone's Wi-Fi is, after two that only wake it.
+    pub fn wifi_latency(router: &str) -> Value {
+        let ping = |_| {
+            std::thread::sleep(Duration::from_millis(100));
+            ping_once(Os::Android, router)
+        };
+        let awake: Vec<_> = (0..2).map(ping).collect();
+        let pings: Vec<_> = (0..20).map(ping).take(if awake.iter().all(Option::is_none) { 4 } else { 20 }).collect();
+        latency_of(router, &pings)
+    }
+
+    fn latency_of(gateway: &str, pings: &[Option<Pong>]) -> Value {
+        let rtts: Vec<f64> = pings.iter().flatten().filter_map(|p| p.0).collect();
+        let received = pings.iter().flatten().count();
         let mean = |v: &[f64]| (!v.is_empty()).then(|| round_to(v.iter().sum::<f64>() / v.len() as f64, 1));
         let steps: Vec<f64> = rtts.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
         json!({
             "target": gateway,
-            "sent": COUNT,
-            "received": replies.len(),
-            "loss_percent": round_to((COUNT - replies.len()) as f64 / COUNT as f64 * 100.0, 1),
+            "sent": pings.len(),
+            "received": received,
+            "loss_percent": round_to((pings.len() - received) as f64 / pings.len() as f64 * 100.0, 1),
             "avg_ms": mean(&rtts),
             "jitter_ms": mean(&steps),
         })
@@ -3456,6 +3747,7 @@ pub mod probes {
             // Minimal Linux systems often have only tracepath.
             Os::Linux => &[&["traceroute", "-n", "-m", "15"], &["tracepath"]],
             Os::MacOs => &[&["traceroute", "-n", "-m", "15"]],
+            Os::Android => return (vec![], vec![NOT_ON_A_PHONE.into()]),
         };
         let mut errors = Errors::new();
         for command in commands {
@@ -3602,7 +3894,7 @@ filters ICMP outright -- both look identical from ping's output alone.";
             let argv: Vec<&str> = match os {
                 Os::Windows => vec!["ping", "-f", "-l", &s, "-n", "1", TRACE_TARGET],
                 Os::MacOs => vec!["ping", "-D", "-s", &s, "-c", "1", TRACE_TARGET],
-                Os::Linux => vec!["ping", "-M", "do", "-s", &s, "-c", "1", TRACE_TARGET],
+                Os::Linux | Os::Android => vec!["ping", "-M", "do", "-s", &s, "-c", "1", TRACE_TARGET],
             };
             let (mut success, mut frag, mut note) = (false, false, None);
             match run(&argv, 6.0) {
@@ -3652,7 +3944,7 @@ filters ICMP outright -- both look identical from ping's output alone.";
     /// from the settings `system::proxy_config` read. The two are looked up
     /// separately: sending the plain-HTTP portal test to an HTTPS-only proxy
     /// gets an error back, which looks just like a captive portal.
-    fn proxy_for(scheme: &str, config: &Value) -> Option<String> {
+    pub fn proxy_for(scheme: &str, config: &Value) -> Option<String> {
         let text = |key: &str| config[key].as_str().map(str::trim).filter(|v| !v.is_empty());
         if let Some(url) = text(&format!("{scheme}_proxy")) {
             return Some(url.to_string()); // Linux
@@ -3673,6 +3965,9 @@ filters ICMP outright -- both look identical from ping's output alone.";
     /// certificates, as a browser on it would.
     fn http_agent(timeout: Duration, proxy: Option<String>) -> ureq::Agent {
         use ureq::tls::{RootCerts, TlsConfig};
+        // Asking Android for its certificates needs a Java part of its own. The
+        // bundled ones are only used for the one download test.
+        let roots = if cfg!(target_os = "android") { RootCerts::WebPki } else { RootCerts::PlatformVerifier };
         ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .proxy(proxy.and_then(|p| ureq::Proxy::new(&p).ok()))
@@ -3680,9 +3975,50 @@ filters ICMP outright -- both look identical from ping's output alone.";
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
-            .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
+            .tls_config(TlsConfig::builder().root_certs(roots).build())
             .build()
             .new_agent()
+    }
+
+    /// What internet test 5 asks for.
+    pub const TEST_PAGE: &str = "http://connectivitycheck.gstatic.com/generate_204";
+
+    /// Whether the router itself answers in the place of `page`: its own address or one address is given
+    /// for every name, or the answer leads to it or names its `maker`. Asks nobody else.
+    pub fn is_answered_by(router: Ipv4Addr, port: u16, maker: &str, page: &str) -> bool {
+        let is_its = |host: &str| {
+            let host = host.trim_matches(['[', ']']);
+            if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                return ip == router;
+            }
+            // Its own name, such as tendawifi.com or tplinkwifi.net: only the router itself gives its address for it.
+            let all = (host, port).to_socket_addrs();
+            all.is_ok_and(|mut all| all.any(|a| a.ip() == IpAddr::V4(router)))
+        };
+        let address = |host: &str| Some((host, 80).to_socket_addrs().ok()?.next()?.ip());
+        let host_of = |url: &str| re!(r"(?i)^https?://([^/:?#]+)").captures(url).map(|c| c[1].to_string());
+        let host = host_of(page).unwrap_or_default();
+        let everywhere_the_same =
+            host.parse::<Ipv4Addr>().is_err() && address(&host).is_some_and(|its| address("example.com") == Some(its));
+        if is_its(&host) || everywhere_the_same {
+            return true;
+        }
+        let Ok(mut resp) = http_agent(Duration::from_secs(5), None).get(page).call() else { return false };
+        if let Some(host) = resp.headers().get("location").and_then(|to| host_of(to.to_str().ok()?)) {
+            return is_its(&host);
+        }
+        let mut body = Vec::new();
+        let _ = resp.body_mut().as_reader().take(16 * 1024).read_to_end(&mut body);
+        let body = String::from_utf8_lossy(&body);
+        let plain = |text: &str| text.to_lowercase().replace([' ', '-', '_'], "");
+        if !maker.is_empty() && plain(&body).contains(&plain(maker)) {
+            return true;
+        }
+        // A page that only sends the browser on. A link somewhere in a real sign-in page says nothing.
+        let sends = re!(
+            r#"(?i)(?:location(?:\.href)?\s*=\s*|location\.(?:replace|assign)\(\s*|url\s*=\s*)["']?(https?://[^"'\s>;)]+)"#
+        );
+        sends.captures_iter(&body).take(4).filter_map(|c| host_of(&c[1])).any(|host| is_its(&host))
     }
 
     /// Internet test 5: is a login page intercepting traffic? This address
@@ -3690,15 +4026,28 @@ filters ICMP outright -- both look identical from ping's output alone.";
     /// that's what portals intercept. A redirect is itself the answer, so it
     /// isn't followed.
     pub fn captive_portal(proxy_config: &Value) -> Value {
+        portal_and_time(proxy_config).0
+    }
+
+    /// The same, and what time it is according to that server. Only from an
+    /// answer that is certainly its own and new.
+    pub fn portal_and_time(proxy_config: &Value) -> (Value, Option<DateTime<FixedOffset>>) {
         let agent = http_agent(Duration::from_secs(5), proxy_for("http", proxy_config));
-        match agent.get("http://connectivitycheck.gstatic.com/generate_204").call() {
+        match agent.get(TEST_PAGE).call() {
             Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 let mut body = Vec::new();
                 let _ = resp.body_mut().as_reader().take(2048).read_to_end(&mut body);
-                json!({"portal_detected": status != 204 || !body.is_empty(), "status_code": status, "error": null})
+                let portal = status != 204 || !body.is_empty();
+                let genuine = !portal && !resp.headers().contains_key("age");
+                let date = resp.headers().get("date").filter(|_| genuine).and_then(|d| d.to_str().ok());
+                let time = date.and_then(|d| DateTime::parse_from_rfc2822(d).ok());
+                (json!({"portal_detected": portal, "status_code": status, "error": null}), time)
             }
-            Err(e) => json!({"portal_detected": false, "status_code": null, "error": format!("request failed: {e}")}),
+            Err(e) => {
+                let error = format!("request failed: {e}");
+                (json!({"portal_detected": false, "status_code": null, "error": error}), None)
+            }
         }
     }
 
@@ -3724,6 +4073,88 @@ filters ICMP outright -- both look identical from ping's output alone.";
             "bytes_received": bytes,
             "elapsed_s": round_to(elapsed, 3),
             "error": error,
+        })
+    }
+
+    /// The start of a download is slow, and says nothing about the line.
+    const WARM: Duration = Duration::from_millis(1500);
+    const LENGTH: Duration = Duration::from_secs(5);
+    /// So much is loaded at most, in bytes.
+    const MOST: u64 = 90_000_000;
+
+    /// The same test for the comparison with what the person pays for: one short download is over before the line is
+    /// at its full speed. Several at once for a few seconds aren't. It loads up to `MOST`, only on a Wi-Fi that costs nothing.
+    pub fn full_throughput(proxy_config: &Value, plan: u32) -> Value {
+        let agent = http_agent(Duration::from_secs(15), proxy_for("https", proxy_config));
+        let open = || -> Result<Box<dyn std::io::Read>, String> {
+            let url = "https://speed.cloudflare.com/__down?bytes=25000000";
+            let resp = agent.get(url).call().map_err(|e| format!("request failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("request failed: HTTP {}", resp.status()));
+            }
+            Ok(Box::new(resp.into_body().into_reader()))
+        };
+        let mut told = measure(&open, WARM, LENGTH, MOST);
+        if told["mbps"].is_null() {
+            told = throughput(proxy_config); // Maybe the line is so slow that only the small one gets through.
+        }
+        told["plan_mbps"] = json!(plan);
+        told
+    }
+
+    /// Loads from `open` over four connections, and counts only what comes after the start.
+    fn measure(
+        open: &(dyn Fn() -> Result<Box<dyn std::io::Read>, String> + Sync),
+        warm: Duration,
+        length: Duration,
+        most: u64,
+    ) -> Value {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let (loaded, over, error) = (AtomicU64::new(0), AtomicBool::new(false), std::sync::Mutex::new(None));
+        let count = || loaded.load(Ordering::Relaxed);
+        let began = Instant::now();
+        let (mut from, mut to) = ((0, began), (0, began));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut part = vec![0; 32 * 1024];
+                    while !over.load(Ordering::Relaxed) {
+                        let mut body = match open() {
+                            Ok(body) => body,
+                            Err(e) => {
+                                *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                                return;
+                            }
+                        };
+                        while !over.load(Ordering::Relaxed) {
+                            match body.read(&mut part) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => loaded.fetch_add(n as u64, Ordering::Relaxed),
+                            };
+                        }
+                    }
+                });
+            }
+            let wait = |until: Instant| {
+                while Instant::now() < until && count() < most {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            wait(began + warm);
+            from = (count(), Instant::now());
+            wait(began + warm + length);
+            to = (count(), Instant::now());
+            over.store(true, Ordering::Relaxed);
+        });
+        let (bytes, seconds) = (to.0 - from.0, (to.1 - from.1).as_secs_f64());
+        let known = bytes > 0 && seconds > 0.3;
+        let error = error.into_inner().unwrap_or_else(|p| p.into_inner());
+        json!({
+            "mbps": known.then(|| round_to(bytes as f64 * 8.0 / seconds / 1e6, 2)),
+            "bytes_received": to.0,
+            "elapsed_s": round_to(seconds, 3),
+            "error": (!known).then(|| error.unwrap_or_else(|| "nothing came".into())),
+            "full": known,
         })
     }
 
@@ -3814,6 +4245,32 @@ filters ICMP outright -- both look identical from ping's output alone.";
     mod tests {
         use super::super::util::broken::Random;
         use super::*;
+
+        /// Four lines that each bring 1 MB a second, after a start that brings nothing.
+        #[test]
+        fn the_long_download_counts_only_after_its_start() {
+            struct Line(Instant, u64);
+            impl std::io::Read for Line {
+                fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let due = (self.0.elapsed().as_secs_f64() - 0.2).max(0.0) * 1e6;
+                    let n = (due as u64 - self.1).min(to.len() as u64);
+                    self.1 += n;
+                    Ok(if n == 0 { to.len().min(1) } else { n as usize })
+                }
+            }
+            let (warm, length) = (Duration::from_millis(300), Duration::from_millis(700));
+            let line = || Ok(Box::new(Line(Instant::now(), 0)) as Box<dyn std::io::Read>);
+            let told = measure(&line, warm, length, u64::MAX);
+            let mbps = told["mbps"].as_f64().unwrap();
+            assert!((22.0..42.0).contains(&mbps) && told["full"] == true && told["error"].is_null(), "{told}");
+            // It doesn't load more than it may, and says so if nothing comes.
+            let few = measure(&line, warm, Duration::from_secs(20), 1_500_000);
+            assert!(few["bytes_received"].as_u64().unwrap() < 2_200_000, "{few}");
+            let none = measure(&|| Err("request failed: no way".into()), warm, length, u64::MAX);
+            assert_eq!((&none["mbps"], &none["full"]), (&Value::Null, &json!(false)));
+            assert_eq!(none["error"], "request failed: no way");
+        }
 
         fn hop(hop: u32, ip: Option<&str>, rtts: &[f64]) -> Hop {
             Hop { hop, ip: ip.map(str::to_string), rtts_ms: rtts.to_vec() }
@@ -4091,6 +4548,7 @@ pub mod system {
                     );
                 }
             }
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         (Value::Object(data), errors)
     }
@@ -4131,6 +4589,7 @@ pub mod system {
                     }
                 }
             }
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         (data, errors)
     }
@@ -4195,6 +4654,7 @@ pub mod system {
                     }
                 }
             }
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         (routes, errors)
     }
@@ -4289,6 +4749,7 @@ pub mod system {
                     }
                 }
             }
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         (Value::Object(data), errors)
     }
@@ -4365,6 +4826,7 @@ pub mod system {
              worth building."
                     .into(),
             ),
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         (data, errors)
     }
@@ -4463,6 +4925,7 @@ pub mod system {
                     }
                 }
             }
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         let has_ipv6 = interfaces.values().any(|i| i["addresses"].as_array().is_some_and(|a| !a.is_empty()));
         let stack = match (has_ipv6, ipv4_present) {
@@ -4528,6 +4991,7 @@ pub mod system {
                     }
                 }
             }
+            Os::Android => errors.push(NOT_ON_A_PHONE.into()),
         }
         let data = json!({
             "synchronized": synchronized, "offset_seconds": offset, "source": source,
@@ -4658,6 +5122,10 @@ pub mod firewall {
                 vec![]
             }),
             Os::MacOs => pf_rules(&mut errors),
+            Os::Android => {
+                errors.push(NOT_ON_A_PHONE.into());
+                vec![]
+            }
         };
         (rules, errors)
     }
@@ -5084,6 +5552,910 @@ pub mod firewall {
     }
 }
 
+/// Ping without the ping tool: Linux and Android let every program send one
+/// through a socket made for it. Fails where the system doesn't.
+pub mod icmp {
+    use super::util::random_bytes;
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::collections::HashSet;
+    use std::io::{ErrorKind, Result};
+    use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+    use std::time::{Duration, Instant};
+
+    /// The time between two addresses.
+    pub(super) const PACE: Duration = Duration::from_millis(6);
+    const WORKERS: usize = 4;
+
+    struct Pinger {
+        socket: UdpSocket,
+        /// Comes back in each answer, so another program's don't count.
+        token: [u8; 8],
+    }
+
+    impl Pinger {
+        fn new() -> Result<Pinger> {
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))?;
+            Ok(Pinger { socket: socket.into(), token: random_bytes() })
+        }
+
+        /// The system fills in the checksum and the sender's number.
+        fn send(&self, ip: Ipv4Addr, number: u16) {
+            let mut packet = vec![8, 0, 0, 0, 0, 0];
+            packet.extend(number.to_be_bytes());
+            packet.extend(self.token);
+            // One that can't be sent gets no answer, which says enough.
+            let _ = self.socket.send_to(&packet, (ip, 0));
+        }
+
+        /// The next answer: from whom, and to which number.
+        fn next(&self, until: Instant) -> Option<(Ipv4Addr, u16)> {
+            let mut buf = [0u8; 256];
+            loop {
+                let left = until.checked_duration_since(Instant::now()).filter(|l| !l.is_zero())?;
+                self.socket.set_read_timeout(Some(left)).ok()?;
+                match self.socket.recv_from(&mut buf) {
+                    Ok((len, from)) => {
+                        if let (Some(number), IpAddr::V4(ip)) = (read_reply(&buf[..len], &self.token), from.ip()) {
+                            return Some((ip, number));
+                        }
+                    }
+                    Err(e) if [ErrorKind::WouldBlock, ErrorKind::TimedOut].contains(&e.kind()) => return None,
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
+    }
+
+    pub(super) fn read_reply(packet: &[u8], token: &[u8; 8]) -> Option<u16> {
+        let is_reply = packet.first() == Some(&0) && packet.get(1) == Some(&0) && packet.get(8..16) == Some(token);
+        is_reply.then(|| u16::from_be_bytes([packet[6], packet[7]]))
+    }
+
+    /// How long the answer took. None if there was none in time.
+    pub fn echo(ip: Ipv4Addr, limit: Duration) -> Result<Option<Duration>> {
+        let pinger = Pinger::new()?;
+        let start = Instant::now();
+        pinger.send(ip, 1);
+        while let Some((from, _)) = pinger.next(start + limit) {
+            if from == ip {
+                return Ok(Some(start.elapsed()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Who answers. Each one that doesn't is asked twice. In small groups: a
+    /// phone has little room for addresses it's still looking for. And not all at
+    /// once: `phone::knock` needs to hear which addresses nobody has, and the
+    /// system only says that about 1000 times a second.
+    pub fn sweep(hosts: &[Ipv4Addr], limit: Duration) -> Result<HashSet<Ipv4Addr>> {
+        Pinger::new()?;
+        let groups: Vec<&[Ipv4Addr]> = hosts.chunks(64).collect();
+        let found = super::util::parallel_map(&groups, WORKERS, |group| {
+            let mut found = HashSet::new();
+            let Ok(pinger) = Pinger::new() else { return found };
+            for round in 0..2 {
+                for ip in group.iter().filter(|ip| !found.contains(*ip)).copied().collect::<Vec<_>>() {
+                    pinger.send(ip, round);
+                    std::thread::sleep(PACE * WORKERS as u32);
+                }
+                let until = Instant::now() + limit;
+                while found.len() < group.len()
+                    && let Some((from, _)) = pinger.next(until)
+                {
+                    if group.contains(&from) {
+                        found.insert(from);
+                    }
+                }
+            }
+            found
+        });
+        Ok(found.into_iter().flatten().collect())
+    }
+}
+
+/// Collecting on a phone. Android keeps most of what the other modules read
+/// away from apps, but its own calls tell a lot: the app's Java part collects
+/// those as "facts", and this turns them, with the network tests that do work,
+/// into a scan with the same keys as `run_discovery`. What a phone can't tell
+/// stays empty, so the rules for it stay silent.
+pub mod phone {
+    use super::local::Net;
+    use super::util::*;
+    use super::{Skip, icmp, lan, local, probes, router, wifi};
+    use chrono::{DateTime, FixedOffset, Utc};
+    use serde_json::{Value, json};
+    use socket2::{Domain, Socket, Type};
+    use std::collections::BTreeSet;
+    use std::io::ErrorKind;
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    /// Names of A1's own tests, so looking them up is no new question to anyone.
+    const TEST_NAMES: [&str; 2] = ["example.com", "connectivitycheck.gstatic.com"];
+    /// A clock this many seconds off makes safe websites refuse to open.
+    const CLOCK_LIMIT: i64 = 300;
+    /// Most routers need 1 to 2 minutes to start, and somebody who just plugged
+    /// theirs in has already spent some of that.
+    const PATIENCE: Duration = Duration::from_secs(90);
+    const PAUSE: Duration = Duration::from_secs(3);
+
+    /// The whole scan. `facts` is what the app's Java part read.
+    pub fn run(facts: &Value, skip: Skip, stage: &dyn Fn(&'static str)) -> Value {
+        stage("computer");
+        let mut scan = from_facts(facts);
+        let ip_of = |v: &Value| v.as_str().and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+        let (ip, router) = (ip_of(&scan["local_ip"]), ip_of(&scan["gateway"]));
+        if let Some(router) = router {
+            scan["gateway_latency"] = latency(router);
+            if scan["gateway_latency"]["answers_tcp"] == false {
+                scan["gateway_latency"]["present"] = json!(knock(&[router])[0] != Presence::Nobody);
+                let held_back = is_held_back(router);
+                scan["gateway_latency"]["held_back"] = json!(held_back);
+                if !skip.wait
+                    && !skip.internet
+                    && !held_back
+                    && may_be_starting(facts)
+                    && !internet_works(facts, &scan["system_proxy_config"])
+                {
+                    let answers = || probes::answers_ping(Os::Android, &router.to_string()) || answers_tcp(router);
+                    let (answers, waited) = wait_for(answers, PATIENCE, PAUSE, stage);
+                    if answers {
+                        scan["gateway_latency"] = latency(router);
+                    } else {
+                        // In 90 seconds a person can also have changed a setting.
+                        scan["gateway_latency"]["held_back"] = json!(is_held_back(router));
+                    }
+                    scan["gateway_latency"]["waited_s"] = json!(waited);
+                }
+            }
+        }
+
+        stage("devices");
+        if let (Some(ip), false) = (ip.filter(|_| is_at_home(facts)), skip.devices) {
+            let net = net(facts, ip);
+            let ((mdns, mdns_errors), (upnp, upnp_errors), found) = std::thread::scope(|s| {
+                let mdns = s.spawn(|| if skip.mdns { Default::default() } else { lan::mdns_devices(ip) });
+                let upnp = s.spawn(|| if skip.upnp { Default::default() } else { lan::upnp_devices() });
+                let found = find_devices(&net.sweep_hosts(ip, router));
+                (mdns.join().unwrap_or_default(), upnp.join().unwrap_or_default(), found)
+            });
+            let named = mdns.iter().chain(&upnp).filter_map(|d| ip_of(&d["ip"]));
+            let all: BTreeSet<Ipv4Addr> =
+                found.into_iter().chain(named).chain([ip]).filter(|i| net.is_host(*i)).collect();
+            let devices = describe(&all.into_iter().collect::<Vec<_>>(), router, skip.ports);
+            scan["pool_usage"] = local::pool_usage(net, devices.len());
+            scan["devices"] = json!(devices);
+            (scan["mdns_devices"], scan["mdns_errors"]) = (json!(mdns), json!(mdns_errors));
+            (scan["upnp_devices"], scan["upnp_devices_errors"]) = (json!(upnp), json!(upnp_errors));
+        }
+
+        stage("wifi"); // Android already looked while it collected the facts.
+        stage("internet");
+        if skip.internet {
+            scan["internet"]["reachable"] = Value::Null;
+        } else if facts["checked"].as_str().is_some_and(|c| c != "none") {
+            let servers: Vec<String> = serde_json::from_value(scan["dns_servers"].clone()).unwrap_or_default();
+            let proxy = scan["system_proxy_config"].clone();
+            let (internet, names, by_system, (mut portal, time)) = std::thread::scope(|s| {
+                let names = s.spawn(|| probes::dns_resolution(&servers));
+                let by_system = s.spawn(system_finds_names);
+                let answer = s.spawn(|| probes::portal_and_time(&proxy));
+                let internet = probes::internet_reachability();
+                let answer = answer.join().unwrap_or((scan["captive_portal"].clone(), None));
+                (internet, names.join().unwrap_or_default(), by_system.join().unwrap_or_default(), answer)
+            });
+            scan["internet"] = internet;
+            judge_portal(facts, &mut portal, &mut scan["internet"]);
+            scan["captive_portal"] = portal;
+            scan["clock_drift"] = clock_drift(time);
+            scan["dns_resolution"] = json!({
+                "servers_tested": names["servers_tested"], "any_working": by_system, "raw_working": names["any_working"],
+            });
+            if scan["internet"]["reachable"] == true {
+                // On paid data the phone's owner would pay for this one.
+                if !skip.throughput && facts["metered"] == false {
+                    scan["throughput"] = match skip.plan {
+                        Some(plan) => probes::full_throughput(&proxy, plan),
+                        None => probes::throughput(&proxy),
+                    };
+                }
+                // The ping tool always takes the way the phone prefers.
+                if !skip.pmtu && is_at_home(facts) && facts["default"] == facts["checked"] {
+                    scan["pmtu_check"] = probes::pmtu_blackhole(Os::Android);
+                }
+            }
+        }
+
+        stage("router");
+        if router.is_some() && !skip.upnp {
+            let (told, errors) = lan::upnp_gateway(router);
+            (scan["upnp_gateway"], scan["upnp_errors"]) = (told, json!(errors));
+            scan["front_box"] = front_box(&scan["upnp_gateway"], router, 80);
+        }
+        // Also in a short check, but a silent one isn't asked.
+        let awake = scan["gateway_latency"]["answers_tcp"] == true;
+        if let (Some(ip), false) = (router.filter(|_| awake), skip.router) {
+            scan["router"] = router::identify(ip, &scan["upnp_devices"]);
+            if scan["captive_portal"]["portal_detected"] == true
+                && is_home_router(&scan["router"])
+                && probes::is_answered_by(
+                    ip,
+                    80,
+                    scan["router"]["maker"].as_str().unwrap_or_default(),
+                    probes::TEST_PAGE,
+                )
+            {
+                is_its_own_page(&mut scan);
+            }
+        }
+        scan
+    }
+
+    /// Whether this router shows a page of its own while it has no internet, and never a sign-in like in a café.
+    /// One of MikroTik's does both, so there the page stays what it looks like.
+    pub(super) fn is_home_router(router: &Value) -> bool {
+        router["maker"].as_str().is_some_and(|maker| maker != "MikroTik" && maker != "Ubiquiti")
+    }
+
+    /// Tenda, TP-Link and others answer in the place of every website while their cable is out (Ammar's own did,
+    /// 2027-01-02). Android and our test take that for a sign-in page.
+    pub(super) fn is_its_own_page(scan: &mut Value) {
+        scan["captive_portal"]["portal_detected"] = json!(false);
+        scan["captive_portal"]["router_page"] = json!(true);
+    }
+
+    /// A short look at who is on the phone's Wi-Fi now: only what `facts` says and the devices, without a word to
+    /// the internet. For an app that is on the screen and has nothing else to do.
+    pub fn glance(facts: &Value) -> Value {
+        let mut scan = from_facts(facts);
+        let ip_of = |v: &Value| v.as_str().and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+        let (ip, router) = (ip_of(&scan["local_ip"]), ip_of(&scan["gateway"]));
+        if let Some(ip) = ip.filter(|_| is_at_home(facts)) {
+            let net = net(facts, ip);
+            let (mdns, found) = std::thread::scope(|s| {
+                let mdns = s.spawn(|| lan::mdns_devices(ip).0);
+                let found = find_devices(&net.sweep_hosts(ip, router));
+                (mdns.join().unwrap_or_default(), found)
+            });
+            let named = mdns.iter().filter_map(|d| ip_of(&d["ip"]));
+            let all: BTreeSet<Ipv4Addr> = found.into_iter().chain(named).filter(|i| net.is_host(*i)).collect();
+            scan["devices"] = json!(describe(&all.into_iter().collect::<Vec<_>>(), router, true));
+            scan["mdns_devices"] = json!(mdns);
+        }
+        scan
+    }
+
+    /// The box that the router gets its internet from, if it has a private address there: a fibre box or a
+    /// second router. `{"ip", "router"}`, both null if it isn't found. It's only looked for where such a box
+    /// at home is: an internet company uses the other private addresses for its own network too.
+    pub(super) fn front_box(told: &Value, router: Option<Ipv4Addr>, port: u16) -> Value {
+        let outside = told["external_ip"].as_str().and_then(|ip| ip.trim().parse::<Ipv4Addr>().ok());
+        let Some(outside) = outside.filter(|ip| ip.is_private()) else { return Value::Null };
+        let [a, b, c, own] = outside.octets();
+        let here = router.is_some_and(|r| r.octets()[..3] == [a, b, c]);
+        let maybe = [1, 254].into_iter().filter(|last| *last != own).map(|last| Ipv4Addr::from([a, b, c, last]));
+        let found = if (a, b) == (192, 168) && !here { maybe.into_iter().find(|ip| answers_tcp(*ip)) } else { None };
+        json!({"ip": found, "router": found.map(|ip| router::identify_at(ip, port))})
+    }
+
+    fn latency(router: Ipv4Addr) -> Value {
+        let mut latency = probes::phone_latency(&router.to_string());
+        latency["answers_tcp"] = json!(latency["received"] != 0 || answers_tcp(router));
+        latency
+    }
+
+    /// Whether the phone itself refuses to send anything of this app, as its firewall
+    /// or an always-on VPN do. Some makers have a firewall of their own that Android
+    /// doesn't tell about. A silent router is no reason to refuse.
+    fn is_held_back(router: Ipv4Addr) -> bool {
+        // An empty packet to the port that is there for throwing things away.
+        let sent = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|socket| socket.send_to(&[], (router, 9)));
+        sent.is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+    }
+
+    fn internet_works(facts: &Value, proxy: &Value) -> bool {
+        // The second test is the one that `judge_portal` believes too.
+        probes::internet_reachability()["reachable"] == true
+            || facts["validated"] != false && probes::portal_and_time(proxy).0["status_code"] == 204
+    }
+
+    /// Whether waiting for a silent router can change anything: not if Android waits
+    /// for somebody to sign in or blocks this app, or has nobody to ask. That it's
+    /// content says nothing: it notices a frozen router only after minutes.
+    pub(super) fn may_be_starting(facts: &Value) -> bool {
+        is_at_home(facts)
+            && facts["captive"] != true
+            && facts["blocked"] != true
+            && (facts["default"] != "none" || facts["blocked"] == false)
+            && facts["link"]["fixed_address"] != true
+    }
+
+    /// Asks again and again until there's an answer or no patience left. Returns
+    /// whether there was one, and the seconds it took. `stage` hears "starting" in
+    /// every round, which is also how the scan can be stopped.
+    pub(super) fn wait_for(
+        answers: impl Fn() -> bool,
+        patience: Duration,
+        pause: Duration,
+        stage: &dyn Fn(&'static str),
+    ) -> (bool, u64) {
+        let start = Instant::now();
+        loop {
+            stage("starting");
+            std::thread::sleep(pause);
+            let answers = answers();
+            if answers || start.elapsed() >= patience {
+                // At least 1, because 0 would mean that nobody waited.
+                return (answers, start.elapsed().as_secs().max(1));
+            }
+        }
+    }
+
+    /// Whether there's a router to look at. Behind a VPN it can't be seen.
+    fn is_at_home(facts: &Value) -> bool {
+        facts["vpn"] != true && (facts["checked"] == "wifi" || facts["checked"] == "cable")
+    }
+
+    fn net(facts: &Value, ip: Ipv4Addr) -> Net {
+        let prefix = facts["link"]["prefix"].as_u64().and_then(|p| u8::try_from(p).ok());
+        Net::containing(ip, prefix.filter(|p| *p <= 32).unwrap_or(24))
+    }
+
+    /// The scan as far as Android itself tells, with nothing tested yet.
+    pub fn from_facts(facts: &Value) -> Value {
+        let link = &facts["link"];
+        let connected = facts["checked"].as_str().is_some_and(|c| c != "none");
+        let address = |key: &str| link[key].as_str().and_then(|ip| ip.parse::<Ipv4Addr>().ok()).filter(|_| connected);
+        let ip = address("address");
+        let servers = link["dns"].as_array().into_iter().flatten().filter(|s| connected && s.is_string());
+        let connection = wifi_connection(&facts["wifi"], facts["checked"] == "wifi");
+        let networks = nearby(facts);
+        // Its own network isn't in the way of itself.
+        let own = |n: &Value| n["ssid"] == connection["ssid"] && n["channel"] == connection["channel"];
+        // The channels of the newest band have the same numbers as those of the others.
+        let others: Vec<Value> =
+            networks.iter().filter(|n| !own(n) && n["band"] != "6 GHz" && !n["band"].is_null()).cloned().collect();
+        let proxy = match text(&link["proxy"]).filter(|_| connected) {
+            Some(server) => json!({"proxy_enabled": true, "proxy_server": server}),
+            None => json!({"proxy_enabled": false}),
+        };
+        let mut phone = facts.clone();
+        if let Some(phone) = phone.as_object_mut() {
+            phone.shift_remove("networks");
+            if let Some(wifi) = phone.get_mut("wifi").and_then(Value::as_object_mut) {
+                wifi.shift_remove("ssid");
+            }
+        }
+        json!({
+            "local_ip": ip,
+            "ip_assignment_mode": match link["fixed_address"].as_bool() {
+                Some(true) => "static",
+                Some(false) => "dhcp",
+                None => "unknown",
+            },
+            "subnet": ip.map(|ip| net(facts, ip).to_string()),
+            "gateway": address("gateway").filter(|_| is_at_home(facts)),
+            "gateway_latency": probes::gateway_latency(Os::Android, None),
+            "dns_servers": servers.collect::<Vec<_>>(),
+            "interfaces": [],
+            "interface_network_config": {},
+            "wifi_radio_state": {
+                "hardware": null, "software": facts["wifi_on"].as_bool().map(|on| if on { "on" } else { "off" }),
+            },
+            "pool_usage": {},
+            "devices": [],
+            "wifi_networks": networks,
+            "channel_recommendation": wifi::suggest_channel(&others),
+            "internet": {"reachable": false, "checks": []},
+            "dns_resolution": {"servers_tested": [], "any_working": null, "raw_working": null},
+            "firewall_rules": [],
+            "upnp_gateway": {},
+            "front_box": null,
+            "upnp_errors": [],
+            "vpn_interfaces": if facts["vpn"] == true { json!([{"name": "VPN"}]) } else { json!([]) },
+            "routing_table": [],
+            "wifi_connection": connection,
+            "hosts_file": [],
+            "system_proxy_config": proxy,
+            "arp_table": {},
+            "mdns_devices": [],
+            "mdns_errors": [],
+            "pmtu_check": {"sizes_tested": [], "blackhole_suspected": null},
+            "captive_portal": {"portal_detected": facts["captive"] == true, "status_code": null, "error": null},
+            "throughput": {"mbps": null, "bytes_received": 0, "elapsed_s": null, "error": null},
+            "upnp_devices": [],
+            "upnp_devices_errors": [],
+            "clock_drift": clock_drift(None),
+            "phone": phone,
+            "router": null,
+        })
+    }
+
+    fn text(v: &Value) -> Option<&str> {
+        v.as_str().filter(|s| !s.is_empty())
+    }
+
+    /// Whether the router accepts or refuses a connection. Both are an answer,
+    /// also from one that ignores pings.
+    fn answers_tcp(router: Ipv4Addr) -> bool {
+        let answers = parallel_map(&[53u16, 80, 443], 3, |port| {
+            let to = SocketAddr::from((router, *port));
+            match TcpStream::connect_timeout(&to, Duration::from_millis(1500)) {
+                Ok(_) => true,
+                Err(e) => e.kind() == ErrorKind::ConnectionRefused,
+            }
+        });
+        answers.contains(&true)
+    }
+
+    /// Whether the phone's own way of finding websites works. That's what every
+    /// app on it uses, also with Private DNS.
+    fn system_finds_names() -> bool {
+        let (send, receive) = channel();
+        for name in TEST_NAMES {
+            let send = send.clone();
+            std::thread::spawn(move || send.send((name, 80).to_socket_addrs().is_ok_and(|mut a| a.next().is_some())));
+        }
+        drop(send);
+        let end = Instant::now() + Duration::from_secs(6);
+        while let Ok(found) = receive.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Android looks for sign-in pages too, and two opinions are better than one.
+    /// Our test counts as proof that the internet works, unless Android doubts it
+    /// too, but not alone as proof of a portal: some providers answer in the test
+    /// site's place.
+    pub(super) fn judge_portal(facts: &Value, portal: &mut Value, internet: &mut Value) {
+        let (ours, reached) = (portal["portal_detected"] == true, internet["reachable"] == true);
+        let doubtful = facts["validated"] == true && reached;
+        // Somebody may have signed in just now, and Android hasn't looked again.
+        let through = portal["status_code"] == 204 && reached;
+        portal["portal_detected"] = json!(facts["captive"] == true && !through || ours && !doubtful);
+        if portal["status_code"] == 204 && !ours && facts["validated"] != false {
+            internet["reachable"] = json!(true);
+        }
+    }
+
+    /// Android's last word on the network that was checked. Only one that it
+    /// trusts can say what time it is: the answer isn't protected, so anybody in
+    /// between could change it.
+    pub fn settle(scan: &mut Value, facts: &Value) {
+        for key in ["validated", "captive"] {
+            scan["phone"][key] = facts[key].clone();
+        }
+        // Blocked for a part of the check is enough to make its silence worthless.
+        if facts["blocked"] == true || scan["phone"]["blocked"].is_null() {
+            scan["phone"]["blocked"] = facts["blocked"].clone();
+        }
+        if facts["validated"] != true {
+            scan["clock_drift"] = clock_drift(None);
+        }
+    }
+
+    /// How far off the phone's clock is from the time in the test page's answer.
+    pub(super) fn clock_drift(right: Option<DateTime<FixedOffset>>) -> Value {
+        drift_at(Utc::now(), right)
+    }
+
+    /// Nobody has to be asked about a clock that stands before the day on which this app was made. A day
+    /// less: the computer that made it may be a little wrong too.
+    fn drift_at(now: DateTime<Utc>, right: Option<DateTime<FixedOffset>>) -> Value {
+        let offset = right.map(|right| now.signed_duration_since(right).num_seconds());
+        let built = env!("BUILT_AT").parse::<i64>().unwrap_or_default();
+        let too_early = (now.timestamp() < built - 24 * 3600).then_some(false);
+        json!({"synchronized": offset.map(|o| o.abs() <= CLOCK_LIMIT).or(too_early), "offset_seconds": offset})
+    }
+
+    pub fn band(mhz: i64) -> Option<&'static str> {
+        match mhz {
+            2400..=2500 => Some("2.4 GHz"),
+            4900..=5900 => Some("5 GHz"),
+            5925..=7125 => Some("6 GHz"),
+            _ => None,
+        }
+    }
+
+    /// Android says -127 when it doesn't know.
+    pub fn signal(wifi: &Value) -> Option<i64> {
+        wifi["rssi"].as_i64().filter(|s| (-120..0).contains(s))
+    }
+
+    fn wifi_connection(wifi: &Value, used: bool) -> Value {
+        if !used || !wifi.is_object() {
+            return json!({"ssid": null, "signal_dbm": null, "noise_dbm": null});
+        }
+        let mhz = wifi["frequency"].as_i64();
+        json!({
+            "ssid": text(&wifi["ssid"]).filter(|s| *s != "<unknown ssid>"),
+            "signal_percent": null, "signal_dbm": signal(wifi), "noise_dbm": null,
+            "rx_rate_mbps": wifi["rx_mbps"], "tx_rate_mbps": wifi["link_mbps"], "radio_type": wifi["standard"],
+            "channel": mhz.and_then(|f| wifi::freq_to_channel(&f.to_string())), "band": mhz.and_then(band),
+        })
+    }
+
+    fn nearby(facts: &Value) -> Vec<Value> {
+        let networks = facts["networks"].as_array().into_iter().flatten();
+        networks
+            .map(|n| {
+                let has = |what: &str| n["capabilities"].as_str().is_some_and(|c| c.contains(what));
+                let kinds = [("SAE", "WPA3"), ("WPA2", "WPA2"), ("RSN", "WPA2"), ("WPA", "WPA"), ("WEP", "WEP")];
+                let security = kinds.iter().find(|(word, _)| has(word)).map_or("Open", |(_, name)| name);
+                json!({
+                    "ssid": text(&n["ssid"]).unwrap_or("(hidden)"),
+                    "channel": n["frequency"].as_i64().and_then(|f| wifi::freq_to_channel(&f.to_string())),
+                    "signal": signal(n), "security": security, "wps_enabled": has("WPS"),
+                    "band": n["frequency"].as_i64().and_then(band),
+                })
+            })
+            .collect()
+    }
+
+    /// What one connection attempt says about an address.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(super) enum Presence {
+        /// It accepted or refused.
+        Answers,
+        /// Somebody has this address, but lets no message through.
+        Silent,
+        Nobody,
+    }
+
+    /// The devices, without the list of hardware addresses that a computer has:
+    /// by ping, and by trying to connect. The phone first has to find who owns an
+    /// address, and says so if nobody does.
+    pub fn find_devices(hosts: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+        let (alive, tried) = std::thread::scope(|s| {
+            let alive = s.spawn(|| match icmp::sweep(hosts, Duration::from_secs(1)) {
+                Ok(alive) => alive,
+                Err(_) => probes::ping_sweep(Os::Android, hosts),
+            });
+            // On a larger network this would take too long.
+            let small = hosts.len() <= 510;
+            let tried: Vec<Presence> = if small { hosts.chunks(256).flat_map(knock).collect() } else { vec![] };
+            (alive.join().unwrap_or_default(), tried)
+        });
+        let tried: Vec<(Ipv4Addr, Presence)> = hosts.iter().copied().zip(tried).collect();
+        // A busy phone can miss that nobody has an address, so these get a second
+        // look. A device that isn't there would make people suspicious of nothing.
+        let silent = hidden(&tried.iter().filter(|(ip, _)| !alive.contains(ip)).copied().collect::<Vec<_>>());
+        let sure = knock(&silent);
+        let silent = silent.into_iter().zip(sure).filter(|(_, p)| *p != Presence::Nobody).map(|(ip, _)| ip);
+        let answered = tried.iter().filter(|(_, p)| *p == Presence::Answers).map(|(ip, _)| *ip);
+        alive.iter().copied().chain(answered).chain(silent).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// The silent ones, unless that's nearly everybody: then something answers
+    /// for all addresses, also for those nobody has.
+    pub(super) fn hidden(unanswered: &[(Ipv4Addr, Presence)]) -> Vec<Ipv4Addr> {
+        let silent = unanswered.iter().filter(|(_, p)| *p == Presence::Silent).map(|(ip, _)| *ip);
+        let absent = unanswered.iter().filter(|(_, p)| *p == Presence::Nobody).count();
+        let silent: Vec<_> = silent.collect();
+        if silent.len() > 8 && silent.len() > absent * 9 { vec![] } else { silent }
+    }
+
+    /// Starts a connection to each, and watches what becomes of them. After 3
+    /// seconds the system knows that nobody has an address.
+    fn knock(hosts: &[Ipv4Addr]) -> Vec<Presence> {
+        const LIMIT: Duration = Duration::from_millis(3600);
+        let mut found = vec![Presence::Nobody; hosts.len()];
+        let mut waiting = Vec::new();
+        for (i, ip) in hosts.iter().enumerate() {
+            let start = || -> std::io::Result<Socket> {
+                let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+                socket.set_nonblocking(true)?;
+                match socket.connect(&SocketAddr::from((*ip, 80)).into()) {
+                    Err(e) if !is_pending(&e) => Err(e),
+                    _ => Ok(socket),
+                }
+            };
+            match start() {
+                Ok(socket) => waiting.push((i, socket)),
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => found[i] = Presence::Answers,
+                Err(_) => {}
+            }
+            std::thread::sleep(icmp::PACE);
+        }
+        let end = Instant::now() + LIMIT;
+        while !waiting.is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+            waiting.retain(|(i, socket)| match socket.take_error() {
+                Ok(None) if socket.peer_addr().is_ok() => {
+                    found[*i] = Presence::Answers;
+                    false
+                }
+                Ok(None) => true,
+                Ok(Some(e)) | Err(e) => {
+                    if e.kind() == ErrorKind::ConnectionRefused {
+                        found[*i] = Presence::Answers;
+                    }
+                    false
+                }
+            });
+        }
+        waiting.iter().for_each(|(i, _)| found[*i] = Presence::Silent);
+        found
+    }
+
+    fn is_pending(e: &std::io::Error) -> bool {
+        // "In progress" has no name of its own in Rust's list.
+        #[cfg(unix)]
+        const IN_PROGRESS: i32 = if cfg!(target_os = "macos") { 36 } else { 115 };
+        #[cfg(windows)]
+        const IN_PROGRESS: i32 = 10035;
+        e.kind() == ErrorKind::WouldBlock || e.raw_os_error() == Some(IN_PROGRESS)
+    }
+
+    fn describe(ips: &[Ipv4Addr], router: Option<Ipv4Addr>, no_ports: bool) -> Vec<Value> {
+        let names_until = Instant::now() + Duration::from_secs(20);
+        parallel_map(ips, 32, |ip| {
+            let ports = if no_ports { vec![] } else { probes::open_ports(*ip) };
+            json!({
+                "ip": ip, "mac": null, "vendor": null,
+                "hostname": if Instant::now() < names_until { lan::hostname(*ip) } else { None },
+                "open_ports": ports, "role_guess": lan::guess_role(router == Some(*ip), &ports),
+            })
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_our_own_answers_count() {
+            let token = [1, 2, 3, 4, 5, 6, 7, 8];
+            let mut reply = vec![0, 0, 9, 9, 1, 1, 0x12, 0x34];
+            reply.extend(token);
+            assert_eq!(icmp::read_reply(&reply, &token), Some(0x1234));
+            for cut in 0..reply.len() {
+                assert_eq!(icmp::read_reply(&reply[..cut], &token), None);
+            }
+            assert_eq!(icmp::read_reply(&reply, &[0; 8]), None);
+            reply[0] = 8; // Our own question.
+            assert_eq!(icmp::read_reply(&reply, &token), None);
+            reply[0] = 3; // "Can't be reached", from somebody else.
+            assert_eq!(icmp::read_reply(&reply, &token), None);
+        }
+
+        #[test]
+        fn a_router_that_answers_for_everybody_hides_nobody() {
+            let ip = |n: u8| Ipv4Addr::new(10, 0, 0, n);
+            let mix = |silent: u8, absent: u8| {
+                let silent = (0..silent).map(|n| (ip(n), Presence::Silent));
+                silent.chain((100..100 + absent).map(|n| (ip(n), Presence::Nobody))).collect::<Vec<_>>()
+            };
+            assert_eq!(hidden(&mix(3, 90)).len(), 3);
+            assert_eq!(hidden(&mix(95, 5)).len(), 0);
+            assert_eq!(hidden(&mix(40, 60)).len(), 40);
+            assert_eq!(hidden(&mix(2, 0)).len(), 2, "a tiny network where everybody is there");
+        }
+
+        #[test]
+        fn a_router_gets_time_to_start_but_not_forever() {
+            let tries = std::cell::Cell::new(0);
+            let stages = std::cell::Cell::new(0);
+            let stage = |name: &'static str| {
+                assert_eq!(name, "starting");
+                stages.set(stages.get() + 1);
+            };
+            let third = || {
+                tries.set(tries.get() + 1);
+                tries.get() == 3
+            };
+            let (short, none) = (Duration::from_millis(60), Duration::ZERO);
+            assert_eq!(wait_for(third, Duration::from_secs(9), none, &stage), (true, 1));
+            assert_eq!((tries.get(), stages.get()), (3, 3));
+            assert_eq!(wait_for(|| false, short, short / 3, &stage), (false, 1));
+            // At least one more try, and no more than fit in. A busy computer sleeps longer than it's told to.
+            assert!((4..=7).contains(&stages.get()), "{}", stages.get());
+        }
+
+        #[test]
+        fn nobody_waits_without_a_reason() {
+            let facts = |more: Value| {
+                let mut facts = json!({
+                    "checked": "wifi", "default": "wifi", "validated": false, "captive": false, "vpn": false,
+                    "link": {"fixed_address": false},
+                });
+                facts.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                facts
+            };
+            assert!(may_be_starting(&facts(json!({}))));
+            assert!(may_be_starting(&facts(json!({"validated": null, "default": "mobile", "link": {}}))));
+            // Android is content for minutes after a router has frozen.
+            assert!(may_be_starting(&facts(json!({"validated": true, "blocked": false}))));
+            assert!(may_be_starting(&facts(json!({"validated": true, "blocked": null}))));
+            assert!(may_be_starting(&facts(json!({"default": "none", "blocked": false}))));
+            for more in [
+                json!({"checked": "mobile"}),
+                json!({"vpn": true}),
+                json!({"blocked": true}),
+                json!({"captive": true}),
+                json!({"default": "none"}),
+                json!({"default": "none", "blocked": true}),
+                json!({"link": {"fixed_address": true}}),
+            ] {
+                assert!(!may_be_starting(&facts(more.clone())), "{more}");
+            }
+        }
+
+        /// A silent router, and nobody there at all. 127.x addresses always answer,
+        /// so this takes one from a range that is kept for examples.
+        #[test]
+        fn a_short_look_never_waits() {
+            let facts = json!({
+                "checked": "wifi", "default": "wifi", "validated": false, "captive": false, "vpn": false,
+                "link": {"address": "192.0.2.5", "prefix": 24, "gateway": "192.0.2.1"},
+            });
+            for skip in [
+                Skip { wait: true, internet: true, upnp: true, devices: true, ..Default::default() },
+                Skip { internet: true, upnp: true, devices: true, ..Default::default() },
+            ] {
+                let stages = std::cell::RefCell::new(vec![]);
+                let scan = run(&facts, skip, &|s| stages.borrow_mut().push(s));
+                assert!(!stages.borrow().contains(&"starting"));
+                let latency = &scan["gateway_latency"];
+                assert!(latency.get("waited_s").is_none());
+                // A network that answers for everybody would make this a router that's there.
+                assert!(latency["answers_tcp"] == true || latency["present"].is_boolean(), "{latency}");
+            }
+        }
+
+        #[test]
+        fn who_is_there() {
+            // Every 127.x address is this computer, which refuses or accepts.
+            let hosts = [Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 9)];
+            if cfg!(target_os = "linux") {
+                assert_eq!(knock(&hosts), [Presence::Answers, Presence::Answers]);
+            }
+        }
+
+        #[test]
+        fn the_portal_needs_more_than_our_own_test() {
+            let judge = |validated: Value, captive: bool, status: u16, tcp: bool| {
+                let mut portal = json!({"portal_detected": status != 204, "status_code": status});
+                let mut internet = json!({"reachable": tcp});
+                judge_portal(&json!({"validated": validated, "captive": captive}), &mut portal, &mut internet);
+                (portal["portal_detected"] == true, internet["reachable"] == true)
+            };
+            assert_eq!(judge(json!(false), true, 302, false), (true, false));
+            assert_eq!(judge(json!(false), true, 204, true), (false, true), "signed in just now");
+            assert_eq!(judge(json!(false), false, 200, true), (true, true));
+            assert_eq!(judge(json!(true), false, 200, true), (false, true), "the provider changes the answer");
+            assert_eq!(judge(json!(true), false, 302, false), (true, false), "the time paid for is over");
+            assert_eq!(judge(Value::Null, false, 204, false), (false, true), "1.1.1.1 is blocked, the rest works");
+            assert_eq!(judge(json!(true), false, 204, false), (false, true));
+            assert_eq!(judge(json!(false), false, 204, false), (false, false), "anybody could send this answer");
+        }
+
+        #[test]
+        fn a_box_in_front_of_the_router() {
+            let at = |ip: &str| front_box(&json!({"external_ip": ip}), Some(Ipv4Addr::new(192, 168, 0, 1)), 80);
+            let unseen = json!({"ip": null, "router": null});
+            for (outside, found) in [
+                ("93.184.216.34", &Value::Null),
+                ("100.64.3.2", &Value::Null), // That's the company's own.
+                ("0.0.0.0", &Value::Null),
+                ("", &Value::Null),
+                ("10.20.30.40", &unseen), // Maybe the company's: it isn't asked.
+                ("192.168.0.7", &unseen), // The phone can't tell it from its own network.
+            ] {
+                assert_eq!(&at(outside), found, "{outside}");
+            }
+            assert!(front_box(&json!({}), None, 80).is_null());
+        }
+
+        #[test]
+        fn only_a_network_that_android_trusts_tells_the_time() {
+            for (validated, verdict) in
+                [(json!(true), json!(false)), (json!(false), json!(null)), (json!(null), json!(null))]
+            {
+                let wrong = clock_drift(Some((Utc::now() - chrono::Duration::hours(2)).into()));
+                let mut scan = json!({"phone": {"validated": true, "blocked": false}, "clock_drift": wrong});
+                settle(&mut scan, &json!({"validated": validated, "captive": false}));
+                assert_eq!((&scan["clock_drift"]["synchronized"], &scan["phone"]["validated"]), (&verdict, &validated));
+                assert_eq!(scan["clock_drift"]["offset_seconds"].is_null(), verdict.is_null());
+            }
+        }
+
+        /// A silence while the app was blocked says nothing, even if that was over at the end.
+        #[test]
+        fn blocked_for_a_part_of_the_check_is_blocked() {
+            for (before, after, verdict) in [
+                (json!(false), json!(false), json!(false)),
+                (json!(false), json!(true), json!(true)),
+                (json!(true), json!(false), json!(true)),
+                (json!(true), json!(null), json!(true)),
+                (json!(null), json!(false), json!(false)),
+                (json!(null), json!(null), json!(null)),
+            ] {
+                let mut scan = json!({"phone": {"blocked": before}});
+                settle(&mut scan, &json!({"validated": true, "blocked": after}));
+                assert_eq!(scan["phone"]["blocked"], verdict, "{before} {after}");
+            }
+        }
+
+        /// What a real firewall does is tried on the emulators.
+        #[test]
+        fn a_silent_router_does_not_hold_the_app_back() {
+            for router in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 0, 2, 1)] {
+                assert!(!is_held_back(router), "{router}");
+            }
+        }
+
+        #[test]
+        fn five_minutes_are_wrong() {
+            let at = |seconds| clock_drift(Some((Utc::now() - chrono::Duration::seconds(seconds)).into()));
+            assert_eq!(at(0)["synchronized"], true);
+            assert_eq!(at(290)["synchronized"], true);
+            assert_eq!((&at(7200)["synchronized"], &at(-7200)["synchronized"]), (&json!(false), &json!(false)));
+            assert!(clock_drift(None)["synchronized"].is_null());
+            let on = |day: &str| drift_at(format!("{day}T12:00:00Z").parse().unwrap(), None)["synchronized"].clone();
+            assert_eq!((on("2010-01-01"), on("2024-12-31")), (json!(false), json!(false)), "without any internet");
+            assert!(on("2999-01-01").is_null(), "that could be true one day");
+        }
+
+        /// Everything that needs no network, from what a phone really says.
+        #[test]
+        fn facts_become_a_scan() {
+            let facts = json!({
+                "checked": "none", "default": "none", "wifi_on": false, "airplane": false, "vpn": false,
+                "wifi": {"ssid": "Secret", "rssi": -127, "frequency": 5180},
+                "networks": [{"ssid": "Shop", "frequency": 2437, "rssi": -58, "capabilities": "[WPA2-PSK-CCMP][ESS][WPS]"},
+                             {"ssid": "", "frequency": 5955, "rssi": -80, "capabilities": "[ESS]"}],
+            });
+            let stages = std::cell::RefCell::new(vec![]);
+            let scan = run(&facts, Skip::default(), &|s| stages.borrow_mut().push(s));
+            assert_eq!(*stages.borrow(), ["computer", "devices", "wifi", "internet", "router"]);
+            assert_eq!(scan["internet"]["reachable"], false);
+            assert_eq!(scan["wifi_radio_state"]["software"], "off");
+            assert_eq!(
+                scan["wifi_networks"][0],
+                json!({"ssid": "Shop", "channel": 6, "signal": -58, "security": "WPA2", "wps_enabled": true, "band": "2.4 GHz"})
+            );
+            assert_eq!(scan["wifi_networks"][1]["ssid"], "(hidden)");
+            assert!(
+                scan["gateway"].is_null()
+                    && scan["local_ip"].is_null()
+                    && scan["dns_resolution"]["any_working"].is_null()
+            );
+            assert!(scan["phone"]["networks"].is_null() && !scan["phone"].to_string().contains("Secret"));
+            let connected = wifi_connection(&facts["wifi"], true);
+            assert_eq!((&connected["band"], &connected["channel"]), (&json!("5 GHz"), &json!(36)));
+            assert!(connected["signal_dbm"].is_null(), "-127 means unknown");
+            for odd in [json!(null), json!([]), json!({"checked": 5, "link": "x", "networks": {"a": 1}, "wifi": []})] {
+                run(&odd, Skip::default(), &|_| {});
+            }
+        }
+
+        /// Run by tests/phone/find_devices.sh, in a small network of its own.
+        #[test]
+        #[ignore = "needs the network that the script builds"]
+        fn finds_the_devices_of_the_script() {
+            let net = |text: &str| Net::containing(text.parse().unwrap(), 24).hosts();
+            let start = Instant::now();
+            let found = find_devices(&net("10.9.0.1"));
+            let expected: Vec<Ipv4Addr> = (1..=5).map(|n| Ipv4Addr::new(10, 9, 0, n)).collect();
+            assert_eq!(found, expected, "took {:?}", start.elapsed());
+            assert!(start.elapsed() < Duration::from_secs(11), "{:?}", start.elapsed());
+            assert!(answers_tcp(Ipv4Addr::new(10, 9, 0, 2)) && !answers_tcp(Ipv4Addr::new(10, 9, 0, 77)));
+            // Here one device answers for every address.
+            let proxied = find_devices(&net("10.8.0.1"));
+            assert!(proxied.len() <= 2, "{proxied:?}");
+            let latency = probes::phone_latency("10.9.0.2");
+            assert_eq!((&latency["sent"], &latency["loss_percent"]), (&json!(10), &json!(0.0)), "{latency}");
+            assert_eq!(probes::phone_latency("10.9.0.77")["loss_percent"], 100.0);
+        }
+    }
+}
+
 // ---- The program: options and printing ----
 
 /// Offline network discovery (Module A1)
@@ -5129,6 +6501,9 @@ struct Args {
     /// Skip the public address / NAT type check
     #[arg(long)]
     no_nat_type: bool,
+    /// Only find out which router this is, without a password, and print it to send to us
+    #[arg(long)]
+    router_check: bool,
     /// Also save this scan in the encrypted local cache (A6)
     #[arg(long)]
     cache: bool,
@@ -5140,11 +6515,27 @@ struct Args {
     cache_key: PathBuf,
 }
 
+/// The router check alone, without a scan. Nothing is saved.
+fn router_check(os: Os) -> ExitCode {
+    let gateway = local::default_gateway(os, local::local_ip_and_subnet(os).0);
+    let Some(ip) = gateway.and_then(|ip| ip.parse().ok()) else {
+        eprintln!("No router was found. Connect this computer to the router first.");
+        return ExitCode::FAILURE;
+    };
+    let scan = json!({"router": router::identify(ip, &json!(lan::upnp_devices().0))});
+    println!("{}", router::check_text(&scan, &format!("a1_discovery {VERSION}"), None).unwrap_or_default());
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.router_check {
+        return router_check(Os::current());
+    }
     let results = run_discovery(
         Os::current(),
         Skip {
+            devices: false,
             ports: args.no_ports,
             wifi: args.no_wifi,
             internet: args.no_internet,
@@ -5156,7 +6547,10 @@ fn main() -> ExitCode {
             pmtu: args.no_pmtu,
             captive_portal: args.no_captive_portal,
             throughput: args.no_throughput,
+            plan: None,
             nat_type: args.no_nat_type,
+            wait: false,
+            router: args.no_upnp,
         },
         &|_| {},
     );

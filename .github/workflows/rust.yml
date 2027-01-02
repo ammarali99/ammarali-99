@@ -2,7 +2,8 @@ name: Rust
 
 on:
   pull_request:
-    paths: ["rust/**", ".github/workflows/rust.yml"]
+    # What only the phone app uses is tested by android.yml.
+    paths: ["rust/**", ".github/workflows/rust.yml", "!rust/phone.*", "!rust/tests/phone/**"]
   workflow_dispatch:
 
 permissions:
@@ -37,7 +38,13 @@ jobs:
       - run: pip install cryptography
       - name: Test
         timeout-minutes: 25
-        run: cargo test --locked --no-fail-fast > cargo_all.txt 2>&1 || { cat cargo_all.txt; exit 1; }
+        # The engines contain each other's files, and with them their tests. Each test runs once, in its own engine.
+        # On Windows the usual folder for temporary files is on a disk that is ten times slower than the one we work on,
+        # and tests that save a lot ran out of time there.
+        run: >
+          export TMP="$RUNNER_TEMP" TEMP="$RUNNER_TEMP";
+          cargo test --locked --no-fail-fast -- --skip a1_discovery:: --skip a2_rules:: --skip a3_fix:: --skip a4_rollback::
+          --skip a5_report:: --skip a6_cache:: --skip a7_sync:: --skip ai1_advisor:: --skip manager:: > cargo_all.txt 2>&1 || { cat cargo_all.txt; exit 1; }
       - run: cargo build --release --locked && cargo build --locked --bins --examples
       # The same input through both versions, for all systems.
       - name: Compare A2 and A6 with the Python versions
@@ -101,6 +108,24 @@ jobs:
             rust/target/release/credential_manager*
             !rust/target/release/*.d
             !rust/target/release/*.pdb
+
+  # Looks up every library that we build in in the public list of known security holes, and fails if one has any.
+  # It only prints. A warning is no failure: "unmaintained" is known for chrono, which has no newer version.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/cargo-audit
+          key: cargo-audit-0.23.0-${{ runner.os }}
+      - run: rustup update stable && rustup default stable
+      # Does nothing if it's there already.
+      - run: cargo install cargo-audit --version 0.23.0 --locked --root ~/cargo-audit
+      - run: ~/cargo-audit/bin/cargo-audit audit --file rust/Cargo.lock
 
   # Opens the real window and clicks through it. A job of its own, so that it
   # runs at the same time as the tests above.

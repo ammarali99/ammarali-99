@@ -1,0 +1,112 @@
+# The whole server: docker compose up -d. The settings are in .env, see README.md.
+name: zajil-server
+
+services:
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - caddy-config:/config
+    networks: [outside, inside]
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [app]
+    logging: &logging
+      options: {max-size: "5m", max-file: "3"}
+
+  app:
+    image: zajil-server
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    restart: unless-stopped
+    environment: &settings
+      DATABASE_URL: postgresql://server:${DB_PASSWORD}@db/server
+      DOMAIN: ${DOMAIN}
+      ADMIN_NAME: ${ADMIN_NAME}
+      ADMIN_HASH: ${ADMIN_HASH}
+      CARDS_KEYS: ${CARDS_KEYS}
+    networks: [inside]   # No way out to the internet.
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 700m
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 1m
+      start_period: 30s
+    logging: *logging
+
+  db:
+    image: &postgres postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: server
+      POSTGRES_DB: server
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    # Of an error only its kind, never what was in the row.
+    command: ["postgres", "-c", "log_error_verbosity=terse", "-c", "log_min_error_statement=panic"]
+    volumes: ["database:/var/lib/postgresql"]
+    networks: [inside]
+    security_opt: ["no-new-privileges:true"]
+    shm_size: 128m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "server"]
+      interval: 10s
+      start_period: 30s
+    logging: *logging
+
+  # Every night at 2:00 UTC a copy of the database into backups/. The newest 14 stay.
+  backup:
+    image: *postgres
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGUSER: server
+      PGDATABASE: server
+      PGPASSWORD: ${DB_PASSWORD}
+    entrypoint: ["sh", "/backup.sh"]
+    volumes: ["./backup.sh:/backup.sh:ro", "./backups:/backups"]
+    networks: [inside]
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      db: {condition: service_healthy}
+    logging: *logging
+
+  # Sorts the situations every night by the app's own rule. Needs no AI model and little memory. If it's off, only the sorting is missing.
+  presort:
+    image: zajil-server
+    restart: unless-stopped
+    command: ["python", "-m", "app.presort", "--nightly"]
+    environment: *settings
+    networks: [inside]
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 300m
+    depends_on: [app]
+    logging: *logging
+
+networks:
+  outside:
+    enable_ipv6: true   # Without this all visitors with IPv6 would look like one.
+  inside:
+    internal: true
+
+volumes:
+  database:
+  certificates:
+  caddy-config:

@@ -1,0 +1,8 @@
+# Only what the Dockerfile needs goes to Docker. Above all never .env.
+*
+!rust
+rust/target
+!server/requirements.txt
+!server/app
+**/__pycache__
+**/.env*

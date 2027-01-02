@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Versions{% endblock %}
+{% block main %}
+<h1>Versions</h1>
+<p class="soft">Phones that ask get version {{ used }}{% if used == built_in.version %}, or keep it: it's built into the app{% endif %}.</p>
+<div class="box"><table>
+{% for r in releases %}<tr><td><a href="/versions/{{ r.version }}"><b>Version {{ r.version }}</b></a>
+{% if r.state == "published" %}<span class="chip good">{{ "handed out" if r.version == used else "published" }}</span>{% elif r.state == "stopped" %}<span class="chip bad">stopped</span>{% else %}<span class="chip warn">{{ "signed, not published" if r.is_signed else "waiting for a signature" }}</span>{% endif %}
+<br>{{ r.why }}<br><small class="soft">{{ (r.published_at or r.made_at).strftime("%d.%m.%Y") }}, {{ r.checked.cards }} cards, {{ r.checked.tests }} tests</small></td></tr>{% endfor %}
+<tr><td><b>Version {{ built_in.version }}</b> <span class="chip">built into the app</span><br><small class="soft">{{ built_in.cards }} cards</small>
+<details><summary>Go back to these cards</summary><form method="post" action="/versions/{{ built_in.version }}/back">{{ hidden() }}
+<label class="tick"><input type="checkbox" name="sure" value="yes" required> Yes. My draft is replaced by these cards.</label><button>Go back</button></form></details></td></tr>
+</table></div>
+<div class="box"><h2>For the next version of the app</h2><p>Put the published cards and your own tests into the repository, so that the next app has them built in.</p>
+<div class="row">{% if used != built_in.version %}<a class="button" href="/versions/{{ used }}/cards.json">cards.json</a>{% endif %}<a class="button" href="/tests">My tests ({{ owns }})</a></div></div>
+<div class="box"><h2>What happened here</h2><table>
+{% for d in diary %}<tr><td class="small when">{{ d.at.strftime("%d.%m. %H:%M") }}</td><td>{{ d.what }}</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

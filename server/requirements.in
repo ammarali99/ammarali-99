@@ -1,0 +1,8 @@
+# What the server needs. The exact versions with their hashes are in requirements.txt:
+#   pip-compile --generate-hashes --allow-unsafe --strip-extras requirements.in
+fastapi==0.170.8
+uvicorn==0.58.0
+psycopg[binary]==3.3.11
+jinja2==3.1.6
+python-multipart==0.0.37
+cryptography==51.0.1

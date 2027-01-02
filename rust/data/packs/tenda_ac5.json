@@ -1,0 +1,1 @@
+{"format":1,"routers":[{"id":"tenda_ac5","maker":"Tenda","models":["AC5","AC8"],"kind":"router","lights":[{"is":"status","label":null,"colour":null,"good":"stays on","bad":"blinks slowly","means":"no internet"}],"starts_s":null,"faults":[],"sources":["https://static.tenda.com.cn/tdeweb/download/AC10V3.0/AC10V3.0_User%20Guide.pdf"],"read":"2027-01-01"}]}

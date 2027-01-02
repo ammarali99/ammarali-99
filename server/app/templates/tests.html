@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}My tests{% endblock %}
+{% block main %}
+<p><a href="/versions">Versions</a></p>
+<h1>My tests</h1>
+<p class="soft">What you judged. Every new version has to give these answers. If one was a mistake, take it back.</p>
+{% for t in tests %}
+<div class="box" id="test-{{ t.id }}"><h2>{{ t.name }}</h2>
+<p>Expects: <b>{{ t.title }}</b>{% if t.card %} <span class="id">{{ t.card }}</span>{% endif %}</p>
+<p class="small soft">{{ t.signs | map("sign_words") | join(" · ") }}</p>
+<p class="small">{{ t.changed.strftime("%d.%m.%Y") }}{% if t.why %}: {{ t.why }}{% endif %}</p>
+<form method="post" action="/tests">{{ hidden() }}<input type="hidden" name="test" value="{{ t.id }}">
+<p class="small soft">{% if t.before == "" %}Taken back, it's gone, and its situation is a new one again.{% else %}This test came with the app, and you changed it. Taken back, it expects {{ t.before or "no card" }} again.{% endif %}</p>
+<button class="danger">Take it back</button></form></div>
+{% else %}
+<div class="box"><p>None yet. They come from the buttons at a <a href="/">situation</a>.</p></div>
+{% endfor %}
+<div class="row"><a class="button" href="/tests.json">Download them</a></div>
+{% endblock %}

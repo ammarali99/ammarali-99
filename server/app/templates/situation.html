@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}{{ card.title }}{% endblock %}
+{% macro counts(title, rows, names) %}
+<div class="box"><h2>{{ title }}</h2><table>
+{% for r in rows %}<tr><td>{{ names.get(r.what, r.what) if names else r.what }}</td><td class="n">{{ r.n }}</td></tr>
+{% else %}<tr><td class="soft">Nothing</td></tr>{% endfor %}
+</table></div>
+{% endmacro %}
+{% block main %}
+<p><a href="/">All situations</a></p>
+<h1>{{ card.title }}</h1>
+<p><span class="chip">{{ plain.STATES[s.state] }}</span> {{ n }} {{ "case" if n == 1 else "cases" }}{% if n < few %} <span class="chip warn">few</span>{% endif %} <span class="id">{{ card.id or "" }}</span></p>
+<div class="columns">
+<div class="box"><h2>The signs</h2><ul class="signs">
+{% for sign in s.signs %}<li>{% if sign.startswith("problem:") %}Problem: {% elif sign.startswith("note:") %}Note: {% endif %}{{ sign | sign_words }}</li>{% endfor %}
+</ul></div>
+<div class="box"><h2>What phones say now <span class="chip">version {{ version }}</span></h2>
+{% if used %}<p><b>{{ card.title }}</b></p>
+{% if used.text %}<p>{{ used.text.meaning.en }}</p>{% else %}<p class="soft">This card uses the app's own words for the problem.</p>{% endif %}
+<p class="small">To blame: {{ plain.WHO.get(used.who, used.who) }} ({{ plain.SURE.get(used.sure, used.sure) | lower }})</p>
+{% else %}<p>No card fits these signs.</p>{% endif %}
+{% if s.presort %}<p class="small">Suggested by the app's rules: <span class="id">{{ s.presort.pick or "none of the cards" }}</span></p>{% endif %}
+</div>
+</div>
+
+<form class="box" method="post" action="/situations/{{ s.key }}">
+{{ hidden() }}
+<h2>What do you think?</h2>
+{% if routers | selectattr("signs") | list %}
+<label for="router">For which router?</label>
+<select id="router" name="router"><option value="">Every router</option>
+{% for r in routers %}{% if r.signs %}<option value="{{ r.key }}">Only {{ r.name }}</option>{% endif %}{% endfor %}</select>
+{% endif %}
+<div class="row">
+{% if card.id %}<button class="main" name="what" value="right">The card is right</button>{% endif %}
+<button name="what" value="new">New card from this</button>
+{% if card.id and card.id in cards | map(attribute="id") %}<a class="button" href="/cards/{{ card.id }}">Change the card</a>{% endif %}
+</div>
+<details><summary>Another card fits</summary>
+<label for="card">Which one?</label>
+<select id="card" name="card"><option value="">Choose…</option>{% for k in cards %}<option value="{{ k.id }}">{{ plain.title(k) }} ({{ k.id }})</option>{% endfor %}</select>
+<p class="small soft">It becomes a test. The check of the next version then fails until the cards give this answer.</p>
+<button name="what" value="other">This one fits</button></details>
+<div class="row"><button name="what" value="later">Later</button><button name="what" value="ignore">Ignore</button></div>
+</form>
+
+<div class="columns">
+{{ counts("How it ended", results, plain.RESULTS) }}
+{{ counts("What helped", helped, plain.HELPED) }}
+<div class="box"><h2>What the app tried</h2><table>
+{% for t in tried %}<tr><td>{{ plain.TRIED.get(t.what, t.what) }}: {{ plain.ENDS.get(t.end, t.end) }}</td><td class="n">{{ t.n }}</td></tr>
+{% else %}<tr><td class="soft">Nothing</td></tr>{% endfor %}
+</table></div>
+<div class="box"><h2>Routers</h2><table>
+{% for r in routers %}<tr><td>{{ r.name }}{% if r.card.id != card.id %}<br><small>gets another card: {{ r.card.title }}</small>{% endif %}<br><small class="soft">{{ r.solved }} solved</small></td><td class="n">{{ r.n }}</td></tr>{% endfor %}
+{% for m in models %}<tr><td class="soft">Model {{ m.what }}</td><td class="n">{{ m.n }}</td></tr>{% endfor %}
+</table><p class="small soft">A model is only shown from {{ few }} cases on.</p></div>
+{{ counts("When", months, none) }}
+{% if picks | rejectattr("what", "none") | list %}{{ counts("What the app on the phones suggested", picks, {none: "Nothing"}) }}{% endif %}
+</div>
+
+<form class="box" method="post" action="/situations/{{ s.key }}">
+{{ hidden() }}
+<label for="note">Your note</label><input type="text" id="note" name="note" maxlength="500" value="{{ s.note }}">
+<div class="row"><button name="what" value="note">Save the note</button></div>
+</form>
+{% endblock %}

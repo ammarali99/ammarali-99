@@ -78,7 +78,7 @@ def killed(data):
 def two_at_once(data):
     done(manager(data))
     results = [done(p) for p in [manager(data) for _ in range(4)]]
-    assert all(code == 0 for code, _ in results), results
+    assert all(code == 0 for code, _ in results), [(code, out[-400:]) for code, out in results if code]
     assert scans(data)[0] == 5, scans(data)
 
 

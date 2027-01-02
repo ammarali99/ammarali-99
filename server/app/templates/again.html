@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Not saved yet{% endblock %}
+{% block main %}
+<div class="box"><h1>Not saved yet</h1>
+<p>{% if came_back %}You're signed in again.{% else %}You signed in anew in another window after you opened that page.{% endif %} What you typed is still here, but it isn't saved.</p>
+<form method="post" action="{{ where }}">{{ hidden() }}
+{% for name, values in fields.items() %}{% for value in values %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}{% endfor %}
+<div class="row"><button class="main">Save it now</button> <a class="button" href="/">Forget it</a></div></form></div>
+{% endblock %}

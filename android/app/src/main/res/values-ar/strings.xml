@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">تطبيق الشبكة</string>
+    <string name="share_title">مشاركة التقرير</string>
+    <string name="open_again">افتح من جديد</string>
+    <string name="update">تحديث</string>
+    <string name="load_channel">تنزيل الذكاء الاصطناعي</string>
+    <string name="hand_short">يصلح عنوان الواي فاي الخاطئ</string>
+    <string name="hand_about">بعد أن تضغط «إصلاح» في التطبيق، يفتح إعدادات الواي فاي ويضغط هناك بدلاً عنك، ليعطي الراوتر هذا الهاتف عنوانه من جديد. يقرأ تطبيق الإعدادات فقط، وأثناء هذا الإصلاح فقط. ولا يخرج أي شيء منه من هذا الهاتف.</string>
+    <string name="hand_works">التطبيق يضغط هنا بدلاً عنك. لحظة من فضلك…</string>
+</resources>

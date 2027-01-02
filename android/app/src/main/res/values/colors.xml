@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Black, as the page in rust/phone.html. It has one look, by day and by night. -->
+<resources>
+    <color name="sky">#000000</color>
+    <color name="paper">#000000</color>
+    <color name="ink">#f2f4fa</color>
+</resources>

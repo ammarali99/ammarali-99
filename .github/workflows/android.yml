@@ -1,0 +1,282 @@
+name: Android
+
+on:
+  pull_request:
+    paths:
+      - "android/**"
+      - "rust/*.rs"
+      - "rust/phone.html"
+      - "rust/Cargo.*"
+      - "rust/data/**"
+      - "rust/tests/phone/**"
+      - "rust/tests/ai/tiny.litertlm"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push replaces the test run of the older one.
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/bin/cargo-ndk
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            rust/target
+          key: android-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'android/**/*.kts', 'android/gradle/**') }}
+      - name: Get the tools
+        run: |
+          {
+            rustup update stable && rustup default stable
+            rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+            [ -x ~/.cargo/bin/cargo-ndk ] || cargo install cargo-ndk --version 4.1.2 --locked
+            ls "$ANDROID_HOME/ndk" "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+            # The part of Gradle that is in this repository, as Gradle published it.
+            echo "497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7  android/gradle/wrapper/gradle-wrapper.jar" | sha256sum -c
+          } 2>&1 | tee tools.txt
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+      # Google's LiteRT-LM, for the model that a person can load. Without that library the app has no such page.
+      - name: Get the library for the model
+        run: |
+          {
+            for abi in arm64-v8a x86_64; do
+              rust/tests/phone/litert.sh $abi "$RUNNER_TEMP/litert-$abi/$abi"
+            done
+            rust/tests/phone/litert.sh linux "$RUNNER_TEMP/litert-linux"
+          } 2>&1 | tee litert.txt
+      # A tiny model that always says "B": the library, the file and our part of it fit together.
+      - name: Ask a model
+        working-directory: rust
+        run: |
+          cargo build --locked --no-default-features --bin ai1_advisor 2>&1 | tail -3
+          head -3 tests/ai/prompts.jsonl | python3 -c 'import json, sys
+          for line in sys.stdin: print(json.dumps(json.loads(line)["in"]))' > "$RUNNER_TEMP/asked.jsonl"
+          target/debug/ai1_advisor --prompt "$RUNNER_TEMP/asked.jsonl" --model tests/ai/tiny.litertlm \
+            --library "$RUNNER_TEMP/litert-linux/liblitert-lm.so" | tee "$RUNNER_TEMP/said.jsonl" | cut -c1-200
+          [ "$(grep -c '"answer":"B"' "$RUNNER_TEMP/said.jsonl")" = 3 ]
+          # With only one choice it can't say "B", as far as the library holds a model like Gemma 4 to the letters.
+          echo '{"signs":["android_happy","on_wifi"]}' | target/debug/ai1_advisor --prompt - --form words-1 \
+            --model tests/ai/tiny.litertlm --library "$RUNNER_TEMP/litert-linux/liblitert-lm.so" | grep '"answer":"A"' > /dev/null
+      - name: Build the engines
+        working-directory: rust
+        run: |
+          {
+            for abi in armeabi-v7a x86_64; do
+              cargo ndk -t $abi -P 29 -o "$RUNNER_TEMP/lib-$abi" build --locked --lib --profile phone --no-default-features --features phone
+            done
+            # Testers also see a model that isn't good enough for everybody yet.
+            cargo ndk -t arm64-v8a -P 29 -o "$RUNNER_TEMP/lib-arm64-v8a" build --locked --lib --profile phone --no-default-features --features phone,testers
+            # Only for the tests on an emulator: it knows pretend_server.py, which the emulator finds at this address.
+            A7_KEYS=$(python3 tests/phone/pretend_server.py --public)
+            export A7_KEYS A7_SERVER=http://10.0.2.2:8000
+            cargo ndk -t x86_64 -P 29 -o "$RUNNER_TEMP/lib-for-tests" build --locked --lib --profile phone --no-default-features --features phone,test-server
+          } 2>&1 | tee ../engines.txt
+      - name: Build the app
+        working-directory: android
+        run: |
+          libs=app/src/main/jniLibs
+          out=app/build/outputs/apk
+          mkdir -p "$libs" ../apk
+          # Where the key of the test builds is made.
+          export ANDROID_USER_HOME=$HOME/.android
+          {
+            cp -R "$RUNNER_TEMP"/lib-arm*/* "$RUNNER_TEMP"/litert-arm64-v8a/* "$libs"
+            ./gradlew --no-daemon --console=plain lintDebug assembleDebug
+            cp $out/debug/app-debug.apk ../apk/network-app-test.apk
+            # For the emulators, which need another processor's code. The release one is signed with the same test key.
+            rm -r "$libs" && mkdir "$libs"
+            cp -R "$RUNNER_TEMP"/lib-for-tests/* "$RUNNER_TEMP"/litert-x86_64/* "$libs"
+            ./gradlew --no-daemon --console=plain assembleDebug
+            cp $out/debug/app-debug.apk ../apk/emulator-debug.apk
+            rm -r "$libs" && mkdir "$libs"
+            cp -R "$RUNNER_TEMP"/lib-x86_64/* "$libs"
+            ./gradlew --no-daemon --console=plain assembleRelease
+            "$ANDROID_HOME"/build-tools/36.0.0/apksigner sign --ks "$ANDROID_USER_HOME/debug.keystore" --ks-pass pass:android \
+              --out ../apk/emulator-release.apk $out/release/app-release-unsigned.apk
+          } 2>&1 | tee ../app.txt
+      - name: Check the app
+        run: |
+          for apk in network-app-test emulator-release emulator-debug; do
+            echo "$apk"
+            rust/tests/phone/check_apk.sh apk/$apk.apk || touch bad
+          done 2>&1 | tee apk.txt
+          [ ! -f bad ]
+      - name: Show the results
+        if: always()
+        run: |
+          for f in tools litert engines app apk; do
+            rust/tests/phone/show.sh "build: $f" $f.txt "${{ job.status }}"
+          done
+      # The app to try on a phone. Signed with a key that is thrown away: not for customers.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: apk/network-app-test.apk
+          # As it is, not in a zip, so a phone can open it right after the download.
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulator-apps
+          path: apk/emulator-*.apk
+          retention-days: 3
+
+  # The page in Chromium: with a pretend engine, and then with the real one on a pretend phone.
+  page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          npm install --prefix "$RUNNER_TEMP/page" --ignore-scripts --no-audit --no-fund playwright@1.63.0
+          "$RUNNER_TEMP/page/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+      - run: node rust/tests/phone/page.mjs "$RUNNER_TEMP/page/node_modules" 2>&1 | tee page.txt
+      - if: success() || failure()
+        run: node rust/tests/phone/seam.mjs "$RUNNER_TEMP/page/node_modules" 2>&1 | tee seam.txt
+      - name: Show the results
+        if: always()
+        run: |
+          for f in page seam; do
+            rust/tests/phone/show.sh "$f" $f.txt "${{ job.status }}"
+          done
+
+  # The whole app on pretend phones, whose network is really broken and repaired.
+  emulator:
+    name: emulator (${{ matrix.api }}, ${{ matrix.android }}${{ matrix.only && format(', {0}', matrix.only) }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # 29 is the oldest Android the app runs on. 37 is the newest, and its emulator isn't always healthy.
+        api: [29, 34, 36, 37]
+        android: [google_apis]
+        # The restart of a router takes minutes each time, so each of the two pretend ones has a run of its own. 29 shows
+        # only one screen, and 37 is busy enough with itself.
+        only: ["", tenda, tplink]
+        exclude:
+          - api: 29
+            only: tenda
+          - api: 29
+            only: tplink
+          - api: 37
+            only: tenda
+          - api: 37
+            only: tplink
+        include:
+          # An Android as on phones in shops, for the app as people get it. The others are test builds of Android.
+          - api: 36
+            android: google_apis_playstore
+            only: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    continue-on-error: ${{ matrix.api == 37 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: emulator-apps
+          path: apk
+      - name: Let the emulator use the processor directly
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # The emulator finds this computer at the address of its router. A pretend one answers there, on a router's port.
+      - run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80
+      # Newer ones are called 37.0, or only come with 16 KB pages. Of 37 the newest is taken, such as 37.1: Google still
+      # mends that one.
+      - name: Find the system image
+        id: image
+        run: |
+          manager=$(printf '%s\n' "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)
+          "$manager" --list > all.txt 2>/dev/null || true
+          minor='(\.0)?'
+          [ ${{ matrix.api }} -lt 37 ] || minor='(\.[0-9]+)?'
+          grep -oE "system-images;android-${{ matrix.api }}$minor;${{ matrix.android }}(_ps16k)?;x86_64" all.txt |
+            LC_ALL=C sort -u -t';' -k2,2Vr -k3,3 > image.txt || true
+          cat image.txt
+          # The runner also wants the platform of the same number.
+          while IFS=';' read -r _ level target _; do
+            if grep -qE "platforms;${level//./\\.}([ |]|$)" all.txt; then
+              echo "takes $level $target"
+              echo "level=${level#android-}" >> "$GITHUB_OUTPUT"
+              echo "target=$target" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done < image.txt
+          echo "no image for ${{ matrix.api }}" | tee -a image.txt
+          exit 1
+      - name: Use the app like a person
+        id: app
+        continue-on-error: true
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with: &emulator
+          api-level: ${{ steps.image.outputs.level }}
+          target: ${{ steps.image.outputs.target }}
+          arch: x86_64
+          profile: pixel_6
+          cores: 4
+          # Android 17 takes 4 GB for itself.
+          ram-size: ${{ matrix.api == 37 && '6144M' || '4096M' }}
+          disk-size: 8G
+          # Android 17's graphics service dies of the line for gestures (see quiet_graphics in emulator.py). A phone with
+          # buttons of its own has none.
+          pre-emulator-launch-script: |
+            [ ${{ matrix.api }} -lt 37 ] || find "$HOME" -maxdepth 6 -path "*.avd/config.ini" -exec sed -i -e "/^hw.mainKeys/d" -e "\$ a hw.mainKeys=yes" {} + || true
+          # "software" is what Google suggests without a graphics card: the emulator chooses. The older name stays for the
+          # older ones, where it works.
+          emulator-options: -no-window -gpu ${{ matrix.api == 37 && 'software' || 'swiftshader_indirect' }} -no-snapshot -noaudio -no-boot-anim
+          script: bash -c "set -o pipefail; python3 -u rust/tests/phone/emulator.py apk ${{ matrix.only }} 2>&1 | tee emulator.txt"
+      # Now and then the download of the emulator is broken, or Android dies while it starts. Only then, before anything was
+      # tried, it gets a second go. A test that failed never does.
+      - name: Start the emulator once more
+        id: again
+        if: steps.app.outcome == 'failure' && hashFiles('emulator.txt') == ''
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with: *emulator
+      - if: steps.app.outcome == 'failure' && steps.again.outcome == 'skipped'
+        run: exit 1
+      - name: Show the results
+        if: always()
+        run: |
+          [ -s emulator.txt ] || echo "the emulator didn't start" > emulator.txt
+          rust/tests/phone/show.sh "API ${{ matrix.api }} ${{ matrix.only }}" emulator.txt "${{ job.status }}"
+          # If the emulator couldn't do a part of it, nobody should take that for a success. (29 never can.)
+          if [ ${{ matrix.api }} != 29 ] && grep -q '^NOT TRIED' emulator.txt; then
+            echo "::warning title=API ${{ matrix.api }} ${{ matrix.only }}: a part wasn't tried::$(grep -m 1 '^NOT TRIED' emulator.txt)"
+          fi
+      # What the person sees while the router restarts. No password is on them, see emulator.py.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && (matrix.only == 'tenda' || matrix.only == 'tplink')
+        with:
+          name: screens-${{ matrix.api }}-${{ matrix.only }}
+          path: apk/screens/*.png
+          if-no-files-found: warn
+          retention-days: 14

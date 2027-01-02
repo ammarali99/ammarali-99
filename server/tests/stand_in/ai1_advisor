@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Stands in for the real `ai1_advisor --ask -` until that is finished. For the tests only: its rule is a much simpler one.
+One JSON object comes in, {"signs", "cards": a file}, and one goes out, {"pick", "sure"}."""
+
+import json
+import sys
+
+if sys.argv[1:] != ["--ask", "-"]:
+    sys.exit("only --ask -")
+asked = json.load(sys.stdin)
+signs = set(asked["signs"])
+if {"on_wifi", "router_answers", "internet_down"} <= signs and not signs & {"told_red", "told_no_red", "told_no_light"}:
+    print(json.dumps({"pick": "ask:light", "sure": "high"}))
+else:
+    # The first card where only one thing is missing that nobody has looked at.
+    near = [card["id"] for card in json.load(open(asked["cards"], encoding="utf-8"))["cards"]
+            if card["text"] and not card["question"] and not signs & set(card["none"]) and len(set(card["all"]) - signs) == 1
+            and not any(s.startswith("told_") or ":" in s for s in set(card["all"]) - signs)]
+    print(json.dumps({"pick": f"card:{near[0]}", "sure": "medium"} if near else {"pick": None, "sure": None}))

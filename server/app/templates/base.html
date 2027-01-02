@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Cards{% endblock %} · Zajil</title>
+<link rel="stylesheet" href="/static/admin.css">
+<link rel="icon" href="/static/bird.svg">
+</head>
+<body>
+{% if signed_in %}
+<header class="top"><div>
+<img src="/static/bird.svg" alt=""><strong>Zajil's cards</strong>
+<nav>
+{% for where, name in [("/", "Situations"), ("/cards", "Cards"), ("/version", "New version"), ("/versions", "Versions")] %}
+<a href="{{ where }}"{% if path == where or (where != "/" and path.startswith(where ~ "/")) or (where == "/" and path.startswith("/situations")) %} aria-current="page"{% endif %}>{{ name }}</a>
+{% endfor %}
+</nav>
+<form method="post" action="/sign-out">{{ hidden() }}<button class="plain small">Sign out</button></form>
+</div></header>
+{% endif %}
+<main>
+{% if said %}<p class="good" role="status">{{ said }}</p>{% endif %}
+{% block main %}{% endblock %}
+</main>
+</body>
+</html>

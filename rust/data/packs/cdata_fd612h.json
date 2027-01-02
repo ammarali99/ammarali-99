@@ -1,0 +1,1 @@
+{"format":1,"routers":[{"id":"cdata_fd612h","maker":"C-Data","models":["FD612H","FD212H"],"kind":"fibre_box","lights":[{"is":"los","label":"LOS","colour":null,"bad":"stays on","means":"no light, or too weak"}],"starts_s":null,"faults":[],"sources":["https://www.manualslib.com/manual/1245804/C-Data-Fd612h.html?page=4"],"read":"2027-01-01"}]}

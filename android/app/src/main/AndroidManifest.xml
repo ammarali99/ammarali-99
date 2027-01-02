@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- To check over the Wi-Fi even when Android has moved to mobile data. -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- To look for the Wi-Fi networks around (channel advice). -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- To hear devices that announce themselves (mDNS, UPnP). -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Optional, asked only after a tap. Android wants them for the Wi-Fi's name; the position is never used. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+
+    <!-- To go on loading the AI while the person uses another app or the screen is off, with a notice that says so. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Asked once, when that begins. Without it the loading goes on too, only the notice can't be seen. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Not needed: the permissions above would otherwise ask for it. -->
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+
+    <!-- To read how the settings app names its buttons in the phone's language. -->
+    <queries>
+        <package android:name="com.android.settings" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:enableOnBackInvokedCallback="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:supportsRtl="true"
+        android:theme="@style/App">
+
+        <meta-data android:name="android.webkit.WebView.MetricsOptOut" android:value="true" />
+        <meta-data android:name="android.webkit.WebView.EnableSafeBrowsing" android:value="false" />
+
+        <!-- The page stays as it is when the phone is turned, or when its SIM card comes and goes (mcc, mnc: also with
+             airplane mode), or when its colours change. Light or dark and the letter size start it anew. -->
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="mcc|mnc|orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|touchscreen|locale|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender|assetsPaths"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Keeps the app at work while it loads its AI. -->
+        <service
+            android:name=".LoadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- The model, in a process of its own. No other app can reach it. -->
+        <service
+            android:name=".AiService"
+            android:exported="false"
+            android:process=":ai" />
+
+        <!-- Taps in the Wi-Fi settings for the person, only after a yes. Android binds it, nobody else can (see Hand.java). -->
+        <service
+            android:name=".Hand"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/hand" />
+        </service>
+    </application>
+</manifest>

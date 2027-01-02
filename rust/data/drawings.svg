@@ -1,0 +1,118 @@
+<!-- The drawings for what a person does by hand: one <symbol> for each name of a2_rules::PICTURES.
+     They are for people who don't read well. Lines only, in the colour of the words around them
+     (currentColor), 3.5 wide with round ends, and never a letter. `phone.rs::page` puts them into
+     the page. tests/phone/drawings.mjs shows all of them in one picture. -->
+<symbol id="do-plug_out" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="10" width="46" height="54" rx="9"/><circle cx="29" cy="29" r="4"/><circle cx="29" cy="45" r="4"/>
+  <path d="M77 29h13M77 45h13M90 17h12a20 20 0 0 1 0 40H90zM122 37h10c12 0 18-6 18-18V6"/>
+  <path stroke-width="4" d="M40 90h38M66 78l12 12-12 12"/>
+  <circle cx="124" cy="92" r="23"/><path d="M124 69v-5M119 64h10M112 86c2-4 9-4 9 1 0 4-5 4-5 4s6 0 6 5-8 6-11 2"/><ellipse cx="131.500" cy="91.500" rx="4" ry="8"/></g></symbol>
+<symbol id="do-plug_in" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="10" width="46" height="54" rx="9"/><circle cx="29" cy="29" r="4"/><circle cx="29" cy="45" r="4"/>
+  <path d="M60 29h13M60 45h13M73 17h12a20 20 0 0 1 0 40H73zM105 37h32c10 0 15 6 15 15v36c0 7-3 11-9 11"/>
+  <path stroke-width="4" d="M54 90H16M28 78L16 90l12 12"/>
+  <rect x="72" y="86" width="70" height="25" rx="7"/><path d="M85 86l-5-17M128 86l5-17M87 99h.01M99 99h.01M111 99h.01"/></g></symbol>
+<symbol id="do-wait" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="76" width="80" height="32" rx="8"/><path d="M20 76L13 46M72 76l7-30M24 92h.01M38 92h.01M52 92h.01"/>
+  <circle cx="120" cy="56" r="34"/><path d="M120 22v-9M112 11h16M146 31l5-5M120 29v3M147 56h-3M120 83v-3M93 56h3"/>
+  <path stroke-width="4" d="M111 49c0-13 18-12 18-1 0 8-9 11-18 21h19"/></g></symbol>
+<symbol id="do-lights" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="66" width="144" height="44" rx="11"/><path d="M24 66L14 28M136 66l10-38"/>
+  <path d="M46 28c16-22 52-22 68 0-16 22-52 22-68 0z"/><circle cx="80" cy="28" r="7"/>
+  <circle cx="35" cy="95" r="5"/><circle cx="65" cy="95" r="5"/><circle cx="95" cy="95" r="5"/><circle cx="125" cy="95" r="5"/>
+  <path d="M35 82v-5M27 86l-3-4M43 86l3-4M65 82v-5M57 86l-3-4M73 86l3-4M95 82v-5M87 86l-3-4M103 86l3-4M125 82v-5M117 86l-3-4M133 86l3-4"/></g></symbol>
+<symbol id="do-los_light" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="6" width="68" height="88" rx="10"/><path d="M28 24h28M23 70h.01M38 70h.01M42 94v6c0 9 5 13 13 13h32"/>
+  <circle cx="57" cy="70" r="9"/><path d="M57 70h.01M64 63l23-14"/>
+  <circle cx="118" cy="46" r="35"/><circle cx="118" cy="46" r="10"/><path d="M118 28v-6M118 64v6M100 46h-6M136 46h6M105 33l-4-4M131 33l4-4M105 59l-4 4M131 59l4 4"/></g></symbol>
+<symbol id="do-fibre_wire" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="6" width="64" height="50" rx="9"/><path d="M22 22h32M22 40h.01M34 40h.01M46 40h.01"/>
+  <path d="M28 56v24h20V56M33 66h10M33 80v9h10v-9"/><path stroke-width="3" d="M38 89c0 32 48 32 62 18 6-6 12-9 20-9h34"/>
+  <path d="M84 46c15-22 53-22 68 0-15 22-53 22-68 0z"/><circle cx="118" cy="46" r="8"/><path stroke-width="4" d="M90 76l56-60"/></g></symbol>
+<symbol id="do-cable_ends" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5" y="22" width="38" height="66" rx="8"/><path d="M15 36h18M15 74h.01M24 74h.01M33 74h.01"/>
+  <rect x="117" y="52" width="38" height="36" rx="8"/><path d="M125 52l-4-26M147 52l4-26M127 74h.01M136 74h.01M145 74h.01"/>
+  <path d="M43 57h14v16H43M117 57h-14v16h14M57 65c17 0 7 43 23 43s6-43 23-43"/>
+  <path stroke-width="4" d="M74 36H51M60 27l-9 9 9 9M86 36h23M100 27l9 9-9 9"/></g></symbol>
+<symbol id="do-box_power" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="36" width="42" height="54" rx="9"/><circle cx="24" cy="54" r="4"/><circle cx="24" cy="72" r="4"/>
+  <path d="M28 54h30M28 72h30M58 43h6a20 20 0 0 1 0 40h-6zM84 63c12 0 2 47 20 47h10c8 0 12-4 12-14"/>
+  <rect x="98" y="6" width="56" height="90" rx="10"/><path d="M112 82h.01M126 82h.01M140 82h.01"/>
+  <path stroke-width="4" d="M129 18l-14 22h21l-14 24"/></g></symbol>
+<symbol id="do-wifi_button" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M68 72H18c-6 0-10-4-10-10V50c0-6 4-10 10-10h124c6 0 10 4 10 10v12c0 6-4 10-10 10H94M24 40L16 10M136 40l8-30M26 56h.01M40 56h.01"/>
+  <path d="M61 18a27 27 0 0 1 38 0M69 27a16 16 0 0 1 22 0M80 34h.01"/>
+  <path d="M69 64a14 14 0 1 1 24 0"/>
+  <path d="M74 93V62a6.500 6.500 0 0 1 13 0v19a6 6 0 0 1 12 1v3a6 6 0 0 1 11 2v12c0 7-2 12-6 16M74 93l-5-6c-6-6-13 1-9 7l15 21"/></g></symbol>
+<symbol id="do-wifi_list" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M44 38V14c0-6 4-10 10-10h52c6 0 10 4 10 10v24M44 78v28c0 6 4 10 10 10h52c6 0 10-4 10-10V78"/>
+  <path d="M55 20a10 10 0 0 1 14 0M62 27h.01M80 24h24M55 93a10 10 0 0 1 14 0M62 100h.01M80 97h24"/>
+  <rect x="14" y="38" width="132" height="40" rx="11" stroke-width="4"/>
+  <path d="M26 53a20 20 0 0 1 28 0M32 60a11 11 0 0 1 16 0M40 67h.01M66 58h32M111 58l7 8 14-16"/></g></symbol>
+<symbol id="do-switch" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M46 34V14c0-6 4-10 10-10h48c6 0 10 4 10 10v20M46 76v30c0 6 4 10 10 10h16"/><path d="M62 19h36M64 13"/>
+  <path d="M84 76H45a21 21 0 0 1 0-42h70a21 21 0 0 1 8 40"/><circle cx="46" cy="55" r="11"/><path d="M67 55h17M77 48l7 7-7 7"/>
+  <path d="M97 96V60a6.500 6.500 0 0 1 13 0v22a6 6 0 0 1 12 1v3a6 6 0 0 1 11 2v12c0 7-2 12-6 16M97 96l-5-6c-6-6-13 1-9 7l13 18"/></g></symbol>
+<symbol id="do-airplane" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="44" y="4" width="72" height="112" rx="11"/>
+  <path d="M80 15c5 0 6 5 6 10v9l20 13v7l-20-6v11l6 5v6l-12-4-12 4v-6l6-5V48l-20 6v-7l20-13v-9c0-5 1-10 6-10z"/>
+  <rect x="62" y="82" width="36" height="20" rx="10"/><circle cx="72" cy="92" r="4"/></g></symbol>
+<symbol id="do-sim" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M60 30V14c0-6-4-10-10-10H16C10 4 6 8 6 14v92c0 6 4 10 10 10h34c6 0 10-4 10-10V84M25 14h16"/>
+  <path d="M60 30h78M60 84h78"/><rect x="138" y="22" width="9" height="70" rx="4.500"/>
+  <path d="M74 40h42l10 10v19c0 3-2 5-5 5H74c-3 0-5-2-5-5V45c0-3 2-5 5-5z"/><path d="M80 50h20v14H80zM90 50v14"/>
+  <path stroke-width="4" d="M76 105h56M85 96l-9 9 9 9M123 96l9 9-9 9"/></g></symbol>
+<symbol id="do-phone_restart" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="10" y="4" width="68" height="112" rx="11"/><path d="M36 14h16"/>
+  <path stroke-width="4" d="M63 49a21 21 0 1 0 3 14M66 38v13H53"/>
+  <rect x="78" y="36" width="7" height="22" rx="3"/>
+  <path d="M129 41H99a6.500 6.500 0 0 0 0 13h20a6 6 0 0 0 1 12h3a6 6 0 0 0 2 11h12c7 0 12-2 16-6M129 41l-6-5c-6-6 1-13 7-9l23 15"/></g></symbol>
+<symbol id="do-open_place" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 6h66v68H10zM43 6v68M10 40h66M4 82h78"/><circle cx="26" cy="23" r="6"/>
+  <path stroke-width="4" d="M82 102H36M48 90l-12 12 12 12"/>
+  <rect x="94" y="8" width="60" height="108" rx="10"/><path d="M117 17h14"/>
+  <path stroke-width="5" d="M108 82v-6M119 82V66M130 82V54M141 82V40"/></g></symbol>
+<symbol id="do-browser" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M44 26V14c0-6 4-10 10-10h52c6 0 10 4 10 10v12M44 98v8c0 6 4 10 10 10h52c6 0 10-4 10-10v-8"/>
+  <rect x="14" y="26" width="132" height="72" rx="8"/><path d="M14 44h132M25 35h.01M36 35h.01M50 35h84"/>
+  <circle cx="44" cy="71" r="18"/><path d="M26 71h36M44 53c-10 11-10 25 0 36 10-11 10-25 0-36M76 60h56M76 72h56M76 84h32"/></g></symbol>
+<symbol id="do-call" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M15 36l11-10c4-3 9-3 12 1l12 16c3 4 2 9-2 12l-7 6c4 12 13 21 25 26l7-7c3-3 8-4 12-1l15 12c4 3 5 8 1 12l-9 9c-4 4-10 5-16 4C41 108 16 82 10 50c-1-5 1-11 5-14z"/>
+  <path d="M84 6h60c6 0 10 4 10 10v30c0 6-4 10-10 10h-28l-16 14V56H84c-6 0-10-4-10-10V16c0-6 4-10 10-10z"/><path stroke-width="6" d="M95 31h.01M114 31h.01M133 31h.01"/></g></symbol>
+<symbol id="do-closer" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="18" y="38" width="38" height="70" rx="8"/><path d="M32 47h10M4 56h5M4 73h5M4 90h5"/>
+  <path stroke-width="4" d="M66 76h26M81 64l12 12-12 12"/>
+  <rect x="104" y="78" width="50" height="30" rx="8"/><path d="M114 78l-5-26M144 78l5-26M116 94h.01M128 94h.01"/>
+  <path d="M110 30a27 27 0 0 1 38 0M118 41a16 16 0 0 1 22 0M129 52h.01"/></g></symbol>
+<symbol id="do-adapter" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="4" y="8" width="44" height="52" rx="9"/><circle cx="26" cy="26" r="4"/><circle cx="26" cy="42" r="4"/>
+  <rect x="112" y="8" width="44" height="52" rx="9"/><circle cx="134" cy="26" r="4"/><circle cx="134" cy="42" r="4"/>
+  <path stroke-width="4" d="M60 26h38M87 15l11 11-11 11"/>
+  <rect x="58" y="74" width="44" height="36" rx="7"/><path d="M71 74V62M89 74V62M80 110v4h46M74 92h12"/><rect x="126" y="106" width="22" height="11" rx="4"/></g></symbol>
+<symbol id="do-forget" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="4" width="74" height="112" rx="11"/><path d="M37 14h16"/>
+  <path d="M20 42a14 14 0 0 1 20 0M25 48a7 7 0 0 1 10 0M30 54h.01M48 47h22M20 84a14 14 0 0 1 20 0M25 90a7 7 0 0 1 10 0M30 96h.01M48 89h22"/>
+  <path stroke-width="4" d="M72 30L18 66"/>
+  <path stroke-width="4" d="M143 45a23 23 0 1 0 3 24M146 32v15h-15"/></g></symbol>
+<symbol id="do-two_names" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="76" width="62" height="32" rx="8"/><path d="M20 76L14 50M58 76l6-26M24 92h.01M38 92h.01"/>
+  <path d="M80 26a13 13 0 0 1 0 14M89 19a26 26 0 0 1 0 28M98 12a38 38 0 0 1 0 42M116 33h38"/>
+  <path d="M82 84a13 13 0 0 1 0 14M102 91h22"/><path stroke-width="4" d="M134 91l7 7 14-16"/></g></symbol>
+<symbol id="do-two_phones" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="8" width="54" height="104" rx="10"/><path d="M26 18h14"/>
+  <rect x="100" y="8" width="54" height="104" rx="10"/><path d="M120 18h14"/>
+  <rect x="16" y="38" width="12" height="12" rx="2"/><rect x="38" y="38" width="12" height="12" rx="2"/><rect x="16" y="60" width="12" height="12" rx="2"/><path d="M38 60h.01M49 60h.01M38 71h.01M49 71h.01M44 66h.01"/>
+  <path stroke-width="4" d="M92 55H70M80 44L69 55l11 11"/>
+  <path d="M110 46v-8h8M144 46v-8h-8M110 64v8h8M144 64v8h-8M114 55h26"/></g></symbol>
+<symbol id="do-place_router" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6 76h82M16 76v14M78 76v14"/><rect x="18" y="46" width="58" height="26" rx="7"/><path d="M28 46l-5-20M66 46l5-20M31 59h.01M43 59h.01"/>
+  <path d="M34 20a19 19 0 0 1 27 0M26 11a30 30 0 0 1 43 0M47 29h.01"/>
+  <rect x="106" y="34" width="46" height="76" rx="5"/><path d="M129 34v76M123 70v6M135 70v6"/>
+  <path stroke-width="4" d="M155 28l-52 88"/></g></symbol>
+<symbol id="do-other_device" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="8" width="90" height="58" rx="7"/><path d="M36 78h30M51 66v12M43 28l18 9-18 9z"/>
+  <rect x="106" y="22" width="46" height="62" rx="7"/><path d="M124 75h10"/>
+  <rect x="54" y="92" width="48" height="24" rx="12"/><circle cx="66" cy="104" r="7"/></g></symbol>
+<symbol id="do-pay" viewBox="0 0 160 120"><g fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M14 8h62v104l-10-8-10 8-11-8-10 8-11-8-10 8zM28 28h34M28 44h34M28 60h20"/>
+  <circle cx="118" cy="60" r="31"/><path stroke-width="4" d="M103 61l11 11 20-23"/></g></symbol>

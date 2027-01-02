@@ -1,6 +1,6 @@
 [package]
 name = "network-app"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Offline network diagnostic and self-healing app"
 publish = false
@@ -15,6 +15,18 @@ default = ["window"]
 window = ["dep:rfd", "dep:tao", "dep:wry"]
 # Lets a test script click through the window. Never in what customers get.
 self-test = ["window"]
+# The app on Android: the library that the Java part in android/ loads.
+# cargo ndk ... build --lib --profile phone --no-default-features --features phone
+phone = ["dep:jni"]
+# A7 also speaks with a server on this computer, for the tests. Never in what customers get.
+test-server = []
+# For testers: also offers the models that data/models.json has for them. Never in what customers get.
+testers = []
+
+[lib]
+name = "phone"
+path = "phone.rs"
+crate-type = ["cdylib"]
 
 # What customers start. It holds all the engines.
 [[bin]]
@@ -49,6 +61,14 @@ name = "a6_cache"
 path = "a6_cache.rs"
 
 [[bin]]
+name = "a7_sync"
+path = "a7_sync.rs"
+
+[[bin]]
+name = "ai1_advisor"
+path = "ai1_advisor.rs"
+
+[[bin]]
 name = "credential_manager"
 path = "credential_manager.rs"
 
@@ -57,18 +77,33 @@ name = "manager"
 path = "manager.rs"
 
 [dependencies]
+# For talking to routers in their own way (router.rs): aes, base64, cbc, hmac, md-5,
+# rsa, sha1. Routers ask for old kinds. The app's own files are locked by fernet.
+aes = "0.8.4"
+# Signatures and checksums for A7. `ureq` brings it along anyway, with the same features.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+base64 = "0.22"
+cbc = { version = "0.1.2", features = ["alloc"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive"] }
 dns-lookup = "4.0"
-fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto"] }
+# "danger_timestamps": to read what was saved while the clock was wrong. See `unlock` in a6_cache.rs.
+fernet = { version = "0.2.2", default-features = false, features = ["rustcrypto", "fernet_danger_timestamps"] }
 getrandom = "0.3"
+# The same again, as `rsa` wants it.
+getrandom-04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+hmac = "0.12.1"
+jni = { version = "0.22", optional = true }
 mac_address = "1.2"
+md-5 = "0.11.0"
 regex = "1.13"
 rfd = { version = "0.18", default-features = false, features = ["gtk3"], optional = true }
 roxmltree = "0.21"
 rusqlite = { version = "0.44", features = ["bundled"] }
+rsa = { version = "0.10.0", default-features = false, features = ["getrandom", "hazmat", "pkcs1v15"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.11.0"
 sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
 tao = { version = "0.38", optional = true }
@@ -95,3 +130,15 @@ winresource = { version = "0.1", default-features = false }
 [profile.release]
 lto = "thin"
 strip = true
+
+# As small as it gets: people send the app to each other. Crashes must still
+# unwind, because the manager catches them.
+[profile.phone]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+# Without this the pretend routers in the tests need seconds for one login.
+[profile.dev.package.crypto-bigint]
+opt-level = 3

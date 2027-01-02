@@ -5,17 +5,23 @@
 //!
 //! All logins are encrypted together in one file. The key to it is in a second
 //! file, which on Windows is itself locked to this Windows account by Windows
-//! (DPAPI), so copying both files to another computer gives nothing. On Linux
+//! (DPAPI), so copying both files to another computer gives nothing. On a phone
+//! Android locks it (Keystore) with a key that never leaves the phone. On Linux
 //! and macOS the key file is only readable by its owner; using their key stores
 //! (Secret Service, Keychain) is still to do.
 //!
-//! VERSION: 0.2.0
+//! VERSION: 0.3.0
 //!
 //! CHANGELOG
+//! 0.4.0 -- On a phone: a login for every device, which can be known again at another address.
+//! 0.3.0 -- The file's key can be locked by something else than the computer's own
+//!          system, which is how a phone keeps the password of its router. A login can
+//!          belong to one certain router and not only to an address.
+//! 0.2.1 -- Logins saved while the clock was ahead can still be read after it's set
+//!          right.
 //! 0.2.0 -- Logins saved at the same moment are all kept, and two first starts
 //!          at once make one key.
-//! 0.1.0 -- First version. Nothing uses the logins yet: repairs on a router are
-//!          still to be built.
+//! 0.1.0 -- First version.
 
 // Other parts of the app load this file too, and none of them uses all of it.
 #![allow(dead_code)]
@@ -27,22 +33,58 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.4.0";
 
 pub const DEFAULT_FILE: &str = "credentials.vault";
 
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct Login {
     /// The device's address, such as 192.168.1.1.
     pub device: String,
     pub username: String,
     pub password: String,
+    /// Which router this is for, more exactly than its address. Only on a phone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub router: String,
+    /// What the person calls it, and how it's known again when it has another address: `upnp:` with its number or
+    /// `name:` with its own name. Only on a phone, like the next two.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub known_by: String,
+    /// The home it's in: names of devices are only certain there.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub home: String,
+    /// Any number, by which the page names this login.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// The person was told that the app then goes into this router by itself, for the backup and small repairs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_itself: bool,
 }
 
 /// So that a password never ends up in a message by accident.
 impl std::fmt::Debug for Login {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "Login({}, {}, password hidden)", self.device, self.username)
+    }
+}
+
+/// Locks the vault's own key with something that only this device has.
+pub trait KeyLock {
+    fn lock(&self, key: &[u8]) -> Result<Vec<u8>, String>;
+    fn unlock(&self, stored: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+/// What the computer's own system offers for that.
+pub struct SystemLock;
+
+impl KeyLock for SystemLock {
+    fn lock(&self, key: &[u8]) -> Result<Vec<u8>, String> {
+        system_lock::lock(key)
+    }
+    fn unlock(&self, stored: &[u8]) -> Result<Vec<u8>, String> {
+        system_lock::unlock(stored)
     }
 }
 
@@ -92,21 +134,45 @@ impl Vault {
     /// Opens the logins, or starts an empty list. One that can't be read is an
     /// error and stays as it is: it's never replaced by an empty one.
     pub fn open(file: &Path) -> Result<Vault, String> {
+        Vault::open_with(file, &SystemLock)
+    }
+
+    pub fn open_with(file: &Path, lock: &dyn KeyLock) -> Result<Vault, String> {
         let _lock = lock_files(file)?;
         let key_file = key_path(file);
         let key = if key_file.exists() {
-            String::from_utf8(system_lock::unlock(&read(&key_file)?)?).map_err(|_| "the key isn't valid".to_string())?
+            String::from_utf8(lock.unlock(&read(&key_file)?)?).map_err(|_| "the key isn't valid".to_string())?
         } else if file.exists() {
             return Err(format!("{} exists but its key {} is missing", file.display(), key_file.display()));
         } else {
             let key = Fernet::generate_key();
-            write_private(&key_file, &system_lock::lock(key.as_bytes())?)?;
+            write_private(&key_file, &lock.lock(key.as_bytes())?)?;
             key
         };
         let mut vault =
             Vault { file: file.into(), fernet: Fernet::new(&key).ok_or("the key isn't valid")?, logins: vec![] };
         vault.logins = vault.saved()?;
         Ok(vault)
+    }
+
+    /// Whether there is one, without opening it.
+    pub fn exists(file: &Path) -> bool {
+        file.exists() || key_path(file).exists()
+    }
+
+    /// Removes the logins and their key.
+    pub fn erase(file: &Path) -> Result<(), String> {
+        let _lock = lock_files(file)?;
+        // The key first: without it the rest says nothing any more.
+        for path in [key_path(file), file.to_path_buf()] {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("could not remove {}: {e}", path.display()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// The logins in the file now.
@@ -116,7 +182,12 @@ impl Vault {
             return Ok(vec![]);
         }
         let token = String::from_utf8(read(file)?).unwrap_or_default();
-        let plain = self.fernet.decrypt(&token).map_err(|_| format!("{} can't be decrypted", file.display()))?;
+        // The library refuses what is from the future. A clock can be wrong.
+        let any_time = u64::MAX / 2;
+        let plain = self
+            .fernet
+            .decrypt_at_time(&token, None, any_time)
+            .map_err(|_| format!("{} can't be decrypted", file.display()))?;
         serde_json::from_slice(&plain).map_err(|e| format!("{} isn't valid: {e}", file.display()))
     }
 
@@ -149,6 +220,31 @@ impl Vault {
         self.change(|logins| {
             logins.retain(|l| l.device != login.device);
             logins.push(login);
+        })
+    }
+
+    pub fn all(&self) -> &[Login] {
+        &self.logins
+    }
+
+    /// Changes the list in one step. What `change` returns is returned.
+    pub fn edit<T>(&mut self, change: impl FnOnce(&mut Vec<Login>) -> T) -> Result<T, String> {
+        self.change(change)
+    }
+
+    /// The login of a router. `is_its` knows its name in `Login::router`.
+    pub fn of_router(&self, is_its: impl Fn(&str) -> bool) -> Option<&Login> {
+        self.logins.iter().find(|l| !l.router.is_empty() && is_its(&l.router))
+    }
+
+    /// Puts this login in the place of what is saved for that router, or nothing.
+    pub fn set_router(&mut self, is_its: impl Fn(&str) -> bool, login: Option<Login>) -> Result<(), String> {
+        if login.as_ref().is_some_and(|l| l.router.is_empty() || l.password.is_empty()) {
+            return Err("a router and a password are needed".into());
+        }
+        self.change(|logins| {
+            logins.retain(|l| l.router.is_empty() || !is_its(&l.router));
+            logins.extend(login);
         })
     }
 
@@ -252,7 +348,7 @@ fn run(args: &Args) -> Result<(), String> {
         let mut password = String::new();
         std::io::stdin().read_line(&mut password).map_err(|e| e.to_string())?;
         let password = password.trim_end_matches(['\r', '\n']).to_string();
-        vault.set(Login { device: device.clone(), username: args.username.clone(), password })?;
+        vault.set(Login { device: device.clone(), username: args.username.clone(), password, ..Login::default() })?;
         println!("Saved the login for {device}.");
     }
     if let Some(device) = &args.remove {
@@ -276,12 +372,67 @@ fn main() -> ExitCode {
     }
 }
 
+/// For the tests: every shape in which a password could have got out.
+#[cfg(test)]
+pub mod search {
+    use base64::prelude::{BASE64_STANDARD, BASE64_STANDARD_NO_PAD, BASE64_URL_SAFE_NO_PAD, Engine};
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The password itself, and what routers are sent instead of it.
+    pub fn shapes(name: &str, password: &str) -> Vec<String> {
+        use md5::Digest;
+        use sha2::Digest as _;
+        let mut all = vec![];
+        for text in [password.to_string(), format!("{name}{password}"), format!("{name}:{password}")] {
+            all.push(hex(&md5::Md5::digest(&text)));
+            all.push(hex(&sha2::Sha256::digest(&text)));
+            all.extend([BASE64_STANDARD, BASE64_STANDARD_NO_PAD].map(|b| b.encode(&text)));
+            all.push(BASE64_URL_SAFE_NO_PAD.encode(&text));
+            all.push(text.bytes().map(|b| format!("{b:02x}")).collect());
+            all.push(text);
+        }
+        all
+    }
+
+    /// Fails if any of them is in there.
+    pub fn is_clean(what: &str, text: &[u8], shapes: &[String]) {
+        let text = String::from_utf8_lossy(text).to_lowercase();
+        for shape in shapes {
+            assert!(!text.contains(&shape.to_lowercase()), "{what} has {shape}");
+        }
+    }
+
+    /// The same for each file in a folder, and what's below it.
+    pub fn folder_is_clean(folder: &std::path::Path, shapes: &[String]) {
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_dir() {
+                folder_is_clean(&path, shapes);
+            } else {
+                is_clean(&path.display().to_string(), &std::fs::read(&path).unwrap(), shapes);
+            }
+        }
+    }
+
+    #[test]
+    fn finds_what_it_looks_for() {
+        let shapes = shapes("admin", "Zq7!geheim");
+        for text in ["xZq7!geheimx", "WnE3IWdlaGVpbQ==", "YWRtaW46WnE3IWdlaGVpbQ", &shapes[0].to_uppercase()] {
+            assert!(std::panic::catch_unwind(|| is_clean("a test", text.as_bytes(), &shapes)).is_err(), "{text}");
+        }
+        is_clean("a test", b"Zq7", &shapes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn login(device: &str, password: &str) -> Login {
-        Login { device: device.into(), username: "admin".into(), password: password.into() }
+        Login { device: device.into(), username: "admin".into(), password: password.into(), ..Login::default() }
     }
 
     #[test]
@@ -322,6 +473,19 @@ mod tests {
         assert!(Fernet::new(&String::from_utf8_lossy(&std::fs::read(key_path(&file)).unwrap())).is_none());
         std::fs::remove_file(key_path(&file)).unwrap();
         assert!(Vault::open(&file).is_err_and(|e| e.contains("missing")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn logins_saved_with_a_fast_clock_stay_readable() {
+        let dir = folder("clock");
+        let file = dir.join(DEFAULT_FILE);
+        let mut vault = Vault::open(&file).unwrap();
+        vault.set(login("192.168.1.1", "x")).unwrap();
+        let later = chrono::Utc::now().timestamp() as u64 + 7200;
+        let token = vault.fernet.encrypt_at_time(&serde_json::to_vec(&vault.logins).unwrap(), later);
+        std::fs::write(&file, token).unwrap();
+        assert_eq!(Vault::open(&file).unwrap().get("192.168.1.1").unwrap().password, "x");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -410,5 +574,63 @@ mod tests {
             std::fs::remove_dir_all(dir).unwrap();
             assert_eq!(after, Ok(()), "round {round}: the logins can never be read again");
         }
+    }
+    /// Android's key store, which can lose its key.
+    struct Pretend(std::cell::Cell<u8>);
+
+    impl KeyLock for Pretend {
+        fn lock(&self, key: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(key.iter().map(|b| b ^ self.0.get()).collect())
+        }
+        fn unlock(&self, stored: &[u8]) -> Result<Vec<u8>, String> {
+            if self.0.get() == 0 { Err("Android has no such key".into()) } else { self.lock(stored) }
+        }
+    }
+
+    #[test]
+    fn a_router_has_one_login_and_another_lock() {
+        let dir = folder("router");
+        let file = dir.join(DEFAULT_FILE);
+        let lock = Pretend(0x5A.into());
+        let of = |router: &str, password: &str| Login { router: router.into(), ..login("192.168.1.1", password) };
+        assert!(!Vault::exists(&file) && Vault::erase(&file).is_ok());
+        let mut vault = Vault::open_with(&file, &lock).unwrap();
+        vault.set_router(|r| r == "home", Some(of("home", "one"))).unwrap();
+        vault.set_router(|r| r == "work", Some(of("work", "two"))).unwrap();
+        vault.set_router(|r| r == "home", Some(of("home", "three"))).unwrap();
+        for bad in [of("", "x"), of("home", "")] {
+            assert!(vault.set_router(|_| true, Some(bad)).is_err());
+        }
+        let vault = Vault::open_with(&file, &lock).unwrap();
+        let password = |router: &str| vault.of_router(|r| r == router).map(|l| l.password.clone());
+        assert_eq!(
+            [password("home"), password("work"), password("")],
+            [Some("three".into()), Some("two".into()), None]
+        );
+        assert_eq!(vault.list().count(), 2, "two routers can have the same address");
+
+        // The key is really locked, and the file is of no use without it.
+        let key = std::fs::read(key_path(&file)).unwrap();
+        assert!(Fernet::new(&String::from_utf8_lossy(&key)).is_none());
+        assert!(Vault::open(&file).is_err());
+        lock.0.set(0);
+        assert!(Vault::open_with(&file, &lock).is_err());
+        assert!(Vault::exists(&file), "the owner of the vault decides what happens then");
+        Vault::erase(&file).unwrap();
+        lock.0.set(7);
+        assert_eq!(Vault::open_with(&file, &lock).unwrap().list().count(), 0);
+        let mut vault = Vault::open_with(&file, &lock).unwrap();
+        vault.set_router(|_| true, Some(of("home", "four"))).unwrap();
+        vault.set_router(|r| r == "home", None).unwrap();
+        assert_eq!(Vault::open_with(&file, &lock).unwrap().list().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What a computer saved before there were routers, and what an older app reads.
+    #[test]
+    fn a_login_without_a_router_looks_as_before() {
+        let old = r#"[{"device":"192.168.1.1","username":"admin","password":"x"}]"#;
+        let logins: Vec<Login> = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&logins).unwrap(), old);
     }
 }

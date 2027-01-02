@@ -1,0 +1,111 @@
+name: Server
+
+on:
+  pull_request:
+    paths:
+      - "server/**"
+      # The programs that check cards and cases, and the engine for the circle.
+      - "rust/*.rs"
+      - "rust/Cargo.*"
+      - "rust/data/**"
+      - "rust/tests/phone/cases_signs.json"
+      - "rust/tests/phone/bridge.rs"
+      - ".github/workflows/server.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# This way a failure in the middle of a pipe counts too.
+defaults:
+  run:
+    shell: bash
+
+# A newer push replaces the test run of the older one.
+concurrency:
+  group: server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        env:
+          POSTGRES_USER: tester
+          POSTGRES_PASSWORD: only-for-this-test
+        ports: ["127.0.0.1:5432:5432"]
+        options: --health-cmd "pg_isready -U tester" --health-interval 5s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql://tester:only-for-this-test@127.0.0.1:5432/postgres
+      A2_RULES: ${{ github.workspace }}/rust/target/debug/a2_rules
+      A7_SYNC: ${{ github.workspace }}/rust/target/debug/a7_sync
+      AI1_ADVISOR: ${{ github.workspace }}/rust/target/debug/ai1_advisor
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - run: rustup update stable && rustup default stable
+      - run: |
+          pip install --require-hashes --only-binary :all: -r server/requirements-test.txt
+      - name: Chromium
+        run: |
+          npm install --prefix "$RUNNER_TEMP/page" --ignore-scripts --no-audit --no-fund playwright@1.63.0
+          "$RUNNER_TEMP/page/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+          echo "PLAYWRIGHT=$RUNNER_TEMP/page/node_modules" >> "$GITHUB_ENV"
+      - name: Our own programs
+        working-directory: rust
+        run: cargo build --locked --no-default-features --bin a2_rules --bin a7_sync --bin ai1_advisor
+      - name: Test
+        working-directory: server
+        run: |
+          python -m pytest -q | tee pytest.txt
+          grep -q "Checked with the real a2_rules and a7_sync" pytest.txt
+      - name: The whole circle, with the app's own engine
+        working-directory: server
+        run: python tests/circle.py --phone real
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build it, start it, and ask it something
+        working-directory: server
+        run: |
+          python3 - <<'END'
+          from app.security import hash_password
+          print("DOMAIN=localhost\nADMIN_NAME=owner\nDB_PASSWORD=only-for-this-test\nCARDS_KEYS=" + "ab" * 32 + "\nADMIN_HASH=" + hash_password("only for this test"),
+                file=open(".env", "w"))
+          END
+          docker compose build
+          docker compose up -d --wait --wait-timeout 180 || { docker compose logs; exit 1; }
+          curl -sk --retry 10 --retry-delay 3 --retry-all-errors https://localhost/health | grep '"ok":true'
+          curl -sk -o /dev/null -w '%{http_code}\n' "https://localhost/v1/cards?have=99999" | grep 204
+          docker compose exec -T backup sh /backup.sh now
+          docker compose exec -T presort test -x /usr/local/bin/ai1_advisor
+          # Nobody's address in any log.
+          address=$(docker network inspect zajil-server_outside -f '{{(index .IPAM.Config 0).Gateway}}')
+          if docker compose logs caddy app | grep -F "$address"; then exit 1; fi
+          docker compose down -v
+
+  packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - run: pip install pip-audit==2.10.1
+      - run: pip-audit --require-hashes --disable-pip -r server/requirements.txt
+      - run: pip-audit --require-hashes --disable-pip -r server/requirements-test.txt

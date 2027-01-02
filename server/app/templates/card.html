@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% macro choose(name, label, words, names, now, empty=true) %}
+<div><label for="{{ name }}">{{ label }}</label><select id="{{ name }}" name="{{ name }}">
+{% if empty %}<option value="">{{ names.get(none, "–") }}</option>{% endif %}
+{% for w in words %}<option value="{{ w }}"{% if w == now %} selected{% endif %}>{{ names.get(w, w) }}</option>{% endfor %}
+</select></div>
+{% endmacro %}
+{% macro both(name, label, value, big=true) %}
+<div class="columns">
+{% for lang, language in [("en", "English"), ("ar", "Arabic")] %}
+<div><label for="{{ name }} {{ lang }}">{{ label }}, {{ language }}</label>
+{% if big %}<textarea id="{{ name }} {{ lang }}" name="{{ name }} {{ lang }}" lang="{{ lang }}"{% if lang == "ar" %} dir="rtl"{% endif %} rows="2">{{ value[lang] }}</textarea>
+{% else %}<input type="text" id="{{ name }} {{ lang }}" name="{{ name }} {{ lang }}" lang="{{ lang }}"{% if lang == "ar" %} dir="rtl"{% endif %} value="{{ value[lang] }}">{% endif %}</div>
+{% endfor %}
+</div>
+{% endmacro %}
+{% macro sign_row(sign) %}
+<fieldset class="sign"><legend>{% if sign.startswith("problem:") %}Problem: {% elif sign.startswith("note:") %}Note: {% endif %}{{ sign | sign_words }} <span class="id">{{ sign }}</span></legend>
+<div class="role">{% for value, name in [("", "–"), ("all", "must be there"), ("any", "one of these"), ("none", "must not be there")] %}
+<label><input type="radio" name="sign {{ sign }}" value="{{ value }}"{% if role.get(sign, "") == value %} checked{% endif %}><span>{{ name }}</span></label>
+{% endfor %}</div></fieldset>
+{% endmacro %}
+{% block main %}
+<p><a href="/cards">All cards</a></p>
+<h1>{% if new %}New card{% else %}{{ title }}{% endif %}</h1>
+{% if problem %}<p class="bad" role="alert">{{ problem }}{% if other %} <a href="/cards/{{ card.id }}" target="_blank">See the other one</a>{% endif %}</p>{% endif %}
+<form method="post" action="{% if new %}/cards/new{% else %}/cards/{{ card.id }}{% endif %}">
+{{ hidden() }}
+<input type="hidden" name="seen" value="{{ seen }}"><input type="hidden" name="seen_place" value="{{ seen_place }}"><input type="hidden" name="before" value="{{ before }}">
+{% if new %}
+<input type="hidden" name="situation" value="{{ situation }}"><input type="hidden" name="router" value="{{ router }}">
+<div class="box">
+<label for="id">Short name</label><input type="text" id="id" name="id" value="{{ card.id }}" pattern="[a-z_]{1,40}" maxlength="40" autocapitalize="none" required>
+<p class="small soft">Small letters and _ only, for example <span class="id">subscription</span>. It can't be changed later.{% if situation %} These signs also become a test that expects this card.{% endif %}</p>
+</div>
+{% else %}<p class="id">{{ card.id }}</p>{% endif %}
+
+<div class="box"><h2>What the person reads</h2>
+<p class="small soft">Leave everything here empty to use the app's own words for the problem. No links and no phone numbers.</p>
+{% set empty = {"en": "", "ar": ""} %}
+{{ both("title", "Title", card.text.title if card.text else empty, false) }}
+{{ both("meaning", "Meaning", card.text.meaning if card.text else empty) }}
+{% set steps = card.text.steps if card.text else [] %}
+{% macro step(i, value) %}{{ both("step " ~ i, "Step " ~ i, value) }}{{ choose("step " ~ i ~ " picture", "Drawing of step " ~ i, words.pictures, plain.PICTURES, value.picture | default(none)) }}{% endmacro %}
+{% for value in steps %}{{ step(loop.index, value) }}{% endfor %}
+{% if steps | length < steps_most %}<details><summary>Add a step</summary>
+{% for i in range(steps | length + 1, steps_most + 1) %}{{ step(i, empty) }}{% endfor %}</details>{% endif %}
+</div>
+
+<div class="box"><h2>When it's shown</h2>
+<p class="small soft">All of “must be there”, at least one of “one of these”, and none of “must not be there”.</p>
+{% for sign in role %}{{ sign_row(sign) }}{% else %}<p>No signs chosen yet.</p>{% endfor %}
+{% for name, signs in groups %}<details><summary>{{ name }}</summary>{% for sign in signs %}{{ sign_row(sign) }}{% endfor %}</details>{% endfor %}
+</div>
+
+<div class="box"><h2>What it says and offers</h2>
+<div class="columns">
+{{ choose("who", "Who is to blame", words.who, plain.WHO, card.who) }}
+{{ choose("sure", "How sure", words.sure, plain.SURE, card.sure, false) }}
+{{ choose("place_", "Where the wire is cut in the picture", words.places, plain.PLACES, card.place) }}
+{{ choose("severity", "How serious", plain.SEVERITY, plain.SEVERITY, card.severity, false) }}
+{{ choose("question", "Question to the person", words.questions, plain.QUESTIONS, card.question) }}
+{{ choose("tell", "A ready message for", words.tell, plain.TELL, card.tell) }}
+</div>
+<label class="tick"><input type="checkbox" name="button" value="yes"{% if card.button %} checked{% endif %}> A button to the right screen in the phone's settings</label>
+<label class="tick"><input type="checkbox" name="restart" value="yes"{% if card.restart is defined and card.restart %} checked{% endif %}> May offer to restart the router</label>
+<details><summary>The problem it belongs to ({{ card.finding | length }})</summary>
+<p class="small soft">The first one that was found counts. The buttons need it.</p>
+{% for p in words.problems %}<label class="tick"><input type="checkbox" name="finding" value="{{ p }}"{% if p in card.finding %} checked{% endif %}><span>{{ ("problem:" ~ p) | sign_words }} <span class="id">{{ p }}</span></span></label>{% endfor %}</details>
+<details><summary>Signs that the person gets to see ({{ card.show | length }})</summary>
+{% for s in words.signs %}<label class="tick"><input type="checkbox" name="show" value="{{ s }}"{% if s in card.show %} checked{% endif %}><span>{{ s | sign_words }}</span></label>{% endfor %}</details>
+</div>
+
+<div class="box"><label for="place">Place in the list, 1 to {{ of }}</label><input type="number" id="place" name="place" min="1" max="{{ of }}" value="{{ place }}" required>
+<p class="small soft">The first card whose signs fit is shown. A special card has to stand above a general one.</p></div>
+<div class="row save"><button class="main" name="what" value="save">{{ "Add this card" if new else "Save" }}</button> <a class="button" href="/cards">Cancel</a></div>
+</form>
+{% if not new %}
+<form class="box" method="post" action="/cards/{{ card.id }}">{{ hidden() }}<h2>Remove this card</h2><p class="small soft">Only from the draft. Published versions stay as they are.</p>
+<label class="tick"><input type="checkbox" required> Yes, remove it</label>
+<button class="danger" name="what" value="remove">Remove</button></form>
+{% endif %}
+{% endblock %}

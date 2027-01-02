@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Version {{ r.version }}{% endblock %}
+{% block main %}
+<p><a href="/versions">All versions</a></p>
+<h1>Version {{ r.version }}</h1>
+<p>{{ r.why }}</p>
+{% if r.state == "ready" %}
+{% if late %}<p class="bad">A newer version is out already. Phones only go up, so this one can't be published any more. What you changed is still in your draft: <a href="/version">make a new version</a> from it.</p>{% else %}
+<ol class="steps">
+<li class="box done"><h2>Checked</h2><p>{{ r.checked.cards }} cards, {{ r.checked.tests }} tests, all fine.</p></li>
+<li class="box{% if r.signed %} done{% endif %}"><h2>Sign it on your own computer</h2>
+<p>Download the file, open <b>sign.html</b> on your computer, and sign it with your key. Then come back.</p>
+<a class="button{% if not r.signed %} main{% endif %}" href="/versions/{{ r.version }}/cards.json">Download cards-{{ r.version }}.json</a></li>
+<li class="box{% if r.signed %} done{% endif %}"><h2>Upload the signed file</h2>
+{% if r.signed %}<p>The signature is right.</p>{% endif %}
+<form method="post" action="/versions/{{ r.version }}/signed" enctype="multipart/form-data">{{ hidden() }}
+<label for="file">cards-{{ r.version }}.signed.json</label><input type="file" id="file" name="file" accept=".json,application/json" required>
+<div class="row"><button>Upload</button></div></form></li>
+<li class="box"><h2>Publish</h2>
+{% if r.signed %}<form method="post" action="/versions/{{ r.version }}/publish">{{ hidden() }}<p>From then on every phone that asks gets it, within an hour of use.</p><button class="main">Publish version {{ r.version }}</button></form>
+{% else %}<p class="soft">When the signature is here.</p>{% endif %}</li>
+</ol>{% endif %}
+{% else %}
+<p>{% if r.state == "stopped" %}<span class="chip bad">stopped</span>{% else %}<span class="chip good">{{ "handed out now" if r.version == used else "published" }}</span>{% endif %} since {{ r.published_at.strftime("%d.%m.%Y %H:%M") }} (UTC)</p>
+<div class="box"><h2>Go back to these cards</h2><p>They come into your draft and get a new number, because phones only go up. Then sign and publish as always.</p>
+<form method="post" action="/versions/{{ r.version }}/back">{{ hidden() }}
+{% if lost %}<label class="tick"><input type="checkbox" name="sure" value="yes" required> Yes. {{ lost }} changed {{ "card" if lost == 1 else "cards" }} in my draft may be lost.</label>{% endif %}
+<button>Go back to these cards</button></form></div>
+{% if r.state == "published" %}<div class="box"><h2>Stop handing out</h2><p>Phones that haven't fetched it won't get it. Phones that have it keep it: to change those too, go back to an earlier version.</p>
+<form method="post" action="/versions/{{ r.version }}/stop">{{ hidden() }}<button class="danger">Stop handing out version {{ r.version }}</button></form></div>{% endif %}
+<p><a class="button" href="/versions/{{ r.version }}/cards.json">Download cards.json</a></p>
+{% endif %}
+<details><summary>The {{ titles | length }} cards in it</summary><ol>{% for t in titles %}<li>{{ t }}</li>{% endfor %}</ol></details>
+{% endblock %}

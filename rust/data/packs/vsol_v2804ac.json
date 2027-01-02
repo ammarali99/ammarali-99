@@ -1,0 +1,1 @@
+{"format":1,"routers":[{"id":"vsol_v2804ac","maker":"VSOL","models":["V2804AC"],"kind":"fibre_box","lights":[{"is":"power","label":"PWR","colour":null},{"is":"pon","label":"PON","colour":null},{"is":"los","label":"LOS","colour":null}],"starts_s":null,"faults":[],"sources":["https://powerhouseexpress.com.pk/cdn/shop/files/vsol-v2804ac-wifi-5-ont-router.pdf"],"read":"2027-01-01"}]}
