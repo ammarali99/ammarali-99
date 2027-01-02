@@ -454,9 +454,9 @@ const WORDS = {
     goal_title: "What do you want to fix?", goal_home: "Home internet", goal_home_text: "The Wi-Fi from your router", goal_mobile: "Mobile data", goal_mobile_text: "The internet from your SIM card", goal_other: "Check something else",
     why_so: "How the app knows", change_answer: "Change my answer", look_itself: "Let the app look by itself",
     message: "Message for the company", message_text: "Read it first. It has no address and no password in it.",
-    will_restart: "The app signs in to your router and restarts it once. It asks you first.",
+    will_router: "The app signs in to your router and changes this one setting. You can put it back in History.", will_restart: "The app signs in to your router and restarts it once. It asks you first.",
     rs_what: "For this, the app signs in to your router.", rs_password: "Password of the router's settings page", rs_help: "Look at the sticker under the router. It can be different from the Wi-Fi password.",
-    show: "Show", hide: "Hide", rs_name: "User name (usually admin)", rs_remember: "Remember it on this phone", rs_safe: "The app sends it only to your router. Like on the router's own page, someone else on this Wi-Fi might be able to read it.", rs_wifi: "Do this only on a Wi-Fi that has a password.", rs_unknown: "I don't know the password",
+    show: "Show", hide: "Hide", rs_name: "User name (usually admin)", rs_remember: "Remember it on this phone", rs_small: "Then the app also repairs small things in the router by itself. History shows each of them.", rs_safe: "The app sends it only to your router. Like on the router's own page, someone else on this Wi-Fi might be able to read it.", rs_wifi: "Do this only on a Wi-Fi that has a password.", rs_unknown: "I don't know the password",
     rs_saved: "The router's password is saved on this phone.", rs_forget: "Forget the password", rs_forgotten: "The password was deleted.", rs_can: "The app can restart this router.", rs_retype: "Type it again", so_far: "so far", open_wifi: "Open Wi-Fi settings", rs_check: "Show the router check",
     trouble: "Something went wrong", menu: "Main menu",
   },
@@ -536,9 +536,9 @@ const WORDS = {
     goal_title: "ماذا تريد أن تصلح؟", goal_home: "إنترنت البيت", goal_home_text: "الواي فاي من الراوتر", goal_mobile: "بيانات الموبايل", goal_mobile_text: "الإنترنت من الشريحة", goal_other: "افحص شيئاً آخر",
     why_so: "كيف عرف التطبيق ذلك", change_answer: "تغيير إجابتي", look_itself: "اسمح للتطبيق أن ينظر بنفسه",
     message: "رسالة إلى الشركة", message_text: "اقرأها أولاً. لا يوجد فيها عنوان ولا كلمة مرور.",
-    will_restart: "يدخل التطبيق إلى الراوتر ويعيد تشغيله مرة واحدة. ويسألك أولاً.",
+    will_router: "يدخل التطبيق إلى الراوتر ويغيّر هذا الإعداد وحده. يمكنك إعادته كما كان من السجل.", will_restart: "يدخل التطبيق إلى الراوتر ويعيد تشغيله مرة واحدة. ويسألك أولاً.",
     rs_what: "لهذا يدخل التطبيق إلى الراوتر.", rs_password: "كلمة مرور صفحة إعدادات الراوتر", rs_help: "انظر إلى الملصق أسفل الراوتر. قد تختلف عن كلمة مرور الواي فاي.",
-    show: "إظهار", hide: "إخفاء", rs_name: "اسم المستخدم (غالباً admin)", rs_remember: "احفظها في هذا الهاتف", rs_safe: "لا يرسلها التطبيق إلا إلى الراوتر. وكما في صفحة الراوتر نفسها، قد يتمكن شخص آخر على هذه الشبكة من قراءتها.", rs_wifi: "افعل ذلك فقط على شبكة واي فاي لها كلمة مرور.", rs_unknown: "لا أعرف كلمة المرور",
+    show: "إظهار", hide: "إخفاء", rs_name: "اسم المستخدم (غالباً admin)", rs_remember: "احفظها في هذا الهاتف", rs_small: "عندها يصلح التطبيق أيضاً الأمور الصغيرة في الراوتر بنفسه، ويعرض السجل كل واحد منها.", rs_safe: "لا يرسلها التطبيق إلا إلى الراوتر. وكما في صفحة الراوتر نفسها، قد يتمكن شخص آخر على هذه الشبكة من قراءتها.", rs_wifi: "افعل ذلك فقط على شبكة واي فاي لها كلمة مرور.", rs_unknown: "لا أعرف كلمة المرور",
     rs_saved: "كلمة مرور الراوتر محفوظة في هذا الهاتف.", rs_forget: "احذف كلمة المرور", rs_forgotten: "حُذفت كلمة المرور.", rs_can: "يستطيع التطبيق إعادة تشغيل هذا الراوتر.", rs_retype: "اكتبها مرة أخرى", so_far: "حتى الآن", open_wifi: "افتح إعدادات الواي فاي", rs_check: "أظهر فحص الراوتر",
     trouble: "حدث خطأ ما", menu: "القائمة الرئيسية",
   },
@@ -1751,14 +1751,16 @@ function notes() {
 const heading = (text) => el("h1", { class: typeof text === "string" && text.length > 28 ? "s" : "" }, typeof text === "string" ? text.replaceAll("Wi-Fi", "Wi\u2060-\u2060Fi") : text);
 const para = (text, cls = "") => text && el("p", { class: cls }, text);
 
-/** After these ends of a restart the app can't do it, so only the hand is left. */
-const BY_HAND = ["still_on", "not_understood", "refused"];
+/** After these ends of a repair in the router the app can't do it, so only the hand is left. */
+const BY_HAND = ["still_on", "not_understood", "refused", "not_possible"];
+/** "restart" restarts the router, "router" changes one setting in it. Both sign in. */
+const inRouter = (kind) => kind === "restart" || kind === "router";
 /** Why the app won't restart the router now. */
 const blocked = (p) => p.restart && p.restart.blocked && para(say(p.restart.blocked.text), "soft");
 /** The one button of a problem. A repair that didn't help makes way for the steps, except where it's offered `again`. */
 function action(p, again = false) {
   const status = p.result && p.result.status, button = p.button === undefined ? (p.can_fix ? { kind: "repair", label: null } : null) : p.button;
-  const useless = button && p.steps.length > 0 && (button.kind === "restart" ? BY_HAND.includes(p.result && p.result.technical) : !again && button.kind === "repair" && ["no-help", "failed", "rolled-back"].includes(status));
+  const useless = button && p.steps.length > 0 && (inRouter(button.kind) ? BY_HAND.includes(p.result && p.result.technical) : !again && button.kind === "repair" && ["no-help", "failed", "rolled-back"].includes(status));
   if (button && !p.solved && status !== "manual" && !useless) {
     return { label: status === "stopped" ? t("anyway") : say(button.label) || t("fix"), kind: button.kind, icon: button.kind === "visit" ? "i-out" : null, click: () => fix(p) };
   }
@@ -1844,7 +1846,7 @@ const messageButton = (p, label = "message") => messageOf(p) && second(t(label),
 function verdictPanel(p, text) {
   const v = p.verdict, q = v.question, a = action(p), any = v.signs.length > 0, button = a && a.kind !== "guide" && actionButton(p);
   const back = v.answered && v.answered !== "goal" && link(t("change_answer"), () => tell(v.answered, null));
-  const restarts = button && a.kind === "restart", guide = () => go("guide", { id: p.finding_id, i: 0 });
+  const restarts = button && inRouter(a.kind), guide = () => go("guide", { id: p.finding_id, i: 0 });
   if (state.run && state.run.can && !v.question) { // All the ways to fix it stand behind "Fix".
     return [blame(p), para(text), runPanel(p), nextStep(p) && nextStep(p).kind !== "end" && advice(p), nextLine(p), any && fold(t("why_so"), "why", signs(p)), back];
   }
@@ -1910,7 +1912,7 @@ function outcomePanel() {
     outcome = null;
     return panel();
   }
-  if (p.restart || p.button && p.button.kind === "restart") {
+  if (p.restart || p.button && inRouter(p.button.kind)) {
     return restartOutcome(p, done);
   }
   const a = action(p, true), title = { "not-yet": "not_yet", manual: "nothing_changed", "needs-admin": "nothing_changed", "not-fixable": "nothing_changed", unconfirmed: "solved_list" }[outcome.status] || "no_luck";
@@ -1922,7 +1924,7 @@ function outcomePanel() {
 
 /** The router wasn't restarted, or nobody knows whether it helped. The steps come first, except where one thing is missing. */
 function restartOutcome(p, done) {
-  const why = p.result.technical, a = action(p, true), can = a && a.kind === "restart" && a, unsure = outcome.status === "unconfirmed";
+  const why = p.result.technical, a = action(p, true), can = a && inRouter(a.kind) && a, unsure = outcome.status === "unconfirmed";
   const guide = p.steps.length > 0 && { label: t("guide"), click: () => go("guide", { id: p.finding_id, i: 0 }), k: "guide" }, again = { label: t("again"), click: check, k: "check" };
   const [first, next] = why === "wrong_password" && can ? [{ label: t("rs_retype"), click: can.click, k: "retype" }, guide]
     : why === "other_network" ? [{ label: t("open_wifi"), click: () => send({ do: "open", what: "wifi" }), icon: "i-out", k: "wifi" }, again]
@@ -1971,7 +1973,7 @@ const PAGES = {
     return [topbar(), inner(value && route(stops(path)), heading(say(p.title)), blame(p), result && el("div", { class: "note" }, sign(p.solved ? "good" : "weak"), el("div", {}, el("p", {}, result))),
       el("h2", { class: "group" }, t("means")), para(say(p.meaning)),
       p.verdict && p.verdict.signs.length > 0 && el("h2", { class: "group" }, t("why_so")), p.verdict && p.verdict.signs.length > 0 && signs(p),
-      !p.solved && a && el("h2", { class: "group" }, t("will")), !p.solved && a && para(t({ visit: "will_visit", repair: "will_repair", restart: "will_restart", guide: "will_guide" }[a.kind])), !p.solved && blocked(p),
+      !p.solved && a && el("h2", { class: "group" }, t("will")), !p.solved && a && para(t({ visit: "will_visit", repair: "will_repair", restart: "will_restart", router: "will_router", guide: "will_guide" }[a.kind])), !p.solved && blocked(p),
       !p.solved && a && a.kind !== "guide" && el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("promise"))),
       !p.solved && actionButton(p),
       !p.solved && a && a.kind !== "guide" && p.steps.length > 0 && second(t("guide"), () => go("guide", { id, i: 0 })), messageButton(p),
@@ -2185,7 +2187,7 @@ function peek(on) {
 }
 document.addEventListener("visibilitychange", () => document.hidden && peek(false)); // The picture of the app in the phone's list of apps.
 function restartSheet(q) {
-  const asks = !q.saved, p = problem(fixing) || problems().find((x) => x.button && x.button.kind === "restart"), its = tidy(q.router, 60);
+  const asks = !q.saved, p = problem(fixing) || problems().find((x) => x.button && inRouter(x.button.kind)), its = tidy(q.router, 60);
   login.drawn = lang;
   login.peek = second(t("show"), () => { peek(login.password.type === "password"); login.password.focus(); }, { k: "peek" });
   login.password.type = "password";
@@ -2195,7 +2197,7 @@ function restartSheet(q) {
     q.wifi_unknown === true && para(t("rs_wifi")), asks ? el("p", {}, t("rs_what")) : el("p", {}, `${t("rs_what")} ${t("rs_saved")}`),
     asks && [el("label", { for: "router-password" }, t("rs_password")), el("div", { class: "typed" }, login.password, login.peek), el("p", { class: "soft", id: "router-help" }, t("rs_help")),
       q.asks_name === true && fold(t("rs_name"), "router-name", login.name),
-      q.can_remember === true && el("label", { class: "check" }, login.remember, t("rs_remember")), el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("rs_safe")))],
+      q.can_remember === true && el("label", { class: "check" }, login.remember, t("rs_remember")), q.can_remember === true && el("p", { class: "soft" }, t("rs_small")), el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("rs_safe")))],
     big(say(q.yes) || t("yes"), () => answer(true), { disabled: asks && !login.password.value }), q.without ? second(say(q.without), () => answer(true, true), { k: "without" }) : asks && second(t("rs_unknown"), unknown, { k: "unknown" }), (asks || q.without ? link : second)(t("later"), () => answer(false))].flat();
 }
 function questionSheet() {

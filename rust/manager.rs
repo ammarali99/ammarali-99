@@ -770,8 +770,45 @@ impl Manager {
             self.report(scan_id)?;
         }
         cache.remove_old_scans(KEEP_SCANS)?;
+        let done = if quick { vec![] } else { self.small_repairs(&cache, scan_id)? };
+        if !done.is_empty() {
+            // So that the report doesn't name any more what is done.
+            self.check_now(true, by_itself, None, None)?;
+            *locked(&self.notice) = Some(a5_report::describe_small(&done));
+            return Ok(());
+        }
         self.after_report(scan_id);
         Ok(())
+    }
+
+    /// The small things in the router that the app does by itself (Ammar, 2027-01-02): only if the
+    /// person has saved its password, everything else is fine, and it wasn't tried lately. The history
+    /// tells it and can put it back. Returns what was done.
+    fn small_repairs(&self, cache: &Cache, scan_id: i64) -> Result<Vec<&'static str>, Problem> {
+        let Some(scan) = cache.scan(scan_id)?.filter(|_| self.on_phone() && !self.is_running()) else {
+            return Ok(vec![]);
+        };
+        let found = &scan.discovery;
+        let findings = a3_fix::findings_of(cache, scan_id)?;
+        let fine = found["internet"]["reachable"] == true && findings.iter().all(|f| f["severity"] == a2_rules::INFO);
+        let Some(login) = self.router_login(found).filter(|_| fine) else { return Ok(vec![]) };
+        let mut done = vec![];
+        for finding in &findings {
+            let offers = self.offers_for(cache, &scan, finding)?;
+            let Some(offer) = offers.first().filter(|offer| a3_fix::SMALL.contains(&offer.action)) else { continue };
+            if !a3_fix::small_is_due(cache, found, offer.action)? || self.closing.load(Ordering::SeqCst) {
+                continue;
+            }
+            let _lock = self.start_changing()?;
+            let key = RouterKey { login: login.clone(), typed: false, remember: false };
+            let (status, reason) = self.do_in_router(cache, finding, &scan, offer.action, &key, &|| false)?;
+            self.note_router(cache, &finding["finding_id"], offer.action, status, reason).1?;
+            if reason == router::Trouble::WrongPassword.name() {
+                break; // Once is enough, and it isn't saved any more.
+            }
+            done.extend((status == Status::Fixed).then_some(offer.action));
+        }
+        Ok(done)
     }
 
     /// Runs A1 on a thread of its own, so that a scan that hangs or crashes
@@ -905,7 +942,8 @@ impl Manager {
             let first = &report["problems"][0];
             let verdict = if first["finding_id"] == finding_id { &first["verdict"] } else { &Value::Null };
             let blocked = a3_fix::blocked(&cache, &scan.discovery)?;
-            let mut offers = a3_fix::offers(self.machine.os(), rule, verdict, &scan.discovery, blocked);
+            let first = json!({"rule_id": rule, "verdict": verdict});
+            let mut offers = self.offers_for(&cache, &scan, &first)?;
             if let Some(chosen) = chosen {
                 offers.retain(|offer| offer.action == chosen);
                 if offers.is_empty() {
@@ -1044,6 +1082,8 @@ impl Manager {
                 a3_fix::RECONNECT_LINE => engine.reconnect_line(finding, found, login, accepted),
                 a3_fix::ROUTER_DNS => engine.router_dns(finding, found, login, accepted),
                 a3_fix::WIFI_CHANNEL => engine.wifi_channel(finding, found, login, accepted),
+                a3_fix::WPS_OFF => engine.router_switch(a3_fix::WPS_OFF, finding, found, login, accepted),
+                a3_fix::ROUTER_DHCP => engine.router_switch(a3_fix::ROUTER_DHCP, finding, found, login, accepted),
                 other => Err(format!("nothing in the router is called {other}")),
             })?;
         self.forget_wrong(found, key, reason)?;
@@ -1375,7 +1415,7 @@ impl Manager {
             let its_router = &scan.discovery["router"];
             for p in report["problems"].as_array_mut().into_iter().flatten() {
                 let rule = p["rule_id"].as_str().unwrap_or_default();
-                let offers = a3_fix::offers(os, rule, &p["verdict"], &scan.discovery, blocked);
+                let offers = self.offers_for(&cache, &scan, p)?;
                 let button = offers.iter().map(|offer| offer.button).find(|button| *button != Button::Router);
                 // A restart that would be offered, also if it's blocked now.
                 let restarts = a3_fix::can_restart(os, &p["verdict"], &scan.discovery);
@@ -1385,8 +1425,12 @@ impl Manager {
                     Button::Visit(_) => ("visit", a5_report::describe_visit(rule).button),
                     Button::Restart | Button::Router => ("restart", a5_report::describe_restart().button),
                 });
+                // What the app does in the router without a fault, or without a restart.
+                let inside = offers.first().filter(|offer| offer.button == Button::Router && !restarts);
+                let shown = shown
+                    .or_else(|| inside.map(|offer| ("router", a5_report::describe_in_router(offer.action).button)));
                 p["router_page"] = json!(IN_ROUTER.contains(&rule) && router_page(&scan.discovery).is_some());
-                p["can_fix"] = json!(button.is_some());
+                p["can_fix"] = json!(shown.is_some());
                 if restarts {
                     let why = blocked.map(|why| json!({"id": why, "text": a5_report::describe_blocked(why)}));
                     p["restart"] = json!({
@@ -2611,9 +2655,10 @@ const FULL_CHECK: &str = "check:full";
 const WAIT_ROUTER: &str = "wait:router";
 const WAIT_LINE: &str = "wait:line";
 /// The ends of a job in the router after which the problem was gone.
-const WORKS_AGAIN: [&str; 4] = [a3_fix::SOLVED, a3_fix::WORKS, a3_fix::LINE_BACK, a3_fix::CHANNEL_BETTER];
+const WORKS_AGAIN: [&str; 5] =
+    [a3_fix::SOLVED, a3_fix::WORKS, a3_fix::LINE_BACK, a3_fix::CHANNEL_BETTER, a3_fix::CHANNEL_QUIETER];
 /// Those after which it's still there, and a check can show something new.
-const CHANGED_NOTHING_YET: [&str; 12] = [
+const CHANGED_NOTHING_YET: [&str; 16] = [
     a3_fix::NO_INTERNET,
     a3_fix::STILL_SLOW,
     a3_fix::NOT_BACK,
@@ -2626,6 +2671,10 @@ const CHANGED_NOTHING_YET: [&str; 12] = [
     a3_fix::CHANNEL_LEFT,
     a3_fix::CHANNEL_OTHER,
     a3_fix::CHANNEL_UNKNOWN,
+    a3_fix::SWITCHED,
+    a3_fix::SWITCH_BACK,
+    a3_fix::SWITCH_OTHER,
+    a3_fix::SWITCH_UNKNOWN,
 ];
 /// Why a step or a run ended, besides the words of a restart. A5 has the sentences.
 const WITHOUT: &str = "without";
@@ -3284,7 +3333,8 @@ impl Manager {
         }
         if self.run_stopped() {
             // What was sent to the router can't be taken back.
-            let restarts = in_router && router_action(step) != Some(a3_fix::WIFI_CHANNEL);
+            let quick = [a3_fix::WIFI_CHANNEL, a3_fix::ROUTER_DHCP];
+            let restarts = router_action(step).is_some_and(|action| !quick.contains(&action));
             let sent = restarts && did.changed && did.reason == a3_fix::CUT_OFF;
             if sent {
                 mark(run, step, "no", STILL_RESTARTING);
@@ -5003,6 +5053,8 @@ mod tests {
         goes_back: AtomicBool,
         /// Those of the DNS servers that answer the phone.
         dns_answers: Vec<&'static str>,
+        /// What else a check sees.
+        more: Mutex<Value>,
     }
 
     impl Home {
@@ -5033,6 +5085,7 @@ mod tests {
                 dns_helps: false,
                 goes_back: true.into(),
                 dns_answers: vec!["1.1.1.1", "8.8.8.8"],
+                more: Mutex::new(json!({})),
             })
         }
         fn restarts_now(&self) {
@@ -5071,13 +5124,16 @@ mod tests {
                                 "family": "tplink_gdpr", "kind": "pkcs1", "certain": true, "evidence": [],
                                 "supported": model.is_some(), "id": *self.0.id.lock().unwrap()});
             let works = self.0.has_internet();
-            json!({"gateway": gateway, "gateway_latency": {"received": received}, "router": router,
+            let mut scan = json!({"gateway": gateway, "gateway_latency": {"received": received}, "router": router,
                    "dns_servers": ["192.168.1.1"],
                    "dns_resolution": {"servers_tested": [{"server": "192.168.1.1", "working": works}],
                                       "any_working": works, "raw_working": works},
                    "internet": {"reachable": works || self.0.names},
                    "phone": {"api": self.0.api, "checked": "wifi", "wifi_on": true, "network": "7",
-                             "wifi": {"open": if self.0.api < 31 { Value::Null } else { json!(false) }}}})
+                             "wifi": {"open": if self.0.api < 31 { Value::Null } else { json!(false) }}}});
+            let more = self.0.more.lock().unwrap().clone();
+            scan.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            scan
         }
         fn computer(&self) -> Box<dyn Computer> {
             Box::new(HomePhone(self.0.clone()))
@@ -5198,6 +5254,8 @@ mod tests {
                     ("channel", json!({"old": {"Channel": "4"}, "ours": {"Channel": "11"}}))
                 }
                 Job::Channel(_) => ("channel_back", Value::Null),
+                Job::Switch(router::Turn::Use(_)) => ("switch", json!({"old": {"wpsEn": "1"}, "ours": {"wpsEn": "0"}})),
+                Job::Switch(_) => ("switch_back", Value::Null),
             };
             if !signed_in(&kept) {
                 return Err(router::Trouble::Stopped);
@@ -5209,6 +5267,7 @@ mod tests {
                     self.0.internet.fetch_or(self.0.line_helps, Ordering::SeqCst);
                     a3_fix::Did::Line(router::Again::Line)
                 }
+                "switch" | "switch_back" => a3_fix::Did::Switch(router::ChangeEnd::Done { restarts: false }),
                 "channel" | "channel_back" => a3_fix::Did::Channel(router::ChangeEnd::Done { restarts: false }),
                 "dns_back" if !self.0.goes_back.load(Ordering::SeqCst) => a3_fix::Did::Dns(router::ChangeEnd::Unknown),
                 _ => {
@@ -7386,6 +7445,69 @@ mod tests {
             assert_eq!(is_its_router(&home_of(&then), &now), its, "{then} {now}");
         }
         assert!(!is_its_router(&json!({}), &at(none.clone(), none.clone(), none)));
+    }
+
+    /// WPS is on and the channel is crowded, but nothing is broken: a button for each, and with the
+    /// router's password saved the app does it by itself, once.
+    #[test]
+    fn small_things_in_the_router_are_repaired_without_a_question() {
+        let (folder, home, m, events) = faulty("small", quick_home(true), false, None);
+        home.internet.store(true, Ordering::SeqCst);
+        *home.more.lock().unwrap() = json!({
+            "router": {"brand": "Tenda", "model": "AC10", "family": "tenda_ac", "kind": null, "certain": true,
+                       "evidence": [], "supported": true, "id": "0123456789abcdef"},
+            "wifi_connection": {"ssid": "MarkerWifi", "band": "2.4 GHz", "channel": 4},
+            "wifi_networks": [{"ssid": "MarkerWifi", "wps_enabled": true}],
+            "channel_recommendation": {"2.4ghz": {"recommended_channel": 11,
+                                                  "congestion_by_channel": {"4": 9.0, "11": 0.0}}},
+        });
+        let buttons = |state: &Value| -> Vec<(String, Value, Value)> {
+            let all = state["report"]["problems"].as_array().unwrap().iter();
+            all.map(|p| (p["rule_id"].as_str().unwrap().into(), p["button"]["kind"].clone(), p["can_fix"].clone()))
+                .collect()
+        };
+        m.check(false, false).ok().unwrap();
+        let state = m.state().unwrap();
+        let (kind, yes) = (json!("router"), json!(true));
+        let both =
+            ["wifi_channel_recommendation", "wps_enabled"].map(|rule| (rule.to_string(), kind.clone(), yes.clone()));
+        let mut seen = buttons(&state);
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(seen, both, "{}", state["report"]["problems"]);
+        assert!(home.jobs.lock().unwrap().is_empty(), "not without the password");
+
+        // The button asks for it once.
+        let wps = state["report"]["problems"].as_array().unwrap().iter().find(|p| p["rule_id"] == "wps_enabled");
+        let wps = wps.unwrap()["finding_id"].clone();
+        drain(&events);
+        m.handle(json!({"do": "fix", "finding_id": wps}));
+        let question = wait_for(&events, "question");
+        assert_eq!((&question["kind"], &question["saved"]), (&json!("restart"), &json!(false)));
+        assert_eq!(question["yes"]["en"], "Switch WPS off");
+        m.handle(json!({"do": "answer", "yes": true, "password": SECRET, "name": "admin", "remember": true}));
+        let said = until_over(&events);
+        let (status, text) = visited(&said);
+        assert!(status == "fixed" && text.starts_with("WPS is off"), "{status} {text}");
+        // The check after that is a whole one, and it found the password: so the channel came too.
+        assert_eq!(*home.jobs.lock().unwrap(), ["switch", "channel"]);
+        let state = m.state().unwrap();
+        assert!(
+            state["notice"]["en"].as_str().unwrap().contains("Moved the Wi-Fi to another channel"),
+            "{}",
+            state["notice"]
+        );
+        assert_eq!(state["history"].as_array().unwrap().iter().filter(|entry| entry["can_undo"] == true).count(), 2);
+
+        // Not again at the next check, and not at all while something is broken.
+        m.check(false, false).ok().unwrap();
+        assert_eq!(home.jobs.lock().unwrap().len(), 2);
+        assert_eq!(m.state().unwrap()["notice"], Value::Null);
+        home.internet.store(false, Ordering::SeqCst);
+        *home.id.lock().unwrap() = None;
+        m.check(false, false).ok().unwrap();
+        assert_eq!(home.jobs.lock().unwrap().len(), 2);
+        assert!(!said.iter().any(|event| event.to_string().contains(SECRET)));
+        close(&folder, m);
     }
 
     /// The internet comes and goes while the router answers: the last check knows it.

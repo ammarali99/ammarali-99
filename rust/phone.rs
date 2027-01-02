@@ -472,6 +472,7 @@ mod driver {
             Job::Look => router::look_inside(gateway, its, login, &in_now).map(Did::Told),
             Job::Reconnect => router::reconnect(gateway, its, login, &in_now).map(Did::Line),
             Job::Dns(dns) => router::set_dns(gateway, its, login, dns, signed_in).map(Did::Dns),
+            Job::Switch(turn) => router::turn(gateway, its, login, turn, signed_in).map(Did::Switch),
             Job::Channel(channel) => router::set_channel(gateway, its, login, channel, signed_in).map(Did::Channel),
         }
     }

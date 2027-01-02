@@ -50,6 +50,9 @@
     channel: { rule_id: "wifi_channel_recommendation", severity: "info", button: null, router_page: true, title: T(`Best Wi-Fi channel for ${iso("2.4GHz")}: ${iso("6")}`, `أفضل قناة واي فاي لتردد ${iso("2.4GHz")}: ${iso("6")}`),
       meaning: T("This channel is the least crowded near you. Only worth changing if your Wi-Fi is slow.", "هذه القناة هي الأقل ازدحاماً حولك. لا داعي للتغيير إلا إذا كان الواي فاي بطيئاً."),
       steps: [S(null, `In the router's Wi-Fi settings, set the channel to ${iso("6")}.`, `من إعدادات الواي فاي في الراوتر، اختر القناة ${iso("6")}.`)] },
+    wps_button: { rule_id: "wps_enabled", severity: "info", button: { kind: "router", label: T("Switch WPS off", "أطفئ WPS") }, router_page: true, title: T("Your Wi-Fi has WPS turned on", "ميزة WPS مفعّلة في شبكتك"),
+      meaning: T("WPS is an easy way to join your Wi-Fi, but also an easy way for a stranger to break in.", "WPS طريقة سهلة للاتصال بشبكتك، لكنها تسهّل أيضاً على الغرباء اختراقها."),
+      steps: [S(null, "In the router's Wi-Fi settings, turn WPS off.", "من إعدادات الواي فاي في الراوتر، أطفئ WPS.")] },
     repair: { rule_id: "wifi_power_saving_enabled", severity: "critical", button: { kind: "repair", label: T("Fix", "إصلاح") }, title: T("Wi-Fi power saving causes drops", "توفير طاقة الواي فاي يسبب انقطاعاً"),
       meaning: T("This phone puts its Wi-Fi to sleep to save power, and the connection suffers from it.", "يُدخل هذا الهاتف الواي فاي في وضع السكون لتوفير الطاقة، وهذا يؤثر على الاتصال."), steps: [S(null, "Turn Wi-Fi power saving off in the phone's settings.", "أطفئ توفير طاقة الواي فاي من إعدادات الهاتف.")] },
   };
@@ -113,6 +116,7 @@
   /** What each story finds. `solved`: which problems a repair gets rid of. */
   const SCENARIOS = {
     good: { phone: home, path: good, problems: ["channel"] },
+    small: { phone: home, path: good, problems: ["wps_button"], router: { brand: "Tenda", model: "AC10", supported: true } },
     slow: { phone: { ...home, signal: 1 }, path: { ...good, link: "weak" }, problems: ["weak", "slow", "channel"], mbps: 1.4 },
     provider: { phone: { ...home, internet: false }, path: { ...good, internet: "bad", websites: "unknown" }, problems: ["provider", "wps"] },
     dns: { phone: { ...home, internet: false }, path: { ...good, websites: "bad" }, internet: true, problems: ["dns", "channel"] },
@@ -307,11 +311,39 @@
     }
     end();
   }
+  /** One setting in the router. */
+  async function change(finding_id, key) {
+    const given = await ask({ type: "question", kind: "restart", undo: false, text: T("Switch WPS off in the router?", "هل تريد إطفاء WPS في الراوتر؟"), about: T("Then a stranger can't use it to get into your Wi-Fi.", "عندها لا يستطيع غريب أن يدخل شبكتك عن طريقه."),
+      yes: PROBLEMS[key].button.label, router: itsName, saved: its.saved, asks_name: its.asks_name, name: "admin", can_remember: its.can_remember, wifi_unknown: its.wifi_unknown });
+    emit({ type: "question", text: null });
+    now = null;
+    if (!given.yes) {
+      return end();
+    }
+    show({ type: "repair", finding_id, text: DOING.signing_in, step: "signing_in", since: 0, join: false });
+    await pass("restart", 2500);
+    const ok = its.saved || given.password === "geheim", text = ok ? T("WPS is off in the router. Strangers can't use it any more.", "أُطفئ WPS في الراوتر. لم يعد الغرباء يستطيعون استخدامه.") : ENDS.wrong_password[1];
+    results[key] = ok ? "fixed" : "failed";
+    report = makeReport();
+    const p = report.problems.find((x) => x.finding_id === finding_id);
+    p.result = { status: results[key], text, technical: ok ? "switched" : "wrong_password" };
+    emit(state());
+    emit({ type: "visited", finding_id, status: results[key], text });
+    if (ok) {
+      story.problems = story.problems.filter((x) => x !== key);
+      await wait(300);
+      return check();
+    }
+    end();
+  }
   async function fix({ finding_id }) {
     const key = finding_id.slice(2), p = PROBLEMS[key] || report.problems.find((x) => x.finding_id === finding_id);
     busy = true;
     if (p.button && p.button.kind === "restart") {
       return restartRouter(finding_id);
+    }
+    if (p.button && p.button.kind === "router") {
+      return change(finding_id, key);
     }
     show({ type: "repair", finding_id, text: T("Checking the problem...", "جارٍ التحقق من المشكلة...") });
     await wait(1200);

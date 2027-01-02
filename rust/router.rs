@@ -2567,9 +2567,15 @@ impl Inside {
         if done { ChangeEnd::Done { restarts: false } } else { ChangeEnd::Unknown }
     }
 
-    /// Reads all the settings that have to be sent back. `NotPossible` if the DHCP server is
-    /// off or one of them is missing: nothing is ever written with a gap in it.
+    /// The same as `lan_fields`. `NotPossible` if the DHCP server is off.
     fn lan(&mut self, lan: &Lan) -> Result<Fields, Trouble> {
+        let fields = self.lan_fields(lan)?;
+        if value_of(&fields, lan.on.0) == lan.on.1 { Ok(fields) } else { Err(Trouble::NotPossible) }
+    }
+
+    /// Reads all the settings that have to be sent back. `NotPossible` if one of them is
+    /// missing: nothing is ever written with a gap in it.
+    fn lan_fields(&mut self, lan: &Lan) -> Result<Fields, Trouble> {
         let words = |told: &Value| {
             let one = |name: &&'static str| (!told[*name].is_null()).then(|| (*name, word_of(&told[*name])));
             lan.names.iter().map(one).collect::<Option<Fields>>()
@@ -2595,10 +2601,7 @@ impl Inside {
                 && !value.chars().any(char::is_control)
                 && (!lan.dns.contains(name) || is_dns(value))
         };
-        if !fields.iter().all(sane) {
-            return Err(ODD);
-        }
-        if value_of(&fields, lan.on.0) == lan.on.1 { Ok(fields) } else { Err(Trouble::NotPossible) }
+        if fields.iter().all(sane) { Ok(fields) } else { Err(ODD) }
     }
 
     /// Sends the settings, all of them.
@@ -2897,6 +2900,189 @@ impl Inside {
         }
     }
 }
+
+// ---- Inside it: its switches ----
+
+/// A switch in the router that the app may turn, and only to this side.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Switch {
+    /// Off: the easy way in, also for a stranger.
+    Wps,
+    /// On: without it no new device gets an address.
+    Dhcp,
+}
+
+pub enum Turn<'a> {
+    Use(Switch),
+    /// Put it back. Both as `note` was given them. Only if ours is still there.
+    Back {
+        switch: Switch,
+        old: &'a Value,
+        ours: &'a Value,
+    },
+}
+
+/// How one family calls a switch: its name, and the words for how it was and how it should be.
+struct Flip {
+    switch: Switch,
+    name: &'static str,
+    before: &'static str,
+    after: &'static str,
+}
+
+const LUCI_WPS: &str = "admin/wireless?form=syspara_wps";
+
+fn flip_of(family: &str, switch: Switch) -> Option<Flip> {
+    let (name, before, after) = match (switch, family) {
+        (Switch::Wps, "tenda_ac") => ("wpsEn", "1", "0"),
+        (Switch::Wps, "tplink_luci") => ("wps", "on", "off"),
+        (Switch::Wps, _) => return None,
+        (Switch::Dhcp, _) => {
+            let (name, on) = LANS.iter().find(|lan| lan.family == family)?.on;
+            let off = match on {
+                "1" => "0",
+                "true" => "false",
+                _ => "off",
+            };
+            (name, off, on)
+        }
+    };
+    Some(Flip { switch, name, before, after })
+}
+
+/// Turns one switch of the router, and changes nothing else. `note` as with `set_dns`. If it's
+/// there already, that's `Done` too, and `note` isn't called.
+pub fn turn(
+    gateway: Ipv4Addr,
+    router: &Value,
+    login: &Login,
+    turn: &Turn,
+    note: &dyn Fn(&Value) -> bool,
+) -> Result<ChangeEnd, Trouble> {
+    if gateway.is_private() { turn_at(gateway, 80, router, login, turn, note) } else { Err(ODD) }
+}
+
+fn turn_at(
+    ip: Ipv4Addr,
+    port: u16,
+    router: &Value,
+    login: &Login,
+    turn: &Turn,
+    note: &dyn Fn(&Value) -> bool,
+) -> Result<ChangeEnd, Trouble> {
+    let (Turn::Use(switch) | Turn::Back { switch, .. }) = turn;
+    let flip = family_of(router).and_then(|family| flip_of(family.name, *switch)).ok_or(Trouble::NotPossible)?;
+    let mut inside = Inside::enter(ip, port, router, login)?;
+    inside.take_time();
+    let result = inside.flip(&flip, turn, note);
+    inside.talk.leave(inside.session.logout.as_ref());
+    result
+}
+
+impl Inside {
+    fn flip(&mut self, flip: &Flip, turn: &Turn, note: &dyn Fn(&Value) -> bool) -> Result<ChangeEnd, Trouble> {
+        let before = self.switch(flip)?;
+        let (from, to) = match turn {
+            Turn::Use(_) => (flip.before, flip.after),
+            Turn::Back { old, ours, .. } => {
+                let word = |kept: &Value| [flip.before, flip.after].into_iter().find(|word| kept[flip.name] == **word);
+                word(ours).zip(word(old)).ok_or(ODD)?
+            }
+        };
+        let now = value_of(&before, flip.name);
+        if now == to {
+            return Ok(ChangeEnd::Done { restarts: false });
+        }
+        if now != from {
+            return if matches!(turn, Turn::Use(_)) { Err(Trouble::NotPossible) } else { Ok(ChangeEnd::Other) };
+        }
+        // Addresses to give out must stand there, or it would be on and still give out none.
+        let pool = |(name, _): &&(&str, String)| DHCP_POOL.contains(name);
+        let empty = |(_, ip): &(&str, String)| !ip.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_private());
+        if flip.switch == Switch::Dhcp && before.iter().filter(pool).any(empty) {
+            return Err(Trouble::NotPossible);
+        }
+        let set = |(name, value): &(&'static str, String)| {
+            (*name, if *name == flip.name { to.to_string() } else { value.clone() })
+        };
+        let wanted: Fields = before.iter().map(set).collect();
+        if !note(&json!({"old": {flip.name: from}, "ours": {flip.name: to}})) {
+            return Err(Trouble::Stopped);
+        }
+        self.take_time();
+        let said = self.write_switch(flip, &wanted);
+        if said == Said::Unsent {
+            return Err(Trouble::NoAnswer);
+        }
+        let same = |a: &Fields, b: &Fields| match lan_with(flip, self.family) {
+            Some(lan) => lan.same(a, b),
+            None => a == b,
+        };
+        match self.switch(flip) {
+            Ok(now) if same(&now, &wanted) => Ok(ChangeEnd::Done { restarts: false }),
+            Ok(now) if same(&now, &before) => Err(Trouble::Refused),
+            // Some restart their Wi-Fi for that, and can't say much while they do.
+            Err(Trouble::NoAnswer) if said == Said::Yes => Ok(ChangeEnd::Done { restarts: false }),
+            Err(Trouble::NoAnswer) => Ok(ChangeEnd::Unknown),
+            _ if matches!(turn, Turn::Back { .. }) => Ok(ChangeEnd::Unknown),
+            _ => {
+                self.take_time();
+                self.write_switch(flip, &before);
+                let back = self.switch(flip).is_ok_and(|now| same(&now, &before));
+                Ok(if back { ChangeEnd::Back } else { ChangeEnd::Unknown })
+            }
+        }
+    }
+
+    /// The switch, with all that has to be sent back beside it.
+    fn switch(&mut self, flip: &Flip) -> Result<Fields, Trouble> {
+        if let Some(lan) = lan_with(flip, self.family) {
+            return self.lan_fields(lan);
+        }
+        let told = match self.family {
+            // Guess: that it's read where its neighbours are. Nothing is written if it isn't.
+            "tenda_ac" => self.json("/goform/WifiWpsGet"),
+            _ => self.form(LUCI_WPS),
+        };
+        // A router that doesn't have this page says something else.
+        let told = told.map_err(|trouble| if trouble == ODD { Trouble::NotPossible } else { trouble })?;
+        let value = word_of(&told[flip.name]);
+        let known = [flip.before, flip.after].contains(&value.as_str());
+        if known { Ok(vec![(flip.name, value)]) } else { Err(Trouble::NotPossible) }
+    }
+
+    fn write_switch(&mut self, flip: &Flip, fields: &Fields) -> Said {
+        if let Some(lan) = lan_with(flip, self.family) {
+            return self.write(lan, fields);
+        }
+        let text = form_text(fields);
+        if self.family == "tenda_ac" {
+            let code = |text: &str| tenda_code(text).is_some_and(|code| code != 0 && code != 100);
+            return self.change(Ok(post("/goform/WifiWpsSet", FORM_UTF8, text)), code);
+        }
+        let request = self.luci(LUCI_WPS, "write", &format!("&{text}"));
+        self.change(request, |text| luci_says_no(&serde_json::from_str(text.trim()).unwrap_or_default()))
+    }
+}
+
+/// The settings among which this switch stands, if it isn't alone.
+fn lan_with(flip: &Flip, family: &str) -> Option<&'static Lan> {
+    LANS.iter().find(|lan| flip.switch == Switch::Dhcp && lan.family == family)
+}
+
+/// The first and the last address that a router gives out, as the families call them.
+const DHCP_POOL: [&str; 10] = [
+    "startIp",
+    "endIp",
+    "lanDhcpStartIP",
+    "lanDhcpEndIP",
+    "ip1",
+    "ip2",
+    "minAddress",
+    "maxAddress",
+    "ipaddr_start",
+    "ipaddr_end",
+];
 
 // ---- Inside it: looking around ----
 
@@ -3403,6 +3589,11 @@ pub fn can_set_dns(router: &Value) -> bool {
 /// Whether the app knows how this router's Wi-Fi gets another channel.
 pub fn can_set_channel(router: &Value) -> bool {
     is_open_to_us(router) && RADIOS.iter().any(|radio| router["family"] == radio.family)
+}
+
+/// Whether the app knows how this switch is turned in this router.
+pub fn can_turn(router: &Value, switch: Switch) -> bool {
+    is_open_to_us(router) && flip_of(router["family"].as_str().unwrap_or_default(), switch).is_some()
 }
 
 /// Whether the app can look at the state of its line. Every family that it can sign in to
@@ -4872,6 +5063,8 @@ mod tests {
         strict: bool,
         /// The Wi-Fi is gone as soon as it gets another channel.
         gone: bool,
+        /// "on" or "off".
+        wps: &'static str,
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -4892,7 +5085,8 @@ mod tests {
             let (kind, line, dns) = ("dhcp", "up", [String::new(), String::new()]);
             let (hides, takes, channel, radio) = (None, Takes::All, "0", "on");
             let (deaf, says_no, strict, gone) = (false, false, false, false);
-            Home { kind, line, dhcp: true, dns, hides, takes, deaf, says_no, channel, radio, strict, gone }
+            let wps = "on";
+            Home { kind, line, dhcp: true, dns, hides, takes, deaf, says_no, channel, radio, strict, gone, wps }
         }
     }
 
@@ -4915,6 +5109,8 @@ mod tests {
         starts: usize,
         /// Times that settings were sent.
         writes: usize,
+        /// Whether the DHCP server was off in the settings that were sent last.
+        sent_off: bool,
     }
 
     /// One of a family. Written from the notes about the routers, not from the driver.
@@ -5502,12 +5698,16 @@ mod tests {
 
         /// Takes a new DNS, or does what the plan says. False: a clear no.
         fn take(&mut self, dns: [&str; 2]) -> bool {
-            assert!(self.seen.is_in && self.plan.home.dhcp, "without a login, or with the DHCP server off");
-            if self.plan.home.says_no {
+            assert!(self.seen.is_in, "without a login");
+            let (sent_on, home) = (!self.seen.sent_off, &mut self.plan.home);
+            assert!(sent_on == home.dhcp || home.dns == dns || home.takes != Takes::All, "two changes at once");
+            if home.says_no {
                 return false;
             }
             self.seen.writes += 1;
-            let home = &mut self.plan.home;
+            if home.takes != Takes::Nothing {
+                home.dhcp = sent_on;
+            }
             match home.takes {
                 Takes::Nothing => {}
                 Takes::NotEmpty if dns[0].is_empty() => {}
@@ -5518,6 +5718,28 @@ mod tests {
                     }
                 }
                 _ => home.dns = dns.map(String::from),
+            }
+            true
+        }
+
+        /// The settings as if the DHCP server were on in them. Whether it is stands in `sent_off`.
+        fn dhcp_in(&mut self, text: &str, off: &str, on: &str) -> String {
+            self.seen.sent_off = text.contains(off);
+            text.replacen(off, on, 1)
+        }
+
+        /// Turns WPS, or does what the plan says. False: a clear no.
+        fn take_wps(&mut self, to: &'static str) -> bool {
+            assert!(self.seen.is_in, "without a login");
+            if self.plan.home.says_no {
+                return false;
+            }
+            self.seen.writes += 1;
+            let home = &mut self.plan.home;
+            match home.takes {
+                Takes::Nothing => {}
+                Takes::Oddly | Takes::Breaks if self.seen.writes == 1 => home.hides = Some("all"),
+                _ => home.wps = to,
             }
             true
         }
@@ -5598,8 +5820,15 @@ mod tests {
                         taken => json!({"errCode": if taken.is_some() { "0" } else { "1" }}),
                     }
                 }
+                "GET /goform/WifiWpsGet" => self.hide(json!({"wpsEn": if home.wps == "on" { "1" } else { "0" }})),
+                "POST /goform/WifiWpsSet" => {
+                    let to = if q.body == "wpsEn=0" { "off" } else { "on" };
+                    assert!(to == "off" || q.body == "wpsEn=1", "{}", q.body);
+                    json!({"errCode": if self.take_wps(to) { 0 } else { 1 }})
+                }
                 "POST /goform/AdvSetLanip" => {
-                    let text = q.body.strip_prefix(
+                    let body = self.dhcp_in(&q.body, "dhcpEn=0", "dhcpEn=1");
+                    let text = body.strip_prefix(
                         "lanIp=192.168.0.1&lanMask=255.255.255.0&dhcpEn=1&startIp=192.168.0.100&endIp=192.168.0.200&leaseTime=86400&",
                     );
                     let dns = re!(r"^lanDnsAuto=([01])&lanDns1=([\d.]*)&lanDns2=([\d.]*)$").captures(text.unwrap()).unwrap();
@@ -5651,7 +5880,8 @@ mod tests {
                     }
                 }
                 "POST /goform/setSysTools" => {
-                    let text = q.body.strip_prefix(
+                    let body = self.dhcp_in(&q.body, "dhcpEn=false", "dhcpEn=true");
+                    let text = body.strip_prefix(
                         "module1=lanCfg&lanIP=192.168.0.1&lanMask=255.255.255.0&dhcpEn=true&\
                         lanDhcpStartIP=192.168.0.100&lanDhcpEndIP=192.168.0.200&",
                     );
@@ -5710,6 +5940,7 @@ mod tests {
                 "WanDynamicIpCfgRpm.htm" => format!("var dhcpInf = new Array({}0, 0,0 );", "1, ".repeat(18) + "1, "),
                 "LanDhcpServerRpm.htm" => {
                     if !query.is_empty() {
+                        let query = self.dhcp_in(query, "dhcpserver=0", "dhcpserver=1");
                         let text = query.strip_prefix("dhcpserver=1&ip1=192.168.0.100&ip2=192.168.0.199&Lease=120&gateway=192.168.0.1&domain=&").unwrap();
                         let dns = re!(r"^dnsserver=([\d.]*)&dnsserver2=([\d.]*)&Save=Save$").captures(text).unwrap();
                         if !self.take([&dns[1], &dns[2]]) {
@@ -5722,7 +5953,7 @@ mod tests {
                     let [one, two] = &self.plan.home.dns;
                     format!(
                         "var DHCPPara = new Array({}, \"192.168.0.100\", \"192.168.0.199\", 120, \"192.168.0.1\", \"\", \"{one}\", \"{two}\", 0, 0,0 );",
-                        u8::from(home.dhcp)
+                        u8::from(self.plan.home.dhcp)
                     )
                 }
                 "SystemLogRpm.htm" => {
@@ -5851,7 +6082,8 @@ mod tests {
                 (2, "LAN_HOST_CFG", "1,0,0,0,0,0") => {
                     let all = "DHCPServerEnable=1|minAddress=192.168.0.100|maxAddress=192.168.0.199|IPRouters=192.168.0.1|DHCPLeaseTime=7200|domainName=|DNSServers=*|DHCPRelay=0|X_TP_DhcpRelayServer=0.0.0.0";
                     let sent = lines[6].strip_prefix("DNSServers=").unwrap();
-                    assert_eq!(lines.join("|"), all.replace('*', sent));
+                    let text = self.dhcp_in(&lines.join("|"), "DHCPServerEnable=0", "DHCPServerEnable=1");
+                    assert_eq!(text, all.replace('*', sent));
                     let dns = sent.split_once(',').unwrap();
                     let empty = |ip: &str| if ip == "0.0.0.0" { String::new() } else { ip.to_string() };
                     let (one, two) = (empty(dns.0), empty(dns.1));
@@ -5924,7 +6156,14 @@ mod tests {
                     "enable": if home.dhcp { "on" } else { "off" }, "leasetime": "120", "pri_dns": home.dns[0],
                     "snd_dns": home.dns[1], "gateway": "192.168.0.1", "ipaddr_start": "192.168.0.100",
                     "ipaddr_end": "192.168.0.199", "domain": ""}))),
+                ("admin/wireless?form=syspara_wps", "read") => Ok(self.hide(json!({"wps": home.wps}))),
+                ("admin/wireless?form=syspara_wps", "write") => {
+                    let to = if rest == "&wps=off" { "off" } else { "on" };
+                    assert!(to == "off" || rest == "&wps=on", "{rest}");
+                    if self.take_wps(to) { Ok(json!({})) } else { Err(true) }
+                }
                 ("admin/dhcps?form=setting", "write") => {
+                    let rest = &self.dhcp_in(rest, "enable=off", "enable=on");
                     let dns = re!(
                         r"^&enable=on&leasetime=120&pri_dns=([\d.]*)&snd_dns=([\d.]*)&gateway=192\.168\.0\.1&ipaddr_start=192\.168\.0\.100&ipaddr_end=192\.168\.0\.199$"
                     );
@@ -6287,6 +6526,16 @@ mod tests {
             set_channel_at(Ipv4Addr::LOCALHOST, self.port, router, &right(), channel, note)
         }
 
+        fn turn(&self, router: &Value, turn: &Turn, note: &dyn Fn(&Value) -> bool) -> Result<ChangeEnd, Trouble> {
+            turn_at(Ipv4Addr::LOCALHOST, self.port, router, &right(), turn, note)
+        }
+
+        /// Whether WPS, or the DHCP server, is on.
+        fn is_on(&self, switch: Switch) -> bool {
+            let home = &self.fake.lock().unwrap().plan.home;
+            if switch == Switch::Wps { home.wps == "on" } else { home.dhcp }
+        }
+
         fn channel(&self) -> &'static str {
             self.fake.lock().unwrap().plan.home.channel
         }
@@ -6459,12 +6708,15 @@ mod tests {
             BTreeSet::from(["tenda_ac", "tenda_n_old", "tplink_rpm", "tplink_cgi", "tplink_gdpr", "tplink_luci"])
         );
         assert_eq!(those(&can_set_channel), BTreeSet::from(["tenda_ac", "tenda_n_old", "tplink_cgi", "tplink_gdpr"]));
+        assert_eq!(those(&|its| can_turn(its, Switch::Wps)), BTreeSet::from(["tenda_ac", "tplink_luci"]));
+        assert_eq!(those(&|its| can_turn(its, Switch::Dhcp)), those(&can_set_dns));
         assert_eq!(those(&can_look).len(), FAMILIES.len());
         let not = json!({"family": "tplink_cgi", "supported": false});
         assert!(
             !can_reconnect(&not)
                 && !can_set_dns(&not)
                 && !can_set_channel(&not)
+                && !can_turn(&not, Switch::Dhcp)
                 && !can_look(&not)
                 && !can_look(&Value::Null)
         );
@@ -6474,6 +6726,7 @@ mod tests {
             assert_eq!(look_inside(ip, &good, &right(), &|| true), Err(ODD));
             assert_eq!(set_dns(ip, &good, &right(), &Dns::Use(OURS), &|_| true), Err(ODD));
             assert_eq!(set_channel(ip, &good, &right(), &Channel::Use { from: 1, to: 6 }, &|_| true), Err(ODD));
+            assert_eq!(turn(ip, &good, &right(), &Turn::Use(Switch::Dhcp), &|_| true), Err(ODD));
         }
     }
 
@@ -6728,6 +6981,74 @@ mod tests {
         ] {
             assert_eq!(has_channel(list, 11), has, "{list}");
         }
+    }
+
+    #[test]
+    fn a_switch_is_turned_and_put_back() {
+        for_each_family(|story| {
+            let value = router_value(story);
+            for switch in [Switch::Wps, Switch::Dhcp] {
+                // How it was before the app came, and after.
+                let (before, after) = (switch == Switch::Wps, switch == Switch::Dhcp);
+                let home = |takes| Home { wps: "on", dhcp: switch == Switch::Wps, takes, ..Default::default() };
+                let turned = Turn::Use(switch);
+                if !can_turn(&value, switch) {
+                    let router = Running::with(story, home(Takes::All));
+                    let result = router.turn(&value, &turned, &|_| panic!("nothing to note"));
+                    assert_eq!((result, router.done()), (Err(Trouble::NotPossible), [0; 5]), "{story:?}");
+                    continue;
+                }
+                let done = Ok(ChangeEnd::Done { restarts: false });
+                let noted = Mutex::new(Value::Null);
+                let note = |v: &Value| {
+                    *noted.lock().unwrap() = v.clone();
+                    true
+                };
+                let router = Running::with(story, home(Takes::All));
+                let result = router.turn(&value, &turned, &|v| router.done()[3] == 0 && note(v));
+                let lines = router.fake.lock().unwrap().seen.lines.join("\n");
+                let what = format!("{story:?} {switch:?} {result:?} {lines}");
+                assert_eq!((result, router.done(), router.is_on(switch)), (done, [1, 0, 0, 1, 0], after), "{what}");
+                for word in SECRETS.into_iter().chain(["SSID", "ssid", "PreShared", "pin"]) {
+                    assert!(!what.contains(word), "{word}: {what}");
+                }
+                let kept = noted.lock().unwrap().clone();
+                assert!(["old", "ours"].iter().all(|side| kept[side].as_object().unwrap().len() == 1), "{kept}");
+                // It's there already: nothing is sent.
+                let nothing = |_: &Value| panic!("nothing to note");
+                assert_eq!((router.turn(&value, &turned, &nothing), router.done()[3]), (done, 1), "{what}");
+
+                let back = Turn::Back { switch, old: &kept["old"], ours: &kept["ours"] };
+                assert_eq!((router.turn(&value, &back, &|_| true), router.is_on(switch)), (done, before), "{what}");
+                assert_eq!((router.turn(&value, &back, &nothing), router.done()[3]), (done, 2), "{what}");
+                let odd = json!({"wps": "x"});
+                let back = Turn::Back { switch, old: &odd, ours: &odd };
+                assert_eq!((router.turn(&value, &back, &nothing), router.done()[3]), (Err(ODD), 2), "{what}");
+
+                for (its, stops, end, writes) in [
+                    (home(Takes::All), true, Err(Trouble::Stopped), 0),
+                    (home(Takes::Nothing), false, Err(Trouble::Refused), 1),
+                    (Home { says_no: true, ..home(Takes::All) }, false, Err(Trouble::Refused), 0),
+                    (home(Takes::Breaks), false, Ok(ChangeEnd::Unknown), 2),
+                    // A page that it doesn't have.
+                    (Home { hides: Some("all"), ..home(Takes::All) }, false, Err(Trouble::NotPossible), 0),
+                ] {
+                    let router = Running::with(story, its);
+                    let result = router.turn(&value, &turned, &|_| !stops);
+                    let what = format!("{what}\n{:?} {end:?}", router.fake.lock().unwrap().plan.home.takes);
+                    // Without its list one family says nothing that can be read.
+                    let same = result == end || end == Err(Trouble::NotPossible) && result == Err(ODD);
+                    assert!(same && router.done()[3] == writes, "{result:?} {:?} {what}", router.done());
+                    assert!(writes > 1 || router.is_on(switch) == before, "{what}");
+                }
+            }
+            // Something else changed too, so all of it goes back.
+            if can_turn(&value, Switch::Dhcp) {
+                let router = Running::with(story, Home { dhcp: false, takes: Takes::Oddly, ..Default::default() });
+                let result = router.turn(&value, &Turn::Use(Switch::Dhcp), &|_| true);
+                assert_eq!((result, router.is_on(Switch::Dhcp)), (Ok(ChangeEnd::Back), false), "{story:?}");
+            }
+        });
     }
 
     /// Silence, a cut, junk and so on at each single request after the login.
@@ -7245,6 +7566,9 @@ mod tests {
             "/goform/getMeshStatus",
             "/goform/WifiRadioGet",
             "/goform/WifiRadioSet",
+            // To switch its WPS off.
+            "/goform/WifiWpsGet",
+            "/goform/WifiWpsSet",
             "/goform/getWifi?modules=wifiAdvCfg",
             "/goform/setWifi",
         ]);
@@ -7266,6 +7590,7 @@ mod tests {
             "admin/network?form=wan_ipv4_pppoe",
             "admin/status?form=internet",
             "admin/dhcps?form=setting",
+            "admin/wireless?form=syspara_wps",
             "admin/network?form=internet",
             "admin/network?form=wan_ipv4",
             "StatusRpm.htm",

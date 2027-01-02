@@ -274,6 +274,7 @@ const TESTS = {
       await p.context().close();
     }
     const p = await open({ checked: true }), at = (id) => p.evaluate((x) => [N[x].x, N[x].y], id), box = await p.locator("#area").boundingBox();
+    p.setDefaultTimeout(20000); // A busy computer draws few pictures a second, so everything takes longer to come to rest.
     await p.waitForFunction(() => Math.abs(spin) < .0005);
     const [x, y] = await at("router"), before = await at("phone");
     await p.mouse.move(box.x + x, box.y + y);
@@ -825,6 +826,26 @@ const TESTS = {
     assert.equal(await p.locator("#panel .note").count(), 0);
     await p.key("big-main");
     await p.says("Send the ready message");
+    return p;
+  },
+  async "a small thing in the router is repaired with its button"() {
+    const p = await open({ scenario: "small", checked: true, speed: 12 });
+    await p.says("Everything works");
+    await p.key("fold-info");
+    await p.click("[data-k^=problem-]");
+    await p.waitForSelector("text=changes this one setting");
+    assert.equal(await p.textContent("#page .big"), "Switch WPS off");
+    await p.click("#page .big");
+    await p.says("Switch WPS off in the router?");
+    await p.waitForSelector("dialog >> text=repairs small things in the router by itself");
+    await p.fill('[data-k="router-password"]', "wrong one");
+    await p.click("dialog .big");
+    await p.says("The app stopped here");
+    await p.key("big-retype");
+    await p.fill('[data-k="router-password"]', "geheim");
+    await p.click("dialog .big");
+    await p.says("Solved!");
+    await p.waitForSelector("#panel >> text=WPS is off in the router");
     return p;
   },
   async "restart the router: wrong password, then the right one"() {

@@ -897,7 +897,12 @@ fn explain_on_phone(finding: &Value) -> Option<Explained> {
             // A2 writes the band as "2.4ghz".
             let mut finding = finding.clone();
             finding["target"] = json!(field(&finding, "target").replace("ghz", " GHz"));
-            return Some(with_drawings(explain_for_all(&finding)));
+            let mut its = with_drawings(explain_for_all(&finding));
+            its.meaning = t(
+                "Fewer of your neighbours' networks are on this channel, so they disturb yours less there.",
+                "عدد أقل من شبكات الجيران على هذه القناة، لذلك تزعج شبكتك أقل هناك.",
+            );
+            return Some(its);
         }
         "ip_pool_near_exhaustion" => (
             t("The network is almost full", "الشبكة شبه ممتلئة"),
@@ -1109,6 +1114,43 @@ pub fn describe_in_router(action: &str) -> Restart {
                 "تختفي الشبكة بضع ثوانٍ ثم يتصل بها الهاتف من جديد.",
             ),
         },
+        "wps_off" => Restart {
+            button: t("Switch WPS off", "أطفئ WPS"),
+            what: t("Switch WPS off in the router?", "هل تريد إطفاء WPS في الراوتر؟"),
+            about: t(
+                "Then a stranger can't use it to get into your Wi-Fi. The name and the password of the Wi-Fi stay the \
+                 same. Only the WPS button on the router doesn't work any more. The Wi-Fi may be gone for a few seconds. \
+                 In History you can switch it on again.",
+                "عندها لا يستطيع غريب أن يدخل شبكتك عن طريقه. اسم الشبكة وكلمة مرورها لا يتغيران. فقط زر WPS على الراوتر \
+                 لا يعمل بعد ذلك. قد تختفي الشبكة بضع ثوانٍ. يمكنك تشغيله من جديد من السجل.",
+            ),
+        },
+        "wps_off_back" => Restart {
+            button: t("Switch it on again", "شغّله من جديد"),
+            what: t("Switch WPS on again in the router?", "هل تريد تشغيل WPS في الراوتر من جديد؟"),
+            about: t(
+                "The WPS button on the router works again then. It's also an easy way in for a stranger.",
+                "عندها يعمل زر WPS على الراوتر من جديد، لكنه طريقة سهلة أيضاً لدخول الغرباء.",
+            ),
+        },
+        "router_dhcp" => Restart {
+            button: t("Let the router give out addresses", "اجعل الراوتر يوزع العناوين"),
+            what: t("Let the router give out addresses again?", "هل تريد أن يوزع الراوتر العناوين من جديد؟"),
+            about: t(
+                "Without that, no new device can join. Say no if another router at home gives the addresses. In History \
+                 you can switch it off again.",
+                "من دون ذلك لا يستطيع أي جهاز جديد الاتصال. لا توافق إذا كان راوتر آخر في البيت يوزع العناوين. يمكنك \
+                 إطفاء ذلك من السجل.",
+            ),
+        },
+        "router_dhcp_back" => Restart {
+            button: t("Put it back", "أعده كما كان"),
+            what: t("Stop the router from giving out addresses?", "هل تريد أن يتوقف الراوتر عن توزيع العناوين؟"),
+            about: t(
+                "Then new devices can only join if another router gives them an address.",
+                "عندها لا تستطيع الأجهزة الجديدة الاتصال إلا إذا أعطاها راوتر آخر عنواناً.",
+            ),
+        },
         _ => describe_restart(),
     }
 }
@@ -1127,6 +1169,10 @@ pub fn describe_router_end(action: &str, reason: &str) -> Text {
         "wifi_channel" if unseen => t(
             "If the Wi-Fi is on another channel now, you can put the earlier one back in History.",
             "إذا أصبحت الشبكة على قناة أخرى، يمكنك إعادة السابقة من السجل.",
+        ),
+        "wps_off" | "router_dhcp" if unseen => t(
+            "If the setting in the router has changed, you can put it back in History.",
+            "إذا تغيّر الإعداد في الراوتر، يمكنك إعادته من السجل.",
         ),
         _ => return end,
     };
@@ -1147,6 +1193,34 @@ fn describe_end_inside(action: &str, reason: &str) -> Text {
         (_, "channel_better") => t(
             "The Wi-Fi is on a quieter channel now, and it's better. In History you can put the earlier one back.",
             "شبكتك الآن على قناة أهدأ وأصبحت أفضل. يمكنك إعادة القناة السابقة من السجل.",
+        ),
+        ("wps_off", "switched") => t(
+            "WPS is off in the router. Strangers can't use it any more.",
+            "أُطفئ WPS في الراوتر. لم يعد الغرباء يستطيعون استخدامه.",
+        ),
+        ("wps_off_back", "switch_back") => t("WPS is on again in the router.", "عاد WPS للعمل في الراوتر."),
+        ("router_dhcp_back", "switch_back") => {
+            t("The router gives out no addresses, as before.", "لا يوزع الراوتر العناوين، كما كان سابقاً.")
+        }
+        (_, "switched") => t(
+            "The router gives out addresses again. Try now to join with the other device.",
+            "عاد الراوتر إلى توزيع العناوين. جرّب الآن أن تتصل بالجهاز الآخر.",
+        ),
+        (_, "switch_back") => t(
+            "The router didn't keep the new setting, so it's as it was before.",
+            "لم يحتفظ الراوتر بالإعداد الجديد، فبقي كما كان سابقاً.",
+        ),
+        (_, "switch_unknown") => t(
+            "The router answered strangely, so the app can't tell how this setting is now. Look at its settings page.",
+            "كان رد الراوتر غريباً، لذلك لا يعرف التطبيق حالة هذا الإعداد الآن. انظر في صفحة إعداداته.",
+        ),
+        (_, "switch_other") => t(
+            "Somebody else has changed this setting since then, so the app left it as it is.",
+            "غيّر شخص آخر هذا الإعداد بعد ذلك، فتركه التطبيق كما هو.",
+        ),
+        (_, "channel_quieter") => t(
+            "The Wi-Fi is on a quieter channel now, and works as well as before. In History you can put the earlier one back.",
+            "شبكتك الآن على قناة أهدأ وتعمل جيداً كما كانت. يمكنك إعادة القناة السابقة من السجل.",
         ),
         (_, "channel_back") => t(
             "Another Wi-Fi channel didn't help, so the app put the earlier one back.",
@@ -1220,9 +1294,12 @@ fn describe_router_done(action: &str, reason: &str) -> Text {
         "router_dns" => ["solved", "dns_back", "dns_left", "dns_other", "not_back"].contains(&reason),
         "router_dns_back" => reason == "dns_back",
         "wifi_channel" => {
-            ["channel_better", "channel_back", "channel_left", "channel_other", "not_back"].contains(&reason)
+            ["channel_better", "channel_quieter", "channel_back", "channel_left", "channel_other", "not_back"]
+                .contains(&reason)
         }
         "wifi_channel_back" => reason == "channel_back",
+        "wps_off" | "router_dhcp" => ["switched", "switch_other"].contains(&reason),
+        "wps_off_back" | "router_dhcp_back" => reason == "switch_back",
         _ => return describe_restart_done(reason),
     };
     match (action, done) {
@@ -1240,16 +1317,43 @@ fn describe_router_done(action: &str, reason: &str) -> Text {
         ("wifi_channel_back", false) => {
             t("Tried to put the earlier Wi-Fi channel back", "محاولة إعادة قناة الواي فاي السابقة")
         }
+        ("wps_off", true) => t("Switched WPS off in the router", "إطفاء WPS في الراوتر"),
+        ("wps_off", false) => t("Tried to switch WPS off in the router", "محاولة إطفاء WPS في الراوتر"),
+        ("wps_off_back", true) => t("Switched WPS on again in the router", "تشغيل WPS في الراوتر من جديد"),
+        ("wps_off_back", false) => {
+            t("Tried to switch WPS on again in the router", "محاولة تشغيل WPS في الراوتر من جديد")
+        }
+        ("router_dhcp", true) => t("Let the router give out addresses", "جعل الراوتر يوزع العناوين"),
+        ("router_dhcp", false) => t("Tried to let the router give out addresses", "محاولة جعل الراوتر يوزع العناوين"),
+        ("router_dhcp_back", true) => {
+            t("Stopped the router from giving out addresses", "إيقاف توزيع العناوين في الراوتر")
+        }
+        ("router_dhcp_back", false) => {
+            t("Tried to stop the router from giving out addresses", "محاولة إيقاف توزيع العناوين في الراوتر")
+        }
         (_, true) => t("Put the router's earlier DNS back", "إعادة DNS السابق في الراوتر"),
         (_, false) => t("Tried to put the router's earlier DNS back", "محاولة إعادة DNS السابق في الراوتر"),
     }
 }
 
+/// The news after the app did small things in the router by itself.
+pub fn describe_small(actions: &[&str]) -> Text {
+    let all: Vec<Text> = actions.iter().map(|action| describe_action(action, "", &Value::Null)).collect();
+    let join = |lang: fn(&Text) -> &String, comma: &str| all.iter().map(lang).cloned().collect::<Vec<_>>().join(comma);
+    let (en, ar) = (join(|text| &text.en, ". "), join(|text| &text.ar, "، "));
+    t(
+        format!(
+            "Everything works, and the app did this by itself in your router: {en}. You can put it back in History."
+        ),
+        format!("كل شيء يعمل، وفعل التطبيق هذا بنفسه في الراوتر: {ar}. يمكنك إعادته كما كان من السجل."),
+    )
+}
+
 /// A3's `IN_ROUTER`.
 fn is_in_router(action: &str) -> bool {
-    let channel = ["wifi_channel", "wifi_channel_back"];
-    ["restart_router", "look_router", "reconnect_line", "router_dns", "router_dns_back"].contains(&action)
-        || channel.contains(&action)
+    let settings = ["router_dns", "wifi_channel", "wps_off", "router_dhcp"];
+    ["restart_router", "look_router", "reconnect_line"].contains(&action)
+        || settings.contains(&action.strip_suffix("_back").unwrap_or(action))
 }
 
 /// How a restart ended, or why there was none. `reason` is a word of `Trouble`, or one
@@ -1509,6 +1613,8 @@ pub fn describe_action(action: &str, what: &str, changes: &Value) -> Text {
         "router_dns_back" => describe_router_done(action, "dns_back"),
         "wifi_channel" => describe_router_done(action, "channel_better"),
         "wifi_channel_back" => describe_router_done(action, "channel_back"),
+        "wps_off" | "router_dhcp" => describe_router_done(action, "switched"),
+        "wps_off_back" | "router_dhcp_back" => describe_router_done(action, "switch_back"),
         "retest" => t("Let Android test this network again", "جعل أندرويد يفحص هذه الشبكة من جديد"),
         "visit_wifi_panel" | "visit_wifi" => t("Opened the Wi-Fi settings", "فتح إعدادات الواي فاي"),
         "visit_airplane" => t("Opened airplane mode", "فتح وضع الطيران"),
@@ -3345,14 +3451,14 @@ mod tests {
         };
         let actions = find(
             a3,
-            r#"(?m)^pub const (?:RESTART_ROUTER|LOOK_ROUTER|RECONNECT_LINE|ROUTER_DNS|ROUTER_DNS_BACK|WIFI_CHANNEL|WIFI_CHANNEL_BACK): &str = "([a-z_]+)";"#,
+            r#"(?m)^pub const (?:RESTART_ROUTER|LOOK_ROUTER|RECONNECT_LINE|ROUTER_DNS|ROUTER_DNS_BACK|WIFI_CHANNEL|WIFI_CHANNEL_BACK|WPS_OFF|WPS_OFF_BACK|ROUTER_DHCP|ROUTER_DHCP_BACK): &str = "([a-z_]+)";"#,
         );
         let ends = find(
             a3,
-            r#"(?m)^pub const (?:LOOKED|LINE_BACK|LINE_STILL_DOWN|DNS_BACK|DNS_LEFT|DNS_UNKNOWN|DNS_OTHER|CHANNEL_BETTER|CHANNEL_BACK|CHANNEL_LEFT|CHANNEL_UNKNOWN|CHANNEL_OTHER): &str = "([a-z_]+)";"#,
+            r#"(?m)^pub const (?:LOOKED|LINE_BACK|LINE_STILL_DOWN|DNS_BACK|DNS_LEFT|DNS_UNKNOWN|DNS_OTHER|CHANNEL_BETTER|CHANNEL_BACK|CHANNEL_LEFT|CHANNEL_UNKNOWN|CHANNEL_OTHER|CHANNEL_QUIETER|SWITCHED|SWITCH_BACK|SWITCH_UNKNOWN|SWITCH_OTHER): &str = "([a-z_]+)";"#,
         );
         let troubles = find(router, r#"Trouble::\w+ => "([a-z_]+)","#);
-        assert_eq!((actions.len(), ends.len(), troubles.len()), (7, 12, 10));
+        assert_eq!((actions.len(), ends.len(), troubles.len()), (11, 17, 10));
         let cut_off = describe_restart_end("cut_off");
         for action in &actions {
             assert!(is_in_router(action));

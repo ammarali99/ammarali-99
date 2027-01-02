@@ -1199,7 +1199,10 @@ fn for_a_phone(findings: &mut Findings, phone: &Value) {
         });
         match rule.as_str() {
             // Most home routers are sold like this, so it's no reason for alarm.
-            "wps_enabled" => f["severity"] = json!(INFO),
+            "wps_enabled" => {
+                f["severity"] = json!(INFO);
+                f["summary"] = json!("The phone's Wi-Fi has WPS turned on, a known weaker way to connect to a router.");
+            }
             // Behind a VPN nothing else can be seen, so it's the first thing to try.
             "vpn_active" if f["severity"] != INFO => f["severity"] = json!(CRITICAL),
             _ => {}
