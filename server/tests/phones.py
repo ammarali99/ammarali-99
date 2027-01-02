@@ -134,7 +134,11 @@ class Real:
     def check(self, down: bool) -> str | None:
         self._down = down
         self._facts()
-        self._do(do="check")
+        # The open app also draws its page by itself, so only the report of a new check counts.
+        scan = lambda state: (state.get("report") or {}).get("scan_id")
+        before = scan(self.state)
+        self._say({"do": "check"})
+        self._wait(lambda e: e.get("type") == "state" and not e["busy"] and scan(e) != before)
         return self._verdict().get("card")
 
     def answer_light(self, answer: str) -> str | None:

@@ -362,7 +362,7 @@ place of the rule. **No customer is offered one yet**, and where none is offered
   list. Our own model gets the form `letter-1` that it was trained with. Gemma 4 E2B gets `words-1`, whole sentences with what it has to do
   (`data/ai_words.json`), and the library lets only the letters through: on the first real phone (2027-01-02) it had answered
   `letter-1` with "Based". It's also told which step the rule would take: without that it found a good one in 38 of 85 situations
-  judged by hand, and the rule in 78. What it finds with it is in the newest run of `ai-model.yml`. Anything else, no answer, or one that comes too late: the rule picks. After three of those in a row it's switched off.
+  judged by hand, and the rule in 78. With it, it found one in 76 and mostly repeats the rule. Anything else, no answer, or one that comes too late: the rule picks. After three of those in a row it's switched off.
 - **Which one:** `data/models.json` has the facts. `best_for` takes the largest that the phone can carry. FunctionGemma 270M, trained
   by us, didn't pass its test, so there's no file of it and the app refuses it. Gemma 4 E2B is only shown in the test app (feature `testers`).
   Nobody sees either until it says `everybody` there.
