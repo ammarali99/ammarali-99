@@ -314,7 +314,14 @@ of what's possible (`choices`) and picks one (`pick`). It works on every phone, 
   by more than the simulator's guesses differ among themselves.
   **The first full training (2027-01-02) didn't pass.** On 2,000 held-out invented faults the model was a little better than the rule (45.53
   points against 45.21, and 46.24 are possible), and it picked nothing forbidden. But of the 20 situations judged by hand it got 14, the rule
-  18, and 18 are needed. The simulator, its teacher, gets 14 too: it takes better examples, not more training. New signs or steps need a new training. `e2b_colab.ipynb` does the same for the large model.
+  18, and 18 are needed. The simulator, its teacher, got 14 too: it takes better examples, not more training.
+  **The examples were corrected the same day.** Most of them taught to stop too early. The simulator now counts a second restart or visit
+  to the settings for little, knows that a router answers before its line is back, counts trouble in the order in which things are done, and
+  gives a look or a question as many tries after it as any other step. The labels are the mean of 25 sets of guesses. `new_picks.json` has 36 new
+  situations, 24 of them from an auto fix, judged by hand by somebody who saw neither the rule nor the simulator: the rule gets 31. Half of
+  them are an exam that a model has to pass as well, at least as well as the rule. Against these examples **a model has little to win**: in an
+  auto fix, where it would pick, even the best possible pick is only 0.6 of 100 points better than the rule (44.95 against 44.36, 1,142 invented
+  faults). No second training was started. New signs or steps need a new training. `e2b_colab.ipynb` does the same for the large model.
 
 ### A model on the phone
 

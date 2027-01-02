@@ -226,8 +226,8 @@ list stays for outages. See "What is loaded for a router" in `rust/README.md`.
 which we train, or Gemma 4 E2B on strong phones. It only picks the next step of an auto fix
 from the rules' own list; any other answer, or none, and the rule picks. **No customer is
 offered one yet**: the 270M didn't pass its test (2027-01-02: 14 of 20 situations judged by
-hand, the rule gets 18), and E2B
-shows only in the test app. Tried with a tiny stand-in, never on a real phone. See
+hand, the rule gets 18), and with
+the corrected examples even a perfect one would gain only 0.6 of 100 points on the rule. E2B shows only in the test app. Tried with a tiny stand-in, never on a real phone. See
 "A model on the phone" in `rust/README.md`.
 
 `rust/README.md` says how to run, build and test them, which problem gets which

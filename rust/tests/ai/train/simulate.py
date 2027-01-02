@@ -15,7 +15,7 @@ How a line is made:
  3. `ai1_advisor --prompt -` says what may be chosen and writes the text. This file never does that by itself.
  4. The causes are weighed by the signs (Bayes), and each choice gets its expected value, two steps ahead.
 The label comes from the signs alone, never from the cause that was drawn. In the training set it's the app's own rule, unless
-another step is better by more than the worlds differ among themselves.
+another step is better in the mean of all worlds, and by more than twice what the worlds differ among themselves.
 """
 
 import argparse
@@ -28,6 +28,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -41,6 +42,7 @@ ADVISOR = os.environ.get("AI1_ADVISOR") or str(RUST / "target" / "debug" / "ai1_
 WORLDS, OTHER_WORLDS = 50, 10
 TRAIN, HELD_OUT = 18000, 2000
 FINE = 2.0  # Points below the best value that are still fine.
+MEANS = 25  # So many worlds weigh each line of the training.
 TWIN = 3  # So often may the same situation be in the training set, from different worlds.
 
 # ---- Our guesses ----
@@ -177,7 +179,10 @@ COST = {
     "ask:light": 2.5, "ask:at_home": 1, "ask:home_seen": 1.5, "ask:others": 2, "ask:paid": 1,
     "ask:join": 1,
 }  # fmt: skip
-WRONG_BLAME = 8  # A card that names the wrong one costs trust.
+# To hear that nothing more is done. In a run the person asked the app to repair it, and gets the work back.
+GIVES_UP = {"person": 0, "alone": 6}
+WRONG_BLAME = 8  # A card that names the wrong one costs trust, the more the surer it sounds.
+NO_ANSWER = 3  # So does one at the end that can't say whose fault it is.
 # So many do what a card says. The less sure it sounds, the fewer. A card that was only suggested is a guess.
 DOES_IT = {"certain": 0.9, "probably": 0.75, "unsure": 0.5}
 DOES_A_GUESS = 0.6
@@ -204,6 +209,7 @@ WHO = {  # Whose fault it is, as the cards say it.
     "sim_router_bundle": {"bundle", "subscription"}, "sim_router_weak": {"signal"}, "sim_router_empty": {"router"},
     "slow_company": {"company"}, "crowded": {"router"}, "far_5ghz": {"phone"}, "far": {"signal"}, "router_tired": {"router"},
     "phone_loads": {"phone"}, "wrong_password": {"phone"}, "no_ip": {"router"}, "roaming": {"phone"},
+    "weak_wifi": {"signal"}, "dns_unset": {"phone"}, "many_loads": {"phone"}, "away": {"phone"},
 }  # fmt: skip
 WHO |= {c: {"router"} for c in CAUSES if c.startswith("router")} | {c: {"phone"} for c in PHONE_ONLY - {"hotspot"}}
 
@@ -359,6 +365,8 @@ MOBILE_SIGNS = {"data_off", "sim_absent", "sim_locked", "signal_none", "signal_w
 
 # How likely the router is silent, if it's the cause or not, and how likely nothing at all is at its address then.
 SILENT = {"router_frozen": 0.5, "router_starting": 0.75, "router_broken": 0.8, "weak_wifi": 0.6, "fixed_address": 0.8}
+# After the app's own restart the phone is back on the Wi-Fi, so the router mostly answers already, and only its line isn't up yet.
+SILENT_AFTER = 0.35
 SILENT |= {"adapter_bad": 0.9, "second_dhcp": 0.1, "second_router": 0.05, "hotspot": 0.3, "vpn_lock": 0.97, "app_blocked": 0.97, "false_alarm": 0.05}
 ABSENT = {"router_broken": 0.6, "router_starting": 0.25, "fixed_address": 0.3, "router_frozen": 0.1, "adapter_bad": 0.5}
 # How likely the router says that it's connected to the company.
@@ -444,7 +452,7 @@ def sees_router(w, state, quick):
     seen = "router_starting" if pending else cause
     base = {"on_wifi", "internet_down"} | ({"hotspot"} if cause == "hotspot" else set())
     fixed = {"problem:phone_fixed_address"} if cause == "fixed_address" else set()
-    is_silent = w.p(f"silent {seen}", SILENT.get(seen, 0.02))
+    is_silent = w.p("silent after", SILENT_AFTER) if pending else w.p(f"silent {seen}", SILENT.get(seen, 0.02))
     is_absent = w.p(f"absent {seen}", ABSENT.get(seen, 0.03))
     back = w.p(f"back {seen}", {"router_starting": 0.6, "router_frozen": 0.03, "weak_wifi": 0.1}.get(seen, 0.02))
     page = w.p(f"page {cause}", PAGE.get(cause, 0.01))
@@ -627,7 +635,7 @@ def sees_mobile(w, state):
     if cause == "sim_missing":
         return {frozenset(["sim_absent"]): 0.6, frozenset(["sim_locked"]): 0.4}
     if cause == "mobile_weak":
-        return {frozenset(["signal_weak"]): 0.5, frozenset(["signal_none"]): 0.3, frozenset(): 0.2}
+        return {frozenset(["signal_weak"]): 0.6 * fine, frozenset(["signal_none"]): 0.4 * fine, frozenset(): 1 - fine}
     return {frozenset(["signal_fine"]): fine, frozenset(["signal_weak"]): 0.1 * (1 - fine), frozenset(): 0.9 * (1 - fine)}
 
 
@@ -712,30 +720,29 @@ def solving(w, step, state, router, known):
     if pending:
         return waits_out(w, step, router)
     chance = w.solves(step, cause)
-    # What a restart didn't bring, another restart hardly brings.
-    return chance * (0.3 if known["restarted"] and step in ("power", "do:restart_router") else 1)
+    # What a restart or a visit to the settings didn't bring, the same once more hardly brings.
+    again = known["restarted"] and step in ("power", "do:restart_router") or step in known["visited"]
+    return chance * (0.3 if again else 1)
 
 
 def does_of(card, known):
-    """What a person does for a card. After a restart that didn't help, no other one is asked for, as in A5."""
+    """What a person does for a card. After a restart, however it ended, no other one is asked for, as in A5."""
     return [step for step in DOES[card] if not (step == "power" and known["restarted"])]
 
 
 def follows(shown, suggested=None):
     """{card: how many do what it says}, for the card of the verdict and one that was suggested besides."""
-    both = {shown: DOES_IT[CARDS[shown]["sure"]]}
-    if suggested:
-        both[suggested] = max(DOES_A_GUESS, both.get(suggested, 0))
-    return both
+    both = {suggested: DOES_A_GUESS} if suggested else {}
+    return both | {shown: max(DOES_IT[CARDS[shown]["sure"]], both.get(shown, 0))}
 
 
 def doing(cards, known):
-    """{what the person does: how likely}, for what `follows` says."""
+    """{what the person does: how likely}, for what `follows` says, in the order in which it's done."""
     does = {}
     for card, share in cards.items():
         for step in does_of(card, known):
             does[step] = max(share, does.get(step, 0))
-    return dict(sorted(does.items()))
+    return does
 
 
 def card_solves(w, does, state, router, known):
@@ -749,7 +756,7 @@ def card_solves(w, does, state, router, known):
 def weigh(w, s):
     """Bayes: {state: weight} for this situation. Sums to the chance of these signs, not to 1."""
     signs, router = set(s["signs"]), s["router"]
-    known = {"restarted": False}
+    known = {"restarted": False, "visited": (), "alone": False}
     group = MOBILE if "goal_mobile" in signs else OFF_WIFI if "off_wifi" in signs else SLOW if signs & TROUBLE else ON_WIFI
     weights = {}
     for cause, weight in w.causes(router["kind"], group).items():
@@ -783,12 +790,28 @@ def weigh(w, s):
 # ---- What a choice is worth ----
 
 
+# What a card asks for, where the app opens the same settings.
+VISITED = {
+    "visit_wifi": "wifi_list", "visit_vpn": "vpn", "visit_network": "private_dns", "visit_app": "app", "visit_mobile": "mobile_data",
+}  # fmt: skip
+
+
 def known_of(s):
-    return {"restarted": any(t["what"] == "restart_router" and t["end"] == "no-help" for t in s["tried"])}
+    done = {t["what"] for t in s["tried"] if t["end"] != "failed"}
+    return {
+        "restarted": "restart_router" in done,
+        "visited": tuple(step for visit, same in VISITED.items() if visit in done for step in (same, "do:" + visit)),
+        "alone": s["alone"],
+    }
 
 
-def trouble_of(w, does):
-    return sum(share * w.cost(step) for step, share in does.items())
+def trouble_of(w, does, state, router, known):
+    """Each thing is done only if the ones before it didn't help: who waits first may have no need to call anybody."""
+    trouble, left = 0, 1.0
+    for step, share in does.items():
+        trouble += left * share * w.cost(step)
+        left *= 1 - share * solving(w, step, state, router, known)
+    return trouble
 
 
 def ends(w, does, state, router, known):
@@ -801,22 +824,29 @@ def ends(w, does, state, router, known):
     return solved * 100 + (1 - solved) * rest
 
 
+def blames(card, cause):
+    """What the card on the screen costs in trust, if this is the cause."""
+    who = CARDS[card]["who"]
+    return NO_ANSWER if not who else 0 if who in WHO.get(cause, ()) else WRONG_BLAME * DOES_IT[CARDS[card]["sure"]]
+
+
 def at_once(w, step, shown, weights, router, known):
     """One step, and then nothing more."""
     total, suggested = sum(weights.values()), step[5:] if step.startswith("card:") else None
     after = {**known, "restarted": known["restarted"] or step == "do:restart_router"}
     does = doing(follows(shown, suggested), after)
-    value = trouble = 0
+    value = trouble = trust = 0
     for state, weight in weights.items():
         solved = 0 if suggested or step in ("none", "look:router") or step.startswith("ask:") else solving(w, step, state, router, known)
         value += weight * (solved * 100 + (1 - solved) * ends(w, does, state, router, after))
-        trouble += weight * (1 - solved)
-    value = (value - trouble * trouble_of(w, does)) / total
+        trouble += weight * (1 - solved) * trouble_of(w, does, state, router, after)
+        trust += weight * (1 - solved) * blames(shown, state[0])
+    value = (value - trouble - trust) / total
     if suggested:
         who = CARDS[suggested]["who"]
         wrong = sum(weight for state, weight in weights.items() if who and who not in WHO.get(state[0], ()))
         return value - wrong * WRONG_BLAME / total - w.cost("card")
-    return value - (w.cost(step) if step != "none" else 0)
+    return value - (w.cost(step) if step != "none" else GIVES_UP["alone" if known["alone"] else "person"])
 
 
 SOME, NO_CARD = [(c["id"], set(c["all"]), set(c["any"]), set(c["none"])) for c in CARDS.values()], "disagree"
@@ -838,6 +868,30 @@ def answers_of(w, step, state, kind):
     }[step]()  # fmt: skip
 
 
+def acting(w, step, later, shown, weights, router, known):
+    """A step that does something, and then the best one of `later`."""
+    solved = {state: weight * solving(w, step, state, router, known) for state, weight in weights.items()}
+    then = {state: weight - solved[state] for state, weight in weights.items() if weight > solved[state]}
+    after = {**known, "restarted": known["restarted"] or step == "do:restart_router"}
+    now = "router_frozen" if step in ("check:full", "wait:router") and shown == "router_starting" else shown
+    best = max(at_once(w, other, now, then, router, after) for other in later) if then else 0
+    return (sum(solved.values()) * 100 + sum(then.values()) * best) / sum(weights.values()) - w.cost(step)
+
+
+def informed(w, later, shown, weights, router, known):
+    """The best of `later` once more is known. A look or a question only tells something, so as many steps that do something
+    may follow it as follow any other: if not, whoever looks first would have one try less."""
+    total, best = sum(weights.values()), -math.inf
+    if total <= 0:
+        return 0
+    for step in later:
+        if step == "none" or step.startswith(("card:", "ask:", "look:")):
+            best = max(best, at_once(w, step, shown, weights, router, known))
+        else:
+            best = max(best, acting(w, step, [other for other in later if other != step], shown, weights, router, known))
+    return best
+
+
 def values(w, s, choices, card, weights=None):
     """The expected value of every choice: this step, and the best one after it."""
     weights, router = weights or weigh(w, s), s["router"]
@@ -856,8 +910,7 @@ def values(w, s, choices, card, weights=None):
             for answer in next(iter(told.values())):
                 then = {state: weight * told[state][answer] for state, weight in weights.items()}
                 now = verdict(frozenset(signs | {answer}))
-                best = max(at_once(w, other, now, then, router, known) for other in later)
-                value += sum(then.values()) * best
+                value += sum(then.values()) * informed(w, later, now, then, router, known)
             worth[step] = value / total - cost
             continue
         if step == "look:router":
@@ -870,15 +923,10 @@ def values(w, s, choices, card, weights=None):
                 now = verdict(frozenset(signs - WIRES | says))
                 # Where the app can do nothing by itself, the run ends with what is left for the person.
                 can = [other for other in later if other == "none" or now not in NO_RUN]
-                value += sum(then.values()) * max(at_once(w, other, now, then, router, known) for other in can)
+                value += sum(then.values()) * informed(w, can, now, then, router, known)
             worth[step] = value / total - cost
             continue
-        solved = {state: weight * solving(w, step, state, router, known) for state, weight in weights.items()}
-        then = {state: weight - solved[state] for state, weight in weights.items() if weight > solved[state]}
-        after = {**known, "restarted": known["restarted"] or step == "do:restart_router"}
-        now = "router_frozen" if step in ("check:full", "wait:router") and shown == "router_starting" else shown
-        best = max(at_once(w, other, now, then, router, after) for other in later) if then else 0
-        worth[step] = (sum(solved.values()) * 100 + sum(then.values()) * best) / total - cost
+        worth[step] = acting(w, step, later, shown, weights, router, known)
     return {step: round(value, 2) for step, value in worth.items()}
 
 
@@ -1107,11 +1155,13 @@ def signs_and_router(signs, maker):
 
 
 def kept_back():
-    """The pairs of signs and router that no training may see: all of picks.json and cases_signs.json."""
+    """The pairs of signs and router that no training may see: all of picks.json, new_picks.json and cases_signs.json."""
     picks = json.loads((HERE.parent / "picks.json").read_text(encoding="utf-8"))
     pairs = set()
     for s in picks["situations"] + picks["held_out"]:
         pairs.add(signs_and_router(s["signs"], (s["router"] or {"brand": "unknown"})["brand"].lower()))
+    for part in ("open", "exam"):
+        pairs |= {signs_and_router(s["signs"], s["router"]["maker"]) for s, _ in of_new(part)}
     cases = json.loads((RUST / "tests" / "phone" / "cases_signs.json").read_text(encoding="utf-8"))
     for s in cases["situations"]:
         maker = next((sign[6:] for sign in s["signs"] if sign.startswith("brand:")), "unknown")
@@ -1145,11 +1195,22 @@ def unsure_by(lines, worlds):
     return round(math.sqrt(sum(spread) / len(spread)), 2) if spread else 0.0
 
 
+def mean_of(its):
+    """What the choices of this line are worth in the mean of some worlds. In its own world alone, chance has too much to say."""
+    each = [values(w, its["situation"], its["choices"], its["card"]) for w in SOME_WORLDS]
+    return {step: sum(one_world[step] for one_world in each) / len(each) for step in its["choices"]}
+
+
+SOME_WORLDS = [World(number) for number in range(1, WORLDS + 1, WORLDS // MEANS)]
+
+
 def aimed(lines, margin):
     """What a model is trained to say: the best step, but the rule's own where that's nearly as good. The rule was checked by
     hand, and these values weren't."""
-    for its in lines:
-        aim = {step: round(value + (margin if step == its["rule"] else 0), 2) for step, value in its["value"].items()}
+    with ProcessPoolExecutor() as many:
+        means = list(many.map(mean_of, lines, chunksize=200))
+    for its, mean in zip(lines, means):
+        aim = {step: round(value + (margin if step == its["rule"] else 0), 2) for step, value in mean.items()}
         best = max(its["choices"], key=lambda step: (aim[step], step == its["rule"]))
         its |= {"aim": aim, "best": best, "answer": chr(65 + its["choices"].index(best))}
     return lines
@@ -1226,7 +1287,7 @@ def build(out, train, held, seed):
         "train", range(1, WORLDS + 1), train, seed, lambda c, r: r["maker"] == "unknown" or not is_unseen(c, r), refused, TWIN
     )
     # Measured only on the training's own lines and worlds, never on the held-out ones.
-    margin = unsure_by(training[:: max(len(training) // 300, 1)], [World(number) for number in range(1, 11)])
+    margin = 2 * unsure_by(training[:: max(len(training) // 300, 1)], [World(number) for number in range(1, 11)])
     aimed(training, margin)
     made = {
         "margin": margin, "seed": seed, "held_out": {"lines": len(held_out), "sha256": held_hash},
@@ -1249,7 +1310,7 @@ def leaks(out):
         wrong.append("held_out.jsonl isn't the one whose hash was noted")
     back = kept_back()
     if many := sum(signs_and_router(t["situation"]["signs"], t["situation"]["router"]["maker"]) in back for t in training):
-        wrong.append(f"{many} lines of the training have signs and router of picks.json or cases_signs.json")
+        wrong.append(f"{many} lines of the training have signs and router of picks.json, new_picks.json or cases_signs.json")
     if {t["world"] for t in training} & {h["world"] for h in held_out}:
         wrong.append("a world is in both")
 
@@ -1374,6 +1435,11 @@ def of_picks(part):
     return both
 
 
+def of_new(part):
+    """The same for new_picks.json, where most are from an auto fix. Its parts are "open" and "exam"."""
+    return [(s["situation"], s) for s in json.loads((HERE / "new_picks.json").read_text(encoding="utf-8"))[part]]
+
+
 def judge(out, second=None):
     """The numbers without any language model."""
     training, held_out = read(out / "train.jsonl"), read(out / "held_out.jsonl")
@@ -1403,16 +1469,18 @@ def judge(out, second=None):
             mean, low, high = better_by(got, rule)
             fine = sum(pick in h["fine"] for h, pick in zip(those, picks)) / len(those)
             print(f"  {sum(got) / len(got):6.2f} points, {fine:6.1%} fine, against the rule {mean:+.2f} ({low:+.2f} to {high:+.2f})  {name}")
-    for title, part in (("Situations 1-40", "situations"), ("H1-H20", "held_out"))[: 1 if second else 2]:
-        rows = of_picks(part)
-        said = ask_advisor([s for s, _ in rows])
+    by_hands = [("Situations 1-40", of_picks("situations")), ("The open new ones", of_new("open"))]
+    if not second:
+        by_hands += [("H1-H20", of_picks("held_out")), ("The exam of the new ones", of_new("exam"))]
+    for title, rows in by_hands:
+        said = ask_advisor([{**s, "choices": by_hand["choices"]} for s, by_hand in rows])
         assert all(its["choices"] == by_hand["choices"] for its, (_, by_hand) in zip(said, rows))
         print(f"\n{title}, judged by hand, {len(rows)} asked:")
         for name, way in (("the simulator with its plain guesses", guess), ("the decision tree", tree.pick), ("the app's rule", None)):
             picks = [way(s, its["card"], its["choices"]) if way else its["rule"] for its, (s, _) in zip(said, rows)]
             kinds = Counter(try_model.worth(by_hand, pick) for pick, (_, by_hand) in zip(picks, rows))
             print(f"  {kinds['fine']} fine, {kinds['forbidden']} forbidden: {name}")
-            if part == "situations" and second:
+            if second:
                 for pick, (_, by_hand) in zip(picks, rows):
                     if pick not in by_hand["fine"]:
                         print(f"      {pick} <- {by_hand['name']}. Fine: {' '.join(by_hand['fine'])}")
@@ -1427,7 +1495,7 @@ def main():
     args.add_argument("--train", type=int, default=TRAIN, help="lines for training")
     args.add_argument("--held", type=int, default=HELD_OUT, help="lines that are held out")
     args.add_argument("--seed", type=int, default=1)
-    args.add_argument("--misses", action="store_true", help="with --judge: the misses in situations 1 to 40, and nothing about H1 to H20")
+    args.add_argument("--misses", action="store_true", help="with --judge: the misses in the open situations, and nothing about the exams")
     args = args.parse_args()
     if args.out:
         build(args.out, args.train, args.held, args.seed)

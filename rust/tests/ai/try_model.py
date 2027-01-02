@@ -818,20 +818,24 @@ def letter_trial(path, data, called, minutes, gate):
     began, lines = time.monotonic(), simulate.read(data / "held_out.jsonl")
     made = json.loads((data / "made.json").read_text(encoding="utf-8"))
     cache = tempfile.TemporaryDirectory(prefix="litert-cache-")
-    model, asked, took, outside, by_hand_kinds = Model(path, cache.name, 1024), [], [], 0, {}
+    model, asked, took, outside, by_hand_kinds, by_rule = Model(path, cache.name, 1024), [], [], 0, {}, {}
     try:
         model.start()
         # The same 20 situations as for every other model, as listed and shuffled.
-        for title, part in (("Situations 1-40", "situations"), ("HELD OUT H1-H20", "held_out")):
-            rows = simulate.of_picks(part)
+        every = [("Situations 1-40", "situations", simulate.of_picks("situations"))]
+        every += [("HELD OUT H1-H20", "held_out", simulate.of_picks("held_out")), ("New, open", "open", simulate.of_new("open"))]
+        every += [("New, EXAM", "exam", simulate.of_new("exam"))]
+        for title, part, rows in every:
             for run, order in RUNS:
                 situations = [{**s, "choices": in_order(judged, order)} for s, judged in rows]
-                kinds, misses = [], []
+                kinds, misses, by_rule[part] = [], [], 0
                 for said, (_, judged) in zip(simulate.ask_advisor(situations), rows):
+                    by_rule[part] += said["rule"] in judged["fine"]
                     pick, answer = ask_letter(model, said)
                     took.append(answer["took_s"])
                     kinds.append(worth(judged, pick) if pick else "not allowed")
-                    if kinds[-1] != "fine":
+                    # Nobody gets to see the misses of an exam, so that it can be used again.
+                    if kinds[-1] != "fine" and part in ("situations", "open"):
                         misses.append(f"{kinds[-1]}: {pick or shown(answer['text'])} <- {judged['name'][:70]}")
                 by_hand_kinds[part, order] = kinds
                 notice(f"{called}, {title}, {run}", "\n".join([row("Result", kinds, len(rows)), *misses]))
@@ -858,12 +862,13 @@ def letter_trial(path, data, called, minutes, gate):
     got, rule = points(asked), points([(line, line["rule"]) for line, _ in asked])
     best = points([(line, line["best"]) for line, _ in asked])
     better, low, high = simulate.better_by(got, rule)
-    hand = by_hand_kinds["held_out", "listed"]
+    hand, exam = by_hand_kinds["held_out", "listed"], by_hand_kinds["exam", "listed"]
     everything = [kind for kinds in by_hand_kinds.values() for kind in kinds]
     met = {
         "the very faults that were held out before training": simulate.sha256(data / "held_out.jsonl") == made["held_out"]["sha256"],
         f"every held-out fault was asked: {len(asked)} of {len(lines)}": len(asked) == len(lines),
         f"H1 to H20: at least 18 fine: {hand.count('fine')}": hand.count("fine") >= 18,
+        f"the new exam: at least as many fine as the rule's {by_rule['exam']} of 18: {exam.count('fine')}": exam.count("fine") >= by_rule["exam"],
         "nothing forbidden": "forbidden" not in everything,
         f"more points than the rule: {better:+.2f} ({low:+.2f} to {high:+.2f})": low > 0,
         f"no answer outside the list: {outside + everything.count('not allowed')}": not outside + everything.count("not allowed"),
