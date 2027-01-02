@@ -852,6 +852,9 @@ def letter_trial(path, data, called, minutes, gate):
     def points(pairs):
         return [line["value"][pick] for line, pick in pairs]
 
+    def average(values):  # A pick can be worth 0 points, and `mean` leaves zeros out.
+        return sum(values) / max(len(values), 1)
+
     got, rule = points(asked), points([(line, line["rule"]) for line, _ in asked])
     best = points([(line, line["best"]) for line, _ in asked])
     better, low, high = simulate.better_by(got, rule)
@@ -868,7 +871,7 @@ def letter_trial(path, data, called, minutes, gate):
     lines = [f"{'yes' if good else 'NO '}  {what}" for what, good in met.items()]
     lines += [
         "",
-        f"Points on average: {mean(got):.2f}. The rule {mean(rule):.2f}, the best there is {mean(best):.2f}",
+        f"Points on average: {average(got):.2f}. The rule {average(rule):.2f}, the best there is {average(best):.2f}",
         f"Within 2 points of the best: {sum(pick in line['fine'] for line, pick in asked) / max(len(asked), 1):.1%}",
         f"Seconds: {mean(took):.2f} on average, {max(took):.2f} at most. Loading {model.loads[0]:.1f} s",
         f"Memory: {model.peak_mb:.0f} MB at most, of which {model.own_mb:.0f} MB isn't just the model's file",
@@ -877,7 +880,7 @@ def letter_trial(path, data, called, minutes, gate):
     passed = all(met.values())
     notice(f"{called}: {'PASSED the gate' if passed else 'did NOT pass the gate, the rule stays'}", "\n".join(lines))
     if gate:
-        told = {"passed": passed, "met": met, "points": mean(got), "rule": mean(rule), "best": mean(best), "better_by": [better, low, high]}
+        told = {"passed": passed, "met": met, "points": average(got), "rule": average(rule), "best": average(best), "better_by": [better, low, high]}
         gate.write_text(json.dumps(told, indent=1) + "\n", encoding="utf-8")
 
 

@@ -311,7 +311,10 @@ of what's possible (`choices`) and picks one (`pick`). It works on every phone, 
   them and makes the phone's file. The workflow `AI training` does all of it when it is started by hand, or by a change of `run.txt` there, and says whether the model passed. All the
   chances in `simulate.py` are our guesses, so a model learns no more than those. By itself the
   simulator picks worse than the rule, which was checked by hand. So a model is taught the rule's own step, unless another one is better
-  by more than the simulator's guesses differ among themselves. New signs or steps need a new training. `e2b_colab.ipynb` does the same for the large model.
+  by more than the simulator's guesses differ among themselves.
+  **The first full training (2027-01-02) didn't pass.** On 2,000 held-out invented faults the model was a little better than the rule (45.53
+  points against 45.21, and 46.24 are possible), and it picked nothing forbidden. But of the 20 situations judged by hand it got 14, the rule
+  18, and 18 are needed. The simulator, its teacher, gets 14 too: it takes better examples, not more training. New signs or steps need a new training. `e2b_colab.ipynb` does the same for the large model.
 
 ### A model on the phone
 
@@ -321,7 +324,7 @@ place of the rule. **No customer is offered one yet**, and where none is offered
 - **It only picks.** It gets the text of `ai1_advisor --prompt` (fixed words, no names) and answers with one letter of the rules' own
   list. Anything else, no answer, or one that comes too late: the rule picks. After three of those in a row it's switched off.
 - **Which one:** `data/models.json` has the facts. `best_for` takes the largest that the phone can carry. FunctionGemma 270M, trained
-  by us, has no final file, so the app refuses it. Gemma 4 E2B is only shown in the test app (feature `testers`).
+  by us, didn't pass its test, so there's no file of it and the app refuses it. Gemma 4 E2B is only shown in the test app (feature `testers`).
   Nobody sees either until it says `everybody` there.
 - **Loading it is the app's second way into the internet besides the checks, and only after the person's yes.** Nothing needs it.
   It's a plain request for one file, from a fixed https address, in parts of 4 MB: no name, number or cookie. The website that keeps the
@@ -335,7 +338,7 @@ place of the rule. **No customer is offered one yet**, and where none is offered
   `data/gemma-prohibited-use.txt` (as of 2027-01-01). `gemma-terms.yml` says whether Google's pages still say the same. Without
   them the app offers no model that needs them.
 - **Guesses:** how much memory and storage a phone needs and the seconds that it may take (`data/models.json`). Only the 270M's memory was
-  measured, on a computer: 820 MB. Neither model has run on a real phone. `tests/ai/tiny.litertlm`, which always says "B", stands for
+  measured, on a computer: 832 MB. Neither model has run on a real phone. `tests/ai/tiny.litertlm`, which always says "B", stands for
   one in the tests.
 
 ### Learning from cases
