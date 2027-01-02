@@ -5581,6 +5581,27 @@ pub mod phone {
         scan
     }
 
+    /// A short look at who is on the phone's Wi-Fi now: only what `facts` says and the devices, without a word to
+    /// the internet. For an app that is on the screen and has nothing else to do.
+    pub fn glance(facts: &Value) -> Value {
+        let mut scan = from_facts(facts);
+        let ip_of = |v: &Value| v.as_str().and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+        let (ip, router) = (ip_of(&scan["local_ip"]), ip_of(&scan["gateway"]));
+        if let Some(ip) = ip.filter(|_| is_at_home(facts)) {
+            let net = net(facts, ip);
+            let (mdns, found) = std::thread::scope(|s| {
+                let mdns = s.spawn(|| lan::mdns_devices(ip).0);
+                let found = find_devices(&net.sweep_hosts(ip, router));
+                (mdns.join().unwrap_or_default(), found)
+            });
+            let named = mdns.iter().filter_map(|d| ip_of(&d["ip"]));
+            let all: BTreeSet<Ipv4Addr> = found.into_iter().chain(named).filter(|i| net.is_host(*i)).collect();
+            scan["devices"] = json!(describe(&all.into_iter().collect::<Vec<_>>(), router, true));
+            scan["mdns_devices"] = json!(mdns);
+        }
+        scan
+    }
+
     /// The box that the router gets its internet from, if it has a private address there: a fibre box or a
     /// second router. `{"ip", "router"}`, both null if it isn't found. It's only looked for where such a box
     /// at home is: an internet company uses the other private addresses for its own network too.

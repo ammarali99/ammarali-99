@@ -1349,6 +1349,64 @@ pub fn describe_small(actions: &[&str]) -> Text {
     )
 }
 
+/// The router didn't take the saved password when the app wanted to make its backup.
+pub fn describe_backup_refused() -> Text {
+    t(
+        "The router didn't take the saved password, so the app deleted it. Save the right one under More, Passwords.",
+        "لم يقبل الراوتر كلمة المرور المحفوظة، لذلك حذفها التطبيق. احفظ الصحيحة من «المزيد» ثم «كلمات المرور».",
+    )
+}
+
+/// One of the router's settings in the backup, or None if there's nothing to say about it.
+fn describe_kept(key: &str, value: &Value) -> Option<Text> {
+    let on = |en: &str, ar: &str| {
+        value.as_bool().map(|on| {
+            let (is, is_ar) = if on { ("on", "يعمل") } else { ("off", "مطفأ") };
+            t(format!("{en}: {is}"), format!("{ar}: {is_ar}"))
+        })
+    };
+    match key {
+        "kind" => Some(match value.as_str()? {
+            "pppoe" => t("Internet: with a user name from the company", "الإنترنت: باسم مستخدم من الشركة"),
+            "dhcp" => t("Internet: gets its address by itself", "الإنترنت: يحصل على عنوانه تلقائياً"),
+            "static" => t("Internet: a fixed address", "الإنترنت: عنوان ثابت"),
+            "mobile" => t("Internet: with a SIM card", "الإنترنت: بشريحة اتصال"),
+            _ => return None,
+        }),
+        "dns" => {
+            let all: Vec<&str> = value.as_array()?.iter().filter_map(Value::as_str).collect();
+            (!all.is_empty()).then(|| t(format!("DNS: {}", all.join(", ")), format!("DNS: {}", all.join("، "))))
+        }
+        "channel" => match value.as_u64() {
+            Some(channel) => Some(t(format!("Wi-Fi channel: {channel}"), format!("قناة الواي فاي: {channel}"))),
+            None => {
+                value.is_string().then(|| t("Wi-Fi channel: chosen by the router", "قناة الواي فاي: يختارها الراوتر"))
+            }
+        },
+        "lan_dhcp" => on("Gives addresses to new devices", "إعطاء العناوين للأجهزة الجديدة"),
+        "wifi_on" => on("Wi-Fi", "الواي فاي"),
+        "wifi_timer" => on("Wi-Fi timer", "مؤقت الواي فاي"),
+        "filter_on" => on("Device filter", "تصفية الأجهزة"),
+        "wps" => on("WPS", "WPS"),
+        _ => None,
+    }
+}
+
+/// The router's settings as the backup has them, in words.
+pub fn describe_backup(settings: &Value) -> Vec<Text> {
+    settings.as_object().into_iter().flatten().filter_map(|(key, value)| describe_kept(key, value)).collect()
+}
+
+/// What changed between two backups: `[{"key", "old", "new"}]`.
+pub fn describe_backup_changes(changes: &Value) -> Vec<Text> {
+    let one = |change: &Value| {
+        let of = |side: &str| describe_kept(change["key"].as_str()?, &change[side]);
+        let (old, new) = (of("old")?, of("new")?);
+        Some(t(format!("{} (before: {})", new.en, old.en), format!("{} (قبل ذلك: {})", new.ar, old.ar)))
+    };
+    changes.as_array().into_iter().flatten().filter_map(one).collect()
+}
+
 /// A3's `IN_ROUTER`.
 fn is_in_router(action: &str) -> bool {
     let settings = ["router_dns", "wifi_channel", "wps_off", "router_dhcp"];

@@ -256,6 +256,8 @@ pub struct Known {
 /// What is done in the router after one sign-in.
 pub enum Job<'a> {
     Look,
+    /// Reads the settings, for the backup.
+    Snapshot,
     Reconnect,
     Dns(router::Dns<'a>),
     Channel(router::Channel<'a>),
@@ -1605,6 +1607,16 @@ impl Engine<'_> {
         // What it said isn't saved here: A2 keeps its words for it.
         self.end_restart(try_it.id, &mut try_it.details, Status::Looked, LOOKED);
         Ok(Ok(told))
+    }
+
+    /// Reads the router's settings for the backup, with the password that the person saved for it. It changes
+    /// nothing, so A6 keeps no fix of it. One sign-in, never a second try.
+    pub fn back_up_router(&self, scan: &Value, login: &Login) -> Result<Value, Trouble> {
+        let on = |_: &Value| !(self.stop)();
+        match self.pc.in_router(&known(scan), login, &Job::Snapshot, &|| !(self.stop)(), &on)? {
+            Did::Told(told) => Ok(told),
+            _ => Err(Trouble::NotUnderstood),
+        }
     }
 
     /// Ends the router's line and starts it again, after a yes. Changes no setting.
@@ -3667,7 +3679,7 @@ mod tests {
             let wps = json!({"old": {"wpsEn": "1"}, "ours": {"wpsEn": "0"}});
             let key = job.key();
             let (name, kept) = match job {
-                Job::Look => ("look", Value::Null),
+                Job::Look | Job::Snapshot => ("look", Value::Null),
                 Job::Reconnect => ("line", Value::Null),
                 Job::Dns(Dns::Use(servers)) => {
                     self.log.borrow_mut().push(format!("first {}", servers[0]));

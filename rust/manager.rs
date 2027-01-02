@@ -167,6 +167,11 @@ pub trait Machine: Send + Sync {
         Utc::now()
     }
 
+    /// A short look at who is on the phone's Wi-Fi now, as `a1_discovery::phone::glance`. None: it's on none.
+    fn glance(&self) -> Option<Value> {
+        None
+    }
+
     // For a model. Only a phone may have one.
 
     /// What the phone is capable of: {"library","ram_mb","free_ram_mb","low_ram","api","free_mb"}. `library` is
@@ -369,6 +374,7 @@ pub struct Manager {
     knowing: Knowing,
     helping: Helping,
     advising: Advising,
+    syncing: Synchronizing,
     running: Running,
     company: Company,
     thinking: Thinking,
@@ -475,6 +481,7 @@ impl Manager {
             knowing: Knowing::default(),
             helping: Helping::default(),
             advising: Advising::default(),
+            syncing: Synchronizing::default(),
             running: Running::default(),
             company: Company::default(),
             thinking: Thinking::default(),
@@ -669,6 +676,7 @@ impl Manager {
         };
         let id = command["id"].as_str();
         let new_id = format!("{:016x}", getrandom::u64().map_err(|e| e.to_string())?);
+        self.wants_backup();
         let saved = self.vault()?.edit(|all| {
             let earlier = match id {
                 Some(id) => Some(all.remove(all.iter().position(|login| login_id(login) == id)?)),
@@ -761,6 +769,9 @@ impl Manager {
                 technical: "another job is running".into(),
             });
         }
+        // Two sign-ins at once would throw each other out of the router, so the backup's comes to its end first.
+        self.syncing.stop.store(true, Ordering::SeqCst);
+        drop(locked(&self.syncing.signed_in));
         Ok(Busy(self))
     }
 
@@ -1618,7 +1629,7 @@ impl Manager {
             {
                 first["advice"] = advice;
             }
-            map = network_map(&scan.discovery);
+            map = network_map(&with_newcomers(&cache, scan.id, &scan.discovery)?);
             latest = scan.discovery.clone();
             router_check = router::for_page(&scan.discovery, &self.app_name(), last_trouble(&cache, &scan.discovery)?);
             if router_check.is_object() {
@@ -1672,6 +1683,7 @@ impl Manager {
             "run": self.aside(|| self.run_for_page(&cache)),
             "isp": self.aside(|| self.company_for_page(&cache)),
             "home": self.aside(|| self.home_for_page(&cache)),
+            "sync": self.aside(|| self.sync_for_page(&cache, &latest)),
         }))
     }
 
@@ -2673,6 +2685,204 @@ fn more_inside(told: &Value) -> Option<&'static str> {
         (told["filter_on"] == true, "filter"),
     ];
     words.into_iter().find(|(is, _)| *is).map(|(_, word)| word)
+}
+
+// ---- While the app is on the screen ----
+// It looks for new devices and keeps a backup of the router's settings. Only then, and never while
+// anything else goes on (Ammar, 2027-01-02).
+
+#[derive(Default)]
+struct Synchronizing {
+    /// Held while the app is signed in to the router for the backup. Every other job waits for that.
+    signed_in: Mutex<()>,
+    /// Somebody wants to do something else.
+    stop: AtomicBool,
+    /// A backup is wanted: the app was opened, or the password was saved.
+    wanted: AtomicBool,
+    /// Shown as "Synchronizing".
+    going_on: AtomicBool,
+}
+
+/// The names in A6: devices that came after the last check, and the routers' settings.
+const NEWCOMERS: &str = "newcomers";
+const BACKUPS: &str = "backups";
+/// A router lets only one person in at a time, so it isn't asked at every opening.
+const BACKUP_EVERY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+const BACKUPS_KEPT: usize = 10;
+/// What counts as a setting. The rest of a snapshot is only how things are right now.
+const SETTINGS: [&str; 9] =
+    ["kind", "dns", "dns_by_hand", "lan_dhcp", "wifi_on", "wifi_timer", "filter_on", "channel", "wps"];
+
+/// The check with the devices that came since.
+fn with_newcomers(cache: &Cache, scan_id: i64, scan: &Value) -> Result<Value, String> {
+    let (kept, mut all) = (cache.kept(NEWCOMERS)?.unwrap_or_default(), scan.clone());
+    if kept["scan_id"] == scan_id {
+        for key in ["devices", "mdns_devices"] {
+            let new = kept[key].as_array().cloned().unwrap_or_default();
+            match all[key].as_array_mut() {
+                Some(list) => list.extend(new),
+                None => all[key] = json!(new),
+            }
+        }
+    }
+    Ok(all)
+}
+
+impl Manager {
+    pub fn wants_backup(&self) {
+        self.syncing.wanted.store(true, Ordering::SeqCst);
+    }
+
+    fn is_free(&self) -> bool {
+        !self.busy.load(Ordering::SeqCst) && !self.is_running() && !self.closing.load(Ordering::SeqCst)
+    }
+
+    /// One round, as long as nothing else goes on.
+    pub fn synchronize(&self) {
+        let shown = self.syncing.wanted.load(Ordering::SeqCst) && self.is_free();
+        if shown {
+            self.syncing.going_on.store(true, Ordering::SeqCst);
+            self.show(json!({"type": "sync", "running": true}));
+        }
+        let moved = catch_unwind(AssertUnwindSafe(|| self.aside(|| self.look_around()))).unwrap_or_default();
+        if moved {
+            // The phone is on another router now. Nobody has to ask for that.
+            self.job(|| if self.is_free() { self.check(true, true).map(|()| true) } else { Ok(false) });
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| self.aside(|| self.back_up())));
+        if shown {
+            self.syncing.going_on.store(false, Ordering::SeqCst);
+            self.show(json!({"type": "sync", "running": false}));
+            self.show_if_free();
+        }
+    }
+
+    /// What a state says while a job goes on is that job's to say.
+    fn show_if_free(&self) {
+        let _order = locked(&self.showing);
+        if self.is_free()
+            && let Ok(state) = self.state()
+        {
+            self.show(state);
+        }
+    }
+
+    /// Adds who came since the last check. Returns whether the phone is on another router now.
+    fn look_around(&self) -> Result<bool, String> {
+        if !self.is_free() {
+            return Ok(false);
+        }
+        let Some(scan) = self.cache()?.scans(1)?.pop() else { return Ok(false) };
+        let Some(now) = self.machine.glance().filter(|now| now["gateway"].is_string()) else { return Ok(false) };
+        // A check may have begun meanwhile.
+        let cache = self.cache()?;
+        if !self.is_free() || cache.scan_times(1)?.first().is_none_or(|(id, _)| *id != scan.id) {
+            return Ok(false);
+        }
+        if !history::is_on_wifi(&scan.discovery) {
+            return Ok(false);
+        }
+        if is_elsewhere(&home_of(&scan.discovery), &now) {
+            return Ok(true);
+        }
+        let known = with_newcomers(&cache, scan.id, &scan.discovery)?;
+        let is_new =
+            |key: &str, d: &&Value| !known[key].as_array().into_iter().flatten().any(|old| old["ip"] == d["ip"]);
+        let new = |key: &str| -> Vec<Value> {
+            now[key].as_array().into_iter().flatten().filter(|d| is_new(key, d)).cloned().collect()
+        };
+        let (devices, named) = (new("devices"), new("mdns_devices"));
+        if devices.is_empty() {
+            return Ok(false);
+        }
+        let mut all = cache.kept(NEWCOMERS)?.filter(|kept| kept["scan_id"] == scan.id).unwrap_or_default();
+        for (key, new) in [("devices", devices), ("mdns_devices", named)] {
+            let old = all[key].as_array().cloned().unwrap_or_default();
+            all[key] = json!(old.into_iter().chain(new).collect::<Vec<_>>());
+        }
+        all["scan_id"] = json!(scan.id);
+        cache.keep(NEWCOMERS, &all)?;
+        self.show_if_free();
+        Ok(false)
+    }
+
+    /// Signs in to the router with its saved password and keeps how it's set.
+    fn back_up(&self) -> Result<(), String> {
+        if !self.syncing.wanted.load(Ordering::SeqCst) || !self.is_free() {
+            return Ok(());
+        }
+        self.syncing.wanted.store(false, Ordering::SeqCst);
+        let cache = self.cache()?;
+        let Some(found) = cache.scans(1)?.pop().map(|scan| scan.discovery) else { return Ok(()) };
+        let (Some(key), Some(login)) = (router_key(&found), self.router_login(&found)) else { return Ok(()) };
+        let mut all = cache.kept(BACKUPS)?.filter(Value::is_array).unwrap_or_else(|| json!([]));
+        let list = all.as_array_mut().ok_or("the backups aren't a list")?;
+        let its = list.iter().position(|one| router::is_surely(one["key"].as_str().unwrap_or_default(), &key));
+        let before = its.map(|i| list.remove(i)).unwrap_or_default();
+        let (at, now) = (DateTime::parse_from_rfc3339(before["at"].as_str().unwrap_or_default()), self.machine.now());
+        let is_new = at.is_ok_and(|at| now.signed_duration_since(at).abs() < BACKUP_EVERY);
+        if is_new
+            || !router::can_look(&found["router"])
+            || a3_fix::blocked(&cache, &found)?.is_some_and(|why| why != "twice")
+        {
+            return Ok(());
+        }
+        let told = {
+            let _signed_in = locked(&self.syncing.signed_in);
+            self.syncing.stop.store(false, Ordering::SeqCst);
+            if !self.is_free() {
+                return Ok(());
+            }
+            let (computer, stop) = (self.machine.computer(), || self.syncing.stop.load(Ordering::SeqCst));
+            let engine = Engine { pc: computer.as_ref(), cache: &cache, ask: &|_| false, say: &|_| {}, stop: &stop };
+            engine.back_up_router(&found, &login)
+        };
+        let told = match told {
+            Ok(told) => told,
+            Err(router::Trouble::WrongPassword) => {
+                // Once is enough: a router locks itself after a few wrong ones.
+                self.save_router_login(&found, None)?;
+                *locked(&self.notice) = Some(a5_report::describe_backup_refused());
+                return Ok(());
+            }
+            Err(_) => return Ok(()), // The next time.
+        };
+        let settings: Value = SETTINGS.iter().map(|key| (key.to_string(), told[*key].clone())).collect();
+        // One that isn't told this time isn't a change.
+        let changed = |key: &&&str| {
+            let (old, new) = (&before["settings"][**key], &settings[**key]);
+            !old.is_null() && !new.is_null() && old != new
+        };
+        let changes: Vec<Value> = SETTINGS
+            .iter()
+            .filter(changed)
+            .map(|key| json!({"key": key, "old": before["settings"][*key], "new": settings[*key], "at": now.to_rfc3339()}))
+            .collect();
+        let changes = if changes.is_empty() { before["changes"].clone() } else { json!(changes) };
+        list.insert(0, json!({"key": key, "at": now.to_rfc3339(), "settings": settings, "changes": changes}));
+        list.truncate(BACKUPS_KEPT);
+        cache.keep(BACKUPS, &all)
+    }
+
+    /// `sync` in the state: {"running", "can": "yes" | "password" | "no", "at", "settings": [Text pair], "changes"}.
+    /// Null on a computer, and if the last check saw no router.
+    fn sync_for_page(&self, cache: &Cache, scan: &Value) -> Result<Value, String> {
+        let Some(key) = router_key(scan).filter(|_| self.on_phone() && history::is_on_wifi(scan)) else {
+            return Ok(Value::Null);
+        };
+        let can = match (router::can_look(&scan["router"]), router::has_id(&key), self.router_login(scan)) {
+            (true, true, Some(_)) => "yes",
+            (true, true, None) => "password",
+            _ => "no",
+        };
+        let all = cache.kept(BACKUPS)?.unwrap_or_default();
+        let is_its = |one: &&Value| router::is_surely(one["key"].as_str().unwrap_or_default(), &key);
+        let its = all.as_array().into_iter().flatten().find(is_its).cloned().unwrap_or_default();
+        Ok(json!({
+            "running": self.syncing.going_on.load(Ordering::SeqCst), "can": can, "at": its["at"],
+            "settings": a5_report::describe_backup(&its["settings"]), "changes": a5_report::describe_backup_changes(&its["changes"]),
+        }))
+    }
 }
 
 /// Which Wi-Fi networks belong to one home. Houses have several routers, each with a network of its own, and all
@@ -5568,6 +5778,8 @@ mod tests {
         dns_answers: Vec<&'static str>,
         /// What else a check sees.
         more: Mutex<Value>,
+        /// What a short look at the network says.
+        glance: Mutex<Value>,
     }
 
     impl Home {
@@ -5599,6 +5811,7 @@ mod tests {
                 goes_back: true.into(),
                 dns_answers: vec!["1.1.1.1", "8.8.8.8"],
                 more: Mutex::new(json!({})),
+                glance: Mutex::default(),
             })
         }
         fn restarts_now(&self) {
@@ -5655,6 +5868,9 @@ mod tests {
         }
         fn os(&self) -> Os {
             Os::Android
+        }
+        fn glance(&self) -> Option<Value> {
+            Some(self.0.glance.lock().unwrap().clone()).filter(Value::is_object)
         }
         fn key_lock(&self) -> Box<dyn KeyLock> {
             struct Numbered(u32);
@@ -5760,6 +5976,7 @@ mod tests {
             }
             let (name, kept) = match job {
                 Job::Look => ("look", Value::Null),
+                Job::Snapshot => ("snapshot", Value::Null),
                 Job::Reconnect => ("line", Value::Null),
                 Job::Dns(router::Dns::Use(_)) => {
                     ("dns", json!({"old": {"dns": "10.0.0.1"}, "ours": {"dns": "1.1.1.1"}}))
@@ -5777,7 +5994,7 @@ mod tests {
             }
             self.0.jobs.lock().unwrap().push(name);
             Ok(match name {
-                "look" => a3_fix::Did::Told(self.0.told.lock().unwrap().clone()),
+                "look" | "snapshot" => a3_fix::Did::Told(self.0.told.lock().unwrap().clone()),
                 "line" => {
                     self.0.internet.fetch_or(self.0.line_helps, Ordering::SeqCst);
                     a3_fix::Did::Line(router::Again::Line)
@@ -7983,6 +8200,96 @@ mod tests {
         assert!(homes::seen(&nameless, &now).is_none());
         let hotspot = json!({"phone": {"checked": "wifi", "vpn": false, "metered": true}});
         assert!(homes::seen(&upstairs(hotspot), &now).is_none());
+    }
+
+    /// While the app is on the screen: new devices appear, the router's settings are kept, and another router of the
+    /// home is looked at by itself.
+    #[test]
+    fn the_open_app_synchronizes() {
+        let (folder, home, m, events) = faulty("sync", quick_home(true), false, None);
+        home.internet.store(true, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        let glance = |gateway: &str, ips: &[&str]| {
+            let devices: Vec<Value> =
+                ips.iter().map(|ip| json!({"ip": ip, "hostname": null, "open_ports": []})).collect();
+            *home.glance.lock().unwrap() = json!({"gateway": gateway, "devices": devices, "mdns_devices": []});
+        };
+        let count = || m.state().unwrap()["map"]["devices"].as_array().unwrap().len();
+        let jobs = || home.jobs.lock().unwrap().clone();
+        let before = count();
+        glance("192.168.1.1", &["192.168.1.50"]);
+        drain(&events);
+        m.synchronize();
+        m.synchronize();
+        assert_eq!((count(), jobs().len()), (before + 1, 0), "no password is saved, so nobody signs in");
+        let seen: Vec<Value> = events.try_iter().collect();
+        assert_eq!(seen.iter().filter(|e| e["type"] == "state").count(), 1, "only when somebody new came");
+        glance("192.168.1.1", &["192.168.1.50", "192.168.1.51"]);
+        m.synchronize();
+        assert_eq!(count(), before + 2);
+
+        // The backup: once the password is there, and not at every opening.
+        *home.told.lock().unwrap() =
+            json!({"kind": "pppoe", "dns": ["8.8.8.8"], "lan_dhcp": true, "channel": 6, "line": "up"});
+        m.run(&json!({"do": "save_login", "device": "192.168.1.1", "username": "admin", "password": SECRET}))
+            .ok()
+            .unwrap();
+        assert_eq!(m.state().unwrap()["sync"]["can"], "yes");
+        drain(&events);
+        m.synchronize();
+        assert_eq!(jobs(), ["snapshot"]);
+        let seen: Vec<Value> = events.try_iter().collect();
+        assert_eq!((&seen[0]["type"], &seen[0]["running"]), (&json!("sync"), &json!(true)));
+        let sync = m.state().unwrap()["sync"].clone();
+        assert!(
+            sync["settings"].as_array().unwrap().len() == 4 && sync["at"].is_string() && sync["running"] == false,
+            "{sync}"
+        );
+        assert!(!sync.to_string().contains(SECRET) && m.cache().unwrap().fixes(None, 5).unwrap().is_empty());
+        m.wants_backup();
+        m.synchronize();
+        assert_eq!(jobs().len(), 1);
+        // Later somebody has changed the DNS. What isn't told this time is no change.
+        let cache = m.cache().unwrap();
+        let mut old = cache.kept(BACKUPS).unwrap().unwrap();
+        old[0]["at"] = json!("2026-01-01T10:00:00Z");
+        cache.keep(BACKUPS, &old).unwrap();
+        *home.told.lock().unwrap() = json!({"kind": "pppoe", "dns": ["6.6.6.6"], "lan_dhcp": null, "channel": 6});
+        m.wants_backup();
+        m.synchronize();
+        let changes = m.state().unwrap()["sync"]["changes"].clone();
+        let (en, ar) = ("DNS: 6.6.6.6 (before: DNS: 8.8.8.8)", "DNS: 6.6.6.6 (قبل ذلك: DNS: 8.8.8.8)");
+        assert_eq!(changes, json!([{"en": en, "ar": ar}]));
+
+        // Nothing of it while something else goes on.
+        {
+            let _busy = m.start().ok().unwrap();
+            glance("192.168.1.1", &["192.168.1.99"]);
+            m.wants_backup();
+            drain(&events);
+            m.synchronize();
+            assert!(events.try_iter().next().is_none() && count() == before + 2);
+        }
+        // The phone went to another router: the app looks at it by itself.
+        glance("10.0.0.1", &[]);
+        home.elsewhere.store(true, Ordering::SeqCst);
+        m.synchronize();
+        assert_eq!(m.state().unwrap()["map"]["router"], "10.0.0.1");
+
+        // A password that is wrong is tried once.
+        home.elsewhere.store(false, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        glance("192.168.1.1", &[]);
+        m.cache().unwrap().keep(BACKUPS, &json!([])).unwrap();
+        m.run(&json!({"do": "save_login", "device": "192.168.1.1", "password": "wrong"})).ok().unwrap();
+        m.synchronize();
+        let (state, tries) = (m.state().unwrap(), home.logins.lock().unwrap().len());
+        assert!(state["notice"]["en"].as_str().unwrap().contains("didn't take the saved password"));
+        assert_eq!((&state["logins"], &state["sync"]["can"]), (&json!([]), &json!("password")));
+        m.wants_backup();
+        m.synchronize();
+        assert_eq!(home.logins.lock().unwrap().len(), tries);
+        close(&folder, m);
     }
 
     #[test]

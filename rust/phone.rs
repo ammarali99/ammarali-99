@@ -108,6 +108,9 @@ const DRAWINGS: &str = include_str!("data/drawings.svg");
 const LONGEST_COMMAND: usize = 64 * 1024;
 /// How long the person may stay in the settings.
 const VISIT_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// So long after the app was opened it looks around for the first time, and then every so often.
+const FIRST_GLANCE: Duration = Duration::from_secs(6);
+const NEXT_GLANCE: Duration = Duration::from_secs(60);
 /// A check that was stopped for longer than this may have missed answers.
 const SHORT_BREAK: Duration = Duration::from_secs(5);
 /// Joining a Wi-Fi takes this long at most.
@@ -403,6 +406,12 @@ impl Machine for PhoneMachine {
     fn now(&self) -> DateTime<Utc> {
         self.0.now()
     }
+    fn glance(&self) -> Option<Value> {
+        let phone = &*self.0;
+        let facts = phone.facts(false).filter(|facts| facts["checked"] == "wifi" && facts["vpn"] != true)?;
+        let _bound = phone.bind_to(facts["network"].as_str()?).ok()?;
+        Some(driver::glance(phone, &facts))
+    }
     fn strength(&self) -> Option<Value> {
         self.0.strength()
     }
@@ -450,6 +459,9 @@ mod driver {
     pub fn identify(_: &Phone, gateway: Ipv4Addr) -> Value {
         router::identify(gateway, &json!(lan::upnp_devices().0))
     }
+    pub fn glance(_: &Phone, facts: &Value) -> Value {
+        a1_discovery::phone::glance(facts)
+    }
     pub fn restart(
         _: &Phone,
         gateway: Ipv4Addr,
@@ -470,6 +482,7 @@ mod driver {
         let in_now = || signed_in(&Value::Null);
         match job {
             Job::Look => router::look_inside(gateway, its, login, &in_now).map(Did::Told),
+            Job::Snapshot => router::snapshot(gateway, its, login, &in_now).map(Did::Told),
             Job::Reconnect => router::reconnect(gateway, its, login, &in_now).map(Did::Line),
             Job::Dns(dns) => router::set_dns(gateway, its, login, dns, signed_in).map(Did::Dns),
             Job::Switch(turn) => router::turn(gateway, its, login, turn, signed_in).map(Did::Switch),
@@ -892,9 +905,30 @@ impl App {
                 if visible != locked(&app.phone.life).visible {
                     return; // It has changed again meanwhile.
                 }
-                if visible { app.manager.back() } else { app.manager.leaving() }
+                if visible {
+                    app.manager.back();
+                    app.synchronize();
+                } else {
+                    app.manager.leaving()
+                }
             });
         }
+    }
+
+    /// As long as the app is on the screen: looks for new devices again and again, and once for the backup of the
+    /// router. Never while it's left (Ammar, 2027-01-02).
+    fn synchronize(self: &Arc<App>) {
+        let app = self.clone();
+        std::thread::spawn(move || {
+            let visit = locked(&app.phone.life).since;
+            let over = |life: &Life| !life.visible || life.since != visit;
+            let mut pause = FIRST_GLANCE;
+            app.manager.wants_backup();
+            while !app.phone.wait_until(Instant::now() + pause, over) {
+                app.manager.synchronize();
+                pause = NEXT_GLANCE;
+            }
+        });
     }
 
     /// A command from the page. Anything else than a small JSON object is dropped.

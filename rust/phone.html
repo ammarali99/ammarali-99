@@ -560,7 +560,7 @@ function send(message) {
 function receive(event) {
   const handler = EVENTS[event && event.type];
   if (handler) {
-    unheard = unheard && ["state", "phone", "saved"].includes(event.type);
+    unheard = unheard && ["state", "phone", "saved", "sync"].includes(event.type);
     handler(event);
     draw();
   }
@@ -1831,7 +1831,7 @@ function panel() {
       return [...notes(), heading(t(air ? "v_airplane" : "v_none")), para(t(air ? "v_airplane_text" : "v_none_text")), checkButton(t("check"))];
     }
   }
-  const checkedAt = report && el("p", { class: "soft" }, `${t("checked")} `, el("bdi", {}, when(report.scanned_at)));
+  const checkedAt = report && el("p", { class: "soft" }, `${t("checked")} `, el("bdi", {}, when(report.scanned_at)), syncLine());
   if (!report || isOld()) {
     const fine = phone && phone.internet;
     return [...notes(), ...followUp("first"), heading(t(fine ? "ready_fine" : "hello")), para(t(fine ? "ready_fine_text" : "hello_text")), checkButton(t("check")),
@@ -1898,6 +1898,7 @@ function partPanel(id) {
     facts.length > 0 && el("dl", {}, facts.flatMap(([k, v]) => [el("dt", {}, t(k)), el("dd", {}, el("bdi", {}, tidy(v)))])),
     ...(id === "router" && phone && phone.connection === "wifi" && ["ask", "blocked"].includes(may.wifi_name) ? [el("h2", { class: "group" }, t("p_wifi")), para(t("p_wifi_text")),
       second(t(may.wifi_name === "blocked" ? "app_settings" : "allow"), () => send({ do: "ask_permission", what: "wifi_name" }), { k: "allow-name" })] : []),
+    ...(id === "router" && !isOld() && value !== "left_out" ? backupPart() : []),
     id === "router" && !isOld() && value !== "left_out" && routerFacts() && second(t("rk_lights"), () => go("routers"), { k: "lights" }),
     id === "router" && state.map && state.map.router && value !== "left_out" && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" })];
 }
@@ -1912,6 +1913,7 @@ function deviceFacts(d) {
   const kind = kindOf(d), known = kind || d.name, facts = [["name", d.name], ["address", d.ip], ["maker", d.vendor], ["hardware", d.mac], ["ports", (d.ports || []).join(", ")]].filter(([, v]) => v);
   return [para(d.this ? t("me_text") : d.router ? t("router_text") : known ? t("known_text") : t("stranger_text")), d.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
     !d.this && d.ip && second(t(loginAt(d.ip) ? "pw_device_open" : "pw_device_add"), () => { sheet = null; openLogin(loginAt(d.ip) || null, { device: d.ip, name: d.router ? "" : tidy(d.name, 40) || "" }); }, { k: "device-login" }),
+    ...(d.router ? backupPart() : []),
     facts.length > 0 && fold(t("technical"), "device", el("dl", {}, facts.flatMap(([k, v]) => [el("dt", {}, t(k)), el("dd", {}, el("bdi", {}, tidy(v, 200)))])))];
 }
 const devicePanel = (d) => [head(el("bdi", {}, nameOf(d))), ...deviceFacts(d)];
@@ -2252,6 +2254,29 @@ Object.assign(WORDS.ar, { pw: "كلمات المرور", pw_why: "للراوتر
   pw_device_add: "احفظ كلمة مروره", pw_device_open: "كلمة مروره المحفوظة", same_q: (here, home) => [iso(here), " و", iso(home), ": هل هما في المنزل نفسه؟"], same_why: "في بيوت كثيرة أكثر من راوتر. عندها يجمعها التطبيق معاً.", same_yes: "نعم، المنزل نفسه", same_no: "لا",
   also: "أجهزة الراوتر في هذا المنزل", also_here: "أنت متصل هنا", also_leave: "ليس في هذا المنزل" });
 const iso = (text) => el("bdi", {}, tidy(text, 32));
+
+/* ---- While the app is open: new devices appear, and the router's settings are kept ---- */
+Object.assign(WORDS.en, { sync_now: "Synchronizing…", sync_done: "Synchronized", sync_title: "Backup of its settings", sync_text: "While this app is open it notes how your router is set. Passwords and names in the router aren't part of it. Nothing is changed.",
+  sync_password: "Save the router's password and the app keeps a backup of its settings each time you open it.", sync_first: "The first backup hasn't been made yet.", sync_changed: "Changed since the backup before" });
+Object.assign(WORDS.ar, { sync_now: "جارٍ المزامنة…", sync_done: "تمت المزامنة", sync_title: "نسخة احتياطية من إعداداته", sync_text: "ما دام التطبيق مفتوحاً، فإنه يسجّل كيف ضُبط الراوتر. لا تشمل النسخة كلمات المرور ولا الأسماء الموجودة فيه، ولا يُغيَّر شيء.",
+  sync_password: "احفظ كلمة مرور الراوتر ليحتفظ التطبيق بنسخة من إعداداته كلما فتحته.", sync_first: "لم تُحفظ النسخة الأولى بعد.", sync_changed: "ما تغيّر منذ النسخة السابقة" });
+const backup = () => (state && state.sync) || {};
+/** In the line that says when the last check was. */
+const syncLine = () => (backup().running ? el("span", { id: "sync" }, ` · ${t("sync_now")}`) : backup().at && el("span", { id: "sync" }, ` · ${t("sync_done")} `, el("bdi", {}, when(backup().at))));
+/** In the panel of the router. */
+function backupPart() {
+  const b = backup(), list = (all) => el("ul", { class: "signs" }, all.map((s) => el("li", {}, say(s))));
+  if (b.can === "password") {
+    return [para(t("sync_password"), "soft")];
+  }
+  return b.can !== "yes" ? [] : [fold(t("sync_title"), "backup", para(t("sync_text"), "soft"), para(b.running ? t("sync_now") : b.at ? [`${t("sync_done")} `, el("bdi", {}, when(b.at))] : t("sync_first")),
+    b.changes.length > 0 && el("h2", { class: "group" }, t("sync_changed")), b.changes.length > 0 && list(b.changes), b.settings.length > 0 && list(b.settings))];
+}
+EVENTS.sync = (e) => {
+  if (state && state.sync) {
+    state.sync.running = e.running;
+  }
+};
 const logins = () => (state && Array.isArray(state.logins) ? state.logins : []);
 const loginAt = (ip) => logins().find((l) => l.device === ip);
 /** Opens a saved login, or an empty one for a device. Its fields are made once, so that drawing again never touches what is typed. */

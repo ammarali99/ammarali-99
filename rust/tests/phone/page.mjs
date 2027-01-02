@@ -866,6 +866,25 @@ const TESTS = {
     await p.waitForSelector("text=No password is saved yet");
     return p;
   },
+  async "synchronizing: said while it runs, and the router's backup stands in its panel"() {
+    const sync = { running: false, can: "yes", at: null, settings: [], changes: [] };
+    const p = await open({ scenario: "good", checked: true, sync });
+    assert.equal(await p.locator("#sync").count(), 0);
+    await p.evaluate(() => window.receive({ type: "sync", running: true }));
+    await p.waitForSelector("text=Synchronizing…");
+    assert(await p.isEnabled('[data-k="big-check"], [data-k="second-check"]'), "it never holds anything up");
+    const made = { ...sync, at: "2026-12-30T10:00:00Z", settings: [both("Wi-Fi channel: 6", "قناة الواي فاي: 6")], changes: [both("DNS: 6.6.6.6 (before: DNS: 8.8.8.8)", "x")] };
+    await p.evaluate((s) => { window.receive({ type: "sync", running: false }); window.receive({ ...state, sync: s }); }, made);
+    await p.waitForSelector("#sync:has-text('Synchronized')");
+    await p.click("#at-router");
+    await p.key("fold-backup");
+    await p.waitForSelector("text=Wi-Fi channel: 6");
+    await p.waitForSelector("text=Changed since the backup before");
+    await p.evaluate((s) => window.receive({ ...state, sync: s }), { ...sync, can: "password" });
+    await p.waitForSelector("text=the app keeps a backup");
+    assert.equal(await p.locator('[data-k="fold-backup"]').count(), 0);
+    return p;
+  },
   async "the same home: asked once, and its routers stand together"() {
     const here = { place: "upstairs", wifi: "Upstairs", ip: "192.168.1.1", name: "TP-Link Archer C6", here: true };
     const p = await open({ scenario: "good", checked: true, home: { ask: { here: "Upstairs", home: "Ahmed Home" }, routers: [here] } });

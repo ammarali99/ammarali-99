@@ -3164,6 +3164,49 @@ fn look_inside_at(
     Ok(told.to_json())
 }
 
+/// The settings of the router that the app knows how to read, after one sign-in: what `look_inside` says, and
+/// "channel" (a number or "auto") and "wps" (true or false). Null for what this router doesn't tell. It
+/// changes nothing, and no name, password or number of the router is in it.
+pub fn snapshot(
+    gateway: Ipv4Addr,
+    router: &Value,
+    login: &Login,
+    signed_in: &dyn Fn() -> bool,
+) -> Result<Value, Trouble> {
+    if gateway.is_private() { snapshot_at(gateway, 80, router, login, signed_in) } else { Err(ODD) }
+}
+
+fn snapshot_at(
+    ip: Ipv4Addr,
+    port: u16,
+    router: &Value,
+    login: &Login,
+    signed_in: &dyn Fn() -> bool,
+) -> Result<Value, Trouble> {
+    let family = family_of(router).ok_or(Trouble::NotPossible)?.name;
+    let mut inside = Inside::enter(ip, port, router, login)?;
+    if !signed_in() {
+        return Err(inside.leave(Trouble::Stopped));
+    }
+    inside.take_time();
+    let mut told = Inner::default();
+    let looked = inside.inner(&mut told);
+    let mut all = told.to_json();
+    if let Some(radio) = RADIOS.iter().find(|radio| radio.family == family) {
+        inside.take_time();
+        let channel = inside.radio(radio, None).ok().map(|(_, fields)| Radio::by_hand(&fields));
+        all["channel"] = channel.map_or(Value::Null, |by_hand| by_hand.map_or(json!("auto"), |channel| json!(channel)));
+    }
+    if let Some(flip) = flip_of(family, Switch::Wps) {
+        inside.take_time();
+        let fields = inside.switch(&flip).ok();
+        all["wps"] = json!(fields.map(|fields| value_of(&fields, flip.name) == flip.before));
+    }
+    inside.talk.leave(inside.session.logout.as_ref());
+    let nothing = told == Inner::default() && all["channel"].is_null() && all["wps"].is_null();
+    if nothing { Err(looked.err().unwrap_or(ODD)) } else { Ok(all) }
+}
+
 impl Inner {
     fn set(&mut self, state: Option<State>) {
         if let Some((line, why)) = state {
@@ -6997,6 +7040,32 @@ mod tests {
         ] {
             assert_eq!(has_channel(list, 11), has, "{list}");
         }
+    }
+
+    /// The backup: one sign-in, nothing is written, and nothing secret is in it.
+    #[test]
+    fn a_snapshot_reads_the_settings_and_changes_nothing() {
+        let (channels, switches) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        for_each_family(|story| {
+            let value = router_value(story);
+            let router = Running::with(story, Home { wps: "on", ..Default::default() });
+            let told = snapshot_at(Ipv4Addr::LOCALHOST, router.port, &value, &right(), &|| true);
+            let lines = router.fake.lock().unwrap().seen.lines.join("\n");
+            let told = told.unwrap_or_else(|trouble| panic!("{story:?}: {trouble:?} {lines}"));
+            assert_eq!((router.done()[0], router.done()[3], router.done()[4]), (1, 0, 0), "{story:?} {lines}");
+            let inside = router.look_inside(&value).unwrap();
+            assert_eq!((&told["dns"], &told["lan_dhcp"]), (&inside["dns"], &inside["lan_dhcp"]), "{story:?}");
+            channels.fetch_add(usize::from(!told["channel"].is_null()), Ordering::SeqCst);
+            switches.fetch_add(usize::from(told["wps"] == true), Ordering::SeqCst);
+            for word in SECRETS.into_iter().chain(["SSID", "ssid", "PreShared", "pin"]) {
+                assert!(!told.to_string().contains(word), "{word}: {told}");
+            }
+            let router = Running::with(story, Home::default());
+            let stopped = snapshot_at(Ipv4Addr::LOCALHOST, router.port, &value, &right(), &|| false);
+            assert_eq!(stopped, Err(Trouble::Stopped), "{story:?}");
+        });
+        let (channels, switches) = (channels.into_inner(), switches.into_inner());
+        assert!(channels >= 4 && switches >= 2, "{channels} {switches}");
     }
 
     #[test]

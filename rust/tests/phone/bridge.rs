@@ -126,6 +126,11 @@ pub mod driver {
     pub fn identify(phone: &Phone, _: Ipv4Addr) -> Value {
         serde_json::from_str(&ask(phone, "identify")).unwrap_or_default()
     }
+    pub fn glance(_: &Phone, facts: &Value) -> Value {
+        let mut scan = a1_discovery::phone::from_facts(facts);
+        merge(&mut scan, facts["found"].clone());
+        scan
+    }
     pub fn restart(
         phone: &Phone,
         _: Ipv4Addr,
@@ -166,7 +171,7 @@ pub mod driver {
             return Err(Trouble::Stopped);
         }
         let (word, back) = match job {
-            Job::Look => {
+            Job::Look | Job::Snapshot => {
                 let told: Value = serde_json::from_str(&ask(phone, "look")).unwrap();
                 trouble(told.as_str().unwrap_or_default())?;
                 return if told.is_object() { Ok(Did::Told(told)) } else { Err(Trouble::NotUnderstood) };
