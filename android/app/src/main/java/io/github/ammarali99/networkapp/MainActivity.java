@@ -89,6 +89,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         inFront = true;
+        Hand.personIsBack();
         phone.signal("resumed");
         // A permission can have changed in Settings, and Android doesn't tell.
         phone.changedSoon();
@@ -365,6 +366,9 @@ public final class MainActivity extends Activity {
 
     /** While this is on, Android shows the app neither in the list of recent apps nor in screenshots and recordings. */
     private void hidePicture(boolean on) {
+        if (on == ((getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0)) {
+            return; // Android lays the window out anew each time that it's told.
+        }
         if (on) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         } else {
@@ -373,6 +377,9 @@ public final class MainActivity extends Activity {
     }
 
     void keepScreenOn(boolean on) {
+        if (on == ((getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0)) {
+            return;
+        }
         if (on) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {

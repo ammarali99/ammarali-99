@@ -3378,6 +3378,49 @@ pub mod lan {
             }
         }
 
+        /// What answers in the place of the test page while there's no internet.
+        #[test]
+        fn who_shows_the_page_in_between() {
+            use super::super::probes::is_answered_by;
+            use std::io::{Read, Write};
+            let router = Ipv4Addr::new(127, 0, 0, 9);
+            let (to, page) = (
+                |to: &str| format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\n"),
+                |text: &str| {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
+                },
+            );
+            for (answer, by_router) in [
+                (to("http://127.0.0.9/error.html"), true),
+                (to("http://127.0.0.9:8080/?wan=off"), true),
+                (to("http://10.5.50.1/login"), false),
+                (to("https://pay.company.example/renew?from=127.0.0.9"), false),
+                (to("/index.html"), false),
+                (page("<script>window.location.href = 'http://127.0.0.9/main.html';</script>"), true),
+                (page("<script>top.location.replace(\"http://127.0.0.9/\")</script>"), true),
+                (page("<meta http-equiv=refresh content='0; URL=http://127.0.0.9/noInternet.htm'>"), true),
+                (page("<form action=http://127.0.0.9/login>Your room number</form>"), false),
+                (page("<a href='http://127.0.0.9/'>here</a>"), false),
+                (page("<title>TP-LINK</title> Check your cable"), true),
+                ("nonsense".into(), false),
+            ] {
+                let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let at = format!("http://{}/generate_204", server.local_addr().unwrap());
+                let said = answer.clone();
+                let it = std::thread::spawn(move || {
+                    let (mut stream, _) = server.accept().unwrap();
+                    let _ = stream.read(&mut [0; 2000]);
+                    let end =
+                        if said.contains("\r\n\r\n") { "" } else { "Content-Length: 0\r\nConnection: close\r\n\r\n" };
+                    let _ = stream.write_all(format!("{said}{end}").as_bytes());
+                });
+                assert_eq!(is_answered_by(router, 80, "TP-Link", &at), by_router, "{answer}");
+                it.join().unwrap();
+            }
+            // The router gives its own address for every name.
+            assert!(is_answered_by(Ipv4Addr::LOCALHOST, 80, "", "http://localhost/generate_204"));
+        }
+
         /// Routers that say it, that say something odd, that refuse, and that
         /// talk nonsense.
         #[test]
@@ -3932,6 +3975,47 @@ filters ICMP outright -- both look identical from ping's output alone.";
             .new_agent()
     }
 
+    /// What internet test 5 asks for.
+    pub const TEST_PAGE: &str = "http://connectivitycheck.gstatic.com/generate_204";
+
+    /// Whether the router itself answers in the place of `page`: its own address or one address is given
+    /// for every name, or the answer leads to it or names its `maker`. Asks nobody else.
+    pub fn is_answered_by(router: Ipv4Addr, port: u16, maker: &str, page: &str) -> bool {
+        let is_its = |host: &str| {
+            let host = host.trim_matches(['[', ']']);
+            if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                return ip == router;
+            }
+            // Its own name, such as tendawifi.com or tplinkwifi.net: only the router itself gives its address for it.
+            let all = (host, port).to_socket_addrs();
+            all.is_ok_and(|mut all| all.any(|a| a.ip() == IpAddr::V4(router)))
+        };
+        let address = |host: &str| Some((host, 80).to_socket_addrs().ok()?.next()?.ip());
+        let host_of = |url: &str| re!(r"(?i)^https?://([^/:?#]+)").captures(url).map(|c| c[1].to_string());
+        let host = host_of(page).unwrap_or_default();
+        let everywhere_the_same =
+            host.parse::<Ipv4Addr>().is_err() && address(&host).is_some_and(|its| address("example.com") == Some(its));
+        if is_its(&host) || everywhere_the_same {
+            return true;
+        }
+        let Ok(mut resp) = http_agent(Duration::from_secs(5), None).get(page).call() else { return false };
+        if let Some(host) = resp.headers().get("location").and_then(|to| host_of(to.to_str().ok()?)) {
+            return is_its(&host);
+        }
+        let mut body = Vec::new();
+        let _ = resp.body_mut().as_reader().take(16 * 1024).read_to_end(&mut body);
+        let body = String::from_utf8_lossy(&body);
+        let plain = |text: &str| text.to_lowercase().replace([' ', '-', '_'], "");
+        if !maker.is_empty() && plain(&body).contains(&plain(maker)) {
+            return true;
+        }
+        // A page that only sends the browser on. A link somewhere in a real sign-in page says nothing.
+        let sends = re!(
+            r#"(?i)(?:location(?:\.href)?\s*=\s*|location\.(?:replace|assign)\(\s*|url\s*=\s*)["']?(https?://[^"'\s>;)]+)"#
+        );
+        sends.captures_iter(&body).take(4).filter_map(|c| host_of(&c[1])).any(|host| is_its(&host))
+    }
+
     /// Internet test 5: is a login page intercepting traffic? This address
     /// normally answers 204 with nothing in it. Plain HTTP on purpose, since
     /// that's what portals intercept. A redirect is itself the answer, so it
@@ -3944,7 +4028,7 @@ filters ICMP outright -- both look identical from ping's output alone.";
     /// answer that is certainly its own and new.
     pub fn portal_and_time(proxy_config: &Value) -> (Value, Option<DateTime<FixedOffset>>) {
         let agent = http_agent(Duration::from_secs(5), proxy_for("http", proxy_config));
-        match agent.get("http://connectivitycheck.gstatic.com/generate_204").call() {
+        match agent.get(TEST_PAGE).call() {
             Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 let mut body = Vec::new();
@@ -5578,8 +5662,32 @@ pub mod phone {
         let awake = scan["gateway_latency"]["answers_tcp"] == true;
         if let (Some(ip), false) = (router.filter(|_| awake), skip.router) {
             scan["router"] = router::identify(ip, &scan["upnp_devices"]);
+            if scan["captive_portal"]["portal_detected"] == true
+                && is_home_router(&scan["router"])
+                && probes::is_answered_by(
+                    ip,
+                    80,
+                    scan["router"]["maker"].as_str().unwrap_or_default(),
+                    probes::TEST_PAGE,
+                )
+            {
+                is_its_own_page(&mut scan);
+            }
         }
         scan
+    }
+
+    /// Whether this router shows a page of its own while it has no internet, and never a sign-in like in a café.
+    /// One of MikroTik's does both, so there the page stays what it looks like.
+    pub(super) fn is_home_router(router: &Value) -> bool {
+        router["maker"].as_str().is_some_and(|maker| maker != "MikroTik" && maker != "Ubiquiti")
+    }
+
+    /// Tenda, TP-Link and others answer in the place of every website while their cable is out (Ammar's own did,
+    /// 2027-01-02). Android and our test take that for a sign-in page.
+    pub(super) fn is_its_own_page(scan: &mut Value) {
+        scan["captive_portal"]["portal_detected"] = json!(false);
+        scan["captive_portal"]["router_page"] = json!(true);
     }
 
     /// A short look at who is on the phone's Wi-Fi now: only what `facts` says and the devices, without a word to

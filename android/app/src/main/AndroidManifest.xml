@@ -24,6 +24,11 @@
     <!-- Not needed: the permissions above would otherwise ask for it. -->
     <uses-feature android:name="android.hardware.location" android:required="false" />
 
+    <!-- To read how the settings app names its buttons in the phone's language. -->
+    <queries>
+        <package android:name="com.android.settings" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -63,5 +68,19 @@
             android:name=".AiService"
             android:exported="false"
             android:process=":ai" />
+
+        <!-- Taps in the Wi-Fi settings for the person, only after a yes. Android binds it, nobody else can (see Hand.java). -->
+        <service
+            android:name=".Hand"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/hand" />
+        </service>
     </application>
 </manifest>

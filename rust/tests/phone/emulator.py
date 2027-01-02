@@ -651,6 +651,64 @@ def airplane_mode():
           kind="none", card="airplane")
 
 
+def wrong_address():
+    """An address set by hand that belongs to another network. The app's own hand puts it right in Android's Wi-Fi settings:
+    the person has switched it on, and only says yes. Android reads its list of Wi-Fis when it starts, so the wrong address
+    is written there while Android's upper half is stopped."""
+    hand = f"{APP}/.Hand"
+    store = until("the list of Wi-Fis", 20, lambda: next((f for f in (
+        "/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml", "/data/misc/wifi/WifiConfigStore.xml")
+        if "AndroidWifi" in sh(f"su 0 cat {f}")), None))
+    kept = sh(f"su 0 cat {store}")
+    fixed = ('<string name="IpAssignment">STATIC</string>\n<string name="LinkAddress">192.168.77.50</string>\n'
+             '<int name="LinkPrefixLength" value="24" />\n<string name="GatewayAddress">192.168.77.1</string>\n'
+             '<string-array name="DNSServers" num="1">\n<item value="192.168.77.1" />\n</string-array>')
+    broken, count = re.subn(r'<string name="IpAssignment">DHCP</string>', fixed, kept, count=1)
+    if not count:
+        not_tried("a wrong address", "this Android writes its Wi-Fis in another way")
+        return
+    file = Path(tempfile.mkdtemp()) / "store.xml"
+    file.write_text(broken + "\n", encoding="utf-8", newline="\n")
+    adb("push", str(file), "/data/local/tmp/store.xml", check=True)
+    sh("svc data disable")
+    sh("su 0 stop")
+    time.sleep(3)
+    sh(f"su 0 sh -c 'cat /data/local/tmp/store.xml > {store}'")
+    sh("su 0 setprop sys.boot_completed 0; su 0 start")
+    booted()
+    sh("wm dismiss-keyguard; svc power stayon true; svc data disable")
+    settled()
+    if "192.168.77.50" not in until("an address", 60, lambda: re.findall(r"inet (\S+)/", sh("ip -4 addr show wlan0")), every=2):
+        not_tried("a wrong address", f"Android didn't take it: {sh('ip -4 addr show wlan0')[-200:]}")
+        sh("svc data enable")
+        start()
+        return
+    sh(f"settings put secure enabled_accessibility_services {hand}; settings put secure accessibility_enabled 1")
+    try:
+        start()
+        network("wifi", 90)
+        report = check(goal="home")
+        say("phone_fixed_address" in rules(report, "critical"), "a wrong address: found", describe(report))
+        problem = next(p for p in report["problems"] if p["rule_id"] == "phone_fixed_address")
+        say(problem["button"]["kind"] == "hand", "a wrong address: the app offers to do it", problem["button"])
+        page.js("heard.length = 0")
+        page.send(do="fix", finding_id=problem["finding_id"])
+        question = page.wait("the question", 60, "heard.find((e) => e.type === 'question' && e.kind === 'hand')")
+        say(question["allowed"] is True, "a wrong address: the hand is switched on")
+        page.send(do="answer", yes=True)
+        # From here on nobody touches the phone.
+        event = page.wait("the end of it", 180, "heard.find((e) => e.type === 'visited')")
+        log = [line[-60:] for line in adb("logcat", "-d", "-s", "NetworkApp").splitlines() if "The hand:" in line]
+        if not say(event["status"] == "fixed", "a wrong address: repaired without a tap of the person", [event["status"], log]):
+            return
+        say(on_top() == APP, "a wrong address: the app is in front again", on_top())
+        say("192.168.77.50" not in sh("ip -4 addr show wlan0"), "a wrong address: it's gone")
+    finally:
+        picture("wrong-address")
+        sh("settings delete secure enabled_accessibility_services; settings put secure accessibility_enabled 0; svc data enable")
+        adb("push", "/dev/null", "/data/local/tmp/store.xml")
+
+
 def wifi_off():
     # Without a goal the app would first ask what should work, because there's a SIM card.
     visit("Wi-Fi off", "wifi_radio_software_off", lambda: sh("svc data disable; svc wifi disable"), lambda: sh("svc wifi enable"),
@@ -1529,7 +1587,7 @@ def main():
     tests = [routers[only]] if only else [
         checks, arabic, turned, left, dark, killed, back, closed_door, mobile_data, mobile_data_off, airplane_mode, wifi_off,
         private_dns, wrong_clock, line_down, year_2010, router_silent, open_wifi, shut_out, mobile_down, wifi_name, other_screens, page_crash,
-        our_server, *sync_stories.tests(sys.modules[__name__]), a_model]
+        our_server, *sync_stories.tests(sys.modules[__name__]), a_model, wrong_address]
     for test in tests:
         run(test)
     log("the whole run")

@@ -1224,6 +1224,33 @@ const TESTS = {
     await unseen(p);
     return p;
   },
+  async "a wrong address: the app says what it will do, and then taps in the settings itself"() {
+    const wrong = (hand) => merge(STORIES["address from another network"][0], { hand }), p = await checked(wrong({ on: false, end: "" }));
+    let from = p.engine.events.length;
+    const sheet = async () => { await p.says("اجعل الراوتر يعطي العنوان تلقائياً"); return p.textContent("dialog"); };
+    await p.key("big-main"); // Not allowed yet: what it's for, and how to switch it on.
+    const first = await sheet();
+    for (const words of ["خدمة إمكانية الوصول", "إعداد محظور", "أوافق، لنشغّلها"]) { assert(first.includes(words), words); }
+    await p.click("dialog .big");
+    await p.engine.until((e) => e.waiting);
+    await sleep(100);
+    assert.deepEqual(p.engine.calls, [["open", "address"]]);
+    p.engine.away(wrong({ on: true, end: "left" })); // Switched on, and then back too early.
+    await p.engine.done(from);
+    assert.equal(p.engine.events.filter((e) => e.type === "visited").at(-1).status, "not-yet");
+    await sleep(100);
+    from = p.engine.events.length;
+    await p.says("لم تُحل بعد");
+    await p.key("second-حاول مرة أخرى");
+    const second = await sheet();
+    assert(second.includes("لا تلمس الشاشة") && !second.includes("إعداد محظور"), "the second time it only says what it does");
+    await p.click("dialog .big");
+    while (!p.engine.events.slice(from).some((e) => e.waiting)) { await sleep(50); }
+    await sleep(100);
+    p.engine.away(merge(phone({}), { hand: { on: true, end: "done" } }));
+    await p.says("تم حل المشكلة");
+    return p;
+  },
   async "restart the router: the phone joins another Wi-Fi, and then its own again"() {
     const other = { network: "9", link: { gateway: "10.0.0.1", address: "10.0.0.7" } }, p = await readyToRestart(stuck({ states: ["silent"], then: other }));
     await p.key("big-main");

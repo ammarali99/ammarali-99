@@ -240,6 +240,8 @@ final class Phone implements Engine.Shell {
                     return retest();
                 case "open":
                     return open(argument);
+                case "hand":
+                    return new JSONObject().put("on", Hand.isOn()).put("end", Hand.end()).toString();
                 case "router":
                     return openRouter(argument);
                 case "ask_permission":
@@ -799,6 +801,9 @@ final class Phone implements Engine.Shell {
 
     /** Settings screens. A phone may not have each of them, so there is always a next one to try. */
     private String open(String screen) throws Exception {
+        if (screen.equals("address")) {
+            return now(Hand::begin);
+        }
         String[] actions = switch (screen) {
             case "wifi_panel" -> new String[] {Settings.Panel.ACTION_WIFI, Settings.ACTION_WIFI_SETTINGS};
             case "wifi" -> new String[] {Settings.ACTION_WIFI_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS};

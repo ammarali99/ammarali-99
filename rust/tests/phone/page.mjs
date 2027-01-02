@@ -389,6 +389,22 @@ const TESTS = {
     assert.equal(await p.locator('[data-k="ai"] small').textContent(), "Loaded successfully");
     return p;
   },
+  async "nothing flashes while a model loads, or when the same state comes again"() {
+    const p = await open({ checked: true, calm: false, ai: { state: "getting", size_mb: 2589, have_mb: 10, goes_on: true } });
+    await p.waitForTimeout(700);
+    const begun = await p.evaluate(async () => {
+      let faded = 0;
+      document.addEventListener("animationstart", (e) => { faded += e.animationName === "in" ? 1 : 0; });
+      for (let i = 0; i < 6; i += 1) {
+        window.receive({ type: "ai", ai: { ...state.ai, have_mb: 10 + 4 * i } });
+        window.receive({ ...state });
+        await new Promise((done) => setTimeout(done, 40));
+      }
+      return faded;
+    });
+    assert.equal(begun, 0);
+    return p;
+  },
   async "a model over a connection that costs something: only after a yes that names the size"() {
     const p = await open({ checked: true, ai: { state: "getting", why: "wifi", metered: true, size_mb: 294, licence: "gemma", name: "FunctionGemma 270M" } });
     await p.key("nav-more");

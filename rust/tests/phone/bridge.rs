@@ -254,6 +254,11 @@ impl Shell for Script {
                 return locked(&self.0)["thinks"].as_str().map(String::from);
             }
             "think_stop" => return Some("ok".into()),
+            // Whether the app may tap in the settings, and how that ended.
+            "hand" => {
+                let hand = locked(&self.0)["hand"].clone();
+                return hand.is_object().then(|| hand.to_string());
+            }
             "begin" => {
                 let facts = locked(&self.0);
                 if !argument.is_empty() && facts["network"] != argument {

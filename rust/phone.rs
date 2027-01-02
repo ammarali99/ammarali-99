@@ -416,6 +416,10 @@ impl Machine for PhoneMachine {
     fn strength(&self) -> Option<Value> {
         self.0.strength()
     }
+    fn hand(&self) -> Option<bool> {
+        let said: Value = serde_json::from_str(&self.0.call("hand", "")?).ok()?;
+        said["on"].as_bool()
+    }
     fn think(&self, job: &Value) -> Option<String> {
         self.0.call("think", &job.to_string())
     }
@@ -713,7 +717,11 @@ impl Computer for PhoneComputer {
             let life = locked(&phone.life);
             (life.resumed, life.paused)
         };
-        phone.call("open", screen.name()).ok_or("the settings didn't open")?;
+        let hand = || phone.call("hand", "").and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        // Without the app's hand it's the same page as always.
+        let taps = screen == Screen::Address && hand().is_some();
+        let place = if taps || screen != Screen::Address { screen } else { Screen::WifiList };
+        phone.call("open", place.name()).ok_or("the settings didn't open")?;
         let start = Instant::now();
         // On a divided screen the settings can open beside the app. Then nobody
         // leaves, and only the change itself tells.
@@ -724,6 +732,10 @@ impl Computer for PhoneComputer {
             life.resumed != resumed && left || beside && (changed || start.elapsed() > Duration::from_secs(60))
         });
         locked(&phone.life).returned = Some(Instant::now());
+        if taps {
+            let end = hand().map(|hand| hand["end"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+            return Ok(format!("the app's own taps in the settings: {end}"));
+        }
         Ok("the person came back from the settings".into())
     }
 

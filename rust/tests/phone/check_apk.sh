@@ -15,12 +15,14 @@ found=$("$tools"/aapt2 dump permissions "$apk" | sed -n "s/^uses-permission: nam
 [ "$found" = "$wanted" ] && say ok "permissions: $found" || say FAIL "permissions are: $found"
 
 exported=$("$tools"/aapt2 dump xmltree --file AndroidManifest.xml "$apk" | grep -c 'exported.*=true' || true)
-[ "$exported" = 1 ] && say ok "one door for other apps: the launcher" || say FAIL "$exported exported parts"
-# The model's service in a process of its own, and the one that goes on loading. Both only for the app itself.
+[ "$exported" = 2 ] && say ok "two doors: the launcher, and the hand for Android alone" || say FAIL "$exported exported parts"
+# The model's service in a process of its own, and the one that goes on loading, both only for the app itself. And the hand
+# that taps in the settings: only Android may bind it.
 service=$("$tools"/aapt2 dump xmltree --file AndroidManifest.xml "$apk" | grep -A8 'E: service' || true)
-if [ "$(grep -c 'E: service' <<< "$service")" = 2 ] && grep -q 'AiService' <<< "$service" && grep -q 'LoadService' <<< "$service" &&
-  grep -q 'process.*":ai"' <<< "$service" && [ "$(grep -c 'exported.*=false' <<< "$service")" = 2 ]; then
-  say ok "two services: the model's and the one that loads it, closed to other apps"
+if [ "$(grep -c 'E: service' <<< "$service")" = 3 ] && grep -q 'AiService' <<< "$service" && grep -q 'LoadService' <<< "$service" &&
+  grep -q 'process.*":ai"' <<< "$service" && [ "$(grep -c 'exported.*=false' <<< "$service")" = 2 ] &&
+  grep -A8 'networkapp.Hand' <<< "$service" | grep -q 'permission.*BIND_ACCESSIBILITY_SERVICE'; then
+  say ok "three services: the model's and the one that loads it, closed to other apps, and the hand, only for Android"
 else
   say FAIL "the services are: $service"
 fi

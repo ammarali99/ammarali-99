@@ -1533,6 +1533,63 @@ pub struct Visit {
     pub button: Text,
 }
 
+/// What the app says before it taps in the phone's Wi-Fi settings.
+pub struct Hand {
+    pub what: Text,
+    pub about: Text,
+    /// What the person does first, if they haven't allowed it yet.
+    pub steps: Vec<Text>,
+    pub yes: Text,
+    pub button: Text,
+}
+
+/// `may`: the person has already switched on that the app may tap there. If not, this says what it is that they
+/// switch on: Google asks for these words, and the person has to know them.
+pub fn describe_hand(may: bool) -> Hand {
+    let about = if may {
+        t(
+            "The app opens your Wi-Fi settings, sets \"IP settings\" to DHCP, saves, and comes back. That takes a few \
+             seconds. Please don't touch the screen meanwhile.",
+            "يفتح التطبيق إعدادات الواي فاي، ويجعل «إعدادات IP» على DHCP، ثم يحفظ ويعود. يستغرق ذلك ثواني قليلة. من فضلك لا \
+             تلمس الشاشة خلالها.",
+        )
+    } else {
+        t(
+            "Android lets an app do this only through its accessibility service. With it the app can read and tap the \
+             screen of your phone's Settings. It does that only after you tap here, only in the Wi-Fi settings, and only \
+             to repair this address. It looks at no other app, and nothing it reads is kept or sent. You switch it on \
+             once, and can switch it off at any time.",
+            "لا يسمح أندرويد للتطبيق بذلك إلا عبر «خدمة إمكانية الوصول». بها يستطيع التطبيق قراءة شاشة إعدادات هاتفك والضغط \
+             عليها. يفعل ذلك فقط بعد أن تضغط هنا، وفي إعدادات الواي فاي فقط، ولإصلاح هذا العنوان فقط. لا ينظر إلى أي تطبيق \
+             آخر، ولا يحفظ ما يقرأه ولا يرسله. تشغّلها مرة واحدة، ويمكنك إطفاؤها في أي وقت.",
+        )
+    };
+    let steps = vec![
+        t(
+            "Find \"Network App\" in the list. On Samsung it's under \"Installed apps\".",
+            "ابحث عن «تطبيق الشبكة» في القائمة. في سامسونج تجده تحت «التطبيقات المثبتة».",
+        ),
+        t("Switch it on and allow it. The app does the rest.", "شغّله واسمح به. والتطبيق يكمل الباقي."),
+        t(
+            "If Android says \"Restricted setting\": open this app's info in the settings, tap the three dots, then \
+             \"Allow restricted settings\", and try again.",
+            "إذا ظهر «إعداد محظور»: افتح معلومات هذا التطبيق في الإعدادات، اضغط النقاط الثلاث، ثم «السماح بالإعدادات \
+             المحظورة»، وحاول مرة أخرى.",
+        ),
+    ];
+    Hand {
+        what: t("Let the router give the address", "اجعل الراوتر يعطي العنوان تلقائياً"),
+        about,
+        steps: if may { vec![] } else { steps },
+        yes: if may {
+            t("Yes, do it", "نعم، موافق")
+        } else {
+            t("I agree, switch it on", "أوافق، لنشغّلها")
+        },
+        button: t("Fix it for me", "أصلحه لي"),
+    }
+}
+
 /// For the problems that are solved in the phone's own settings.
 pub fn describe_visit(rule: &str) -> Visit {
     let wifi = || t("Open Wi-Fi settings", "افتح إعدادات الواي فاي");

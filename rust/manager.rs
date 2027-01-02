@@ -111,7 +111,7 @@ use a3_fix::a4_rollback::a1_discovery::util::Os;
 use a3_fix::a4_rollback::a1_discovery::{self, Skip};
 use a3_fix::a4_rollback::diff::Difference;
 use a3_fix::{
-    Button, Check, Computer, CutOff, Engine, Progress, RestartStep, Status, Step, Work, a2_rules, a4_rollback,
+    Button, Check, Computer, CutOff, Engine, Progress, RestartStep, Screen, Status, Step, Work, a2_rules, a4_rollback,
 };
 pub use a5_report::Lang;
 use a5_report::Text;
@@ -184,6 +184,10 @@ pub trait Machine: Send + Sync {
     /// Asks the model in a process of its own: a job of `ai1_advisor::think`, and its answer. It waits
     /// until there's one or the process ends. None: it ended, or couldn't start.
     fn think(&self, _job: &Value) -> Option<String> {
+        None
+    }
+    /// Whether the app may tap in the phone's Wi-Fi settings for the person. None: this phone can't do that.
+    fn hand(&self) -> Option<bool> {
         None
     }
     /// Ends that process, also in the middle of a question.
@@ -922,6 +926,7 @@ impl Manager {
         if self.on_phone() {
             *locked(&self.notice) = None; // It asked for this check.
         }
+        self.aside(|| self.look_by_itself(&cache, scan_id));
 
         // The only repair a phone allows without a question is a part of its scan.
         let harmless: Vec<Value> = a3_fix::findings_of(&cache, scan_id)?
@@ -1409,7 +1414,17 @@ impl Manager {
     /// Asks before sending the customer to the phone's settings, and says what to
     /// do there.
     fn ask_to_visit(&self, finding: &Value) -> bool {
-        let visit = a5_report::describe_visit(finding["rule_id"].as_str().unwrap_or_default());
+        let rule = finding["rule_id"].as_str().unwrap_or_default();
+        let may =
+            self.machine.hand().filter(|_| a3_fix::button(Os::Android, rule) == Some(Button::Visit(Screen::Address)));
+        if let Some(may) = may {
+            let hand = a5_report::describe_hand(may);
+            return self.ask(json!({
+                "type": "question", "kind": "hand", "undo": false, "text": hand.what, "about": hand.about,
+                "yes": hand.yes, "steps": hand.steps, "allowed": may,
+            }));
+        }
+        let visit = a5_report::describe_visit(rule);
         self.ask(json!({
             "type": "question", "kind": "visit", "undo": false, "text": visit.what, "yes": visit.button,
             "steps": a5_report::explain(finding).steps,
@@ -1630,6 +1645,9 @@ impl Manager {
                 let restarts = restarts && button.is_none_or(|b| b == Button::Restart);
                 let shown = button.map(|b| match b {
                     Button::Repair => ("repair", text("Fix", "إصلاح")),
+                    Button::Visit(Screen::Address) if self.machine.hand().is_some() => {
+                        ("hand", a5_report::describe_hand(true).button)
+                    }
                     Button::Visit(_) => ("visit", a5_report::describe_visit(rule).button),
                     Button::Restart | Button::Router => ("restart", a5_report::describe_restart().button),
                 });
@@ -3902,6 +3920,15 @@ impl Manager {
                 return Ok(Did { reason: reason.into(), away, ..Did::default() });
             }
         };
+        let (looked, reason) = self.seen_there(&finding, found, &told);
+        run["looked"] = looked;
+        self.write_look(cache, scan.id, &run["looked"])?;
+        self.report(scan.id)?;
+        Ok(Did { reason: reason.into(), ..Did::default() })
+    }
+
+    /// What the router told, in A2's words, and the most important of them.
+    fn seen_there(&self, finding: &Value, found: &Value, told: &Value) -> (Value, &'static str) {
         let names_down = finding["rule_id"] == "dns_not_resolving" && found["internet"]["reachable"] == true;
         // The servers that the router uses, except itself: that one is asked already.
         let its: Vec<String> =
@@ -3909,14 +3936,34 @@ impl Manager {
         let others: Vec<String> = its.into_iter().filter(|ip| found["gateway"] != **ip).collect();
         let answer =
             (names_down && !others.is_empty()).then(|| !self.machine.computer().working_dns(&others).is_empty());
-        let mut seen = a2_rules::seen_inside(&told, names_down, answer);
-        seen.extend(more_inside(&told).map(|word| (ROUTER_MORE, word)));
+        let mut seen = a2_rules::seen_inside(told, names_down, answer);
+        seen.extend(more_inside(told).map(|word| (ROUTER_MORE, word)));
         let word = |question: &str| seen.iter().find(|(its, _)| *its == question).map(|(_, word)| *word);
         let reason = word(a2_rules::NAMES_INSIDE).or(word(a2_rules::LINE_INSIDE)).unwrap_or_default();
-        run["looked"] = json!(seen.iter().copied().collect::<std::collections::BTreeMap<_, _>>());
-        self.write_look(cache, scan.id, &run["looked"])?;
-        self.report(scan.id)?;
-        Ok(Did { reason: reason.into(), ..Did::default() })
+        (json!(seen.iter().copied().collect::<std::collections::BTreeMap<_, _>>()), reason)
+    }
+
+    /// Without internet, the app signs in to the router by itself and looks why, before it says what's wrong (Ammar,
+    /// 2027-01-02). Only with a saved password whose owner knows that the app uses it, and it changes nothing.
+    fn look_by_itself(&self, cache: &Cache, scan_id: i64) -> Result<(), String> {
+        let Some(scan) = cache.scan(scan_id)?.filter(|_| self.on_phone() && !self.is_running()) else { return Ok(()) };
+        let found = &scan.discovery;
+        let Some((_, finding)) = first_finding(cache, &scan)? else { return Ok(()) };
+        let broken = found["internet"]["reachable"] == false || finding["rule_id"] == "dns_not_resolving";
+        if !broken || !a3_fix::may_look(self.machine.os(), found, a3_fix::blocked(cache, found)?) {
+            return Ok(());
+        }
+        let Some(login) = self.login_for_itself(found) else { return Ok(()) };
+        self.show(json!({"type": "check", "stage": "inside"}));
+        let key = RouterKey { login, typed: false, remember: false };
+        let _lock = self.start_changing()?;
+        let stop = || self.closing.load(Ordering::SeqCst);
+        let job = |engine: &Engine, accepted: &dyn Fn()| engine.look_router(&finding, found, &key.login, accepted);
+        match self.with_key(cache, &finding, found, &key, &stop, &job)?.0 {
+            Ok(told) => self.write_look(cache, scan_id, &self.seen_there(&finding, found, &told).0)?,
+            Err(reason) => self.forget_wrong(found, &key, reason),
+        }
+        self.report(scan_id).map(|_| ())
     }
 
     /// Writes what was seen inside the router to a check, or takes it away.
@@ -6193,7 +6240,8 @@ mod tests {
         m.check(true, false).ok().unwrap();
         let (question, said) = press(&m, &events, json!({}));
         assert_eq!((question["saved"].clone(), visited(&said).0), (json!(true), "fixed"));
-        assert_eq!(*home.logins.lock().unwrap(), [format!("admin:{SECRET}"), format!("admin:{SECRET}")]);
+        // In between, the check itself looked inside.
+        assert_eq!(*home.logins.lock().unwrap(), vec![format!("admin:{SECRET}"); 3]);
         all.extend(said);
 
         // A third time today is too much. The page can't insist either.
@@ -8081,7 +8129,14 @@ mod tests {
             assert_eq!((&verdict["card"], &verdict["who"]), (&json!(card), &who));
             assert!(verdict["message"]["en"].as_str().unwrap().contains(said), "the company hears it too");
             assert_eq!((&state["run"]["can"], *home.jobs.lock().unwrap() == ["look"]), (&json!(false), true));
-            // The person changed something and checks again: what was seen then proves nothing now.
+            // At the next check it looks again by itself, as the password is saved.
+            m.check(true, false).ok().unwrap();
+            assert_eq!(
+                (home.jobs.lock().unwrap().len(), &first(&m.state().unwrap())["verdict"]["card"]),
+                (2, &json!(card))
+            );
+            // Without the password it can't, and what was seen then proves nothing now.
+            m.vault().unwrap().edit(|all| all.clear()).unwrap();
             m.check(true, false).ok().unwrap();
             let state = m.state().unwrap();
             assert_eq!((&first(&state)["verdict"]["card"], &state["run"]["can"]), (&json!("ask_light"), &json!(true)));
@@ -8111,7 +8166,9 @@ mod tests {
             told["wifi_timer"] = json!(timer);
             *home.told.lock().unwrap() = told.clone();
             m.check(true, false).ok().unwrap();
-            end_of(&run_it(&m, &events, typed()).1);
+            if timer {
+                end_of(&run_it(&m, &events, typed()).1);
+            } // After that the password is saved, and the check looks by itself.
             let (latest, _) = cache.scan_times(1).unwrap().remove(0);
             assert_eq!(cache.answers(latest).unwrap()[ROUTER_MORE], word);
         }
@@ -8391,6 +8448,46 @@ mod tests {
         close(&folder, m);
     }
 
+    /// Ammar's own test (2027-01-02): the cable is out of the router, whose password is saved.
+    #[test]
+    fn without_internet_the_app_looks_inside_by_itself() {
+        let (folder, home, m, events) = faulty("by-itself", quick_home(true), false, None);
+        *home.told.lock().unwrap() = json!({"line": "down", "why": "cable_out"});
+        let jobs = || home.jobs.lock().unwrap().clone();
+        let card = || first(&m.state().unwrap())["verdict"]["card"].clone();
+        assert!(jobs().is_empty(), "no password is saved");
+        m.run(&json!({"do": "save_login", "device": "192.168.1.1", "username": "admin", "password": SECRET}))
+            .ok()
+            .unwrap();
+        drain(&events);
+        m.check(true, false).ok().unwrap();
+        assert_eq!((jobs(), card()), (vec!["look"], json!("line_cable_out")));
+        let stages: Vec<Value> =
+            events.try_iter().filter(|e| e["type"] == "check").map(|e| e["stage"].clone()).collect();
+        assert_eq!(stages.last(), Some(&json!("inside")));
+        // Also where a page answers in the place of the websites, whoever shows it.
+        *home.more.lock().unwrap() = json!({"captive_portal": {"portal_detected": true}});
+        m.check(true, false).ok().unwrap();
+        assert_eq!((jobs().len(), card()), (2, json!("line_cable_out")));
+        // With internet there's nothing to look for, and a wrong password is tried once.
+        *home.more.lock().unwrap() = json!({});
+        home.internet.store(true, Ordering::SeqCst);
+        m.check(true, false).ok().unwrap();
+        assert_eq!(jobs().len(), 2);
+        home.internet.store(false, Ordering::SeqCst);
+        m.run(&json!({"do": "save_login", "device": "192.168.1.1", "password": "wrong"})).ok().unwrap();
+        let tries = home.logins.lock().unwrap().len();
+        m.check(true, false).ok().unwrap();
+        m.check(true, false).ok().unwrap();
+        assert_eq!((home.logins.lock().unwrap().len(), m.state().unwrap()["logins"].clone()), (tries + 1, json!([])));
+        // Whoever wasn't told that the app goes in by itself is asked first.
+        m.run(&json!({"do": "save_login", "device": "192.168.1.1", "password": SECRET})).ok().unwrap();
+        m.vault().unwrap().edit(|all| all[0].by_itself = false).unwrap();
+        m.check(true, false).ok().unwrap();
+        assert_eq!(home.logins.lock().unwrap().len(), tries + 1);
+        close(&folder, m);
+    }
+
     #[test]
     fn logins_follow_their_devices() {
         let (folder, home, m, events) = faulty("logins", quick_home(true), false, None);
@@ -8578,7 +8675,7 @@ mod tests {
         home.internet.store(false, Ordering::SeqCst);
         *home.id.lock().unwrap() = None;
         m.check(false, false).ok().unwrap();
-        assert_eq!(home.jobs.lock().unwrap().len(), 2);
+        assert_eq!(home.jobs.lock().unwrap()[2..], ["look"], "that changes nothing");
         assert!(!said.iter().any(|event| event.to_string().contains(SECRET)));
         close(&folder, m);
     }
@@ -8641,10 +8738,12 @@ mod tests {
                 assert!(question["text"]["en"].as_str().unwrap().contains("earlier Wi-Fi channel back"), "{question}");
                 m.handle(json!({"do": "answer", "yes": true}));
                 until_over(&events);
-                assert_eq!(*home.jobs.lock().unwrap(), ["channel", "channel_back"]);
+                // There's no internet in this home, so the check after it looked inside.
+                assert_eq!(*home.jobs.lock().unwrap(), ["channel", "channel_back", "look"]);
                 let state = m.state().unwrap();
                 assert!(state["history"].as_array().unwrap().iter().all(|entry| entry["can_undo"] == false));
-                assert_eq!(state["history"][0]["result"]["en"], "The Wi-Fi is on its earlier channel again.");
+                let told = |entry: &Value| entry["result"]["en"] == "The Wi-Fi is on its earlier channel again.";
+                assert!(state["history"].as_array().unwrap().iter().any(told), "{}", state["history"]);
             }
             drop(cache);
             close(&folder, m);

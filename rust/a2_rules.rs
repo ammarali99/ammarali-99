@@ -1709,6 +1709,10 @@ fn signs(scan: &Value, phone: &Value, answers: &Value, usual: &[String]) -> Vec<
         Some(line) => (line == "up", ["down", "login_refused", "no_answer"].contains(&line)),
         None => (connected && real && outside, status.is_some() && !connected || address.is_some() && !real),
     };
+    // A router that shows its own page in the place of every website has no internet itself, whatever UPnP
+    // still says about it.
+    let shows = inside.is_none() && down && scan["captive_portal"]["router_page"] == true;
+    let (wan_up, wan_down) = (wan_up && !shows, wan_down || shows);
     mark(wan_up, "wan_up");
     mark(!link_down && wan_down, "wan_down");
     mark(inside == Some("cable_out"), "line_cable_out");
@@ -3197,6 +3201,11 @@ mod tests {
         assert_eq!(of(&scan, line("cable_out")), ["line_cable_out", "link_down"]);
         assert_eq!(of(&scan, line("login_refused")), ["line_login_refused", "link_up", "wan_down"]);
         assert_eq!(of(&scan, line("no_answer")), ["line_no_answer", "wan_down"]);
+        // Its own page in the place of every website says it too, unless it was asked itself.
+        let mut shows = scan.clone();
+        shows["captive_portal"] = json!({"portal_detected": false, "router_page": true});
+        assert!(of(&shows, json!({})).contains(&"wan_down".to_string()));
+        assert!(!of(&shows, line("cable_out")).contains(&"wan_down".to_string()));
         let card = |answers: Value| diagnose(&scan, &answers, &[]).unwrap();
         for (said, id, who) in [
             ("cable_out", "line_cable_out", "line"),

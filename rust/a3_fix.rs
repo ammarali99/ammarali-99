@@ -187,6 +187,8 @@ pub enum OneOff {
 pub enum Screen {
     WifiPanel,
     WifiList,
+    /// The address of the phone's Wi-Fi. Where the person has allowed it, the app does the taps there itself.
+    Address,
     Airplane,
     Vpn,
     PrivateDns,
@@ -203,6 +205,7 @@ impl Screen {
         match self {
             Screen::WifiPanel => "wifi_panel",
             Screen::WifiList => "wifi",
+            Screen::Address => "address",
             Screen::Airplane => "airplane",
             Screen::Vpn => "vpn",
             Screen::PrivateDns => "network",
@@ -217,7 +220,7 @@ impl Screen {
     fn action(self) -> &'static str {
         match self {
             Screen::WifiPanel => "visit_wifi_panel",
-            Screen::WifiList => "visit_wifi",
+            Screen::WifiList | Screen::Address => "visit_wifi",
             Screen::Airplane => "visit_airplane",
             Screen::Vpn => "visit_vpn",
             Screen::PrivateDns => "visit_network",
@@ -943,10 +946,12 @@ const LOOK_FOR: [&str; 2] = ["device_cant_join", "drops_any"];
 
 /// Whether the app may sign in to this router to look how its line is. `blocked` as in `offers`.
 pub fn can_look(os: Os, verdict: &Value, scan: &Value, blocked: Option<&str>) -> bool {
-    (verdict["restart"] == true || LOOK_FOR.iter().any(|card| verdict["card"] == *card))
-        && may_enter(os, scan)
-        && [None, Some("twice")].contains(&blocked)
-        && router::can_look(&scan["router"])
+    (verdict["restart"] == true || LOOK_FOR.iter().any(|card| verdict["card"] == *card)) && may_look(os, scan, blocked)
+}
+
+/// The same for any problem: the router is the person's own, known, and hasn't refused lately.
+pub fn may_look(os: Os, scan: &Value, blocked: Option<&str>) -> bool {
+    may_enter(os, scan) && [None, Some("twice")].contains(&blocked) && router::can_look(&scan["router"])
 }
 
 /// Whether the app may restart this router for this problem: on the person's own Wi-Fi,
@@ -987,7 +992,8 @@ pub fn button(os: Os, rule: &str) -> Option<Button> {
         "phone_android_unsure" => return Some(Button::Repair),
         "phone_airplane_mode" => Screen::Airplane,
         "wifi_radio_software_off" => Screen::WifiPanel,
-        "phone_not_connected" | "phone_on_mobile_data" | "phone_fixed_address" => Screen::WifiList,
+        "phone_not_connected" | "phone_on_mobile_data" => Screen::WifiList,
+        "phone_fixed_address" => Screen::Address,
         "gateway_not_found" | "dns_not_configured" | "proxy_configured" | "captive_portal" => Screen::WifiList,
         "vpn_active" | "phone_vpn_lock" => Screen::Vpn,
         "phone_app_blocked" => Screen::App,

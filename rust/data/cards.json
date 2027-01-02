@@ -266,7 +266,7 @@
        {"en": "Ask your mobile company.", "ar": "اسأل شركة الاتصالات.", "picture": "call"}
      ]}},
   {"id": "home_page",
-   "all": ["on_wifi", "portal", "known_home"], "any": [], "none": ["hotspot"],
+   "all": ["on_wifi", "portal", "known_home"], "any": [], "none": ["hotspot", "line_cable_out", "line_no_answer"],
    "finding": ["captive_portal"], "who": "subscription", "sure": "probably", "place": "internet", "severity": "critical",
    "show": ["told_ended", "portal", "known_home"], "button": true, "question": "paid", "tell": null,
    "text": {
@@ -277,7 +277,7 @@
        {"en": "Ask your agent whether the subscription is paid and still runs.", "ar": "اسأل الوكيل إن كان الاشتراك مدفوعاً ولم ينتهِ بعد.", "picture": "pay"}
      ]}},
   {"id": "sign_in",
-   "all": ["on_wifi", "problem:captive_portal"], "any": [], "none": [],
+   "all": ["on_wifi", "problem:captive_portal"], "any": [], "none": ["line_cable_out", "line_no_answer"],
    "finding": ["captive_portal"], "who": null, "sure": "unsure", "place": null, "severity": "critical",
    "show": ["portal", "on_wifi"], "button": true, "question": null, "tell": null,
    "text": null},

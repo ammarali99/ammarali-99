@@ -395,6 +395,7 @@ const WORDS = {
       router: ["Asking your router", "What does it say about its own line?"],
       starting: ["The router isn't answering yet", "It may just be starting. The app waits up to 2 minutes."],
       rules: ["Putting it all together", "What was found is compared now."],
+      inside: ["Looking inside your router", "The app signs in and asks it why there's no internet. It changes nothing."],
       repairs: ["Putting small things right", "Only what is safe and needs no question."],
     },
     check_time: "This usually takes less than a minute. Keep the app open.", stop: "Stop the check", progress: "Progress of the check",
@@ -409,11 +410,12 @@ const WORDS = {
     guide: "Show me step by step", fix: "Fix it", anyway: "Try anyway", technical: "More details", send: "Send this result to someone",
     send_why: "To your internet company or a technician",
     means: "What this means for you", will: "What happens when you tap the button", todo: "What you can do",
+    will_hand: "After your yes the app opens the Wi-Fi settings and taps there for you. Then it looks again.",
     will_visit: "The app opens the right place in your phone's settings. You decide there. When you come back, it looks again.",
     will_repair: "The app does it for you. If a setting has to change, it asks you first.",
     will_guide: "The app can't do this one for you, but it goes through it with you, one step at a time.",
     promise: "Nothing changes until you say yes.",
-    ask: "May the app do this?", ask_visit: "The app takes you there", ask_undo: "Put it back as it was?", yes: "Yes, do it", no: "No, leave it", yes_undo: "Yes, put it back",
+    ask: "May the app do this?", ask_visit: "The app takes you there", ask_hand: "The app does it for you", hand_once: "Once, before that", ask_undo: "Put it back as it was?", yes: "Yes, do it", no: "No, leave it", yes_undo: "Yes, put it back",
     ask_why: "If it doesn't help, the app puts the earlier setting back.", there: "What to do there",
     repairing: "Fixing it", waiting: "Your turn", undoing: "One moment…",
     solved: "Solved!", solved_next: "Next problem", solved_ok: "Good", not_yet: "Not solved yet", not_yet_text: "The app looked again, and the problem is still there. Go through the steps once more, one at a time.", no_luck: "That didn't solve it", nothing_changed: "The app stopped here",
@@ -478,6 +480,7 @@ const WORDS = {
       router: ["نسأل الراوتر", "ماذا يقول الراوتر عن خطه؟"],
       starting: ["الراوتر لا يستجيب بعد", "ربما بدأ التشغيل الآن. ينتظر التطبيق حتى دقيقتين."],
       rules: ["نجمع كل شيء", "نقارن الآن ما وجدناه."],
+      inside: ["ننظر داخل الراوتر", "يدخل التطبيق إليه ويسأله لماذا لا يوجد إنترنت. لا يغيّر شيئاً."],
       repairs: ["نصلح الأشياء الصغيرة", "فقط ما هو آمن ولا يحتاج إلى سؤالك."],
     },
     check_time: "يستغرق هذا عادةً أقل من دقيقة. اترك التطبيق مفتوحاً.", stop: "أوقف الفحص", progress: "تقدم الفحص",
@@ -492,11 +495,12 @@ const WORDS = {
     guide: "أرني خطوة بخطوة", fix: "أصلحها", anyway: "حاول رغم ذلك", technical: "تفاصيل أكثر", send: "أرسل هذه النتيجة إلى شخص",
     send_why: "إلى شركة الإنترنت أو إلى فني",
     means: "ماذا يعني هذا لك", will: "ماذا يحدث عندما تضغط الزر", todo: "ما يمكنك فعله",
+    will_hand: "بعد موافقتك يفتح التطبيق إعدادات الواي فاي ويضغط هناك بدلاً عنك. ثم يفحص مرة أخرى.",
     will_visit: "يفتح لك التطبيق المكان الصحيح في إعدادات هاتفك، وأنت تقرر هناك. وعندما تعود، يفحص مرة أخرى.",
     will_repair: "يقوم التطبيق بذلك بدلاً منك. وإذا كان لا بد من تغيير أي إعداد، يسألك أولاً.",
     will_guide: "لا يستطيع التطبيق فعل هذا بدلاً منك، لكنه يرافقك فيه خطوة بخطوة.",
     promise: "لا يتغير أي شيء قبل أن توافق.",
-    ask: "هل تسمح للتطبيق بهذا؟", ask_visit: "التطبيق يأخذك إلى هناك", ask_undo: "هل نعيده كما كان؟", yes: "نعم، موافق", no: "لا، اتركه", yes_undo: "نعم، أعده",
+    ask: "هل تسمح للتطبيق بهذا؟", ask_visit: "التطبيق يأخذك إلى هناك", ask_hand: "التطبيق يفعل ذلك بدلاً عنك", hand_once: "مرة واحدة، قبل ذلك", ask_undo: "هل نعيده كما كان؟", yes: "نعم، موافق", no: "لا، اتركه", yes_undo: "نعم، أعده",
     ask_why: "إذا لم يفد ذلك، يعيد التطبيق الإعداد السابق.", there: "ماذا تفعل هناك",
     repairing: "جارٍ الإصلاح", waiting: "دورك الآن", undoing: "لحظة من فضلك…",
     solved: "تم حل المشكلة!", solved_next: "المشكلة التالية", solved_ok: "ممتاز", not_yet: "لم تُحل بعد", not_yet_text: "نظر التطبيق مرة أخرى، والمشكلة ما زالت موجودة. اتبع الخطوات من جديد، واحدة بعد الأخرى.", no_luck: "لم يحل ذلك المشكلة", nothing_changed: "توقف التطبيق هنا",
@@ -562,7 +566,10 @@ function receive(event) {
   if (handler) {
     unheard = unheard && ["state", "phone", "saved", "sync"].includes(event.type);
     handler(event);
-    draw();
+    // How far the AI is loaded comes several times a second, and only its own page and the list tell it.
+    if (event.type !== "ai" || (pages.length ? pages[pages.length - 1].name.startsWith("ai") : tab === "more")) {
+      draw();
+    }
   }
 }
 
@@ -1042,7 +1049,7 @@ function drawNav(name) {
 
 /* ---- The picture: the network, drawn in sparks on #cv ----
    scene() says what is true now, drawPicture() gives it to the names and the sparks, and frame() draws it, again and again. */
-const STAGES = ["computer", "devices", "wifi", "internet", "firewall", "router", "rules", "repairs"];
+const STAGES = ["computer", "devices", "wifi", "internet", "firewall", "router", "rules", "inside", "repairs"];
 const MAIN = ["phone", "router", "company", "internet"], LEAVES = ["leaf0", "leaf1", "leaf2", "leaf3", "leaf4"], ALL = [...MAIN, "front", ...LEAVES];
 /** The box that the router gets its internet from, if there is one: a fibre box or a second router. */
 const front = () => (state && state.map && !onMobile() && !isOld() && state.map.front) || null;
@@ -1735,10 +1742,10 @@ const welcoming = () => Boolean(state && state.settings && state.settings.welcom
 function drawPanel() {
   const box = document.querySelector("#panel .inner"), nodes = panel();
   const said = nodes.map((n) => n && (n.tagName === "H1" ? n : n.className === "head" && n.firstChild)).find(Boolean), fresh = `${shown.form}-${shown.tone}-${said && said.textContent}`;
+  box.classList.remove("fresh"); // Or everything that is drawn again would fade in again: the screen flashed.
   box.replaceChildren(...nodes.filter(Boolean));
   if (fresh !== drawPanel.fresh) { // Other words come in softly. The same ones, drawn again, stand still.
     drawPanel.fresh = fresh;
-    box.classList.remove("fresh");
     void box.offsetWidth;
     box.classList.add("fresh");
   }
@@ -1800,7 +1807,7 @@ function panel() {
   }
   if (now && now.type === "check") {
     const [title, text] = t("stage")[now.stage] || t("stage").rules;
-    return [...notes(), heading(title), para(now.text ? say(now.text) : text), now.stage !== "starting" && para(t("check_time"), "soft"), can("stop", false) && !["rules", "repairs"].includes(now.stage) && second(t("stop"), () => send({ do: "stop" }))];
+    return [...notes(), heading(title), para(now.text ? say(now.text) : text), now.stage !== "starting" && para(t("check_time"), "soft"), can("stop", false) && !["rules", "inside", "repairs"].includes(now.stage) && second(t("stop"), () => send({ do: "stop" }))];
   }
   if (now && now.type === "repair" && now.step) { // The router restarts.
     return [...notes(), heading(t(now.join === true ? "waiting" : "repairing")), para(say(now.text)), now.join === true && big(t("open_wifi"), () => send({ do: "open", what: "wifi" }), { icon: "i-out", k: "wifi" }), now.step !== "signing_in" && el("div", { class: "clock" },
@@ -1992,7 +1999,7 @@ const PAGES = {
     return [topbar(), inner(value && route(stops(path)), heading(say(p.title)), blame(p), result && el("div", { class: "note" }, sign(p.solved ? "good" : "weak"), el("div", {}, el("p", {}, result))),
       el("h2", { class: "group" }, t("means")), para(say(p.meaning)),
       p.verdict && p.verdict.signs.length > 0 && el("h2", { class: "group" }, t("why_so")), p.verdict && p.verdict.signs.length > 0 && signs(p),
-      !p.solved && a && el("h2", { class: "group" }, t("will")), !p.solved && a && para(t({ visit: "will_visit", repair: "will_repair", restart: "will_restart", router: "will_router", guide: "will_guide" }[a.kind])), !p.solved && blocked(p),
+      !p.solved && a && el("h2", { class: "group" }, t("will")), !p.solved && a && para(t({ visit: "will_visit", hand: "will_hand", repair: "will_repair", restart: "will_restart", router: "will_router", guide: "will_guide" }[a.kind])), !p.solved && blocked(p),
       !p.solved && a && a.kind !== "guide" && el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("promise"))),
       !p.solved && actionButton(p),
       !p.solved && a && a.kind !== "guide" && p.steps.length > 0 && second(t("guide"), () => go("guide", { id, i: 0 })), messageButton(p),
@@ -2006,7 +2013,8 @@ const PAGES = {
     const n = p.steps.length, i = Math.min(view.i, n - 1), step = p.steps[i], leads = !p.solved && action(p, true), visit = leads && leads.kind === "visit" && leads, art = drawingOf(step) || (visit ? "switch" : "wait");
     const move = (by) => () => { stopClock(); view.i = i + by; draw(); };
     // A step in the phone's settings has the button that leads there.
-    const there = visit && IN_SETTINGS.includes(art) && second(visit.label, () => { visit.click(); agreed = p.finding_id; }, { icon: "i-out", k: "there", disabled: isBusy() });
+    const there = visit && IN_SETTINGS.includes(art) && second(visit.label, () => { visit.click(); agreed = p.finding_id; }, { icon: "i-out", k: "there", disabled: isBusy() })
+      || leads && leads.kind === "hand" && IN_SETTINGS.includes(art) && second(t("open_wifi"), () => send({ do: "open", what: "wifi" }), { icon: "i-out", k: "there" });
     return [topbar(), el("div", { class: "stage" }, pic(`do-${art}`)), inner(el("p", { class: "count" }, t("step")(i + 1, n)), el("h1", { class: "step" }, say(step)),
       there, clockBox(step), p.router_page === true && state.map && state.map.router && second(t("router_page"), () => send({ do: "open", what: "router" }), { icon: "i-out" }),
       art === "call" && (messageButton(p) || second(t("send"), () => go("share"))),
@@ -2225,11 +2233,12 @@ function questionSheet() {
     return restartSheet(question);
   }
   const q = question, kind = q.kind || (q.undo ? "undo" : "change"), p = fixing && problem(fixing);
-  return [el("p", { class: "count" }, t({ visit: "ask_visit", undo: "ask_undo" }[kind] || "ask")), heading(say(q.text)), kind !== "undo" && p && para(say(p.meaning)), para(say(q.about)),
+  return [el("p", { class: "count" }, t({ visit: "ask_visit", hand: "ask_hand", undo: "ask_undo" }[kind] || "ask")), heading(say(q.text)), kind !== "undo" && p && para(say(p.meaning)), para(say(q.about)),
     kind === "visit" && q.steps && q.steps.length > 0 && el("h2", { class: "group" }, t("there")),
     kind === "visit" && q.steps && stepList(q.steps),
+    kind === "hand" && q.steps.length > 0 && el("h2", { class: "group" }, t("hand_once")), kind === "hand" && q.steps.length > 0 && stepList(q.steps),
     kind === "change" && el("p", { class: "promise" }, pic("i-shield"), el("span", {}, t("ask_why"))),
-    big(say(q.yes) || t(kind === "undo" ? "yes_undo" : "yes"), () => answer(true), { icon: kind === "visit" ? "i-out" : null }), second(t(kind === "visit" ? "later" : "no"), () => answer(false))];
+    big(say(q.yes) || t(kind === "undo" ? "yes_undo" : "yes"), () => answer(true), { icon: kind === "visit" ? "i-out" : null }), second(t(kind === "visit" || kind === "hand" ? "later" : "no"), () => answer(false))];
 }
 const SHEETS = {
   goal() {
