@@ -20,12 +20,14 @@
 //!
 //! If the app was built with the address of our server, a person can agree to share finished
 //! faults, and newer advice comes from there (`a7_sync.rs`). Nothing else ever leaves the phone.
-//! If a person wants a model for the auto fix, its file is fetched with a plain request that says
-//! nothing about them. It runs on the phone, in a process of its own (`AiService.java`).
+//! The model for the auto fix comes by itself after the first check, with a plain request that says
+//! nothing about the person, and also while the app isn't on the screen (`LoadService.java`). It runs on the phone, in a process of its own (`AiService.java`).
 //!
-//! VERSION: 0.8.0
+//! VERSION: 0.9.0
 //!
 //! CHANGELOG
+//! 0.9.0 -- The AI is loaded by itself and in the background. "Loaded successfully" only after it answered on this
+//!          phone, and then there's no bar any more.
 //! 0.8.0 -- The page has a new look: the network drawn in sparks, red where the fault is, blue at work and green
 //!          when all is well. A tap on the red part opens the ways to fix it. The lights of this router, in words.
 //! 0.7.0 -- "Something is still wrong" for who has trouble though the internet works, and the new
@@ -409,6 +411,9 @@ impl Machine for PhoneMachine {
     }
     fn stop_thinking(&self) {
         self.0.call("think_stop", "");
+    }
+    fn background(&self, notice: Option<&Value>) -> bool {
+        self.0.call("load", &notice.map(Value::to_string).unwrap_or_default()).is_some()
     }
     fn on_network(
         &self,

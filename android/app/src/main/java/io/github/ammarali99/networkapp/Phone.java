@@ -84,6 +84,7 @@ import org.json.JSONObject;
 final class Phone implements Engine.Shell {
     static final int SAVE = 1;
     static final int WIFI_NAME = 2;
+    private static final int NOTICES = 3;
     private static final String TAG = "NetworkApp";
 
     @SuppressLint("StaticFieldLeak") // It holds the application, not a window.
@@ -251,6 +252,12 @@ final class Phone implements Engine.Shell {
                     return strength().toString();
                 case "think":
                     return think(argument);
+                case "load":
+                    boolean goesOn = LoadService.show(context, argument);
+                    if (goesOn) {
+                        askForNotices();
+                    }
+                    return goesOn ? "ok" : null;
                 case "think_stop":
                     leave(ai);
                     return "ok";
@@ -864,6 +871,24 @@ final class Phone implements Engine.Shell {
         put(strength, "api", Build.VERSION.SDK_INT);
         put(strength, "free_mb", context.getNoBackupFilesDir().getUsableSpace() / 1_000_000);
         return strength;
+    }
+
+    /** Once, and only while the person sees the app: Android shows the notice of the loading only with a yes. */
+    private void askForNotices() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return;
+        }
+        String notices = Manifest.permission.POST_NOTIFICATIONS;
+        if (memory.getBoolean("asked_notices", false)
+                || context.checkSelfPermission(notices) == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        later(w -> {
+            if (w.hasWindowFocus() && !memory.getBoolean("asked_notices", false)) {
+                memory.edit().putBoolean("asked_notices", true).apply();
+                w.requestPermissions(new String[] {notices}, NOTICES);
+            }
+        });
     }
 
     /** The way to AiService, from the first question until leave(). */

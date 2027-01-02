@@ -87,6 +87,7 @@ class Server:
 
     def __init__(self, library=None, key=None, port=PORT, host="0.0.0.0", files=None, log=None):
         self.library, self.key, self.files, self.log = library, key or Key(), files or {}, log
+        self.slow = 0  # So many seconds before a file begins.
         self.asked, self.got, self.pause = [], [], 0
         server = self
 
@@ -147,6 +148,7 @@ class Request(BaseHTTPRequestHandler):
             self.say(200, signed) if signed else self.say(204)
         elif url.path in self.ours.files:
             whole = self.ours.files[url.path]
+            time.sleep(self.ours.slow)
             start, _, end = self.headers.get("Range", "").removeprefix("bytes=").partition("-")
             if start.isdigit() and int(start) < len(whole):
                 part = whole[int(start):int(end) + 1 if end.isdigit() else len(whole)]

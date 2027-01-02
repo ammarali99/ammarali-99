@@ -58,6 +58,8 @@ final class Engine {
      *                                   liblitert-lm.so, or null if this app has none for this phone's processor
      * think           a job (JSON)      the answer of Engine.think from the other process. Takes seconds; null if that ended
      * think_stop      ""                "ok": the other process ends, also in the middle of a question
+     * load            a notice (JSON)   "ok": the app may go on when it's left, and the notice is shown: {"title","text","percent"},
+     *                                   with "over" only to say that it's done. "": no more work. null: it can't go on then
      * </pre>
      */
     interface Shell {

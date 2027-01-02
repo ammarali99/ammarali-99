@@ -24,6 +24,9 @@ trap 'rm -rf "$out"' EXIT
     sed -n "s/.*<$kind name=\"\([a-z_]*\)\".*/static final int \1 = 0;/p" "$app"/res/values/*.xml
     echo "}"
   done
+  echo "static final class drawable {"
+  for picture in "$app"/res/drawable/*.xml; do echo "static final int $(basename "$picture" .xml) = 0;"; done
+  echo "}"
   echo "}"
 } > "$out/R.java"
 javac -Xlint:all,-options,-classfile -Werror --release 17 -cp "$jar" -d "$out" "$out/R.java" "$app"/java/io/github/ammarali99/networkapp/*.java

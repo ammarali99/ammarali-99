@@ -4,7 +4,7 @@
    { scenario, lang, welcomed, speed (1 = like real life, 20 = fast), checked (start with a finished check), after ("fixed", "not-yet", ...),
      router: { supported, saved, asks_name, can_remember, wifi_unknown, ... } (what the app knows about the router), blocked ("twice", "tries"), join (the phone leaves the Wi-Fi during a restart),
      help: { share: true | false | null, question: "is_it_back" | "what_helped" | null, newest: true, waiting: 1, sent: 2, library: 5, is_new: true, under: true } (helping others; without it the app has no server),
-     ai: { state, why, have_mb, licence, ask, metered: true, ends: "too_slow" } (a model that this phone can have; without it there's none) }
+     ai: { state, why, have_mb, licence, metered: true, ends: "too_slow" } (a model that this phone can have; without it there's none) }
    With `by_hand`, "check" or "restart", every step of that lasts until the test calls window.demoNext(), however slow the computer is.
      isp: { address: "earthlink", said: { id } | { name } } (the internet company: what its address says, and the person)
      next: "own" | "card" | "do" | "ask" | "check" | "end" | "nobody" (what AI1 suggests under the verdict, in the words of A5; "own" is the verdict's own question or button)
@@ -261,6 +261,9 @@
     }
     report = makeReport();
     end();
+    if (ai && ai.state === "soon") {
+      getAi(false);
+    }
   }
   const ask = (question) => new Promise((done) => { reply = done; show(question); });
   /** Asks, "restarts" and looks whether it helped. */
@@ -356,8 +359,8 @@
     }
     end();
   }
-  /** The model. options.ai: what differs from an offer, or nothing for a phone without one. It loads itself in a few steps. */
-  const ai = options.ai ? { state: "offer", why: null, id: "gemma-4-e2b-1", name: "Gemma 4 E2B", size_mb: 2589, have_mb: 0, needs_mb: 4089, licence: "apache", ask: false, ...options.ai } : null;
+  /** The model. options.ai: what differs from one that comes after the first check, or nothing for a phone without one. */
+  const ai = options.ai ? { state: "soon", why: null, id: "gemma-4-e2b-1", name: "Gemma 4 E2B", size_mb: 2589, have_mb: 0, needs_mb: 4089, licence: "apache", goes_on: true, ...options.ai } : null;
   const tellAi = (changes) => { Object.assign(ai, changes); emit({ type: "ai", ai: { ...ai } }); };
   async function getAi(any) {
     if (ai.metered && !any) {
@@ -371,7 +374,7 @@
       }
     }
     for (const now of ["checking", "trying", ai.ends || "ready"]) {
-      tellAi({ state: now, why: null, have_mb: ai.size_mb });
+      tellAi({ state: now, why: now === "too_slow" ? "slow" : null, have_mb: ai.size_mb, took_s: now === "ready" ? 3.2 : null });
       await wait(900);
     }
     return null;
@@ -417,8 +420,7 @@
     ...ai && {
       ai({ what, metered }) {
         const does = {
-          get: () => { getAi(metered === true); }, pause: () => tellAi({ state: "paused", why: null }), on: () => tellAi({ state: "ready", why: null }), off: () => tellAi({ state: "off", why: null }), later: () => tellAi({ ask: false }),
-          remove: () => tellAi({ state: "offer", why: null, have_mb: 0, ask: false }),
+          get: () => { getAi(metered === true); }, pause: () => tellAi({ state: "paused", why: null }),
           terms: () => emit({ type: "terms", id: ai.id, texts: [{ title: "Apache License 2.0", text: `TERMS AND CONDITIONS\n\n${"1. Definitions. \"License\" shall mean the terms and conditions for use. ".repeat(40)}\n\nhttp://www.apache.org/licenses/LICENSE-2.0` }] }),
         }[what];
         return does ? (does(), emit(state())) : emit({ type: "error", text: T("Unknown command", "أمر غير معروف"), technical: "ai" });

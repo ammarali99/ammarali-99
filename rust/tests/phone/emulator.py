@@ -1344,7 +1344,7 @@ def knows_model(file, name):
         adb("push", list_of_one.name, "/data/local/tmp/test-models.json", check=True)
     sh(f"am force-stop {APP}; chmod 644 /data/local/tmp/test-models.json; run-as {APP} cp /data/local/tmp/test-models.json no_backup/data/")
     start()
-    page.wait("the app offers a model", 30, "state.ai && state.ai.state === 'offer'")
+    page.wait("the app knows a model", 30, "state.ai")
 
 
 def process_of_model():
@@ -1358,18 +1358,26 @@ def a_model():
     nonsense = bytes(range(256)) * 4000
     try:
         with sync_stories.Server() as server:
-            server.files = {"/tiny-1.litertlm": tiny, "/nonsense-1.litertlm": nonsense}
+            server.files = {"/nonsense-1.litertlm": nonsense}
+            sh(f"pm grant {APP} android.permission.POST_NOTIFICATIONS")  # Otherwise Android's question lies over the app.
             knows_model(nonsense, "nonsense-1")
             before = pid()
             page.send(do="ai", what="get")
-            page.wait("a file full of nonsense", 180, "['too_slow', 'broken', 'ready'].includes(state.ai.state)")
+            page.wait("a file full of nonsense", 240, "['too_slow', 'broken', 'ready'].includes(state.ai.state)")
             say(page.js("state.ai.state") == "too_slow", "a file full of nonsense isn't used", page.js("state.ai"))
             say(pid() == before != "", "and the app goes on")
-            page.send(do="ai", what="remove")
-            page.wait("it's removed", 20, "!state.ai")
             knows_model(tiny, "tiny-1")
+            server.files, server.slow = {"/tiny-1.litertlm": tiny}, 15  # Seconds: time enough to leave the app.
             page.send(do="ai", what="get")
-            page.wait("the model passes its trial", 240, "['too_slow', 'broken', 'ready'].includes(state.ai.state)")
+            until("the service that goes on loading", 30, lambda: "isForeground=true" in sh(f"dumpsys activity services {APP}/.LoadService"))
+            sh("input keyevent KEYCODE_HOME")
+            until("it's loaded while the app isn't on the screen", 240, lambda: "tiny-1.litertlm\n" in sh(f"run-as {APP} ls no_backup/data/model") + "\n")
+            until("that service ends", 240, lambda: "LoadService" not in sh(f"dumpsys activity services {APP}"))
+            say(True, "the loading and the trial go on while the app isn't on the screen")
+            come_back()
+            page.connect()
+            page.send(do="show")
+            page.wait("the model passes its trial", 60, "['too_slow', 'broken', 'ready'].includes(state.ai.state)")
             say(page.js("state.ai.state") == "ready", "the library loads a model on this phone and it answers", page.js("state.ai"))
             until("its process ends", 20, lambda: not process_of_model())
             say(pid() != "", "its memory is free again")
@@ -1395,9 +1403,6 @@ def a_model():
         page.send(do="auto_stop")
         page.wait("the auto fix ends", 60, f"{FREE} && state.run && !state.run.running")
         say(pid() != "" and page.js("state.run.end.kind") == "stopped", "the app goes on without that process", page.js("state.run.end"))
-        page.send(do="ai", what="remove")
-        page.wait("it's removed", 20, "state.ai && state.ai.state === 'offer'")
-        say("No such file" in sh(f"run-as {APP} ls no_backup/data/model"), "no file of it is left")
     finally:
         sh(f"run-as {APP} rm -f no_backup/data/test-models.json; rm -f /data/local/tmp/test-models.json")
         after_a_cut()

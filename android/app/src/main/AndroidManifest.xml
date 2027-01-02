@@ -14,6 +14,13 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
+    <!-- To go on loading the AI while the person uses another app or the screen is off, with a notice that says so. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Asked once, when that begins. Without it the loading goes on too, only the notice can't be seen. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- Not needed: the permissions above would otherwise ask for it. -->
     <uses-feature android:name="android.hardware.location" android:required="false" />
 
@@ -45,7 +52,13 @@
             </intent-filter>
         </activity>
 
-        <!-- The model that the person can load, in a process of its own. No other app can reach it. -->
+        <!-- Keeps the app at work while it loads its AI. -->
+        <service
+            android:name=".LoadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- The model, in a process of its own. No other app can reach it. -->
         <service
             android:name=".AiService"
             android:exported="false"

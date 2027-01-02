@@ -31,7 +31,7 @@
       "runtime": "0.21.0",
       "speaks": "letter-1",
       "ram_mb": 7000,
-      "free_ram_mb": 2200,
+      "free_ram_mb": 900,
       "api": 31,
       "spare_mb": 1500,
       "load_s": 90,

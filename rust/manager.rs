@@ -19,14 +19,17 @@
 //! A7 (helping others, newer cards), AI1 (what to try next), the auto fix run, the internet
 //! company and a model for AI1 have a block each at the end. The rest calls them when a report
 //! is ready, a repair is over, and the app starts or is left. They only exist on a phone, and
-//! nothing depends on them. A model is loaded on a thread of its own, only after the person's yes.
+//! nothing depends on them. A model is loaded on a thread of its own, by itself after the first check.
 //!
 //! On an Android phone `phone.rs` takes the window's place. The engines and their
 //! order are the same; what's different is asked from the `Machine`.
 //!
-//! VERSION: 0.10.0
+//! VERSION: 0.11.0
 //!
 //! CHANGELOG
+//! 0.11.0 -- The model comes by itself and can't be switched off any more. Its loading and its trial go on while
+//!          the app isn't on the screen, if Android lets them. "ready" only after it answered two questions on this
+//!          phone; too little memory, too slow and a failure are told apart, and the first is tried again.
 //! 0.10.0 -- On a phone: each check notes which routers it saw. A7 then loads what is known about exactly
 //!          these models in the background, and after a month without a router its file goes.
 //! 0.9.0 -- Three signs from earlier checks: the router has moved, was reset, or its line cuts out often.
@@ -178,6 +181,12 @@ pub trait Machine: Send + Sync {
     }
     /// Ends that process, also in the middle of a question.
     fn stop_thinking(&self) {}
+    /// Keeps the app at work while it isn't on the screen, for as long as the phone shows this notice:
+    /// {"title","text","percent"}, and with "over" it only says that the work is done. None: there's
+    /// no more work. Returns whether the app may go on when it's left.
+    fn background(&self, _notice: Option<&Value>) -> bool {
+        false
+    }
     /// Runs `part` with our sockets on a Wi-Fi that costs nothing and has no VPN, or with `any` on whatever
     /// connection the phone uses. None if there is none now.
     fn on_network(
@@ -2152,7 +2161,7 @@ impl Manager {
         if self.is_running() {
             return Ok(());
         }
-        self.aside(|| self.offer_model(scan_id));
+        self.ring_for_model(); // After the first check one is chosen.
         self.advise(scan_id)
     }
 
@@ -3618,18 +3627,25 @@ fn keep_company(cache: &Cache, all: &mut Value, place: String, entry: Value) -> 
 
 // ---- The model ----
 // A model on the phone can pick AI1's next step in place of the rule, but only during an auto fix
-// run, and only from the list that the rules made. The person loads it, in the app, if they want it.
-// Nothing needs it: no model, no answer, a strange one or a late one means that the rule picks.
+// run, and only from the list that the rules made. It's loaded by itself after the first check, over a
+// Wi-Fi that costs nothing (Ammar, 2027-01-02: "it must not be optional"). The rules stay the safety net:
+// no model, no answer, a strange one or a late one means that the rule picks.
 
 use a7_sync::{Trouble, model, packs};
 
-/// What is kept of it in A6: {"id": the model that the person wanted, "want": whether it's to be loaded,
-/// "any": also over a connection that costs something, "ready": it passed its trial, "on", "why": a word
-/// for why it stopped, "failures": answers in a row that didn't come, "wrong": files that weren't the
-/// right one, "slow": the models that are too slow here, "asked": the check after which it was offered}.
+/// What is kept of it in A6: {"id": the model for this phone, "want": whether it's to be loaded or tried,
+/// "any": also over a connection that costs something, "ready": it passed its trial, "why": "too_slow" or
+/// "broken", "because": "slow", "memory" or "failed", "said": the library's own words for it, "failures":
+/// answers in a row that didn't come, "trials": trials after such failures, "deaths": how often its process
+/// ended during a trial, "wrong": files that weren't the right one, "slow": the models that don't work
+/// here, "took_s": how long its second answer took}.
 const AI: &str = "ai";
-/// So many questions in a row without an answer, and it's switched off.
+/// So many questions in a row without an answer, and it has to pass its trial again.
 const MOST_FAILURES: u64 = 3;
+/// So often the process may end during a trial. Android does that when other apps need the memory.
+const MOST_DEATHS: u64 = 3;
+/// So long the app waits for a connection or for memory while it isn't on the screen.
+const WAIT_MOST: Duration = Duration::from_secs(10 * 60);
 /// How soon a download looks again whether it can go on.
 const LOOK_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
 /// At most so often the page hears how far it is.
@@ -3642,6 +3658,10 @@ struct Thinking {
     bell: Mutex<Option<Sender<()>>>,
     /// The app isn't on the screen.
     left: AtomicBool,
+    /// Android lets it go on nevertheless.
+    stays: AtomicBool,
+    /// Since when it waits for something.
+    waiting: Mutex<Option<Instant>>,
     /// The person said stop, until the thread has seen it.
     pause: AtomicBool,
     /// Held while `AI` is read, changed and saved.
@@ -3662,8 +3682,23 @@ type Picked = (i64, Vec<String>, String, String);
 enum Said {
     /// The word it answered, and the seconds it took, without loading.
     Word(String, f64),
-    Nothing,
+    /// It took too long.
+    Late,
+    /// The process has ended.
+    Died,
+    /// What the library says went wrong.
+    Failed(String),
     /// Something else comes first, which isn't the model's fault.
+    Stopped,
+}
+
+/// How a trial ended.
+enum Trial {
+    /// It works, and the second answer took so many seconds.
+    Passed(f64),
+    Late,
+    Died,
+    Failed(String),
     Stopped,
 }
 
@@ -3678,7 +3713,11 @@ impl Manager {
         // A newer app can have another one, or none any more.
         if kept["id"].is_string() && self.chosen(&kept).is_none() {
             model::remove(&self.folder)?;
-            cache.keep(AI, &json!({"slow": kept["slow"], "asked": kept["asked"]}))?;
+            cache.keep(AI, &json!({"slow": kept["slow"]}))?;
+        }
+        // There may be more memory today.
+        if kept["because"] == "memory" {
+            self.note_model(Self::try_again)?;
         }
         let (bell, rings) = channel();
         let _ = bell.send(()); // One that was being loaded goes on by itself.
@@ -3692,7 +3731,11 @@ impl Manager {
                     return;
                 };
                 rings.try_iter().for_each(drop);
-                again = manager.aside(|| manager.get_model());
+                again = manager.aside(|| {
+                    manager.choose_model()?;
+                    manager.get_model()
+                });
+                again = manager.stay_or_not(again);
             }
         });
         Ok(())
@@ -3704,18 +3747,79 @@ impl Manager {
         }
     }
 
-    /// The app was left: a part that is being loaded ends, and the memory gets free.
+    /// The app was left. If Android lets it, the loading and the trial go on. Otherwise a part that is being
+    /// loaded ends, and the memory gets free.
     fn stop_model(&self) -> Result<(), String> {
         self.thinking.left.store(true, Ordering::SeqCst);
-        self.unload_model();
+        if !self.thinking.stays.load(Ordering::SeqCst) || locked(&self.thinking.doing).0 != "trying" {
+            self.unload_model();
+        }
         Ok(())
     }
 
     fn go_on_with_model(&self) -> Result<(), String> {
         if self.thinking.left.swap(false, Ordering::SeqCst) {
+            *locked(&self.thinking.waiting) = None;
             self.ring_for_model();
         }
         Ok(())
+    }
+
+    /// Nothing may go on any more: the person said stop, or the app was left and Android doesn't let it.
+    fn model_stops(&self) -> bool {
+        let thinking = &self.thinking;
+        thinking.pause.load(Ordering::SeqCst)
+            || thinking.left.load(Ordering::SeqCst) && !thinking.stays.load(Ordering::SeqCst)
+    }
+
+    /// Asks Android to let the app go on when it's left, and says in the notice what it does.
+    fn stay(&self, ai: &Value) {
+        let arabic = self.settings()["lang"] == "ar";
+        let size = |mb: &Value| {
+            let gb = mb.as_f64().unwrap_or(0.0) / 1000.0;
+            if arabic { format!("{gb:.1} غيغابايت") } else { format!("{gb:.1} GB") }
+        };
+        let say = |en: &str, ar: &str| if arabic { ar.to_string() } else { en.to_string() };
+        let (have, all) = (size(&ai["have_mb"]), size(&ai["size_mb"]));
+        let percent = 100 * ai["have_mb"].as_u64().unwrap_or(0) / ai["size_mb"].as_u64().unwrap_or(0).max(1);
+        let (text, percent) = match (ai["state"].as_str().unwrap_or_default(), ai["why"].as_str()) {
+            (_, Some("wifi")) => (say("Waiting for Wi-Fi", "بانتظار الواي فاي"), Value::Null),
+            (_, Some("offline")) => (say("Waiting for the internet", "بانتظار الإنترنت"), Value::Null),
+            ("loaded", _) => (say("Waiting for free memory", "بانتظار ذاكرة فارغة"), Value::Null),
+            ("getting", _) => (say(&format!("{have} of {all}"), &format!("{have} من {all}")), json!(percent)),
+            _ => (say("Testing it on this phone", "جارٍ تجربته على هذا الهاتف"), Value::Null),
+        };
+        let title = say("The AI is being loaded", "جارٍ تنزيل الذكاء الاصطناعي");
+        let stays = self.machine.background(Some(&json!({"title": title, "text": text, "percent": percent})));
+        self.thinking.stays.store(stays, Ordering::SeqCst);
+    }
+
+    /// After each turn of the thread. `again`: it waits for something and wants to look again soon. Returns
+    /// whether it may.
+    fn stay_or_not(&self, again: bool) -> bool {
+        let thinking = &self.thinking;
+        let since = {
+            let mut waiting = locked(&thinking.waiting);
+            *waiting = again.then(|| waiting.unwrap_or_else(Instant::now));
+            *waiting
+        };
+        if thinking.stays.load(Ordering::SeqCst) {
+            if since.is_some_and(|since| since.elapsed() < WAIT_MOST) {
+                self.stay(&self.aside(|| self.ai_for_page(&self.cache()?)));
+            } else {
+                let works = self.model_in_use().is_some() && thinking.left.load(Ordering::SeqCst);
+                let arabic = self.settings()["lang"] == "ar";
+                let (title, text) = if arabic {
+                    ("تم تنزيل الذكاء الاصطناعي بنجاح", "وقد أجاب عن سؤالي التجربة على هذا الهاتف.")
+                } else {
+                    ("The AI loaded successfully", "It answered both test questions on this phone.")
+                };
+                let over = json!({"title": title, "text": text, "percent": null, "over": true});
+                thinking.stays.store(false, Ordering::SeqCst);
+                self.machine.background(works.then_some(&over));
+            }
+        }
+        again && !self.model_stops()
     }
 
     fn unload_model(&self) {
@@ -3746,14 +3850,45 @@ impl Manager {
         model::best_for(strength, &all).cloned()
     }
 
-    /// Loads the model that the person wants, part by part, then checks and tries it. It gives way to
+    /// It doesn't work on this phone.
+    fn give_up(kept: &mut Value, because: &str, said: &str) {
+        (kept["want"], kept["why"]) = (json!(false), json!("too_slow"));
+        (kept["because"], kept["said"]) = (json!(because), json!(said));
+        let mut slow = kept["slow"].as_array().cloned().unwrap_or_default();
+        slow.push(kept["id"].clone());
+        kept["slow"] = json!(slow);
+    }
+
+    fn try_again(kept: &mut Value) {
+        for key in ["why", "because", "said", "slow", "wrong", "deaths", "failures", "trials"] {
+            kept[key] = Value::Null;
+        }
+        kept["want"] = json!(true);
+    }
+
+    /// The best model for this phone, after the first check: that says whether the network needs a proxy, and comes
+    /// after the greeting. If one doesn't work here, the next smaller one.
+    fn choose_model(&self) -> Result<(), String> {
+        let cache = self.cache()?;
+        let kept = cache.kept(AI)?.unwrap_or_default();
+        let fails = kept["why"] == "too_slow";
+        if self.chosen(&kept).is_some() && !fails || cache.scan_times(1)?.is_empty() {
+            return Ok(());
+        }
+        let strength = self.machine.strength().unwrap_or_default();
+        let Some(m) = self.model_to_offer(&kept, &strength) else { return Ok(()) };
+        model::remove(&self.folder)?;
+        self.note_model(|kept| *kept = json!({"id": m.id, "want": true, "slow": kept["slow"]}))
+    }
+
+    /// Loads the model for this phone, part by part, then checks and tries it. It gives way to
     /// everything else. Returns whether to look again soon.
     fn get_model(&self) -> Result<bool, String> {
         struct Over<'a>(&'a Manager);
         impl Drop for Over<'_> {
             fn drop(&mut self) {
                 locked(&self.0.thinking.doing).0 = "";
-                self.0.tell_about_model();
+                self.0.tell_about_model(false);
                 if !self.0.busy.load(Ordering::SeqCst) {
                     self.0.machine.computer().awake(false);
                 }
@@ -3761,7 +3896,7 @@ impl Manager {
         }
         let thinking = &self.thinking;
         let free = || !self.busy.load(Ordering::SeqCst);
-        let gone = || thinking.left.load(Ordering::SeqCst) || thinking.pause.load(Ordering::SeqCst);
+        let gone = || self.model_stops();
         let stop = || !free() || gone();
         let waits = |for_what: &'static str| *locked(&thinking.doing) = ("", for_what);
         if thinking.pause.swap(false, Ordering::SeqCst) {
@@ -3788,11 +3923,10 @@ impl Manager {
                 waits("space");
                 return Ok(true);
             }
-            self.machine.computer().awake(true);
             if have != m.size {
                 *locked(&thinking.doing) = ("getting", "");
                 if told.is_none_or(|told| told.elapsed() >= TELL_AGAIN) {
-                    self.tell_about_model();
+                    self.tell_about_model(true);
                     told = Some(Instant::now());
                 }
                 let part = &mut || loader.next_part(&self.folder, &m, troubles, &stop);
@@ -3818,7 +3952,7 @@ impl Manager {
             }
             if !model::is_ready(&self.folder, &m) {
                 *locked(&thinking.doing) = ("checking", "");
-                self.tell_about_model();
+                self.tell_about_model(true);
                 match model::finish(&self.folder, &m, &stop) {
                     Ok(_) | Err(Trouble::Stopped) => {}
                     // It's deleted. Once more, and then it's not the connection's fault.
@@ -3841,44 +3975,70 @@ impl Manager {
                 return Ok(true);
             }
             *locked(&thinking.doing) = ("trying", "");
-            self.tell_about_model();
-            let passed = self.try_model(&m, &stop);
+            self.tell_about_model(true);
+            let (because, said) = match self.try_model(&m, &stop) {
+                Trial::Stopped => continue, // A check came first.
+                Trial::Passed(seconds) => {
+                    self.unload_model();
+                    self.note_model(|kept| {
+                        for key in ["why", "because", "said", "deaths", "failures"] {
+                            kept[key] = Value::Null;
+                        }
+                        (kept["want"], kept["ready"]) = (json!(false), json!(true));
+                        kept["took_s"] = json!((seconds * 10.0).round() / 10.0);
+                    })?;
+                    continue;
+                }
+                Trial::Died => ("memory", String::new()),
+                Trial::Late => ("slow", String::new()),
+                Trial::Failed(said) => ("failed", said),
+            };
             self.unload_model();
-            match passed {
-                None => continue, // A check came first.
-                Some(true) => self.note_model(|kept| {
-                    for (key, value) in [("want", json!(false)), ("ready", json!(true)), ("on", json!(true))] {
-                        kept[key] = value;
-                    }
-                    (kept["why"], kept["failures"]) = (Value::Null, json!(0));
-                })?,
-                Some(false) => self.note_model(|kept| {
-                    (kept["want"], kept["why"]) = (json!(false), json!("too_slow"));
-                    let mut slow = kept["slow"].as_array().cloned().unwrap_or_default();
-                    slow.push(json!(m.id));
-                    kept["slow"] = json!(slow);
-                })?,
+            let mut waits_for_memory = false;
+            self.note_model(|kept| {
+                if because == "memory" {
+                    let deaths = kept["deaths"].as_u64().unwrap_or(0) + 1;
+                    kept["deaths"] = json!(deaths);
+                    waits_for_memory = deaths < MOST_DEATHS;
+                }
+                if !waits_for_memory {
+                    Self::give_up(kept, because, &said);
+                }
+            })?;
+            if waits_for_memory {
+                waits("memory");
+                return Ok(true);
             }
+            self.choose_model()?;
         }
     }
 
-    /// Two questions: is it quick enough here, and does it answer with a letter of the list? None: something
-    /// else came first.
-    fn try_model(&self, m: &model::Model, stop: &dyn Fn() -> bool) -> Option<bool> {
+    /// Two questions: does it work here, is it quick enough, and does it answer with a letter of the list?
+    fn try_model(&self, m: &model::Model, stop: &dyn Fn() -> bool) -> Trial {
+        let mut seconds = 0.0;
+        // The very first start takes longer: the library prepares the file for this phone.
+        let mut load_s = 3 * m.load_s;
         for (text, choices) in ai1_advisor::trial() {
-            match self.ask_model(m, &text, Duration::MAX, stop) {
-                Said::Stopped => return None,
-                Said::Word(word, _) if ai1_advisor::read_letter(&word, &choices).is_some() => {}
-                Said::Word(..) | Said::Nothing => return Some(false),
+            match self.ask_model(m, &text, load_s, Duration::MAX, stop) {
+                Said::Stopped => return Trial::Stopped,
+                Said::Word(word, took) if ai1_advisor::read_letter(&word, &choices).is_some() => seconds = took,
+                Said::Word(word, _) => {
+                    return Trial::Failed(format!("the answer was {:?}", word.chars().take(40).collect::<String>()));
+                }
+                Said::Late => return Trial::Late,
+                Said::Died => return Trial::Died,
+                Said::Failed(said) => return Trial::Failed(said),
             }
+            load_s = m.load_s;
         }
-        Some(true)
+        Trial::Passed(seconds)
     }
 
-    /// Asks the model, in the other process. `most`: no longer than this, whatever the model may take.
-    fn ask_model(&self, m: &model::Model, text: &str, most: Duration, stop: &dyn Fn() -> bool) -> Said {
+    /// Asks the model, in the other process. `load_s`: so many seconds more if it isn't in the memory yet. `most`: no
+    /// longer than this, whatever the model may take.
+    fn ask_model(&self, m: &model::Model, text: &str, load_s: u64, most: Duration, stop: &dyn Fn() -> bool) -> Said {
         let _one = locked(&self.thinking.asking);
-        let Some(strength) = self.machine.strength() else { return Said::Nothing };
+        let Some(strength) = self.machine.strength() else { return Said::Died };
         let cache = self.folder.join(model::FOLDER).join("cache");
         let _ = std::fs::create_dir_all(&cache);
         let job = json!({
@@ -3886,47 +4046,45 @@ impl Manager {
             "cache": cache.to_string_lossy(), "text": text,
         });
         let was_loaded = self.thinking.loaded.load(Ordering::SeqCst);
-        let mut said = self.ask_once(m, &job, was_loaded, most, stop);
-        if was_loaded && matches!(said, Said::Nothing) {
-            said = self.ask_once(m, &job, false, most, stop); // Android may have taken its memory back meanwhile.
+        let most_of = |load_s: u64| Duration::from_secs(m.answer_s + load_s).min(most);
+        let said = self.ask_once(&job, most_of(if was_loaded { 0 } else { load_s }), stop);
+        match said {
+            // Android may have taken its memory back meanwhile.
+            Said::Died | Said::Late | Said::Failed(_) if was_loaded => self.ask_once(&job, most_of(load_s), stop),
+            said => said,
         }
-        said
     }
 
-    fn ask_once(&self, m: &model::Model, job: &Value, loaded: bool, most: Duration, stop: &dyn Fn() -> bool) -> Said {
-        let seconds = m.answer_s + if loaded { 0 } else { m.load_s };
-        let end = Instant::now() + Duration::from_secs(seconds).min(most);
+    fn ask_once(&self, job: &Value, most: Duration, stop: &dyn Fn() -> bool) -> Said {
+        let end = Instant::now() + most;
         let (send, answer) = channel();
         let (machine, job) = (self.machine.clone(), job.clone());
         self.thinking.loaded.store(true, Ordering::SeqCst);
         std::thread::spawn(move || send.send(machine.think(&job)));
-        loop {
+        let said = loop {
             match answer.recv_timeout(Duration::from_millis(50)) {
                 Ok(Some(said)) => {
                     let said: Value = serde_json::from_str(&said).unwrap_or_default();
-                    let took = said["answer_ms"].as_f64().unwrap_or(0.0) / 1000.0;
-                    match said["answer"].as_str() {
-                        Some(word) => return Said::Word(word.into(), took),
-                        None => break,
+                    if let Some(word) = said["answer"].as_str() {
+                        return Said::Word(word.into(), said["answer_ms"].as_f64().unwrap_or(0.0) / 1000.0);
                     }
+                    break Said::Failed(said["error"].as_str().unwrap_or("no answer").chars().take(200).collect());
                 }
-                Err(RecvTimeoutError::Timeout) if stop() => {
-                    self.unload_model();
-                    return Said::Stopped;
-                }
+                // Also when it was just ended for that reason.
+                _ if stop() => break Said::Stopped,
                 Err(RecvTimeoutError::Timeout) if Instant::now() < end => {}
-                // It's too late, or the process has ended.
-                _ => break,
+                Err(RecvTimeoutError::Timeout) => break Said::Late,
+                _ => break Said::Died,
             }
-        }
+        };
         self.unload_model();
-        Said::Nothing
+        said
     }
 
     /// The model that may pick now.
     fn model_in_use(&self) -> Option<model::Model> {
         let kept = self.cache().ok()?.kept(AI).ok()??;
-        if kept["ready"] != true || kept["on"] != true {
+        if kept["ready"] != true {
             return None;
         }
         self.chosen(&kept).filter(|m| model::is_ready(&self.folder, m))
@@ -3954,12 +4112,13 @@ impl Manager {
         let text = ai1_advisor::letter(s, &maker, kind, choices, by_itself);
         let left = self.thinking.left.load(Ordering::SeqCst);
         let most = (RUN_LIMIT - self.age_of(&locked(&self.running.run).clone())).to_std().unwrap_or_default();
-        let said = self
-            .ask_model(&m, &text, most, &|| self.run_stopped() || !left && self.thinking.left.load(Ordering::SeqCst));
+        let said = self.ask_model(&m, &text, m.load_s, most, &|| {
+            self.run_stopped() || !left && self.thinking.left.load(Ordering::SeqCst)
+        });
         let pick = match said {
             Said::Stopped => return None,
             Said::Word(word, _) => ai1_advisor::read_letter(&word, choices),
-            Said::Nothing => None,
+            Said::Late | Said::Died | Said::Failed(_) => None,
         };
         let failed = pick.is_none();
         self.aside(|| {
@@ -3967,9 +4126,18 @@ impl Manager {
                 let failures = if failed { kept["failures"].as_u64().unwrap_or(0) + 1 } else { 0 };
                 kept["failures"] = json!(failures);
                 if failures >= MOST_FAILURES {
-                    (kept["on"], kept["why"]) = (json!(false), json!("failed"));
+                    // Another trial by itself. If that doesn't help either, it doesn't work on this phone.
+                    let trials = kept["trials"].as_u64().unwrap_or(0) + 1;
+                    (kept["ready"], kept["failures"]) = (json!(false), json!(0));
+                    if trials > 1 {
+                        Self::give_up(kept, "failed", "");
+                    } else {
+                        (kept["trials"], kept["want"]) = (json!(trials), json!(true));
+                    }
                 }
-            })
+            })?;
+            self.ring_for_model();
+            Ok(())
         });
         Some((m.id, pick.filter(|pick| pick != ai1_advisor::NONE)?))
     }
@@ -4005,8 +4173,8 @@ impl Manager {
         }
     }
 
-    /// The command "ai". `what`: "get" (and "metered": also over a connection that costs something), "pause",
-    /// "remove", "on", "off", "later" (no, thanks) or "terms".
+    /// The command "ai". `what`: "get" (go on, or try again; and "metered": also over a connection that costs
+    /// something), "pause" or "terms".
     fn ai_command(&self, command: &Value) -> Done {
         let unknown = || Problem::from(format!("unknown command {} {}", command["do"], command["what"]));
         let strength = self.machine.strength().filter(|its| its["library"].is_string()).ok_or_else(unknown)?;
@@ -4014,40 +4182,23 @@ impl Manager {
         let m = self.chosen(&kept).or_else(|| self.model_to_offer(&kept, &strength)).ok_or_else(unknown)?;
         match command["what"].as_str().unwrap_or_default() {
             "get" => {
-                let any = command["metered"] == true;
-                if kept["why"] == "too_slow" || kept["ready"] == true {
+                if kept["ready"] == true {
                     return Ok(());
                 }
                 self.note_model(|kept| {
-                    (kept["id"], kept["want"], kept["any"]) = (json!(m.id), json!(true), json!(any));
-                    (kept["why"], kept["wrong"]) = (Value::Null, json!(0));
+                    Self::try_again(kept);
+                    (kept["id"], kept["any"]) = (json!(m.id), json!(command["metered"] == true));
                 })?;
-                *locked(&self.thinking.doing) = ("getting", "");
+                self.thinking.pause.store(false, Ordering::SeqCst);
+                *locked(&self.thinking.doing) = ("", "");
                 self.ring_for_model();
             }
-            "pause" => {
+            "pause" if kept["want"] == true => {
                 self.note_model(|kept| (kept["want"], kept["any"]) = (json!(false), json!(false)))?;
                 self.thinking.pause.store(true, Ordering::SeqCst);
                 self.ring_for_model();
             }
-            "remove" => {
-                self.note_model(|kept| *kept = json!({"slow": kept["slow"], "asked": kept["asked"]}))?;
-                self.thinking.pause.store(true, Ordering::SeqCst);
-                self.unload_model();
-                // The thread may still write its last piece.
-                let end = Instant::now() + Duration::from_secs(5);
-                while !locked(&self.thinking.doing).0.is_empty() && Instant::now() < end {
-                    self.ring_for_model();
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                model::remove(&self.folder)?;
-            }
-            word @ ("on" | "off") if kept["ready"] == true => {
-                self.note_model(|kept| {
-                    (kept["on"], kept["failures"], kept["why"]) = (json!(word == "on"), json!(0), Value::Null);
-                })?;
-            }
-            "later" => self.note_model(|kept| kept["asked"] = json!(0))?,
+            "pause" => {}
             "terms" => {
                 let texts: Vec<Value> =
                     m.licence.texts().iter().map(|(title, text)| json!({"title": title, "text": text})).collect();
@@ -4058,14 +4209,21 @@ impl Manager {
         Ok(())
     }
 
-    fn tell_about_model(&self) {
+    /// Tells the page, and with `works` also Android, which then lets it go on when the app is left.
+    fn tell_about_model(&self, works: bool) {
         let ai = self.aside(|| self.ai_for_page(&self.cache()?));
+        if works {
+            self.stay(&ai);
+            // Without that, leaving the app would end it, so the screen stays on.
+            self.machine.computer().awake(!self.thinking.stays.load(Ordering::SeqCst));
+        }
         self.show(json!({"type": "ai", "ai": ai}));
     }
 
     /// `ai` in the state. Null: this phone has no model, and then the page doesn't mention it.
-    /// `state`: "offer", "getting", "checking", "trying", "paused", "ready", "off", "too_slow" or "broken". `why`: a word
-    /// for what it waits for, or why it's off. `ask`: the page may offer it now by itself.
+    /// `state`: "soon" (after the first check), "getting", "checking", "loaded" (the whole file is there, and it waits for
+    /// its trial), "trying", "paused", "ready" (it passed the trial), "too_slow" or "broken". `why`: a word for what it waits
+    /// for, or why it doesn't work, and `said` the library's own words for that.
     fn ai_for_page(&self, cache: &Cache) -> Result<Value, String> {
         let Some(strength) = self.machine.strength().filter(|its| its["library"].is_string()) else {
             return Ok(Value::Null);
@@ -4075,47 +4233,38 @@ impl Manager {
         let Some(m) = chosen.clone().or_else(|| self.model_to_offer(&kept, &strength)) else { return Ok(Value::Null) };
         let have = if chosen.is_some() { model::have(&self.folder, &m) } else { 0 };
         let (doing, waits) = *locked(&self.thinking.doing);
-        let mut why = kept["why"].as_str().unwrap_or_default();
-        let state = if chosen.is_none() {
-            why = if m.has_room(&strength, 0) { "" } else { "space" };
-            "offer"
-        } else if ["too_slow", "broken"].contains(&why) {
-            why
+        let fails = kept["why"].as_str().filter(|why| ["too_slow", "broken"].contains(why));
+        let (state, why) = if chosen.is_none() {
+            ("soon", if m.has_room(&strength, 0) { "" } else { "space" })
+        } else if let Some(fails) = fails {
+            (fails, kept["because"].as_str().unwrap_or_default())
         } else if kept["want"] == true {
-            why = waits;
-            if doing.is_empty() { "getting" } else { doing }
-        } else if kept["ready"] != true {
-            "paused"
-        } else if kept["on"] == true {
-            "ready"
+            let whole = have == m.size;
+            (
+                if !doing.is_empty() {
+                    doing
+                } else if whole {
+                    "loaded"
+                } else {
+                    "getting"
+                },
+                waits,
+            )
+        } else if kept["ready"] == true {
+            ("ready", "")
         } else {
-            "off"
+            ("paused", "")
         };
-        let latest = cache.scan_times(1)?.pop().map(|(id, _)| id);
         Ok(json!({
-            "state": state, "why": Some(why).filter(|why| !why.is_empty() && *why != state), "id": m.id, "name": m.name,
+            "state": state, "why": Some(why).filter(|why| !why.is_empty()), "id": m.id, "name": m.name,
+            "said": kept["said"].as_str().filter(|said| fails.is_some() && !said.is_empty()),
+            // Also when the app is left meanwhile.
+            "goes_on": self.thinking.stays.load(Ordering::SeqCst),
+            "took_s": if state == "ready" { kept["took_s"].clone() } else { Value::Null },
             "size_mb": m.size.div_ceil(1_000_000), "have_mb": have / 1_000_000,
             "needs_mb": m.size.saturating_sub(have).div_ceil(1_000_000) + m.spare_mb,
             "licence": if m.licence == model::Licence::Gemma { "gemma" } else { "apache" },
-            "ask": state == "offer" && why.is_empty() && latest.is_some() && kept["asked"].as_i64() == latest,
         }))
-    }
-
-    /// The first check that found working internet, and no fault, is the moment to offer a model. Only
-    /// that once.
-    fn offer_model(&self, scan_id: i64) -> Result<(), String> {
-        let cache = self.cache()?;
-        let (kept, Some(scan)) = (cache.kept(AI)?.unwrap_or_default(), cache.scan(scan_id)?) else { return Ok(()) };
-        let phone = &scan.discovery["phone"];
-        let calm = scan.discovery["internet"]["reachable"] == true
-            && phone["checked"] == "wifi"
-            && phone["vpn"] != true
-            && phone["metered"] != true
-            && cache.verdict(scan_id)?.unwrap_or_default().is_null();
-        let Some(strength) = self.machine.strength().filter(|_| calm && kept["asked"].is_null()) else { return Ok(()) };
-        let free = self.chosen(&kept).is_none();
-        let fits = self.model_to_offer(&kept, &strength).is_some_and(|m| m.has_room(&strength, 0));
-        if free && fits { self.note_model(|kept| kept["asked"] = json!(scan_id)) } else { Ok(()) }
     }
 }
 
@@ -7815,6 +7964,9 @@ mod tests {
         /// The texts that it was asked.
         asked: Mutex<Vec<String>>,
         ended: std::sync::atomic::AtomicU32,
+        /// Whether Android lets the app go on when it's left, and the notices it showed for that.
+        lets: AtomicBool,
+        notices: Mutex<Vec<Value>>,
     }
 
     impl Brain {
@@ -7855,6 +8007,10 @@ mod tests {
         fn stop_thinking(&self) {
             self.1.ended.fetch_add(1, Ordering::SeqCst);
         }
+        fn background(&self, notice: Option<&Value>) -> bool {
+            locked(&self.1.notices).push(notice.cloned().unwrap_or_default());
+            self.1.lets.load(Ordering::SeqCst)
+        }
         fn on_network(
             &self,
             any: bool,
@@ -7886,6 +8042,8 @@ mod tests {
                 says: Mutex::new(Arc::new(Box::new(|_| None))),
                 asked: Default::default(),
                 ended: Default::default(),
+                lets: Default::default(),
+                notices: Default::default(),
             });
             brain.word("B");
             let file = some_file(size);
@@ -7941,6 +8099,21 @@ mod tests {
             until_over(&self.events)
         }
 
+        /// A phone that can have no model.
+        fn without(name: &str) -> Clever {
+            let c = Clever::new(name, 10);
+            locked(&c.brain.strength)["library"] = Value::Null;
+            c
+        }
+
+        /// Everything as it was before the first check.
+        fn forget(&self) {
+            self.tap("pause");
+            model::remove(&self.folder).unwrap();
+            self.m.note_model(|kept| *kept = json!({})).unwrap();
+            self.web.web.got();
+        }
+
         fn loaded(self) -> Clever {
             self.tap("get");
             self.wait("ready", Value::Null);
@@ -7968,49 +8141,110 @@ mod tests {
     const SMALL: usize = 300_000;
 
     #[test]
-    fn a_model_is_offered_once_loaded_tried_and_removed() {
+    fn a_model_comes_by_itself_after_the_first_check_and_is_tried() {
         let c = Clever::new("life", SMALL);
         let ai = c.ai();
-        assert_eq!((&ai["state"], &ai["ask"], &ai["name"]), (&json!("offer"), &json!(false), &json!("Test")));
-        assert!(c.web.web.got().is_empty() && c.brain.asked().is_empty());
-        // Without internet nobody thinks of it, and after the first good check it's offered, that once.
+        assert_eq!((&ai["state"], &ai["why"], &ai["name"]), (&json!("soon"), &Value::Null, &json!("Test")));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(c.web.web.got().is_empty() && c.brain.asked().is_empty(), "the greeting and the check come first");
         c.m.check(true, false).ok().unwrap();
-        assert_eq!(c.ai()["ask"], false);
-        c.home.internet.store(true, Ordering::SeqCst);
-        c.m.check(true, false).ok().unwrap();
-        assert_eq!(c.ai()["ask"], true);
-        c.m.check(true, false).ok().unwrap();
-        assert_eq!(c.ai()["ask"], false);
-        assert!(c.web.web.got().is_empty(), "nothing is loaded without a yes");
-
-        drain(&c.events);
-        c.tap("get");
         let ai = c.wait("ready", Value::Null);
         assert_eq!((&ai["have_mb"], &ai["size_mb"], &ai["licence"]), (&json!(0), &json!(1), &json!("apache")));
+        assert!(ai["took_s"].is_number());
         let asked = c.brain.asked();
         assert_eq!(asked.len(), 2, "a trial with two questions");
         assert!(asked[0].ends_with("ANSWER\n") && asked[0] != asked[1]);
         assert!(c.brain.ended.load(Ordering::SeqCst) >= 1, "its memory is free again");
         assert_eq!(c.web.web.got().len(), 1);
 
-        // It's there after a new start, and nothing is loaded again.
+        // It's there after a new start and a new check, and nothing is loaded again.
         let c = c.again();
+        c.m.check(true, false).ok().unwrap();
+        c.tap("get");
+        c.tap("pause");
         c.wait("ready", Value::Null);
-        c.tap("off");
-        assert_eq!(c.ai()["state"], "off");
-        c.tap("on");
-        assert_eq!(c.ai()["state"], "ready");
         let terms = c.tap("terms").into_iter().find(|event| event["type"] == "terms").unwrap();
         assert!(terms["texts"][0]["text"].as_str().unwrap().contains("TERMS AND CONDITIONS"));
-        c.tap("remove");
-        assert!(!c.folder.join(model::FOLDER).exists());
-        assert_eq!((&c.ai()["state"], &c.ai()["ask"]), (&json!("offer"), &json!(false)));
-        assert!(c.web.web.got().is_empty());
-        for odd in [json!({"do": "ai"}), json!({"do": "ai", "what": "x"}), json!({"do": "ai", "what": ["get"]})] {
+        assert!(c.web.web.got().is_empty() && c.brain.asked().is_empty());
+        for odd in ["x", "off", "remove"]
+            .map(|what| json!({"do": "ai", "what": what}))
+            .into_iter()
+            .chain([json!({"do": "ai"}), json!({"do": "ai", "what": ["get"]})])
+        {
             drain(&c.events);
             c.m.handle(odd);
             assert!(until_over(&c.events).iter().any(|event| event["type"] == "error"));
         }
+        c.end();
+    }
+
+    /// Ammar, 2027-01-02: "The AI model download does not work in the background."
+    #[test]
+    fn a_model_goes_on_while_the_app_is_left_if_android_lets_it() {
+        let c = Clever::new("background", SMALL);
+        c.brain.lets.store(true, Ordering::SeqCst);
+        c.web.tricks.lock().unwrap().push(Trick::Silent(1000));
+        let slow = c.brain.clone();
+        c.brain.says(move |_| {
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(slow.ended.load(Ordering::SeqCst), 0, "leaving doesn't end the trial");
+            Some(json!({"answer": "B", "load_ms": 1, "answer_ms": 1200}).to_string())
+        });
+        c.tap("get");
+        let end = Instant::now() + Duration::from_secs(20);
+        while c.web.web.got().is_empty() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        c.m.leaving();
+        let ai = c.wait("ready", Value::Null);
+        assert_eq!(ai["took_s"], 1.2);
+        // The notice says how far it is, then that it works, and then it's over.
+        let has = |c: &Clever, what: &dyn Fn(&Value) -> bool| locked(&c.brain.notices).iter().any(what);
+        while !has(&c, &|notice| notice["over"] == true) {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(has(&c, &|notice| notice["percent"].is_u64()), "{:?}", locked(&c.brain.notices));
+        assert!(!c.m.thinking.stays.load(Ordering::SeqCst));
+
+        // Waiting is allowed too, and with the pause it ends.
+        c.m.back();
+        c.forget();
+        *locked(&c.brain.network) = "costs";
+        c.tap("get");
+        c.wait("getting", json!("wifi"));
+        locked(&c.brain.notices).clear();
+        c.tap("pause");
+        c.wait("paused", Value::Null);
+        c.end();
+    }
+
+    /// Ammar, 2027-01-02: "too little memory, and the download bar stays there even after 2.6/2.6 GB is finished".
+    #[test]
+    fn a_whole_file_that_waits_for_memory_isnt_being_loaded_any_more() {
+        let c = Clever::new("memory", SMALL);
+        locked(&c.brain.strength)["free_ram_mb"] = json!(499);
+        c.tap("get");
+        c.wait("loaded", json!("memory"));
+        assert!(c.brain.asked().is_empty());
+        // Android takes the memory back twice during the trial. The third time it works.
+        let left = Mutex::new(2);
+        c.brain.says(move |_| {
+            let mut left = locked(&left);
+            *left -= 1;
+            (*left < 0).then(|| json!({"answer": "B", "load_ms": 1, "answer_ms": 1}).to_string())
+        });
+        locked(&c.brain.strength)["free_ram_mb"] = json!(4000);
+        c.wait("ready", Value::Null);
+        // And if it always does, it says so, and tries again at the next start.
+        c.forget();
+        c.brain.says(|_| None);
+        c.tap("get");
+        c.wait("too_slow", json!("memory"));
+        let c = c.again();
+        c.brain.word("B");
+        c.wait("ready", Value::Null);
         c.end();
     }
 
@@ -8053,7 +8287,7 @@ mod tests {
             .map(|asked| asked.to_lowercase().split_once("bytes=").unwrap().1.split('-').next().unwrap().into())
             .collect();
         assert_eq!(from, ["0", "1000", "2000", "3000"]);
-        c.tap("remove");
+        c.forget();
         *locked(&c.brain.network) = "none";
         c.tap("get");
         c.wait("getting", json!("wifi"));
@@ -8077,8 +8311,7 @@ mod tests {
         c.web.tricks.lock().unwrap().push(answer(&wrong));
         c.tap("get");
         c.wait("ready", Value::Null);
-        c.tap("remove");
-        c.web.web.got();
+        c.forget();
         *c.web.tricks.lock().unwrap() = vec![answer(&wrong), answer(&wrong)];
         c.tap("get");
         c.wait("broken", Value::Null);
@@ -8177,25 +8410,27 @@ mod tests {
         set("free_mb", json!(50));
         assert_eq!(
             (&c.ai()["state"], &c.ai()["why"], &c.ai()["needs_mb"]),
-            (&json!("offer"), &json!("space"), &json!(101))
+            (&json!("soon"), &json!("space"), &json!(101))
         );
         c.tap("get");
         c.wait("getting", json!("space"));
         assert!(c.web.web.got().is_empty());
         set("free_mb", json!(9000));
-        set("free_ram_mb", json!(499));
-        c.wait("getting", json!("memory"));
-        assert!(c.brain.asked().is_empty());
-        // It's too slow here: it isn't used and not offered again.
+        // It's too slow here: it isn't used, and only tried again if the person says so.
         c.brain.says(|_| {
-            std::thread::sleep(Duration::from_secs(4));
+            std::thread::sleep(Duration::from_secs(8));
             None
         });
-        set("free_ram_mb", json!(4000));
-        c.wait("too_slow", Value::Null);
+        c.wait("too_slow", json!("slow"));
         assert!(c.m.model_in_use().is_none());
-        c.tap("remove");
-        assert!(c.ai().is_null());
+        c.m.check(true, false).ok().unwrap();
+        c.brain.says(|_| Some(json!({"error": "no such model"}).to_string()));
+        assert_eq!(c.ai()["state"], "too_slow");
+        c.tap("get");
+        assert_eq!(c.wait("too_slow", json!("failed"))["said"], "no such model");
+        c.brain.word("B");
+        c.tap("get");
+        c.wait("ready", Value::Null);
         for (key, value) in [("ram_mb", json!(1000)), ("library", Value::Null), ("low_ram", json!(true))] {
             let c = Clever::new(&format!("weak-{key}"), 10);
             locked(&c.brain.strength)[key] = value;
@@ -8212,7 +8447,7 @@ mod tests {
             let c = Clever::new("trial", 1000);
             c.brain.word(word);
             c.tap("get");
-            c.wait("too_slow", Value::Null);
+            c.wait("too_slow", json!("failed"));
             c.end();
         }
     }
@@ -8240,8 +8475,7 @@ mod tests {
         drop(busy);
         c.wait("ready", Value::Null);
         // When the person leaves the app, it stops, and goes on when they are back.
-        c.tap("remove");
-        c.web.web.got();
+        c.forget();
         c.m.leaving();
         c.tap("get");
         std::thread::sleep(Duration::from_millis(300));
@@ -8269,7 +8503,7 @@ mod tests {
         let (run, asked) = run_with(&c);
         // It always takes the second one. The rule lets the router connect again first.
         assert_eq!(rows(&run)[..3], ["look:router=yes", "do:restart_router=no", "check:full=no"], "{run}");
-        let rule = Clever::new("picks-rule", 10);
+        let rule = Clever::without("picks-rule");
         assert_eq!(rows(&run_with(&rule).0)[1], "do:reconnect_line=no");
         rule.end();
         assert_eq!(run["by"], "test-1");
@@ -8285,7 +8519,7 @@ mod tests {
     #[test]
     fn whatever_a_model_does_the_run_goes_on_by_the_rule() {
         let by_rule = {
-            let c = Clever::new("by-rule", 10);
+            let c = Clever::without("by-rule");
             let run = run_with(&c).0;
             c.end();
             run
@@ -8311,18 +8545,31 @@ mod tests {
             let (run, asked) = run_with(&c);
             same(&run);
             assert!(!asked.is_empty(), "{name}");
-            assert!(c.fails().as_u64().unwrap() >= 1, "{name}");
+            let kept = c.m.cache().unwrap().kept(AI).unwrap().unwrap();
+            assert!(kept["failures"].as_u64() >= Some(1) || kept["trials"] == 1, "{name}: {kept}");
             c.end();
         }
 
-        // Three in a row, and it's off until the person wants it again.
+        // Three in a row, and it has to pass its trial again. The second time it isn't used any more.
         let c = Clever::new("three", 1000).loaded();
-        c.brain.says(|_| None);
-        c.m.note_model(|kept| kept["failures"] = json!(MOST_FAILURES - 1)).unwrap();
-        same(&run_with(&c).0);
-        c.wait("off", json!("failed"));
-        c.tap("on");
-        assert_eq!((c.ai()["state"].clone(), c.fails()), (json!("ready"), json!(0)));
+        for (state, why) in [("ready", Value::Null), ("too_slow", json!("failed"))] {
+            c.brain.says(|job| {
+                let trial = ai1_advisor::trial().iter().any(|(text, _)| job["text"] == **text);
+                trial.then(|| json!({"answer": "B", "load_ms": 1, "answer_ms": 1}).to_string())
+            });
+            c.m.note_model(|kept| kept["failures"] = json!(MOST_FAILURES - 1)).unwrap();
+            if state == "ready" {
+                same(&run_with(&c).0);
+            } else {
+                let choices = words(&["check:full", "wait:line", "none"]);
+                assert!(c.m.picked_by_model(&situation(), &choices, true, &Value::Null).is_none());
+            }
+            c.wait(state, why);
+        }
+        c.brain.word("B");
+        c.tap("get");
+        c.wait("ready", Value::Null);
+        assert_eq!(c.fails(), Value::Null);
         // Too little memory now isn't a failure.
         locked(&c.brain.strength)["free_ram_mb"] = json!(100);
         c.brain.asked();
@@ -8330,7 +8577,7 @@ mod tests {
             c.m.picked_by_model(&situation(), &words(&["check:full", "wait:line", "none"]), true, &Value::Null)
                 .is_none()
         );
-        assert!(c.brain.asked().is_empty() && c.fails() == 0);
+        assert!(c.brain.asked().is_empty() && c.fails().is_null());
         c.end();
     }
 

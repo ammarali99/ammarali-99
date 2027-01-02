@@ -10,17 +10,17 @@ tools=$(printf '%s\n' "$ANDROID_HOME"/build-tools/3[67].* | sort -V | tail -1)
 bad=0
 say() { echo "$1    $2"; [ "$1" = ok ] || bad=1; }
 
-wanted='ACCESS_COARSE_LOCATION ACCESS_FINE_LOCATION ACCESS_NETWORK_STATE ACCESS_WIFI_STATE CHANGE_NETWORK_STATE CHANGE_WIFI_MULTICAST_STATE CHANGE_WIFI_STATE INTERNET'
+wanted='ACCESS_COARSE_LOCATION ACCESS_FINE_LOCATION ACCESS_NETWORK_STATE ACCESS_WIFI_STATE CHANGE_NETWORK_STATE CHANGE_WIFI_MULTICAST_STATE CHANGE_WIFI_STATE FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC INTERNET POST_NOTIFICATIONS WAKE_LOCK'
 found=$("$tools"/aapt2 dump permissions "$apk" | sed -n "s/^uses-permission: name='android\.permission\.\([A-Z_]*\)'.*/\1/p;t;s/^uses-permission: \(.*\)/?\1/p" | LC_ALL=C sort | xargs)
 [ "$found" = "$wanted" ] && say ok "permissions: $found" || say FAIL "permissions are: $found"
 
 exported=$("$tools"/aapt2 dump xmltree --file AndroidManifest.xml "$apk" | grep -c 'exported.*=true' || true)
 [ "$exported" = 1 ] && say ok "one door for other apps: the launcher" || say FAIL "$exported exported parts"
-# The service of the model, in a process of its own and only for the app itself.
+# The model's service in a process of its own, and the one that goes on loading. Both only for the app itself.
 service=$("$tools"/aapt2 dump xmltree --file AndroidManifest.xml "$apk" | grep -A8 'E: service' || true)
-if [ "$(grep -c 'E: service' <<< "$service")" = 1 ] && grep -q 'AiService' <<< "$service" &&
-  grep -q 'process.*":ai"' <<< "$service" && grep -q 'exported.*=false' <<< "$service"; then
-  say ok "one service: the model's, closed to other apps"
+if [ "$(grep -c 'E: service' <<< "$service")" = 2 ] && grep -q 'AiService' <<< "$service" && grep -q 'LoadService' <<< "$service" &&
+  grep -q 'process.*":ai"' <<< "$service" && [ "$(grep -c 'exported.*=false' <<< "$service")" = 2 ]; then
+  say ok "two services: the model's and the one that loads it, closed to other apps"
 else
   say FAIL "the services are: $service"
 fi

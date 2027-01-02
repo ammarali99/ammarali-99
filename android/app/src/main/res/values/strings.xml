@@ -4,4 +4,5 @@
     <string name="share_title">Share the report</string>
     <string name="open_again">Open again</string>
     <string name="update">Update</string>
+    <string name="load_channel">Loading the AI</string>
 </resources>

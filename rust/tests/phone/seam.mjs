@@ -266,7 +266,7 @@ async function withModel(cuts = 0) {
   writeFileSync(`${folder}/test-models.json`, JSON.stringify({ format: 1, models: [model] }));
   return { folder, asked };
 }
-const AI = "المساعد الذكي";
+const AI = "ذكاءه الاصطناعي";
 
 /* ---- What to try next: whole stories, with everything that the customer sees ---- */
 const ACCESS = { location: "granted", wifi: { ssid: "MyHome" } }; // The app knows the Wi-Fi's name.
@@ -1466,14 +1466,12 @@ const TESTS = {
     await unseen(p);
     return p;
   },
-  async "a model: offered after a good check, loaded with breaks, and then it picks the steps of an auto fix"() {
+  async "a model: comes by itself after a check, loaded with breaks, and then it picks the steps of an auto fix"() {
     const { folder, asked } = await withModel(2), p = await checked(phone(STRONG), { folder });
     await p.says(FINE);
-    await p.key("ai-offer");
-    await p.waitForSelector("text=5 ميغابايت");
-    assert.equal(asked.length, 0, "nothing before the yes");
-    await p.key("big-ai-get");
-    await p.waitForSelector("text=سيساعد في الإصلاح التلقائي القادم");
+    await p.key("nav-more");
+    await p.key("ai");
+    await p.waitForSelector("text=تم التنزيل بنجاح");
     assert.deepEqual([asked.map(([, from]) => from).slice(0, 3), p.engine.thinks.length], [[0, 100_000, 200_000], 2]);
     await p.key("ai-terms");
     await p.waitForSelector("text=TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION");
@@ -1494,19 +1492,13 @@ const TESTS = {
     assert(q.engine.thinks.length > 0 && q.engine.thinks.every((text) => text.startsWith("TASK ") && !/192\.168|[\u0600-\u06ff]/.test(text)), JSON.stringify(q.engine.thinks));
     await q.key("fold-run");
     await q.waitForSelector("text=إصلاح بالذكاء الاصطناعي");
-    await q.key("nav-more");
-    await q.key("ai");
-    await q.key("second-ai-remove");
-    await q.key("second-ai-remove-yes");
-    await q.waitForSelector('[data-k="big-ai-get"]');
-    assert(!existsSync(`${folder}/model`));
     return q;
   },
   async "a model that crashes: the auto fix goes on by the rule, and nobody notices"() {
     const { folder } = await withModel(), p = await checked(phone(STRONG), { folder });
-    await p.key("ai-offer");
-    await p.key("big-ai-get");
-    await p.waitForSelector("text=سيساعد في الإصلاح التلقائي القادم");
+    await p.key("nav-more");
+    await p.key("ai");
+    await p.waitForSelector("text=تم التنزيل بنجاح");
     await p.end();
     const q = await checked(merge(stuck({}, false), { ...STRONG, thinks: null }), { folder });
     await q.key("answer-light-fine");

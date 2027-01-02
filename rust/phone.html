@@ -1832,7 +1832,7 @@ function panel() {
     !top && report.trouble && second(t("still_wrong"), () => showSheet({ name: "trouble" }), { k: "trouble" }),
     checkedAt,
     solved.length > 0 && fold(`${t("solved_list")} (${solved.length})`, "solved", list(solved)), info.length > 0 && fold(`${t("good_to_know")} (${info.length})`, "info", list(info)),
-    row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share"), askCompany(), offerModel(), ...followUp("under")];
+    row(pic("p-share", "pic"), t("send"), t("send_why"), () => go("share"), "share"), askCompany(), ...followUp("under")];
 }
 
 /** Who is at fault, and how sure that is. Before the first answer there's nothing to say about it. */
@@ -2477,37 +2477,41 @@ EVENTS.routers = (e) => {
 };
 
 /* ---- The model that can pick the steps of an auto fix. Without one for this phone `state.ai` is null, and nothing of this can be seen. ---- */
-Object.assign(WORDS.en, { ai: "Smart helper", ai_why: "Can pick the next step of the auto fix", ai_offer: "Get the smart helper?", ai_offer_why: "You don't need it. See what it is.",
-  ai_what: "This is a small AI from Google. During the auto fix it picks which step comes next. It can only pick from the app's own steps, and nothing starts without your yes.", ai_private: "It works on this phone, without internet, and tells nobody anything.",
-  ai_extra: "The app also works without it.", ai_size: (size) => `It has to be loaded once: ${size}. That happens only over a Wi-Fi without a data limit, unless you say otherwise.`, ai_get: "Get it", ai_no: "No, thanks",
-  ai_need: (size) => `There isn't enough free storage on this phone. ${size} are needed.`, ai_has: (have, size) => `${have} of ${size}`, ai_getting: "It's being loaded", ai_open: "Leave the app open. If you close it, it goes on next time.", ai_pause: "Pause", ai_paused: "The loading is paused", ai_on_with: "Go on",
-  ai_wifi: "Waiting for a Wi-Fi without a data limit and without a VPN.", ai_offline: "The file can't be reached now. The app tries again by itself.", ai_memory: "The phone has too little free memory now. Close other apps.",
+Object.assign(WORDS.en, { ai: "AI", ai_why: "Picks the next step of the auto fix",
+  ai_what: "This is a small AI from Google. During the auto fix it picks which step comes next, always from the app's own tested steps.", about_it: "What it does", ai_private: "It works on this phone, without internet, and tells nobody anything.",
+  ai_soon: "It's loaded by itself after the first check.", ai_size: (size) => `${size} are loaded once, by itself, over a Wi-Fi without a data limit.`,
+  ai_need: (size) => `There isn't enough free storage on this phone. ${size} are needed. The app goes on by itself as soon as there's room.`, ai_has: (have, size) => `${have} of ${size}`, ai_getting: "It's being loaded",
+  ai_goes_on: "You can use other apps or switch the screen off. The loading goes on.", ai_open: "Leave the app open. If you close it, it goes on next time.", ai_pause: "Pause", ai_paused: "The loading is paused", ai_on_with: "Go on", ai_no: "No, thanks",
+  ai_wifi: "Waiting for a Wi-Fi without a data limit and without a VPN.", ai_offline: "The file can't be reached now. The app tries again by itself.",
   ai_any: "Load it over this connection", ai_any_ask: "Load it over this connection?", ai_any_text: (size) => `${size} are still missing. With mobile data that can use up your bundle or cost money.`, ai_any_yes: (size) => `Yes, load ${size}`,
-  ai_checking: "Checking the file…", ai_trying: "Checking whether this phone is quick enough…", ai_ready: "Ready. It helps in the next auto fix.", ai_off: "It's switched off. The app's own rules pick the steps.", ai_failed: "It gave no good answer three times, so the app switched it off. The app's own rules pick the steps.",
-  ai_use: "Switch it on", ai_rest: "Switch it off", ai_slow: "It's too slow on this phone. The app works just as well without it.", ai_broken: "It couldn't be loaded.", ai_again: "Try again", ai_remove: "Remove it", ai_remove_ask: "Remove the smart helper?", ai_remove_text: (size) => `That frees ${size}. If you want it again, it has to be loaded again.`,
-  ai_terms: "Terms of use", ai_gemma_yes: "By getting it you agree to Google's terms for Gemma. They also say what nobody may use it for, and that holds for you too.", ai_gemma: "Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms", ai_changed: "We changed this file: trained to choose the next step of a network repair",
+  ai_checking: "Checking the file…", ai_loaded: "The whole file is here", ai_memory: "The app tries it as soon as the phone has enough free memory. It helps to close other apps.", ai_trying: "Testing whether it really works on this phone…", ai_trying_why: "The first time takes a few minutes.",
+  ai_ready: "Loaded successfully", ai_works: (s) => `It works: it answered two test questions on this phone${typeof s === "number" ? `, the last one in ${s} seconds` : ""}.`,
+  ai_slow: "It doesn't work on this phone", ai_because: { slow: "It's too slow here.", memory: "Android closed it because the phone has too little free memory. Close other apps and try again.", failed: "It couldn't be started, or its answers made no sense." }, ai_rules: "Until it works, the app's own tested rules pick the steps.",
+  ai_broken: "It couldn't be loaded.", ai_again: "Try again", ai_terms: "Terms of use", ai_gemma_yes: "By using it you agree to Google's terms for Gemma. They also say what nobody may use it for, and that holds for you too.",
+  ai_gemma: "Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms", ai_changed: "We changed this file: trained to choose the next step of a network repair",
   ai_apache: (name) => `${name} is made by Google, and its file is used as it was published, under the Apache License 2.0.`, ai_english: "Word for word, as published in English.",
-  ai_privacy: "If you get the smart helper, the app loads one file from the internet. The website that keeps it sees this phone's internet address, as every website does, and nothing else about you." });
-Object.assign(WORDS.ar, { ai: "المساعد الذكي", ai_why: "يمكنه اختيار الخطوة التالية في الإصلاح التلقائي", ai_offer: "هل تريد المساعد الذكي؟", ai_offer_why: "لست بحاجة إليه. انظر ما هو.",
-  ai_what: "هذا ذكاء اصطناعي صغير من Google. أثناء الإصلاح التلقائي يختار الخطوة التالية. لا يستطيع أن يختار إلا من خطوات التطبيق نفسه، ولا يبدأ شيء بدون موافقتك.", ai_private: "يعمل على هذا الهاتف بدون إنترنت، ولا يخبر أحداً بشيء.",
-  ai_extra: "يعمل التطبيق بدونه أيضاً.", ai_size: (size) => `يجب تنزيله مرة واحدة: ${size}. يحدث ذلك فقط عبر شبكة واي فاي غير محدودة البيانات، إلا إذا قلت غير ذلك.`, ai_get: "نزّله", ai_no: "لا، شكراً",
-  ai_need: (size) => `لا توجد مساحة كافية على هذا الهاتف. المطلوب ${size}.`, ai_has: (have, size) => `${have} من ${size}`, ai_getting: "جارٍ التنزيل", ai_open: "اترك التطبيق مفتوحاً. إذا أغلقته، يتابع التنزيل في المرة القادمة.", ai_pause: "إيقاف مؤقت", ai_paused: "التنزيل متوقف مؤقتاً", ai_on_with: "متابعة",
-  ai_wifi: "بانتظار شبكة واي فاي غير محدودة البيانات وبدون VPN.", ai_offline: "لا يمكن الوصول إلى الملف الآن. يحاول التطبيق مرة أخرى بنفسه.", ai_memory: "الذاكرة الفارغة في الهاتف قليلة الآن. أغلق التطبيقات الأخرى.",
+  ai_privacy: "The app loads its AI from the internet, in one file. The website that keeps it sees this phone's internet address, as every website does, and nothing else about you." });
+Object.assign(WORDS.ar, { ai: "الذكاء الاصطناعي", ai_why: "يختار الخطوة التالية في الإصلاح التلقائي",
+  ai_what: "هذا ذكاء اصطناعي صغير من Google. أثناء الإصلاح التلقائي يختار الخطوة التالية، ودائماً من خطوات التطبيق المجرّبة.", about_it: "ماذا يفعل", ai_private: "يعمل على هذا الهاتف بدون إنترنت، ولا يخبر أحداً بشيء.",
+  ai_soon: "يُنزَّل تلقائياً بعد الفحص الأول.", ai_size: (size) => `يُنزَّل ${size} مرة واحدة تلقائياً، عبر شبكة واي فاي غير محدودة البيانات.`,
+  ai_need: (size) => `لا توجد مساحة كافية على هذا الهاتف. المطلوب ${size}. يتابع التطبيق بنفسه عندما تتوفر المساحة.`, ai_has: (have, size) => `${have} من ${size}`, ai_getting: "جارٍ التنزيل",
+  ai_goes_on: "يمكنك استخدام تطبيقات أخرى أو إطفاء الشاشة. يستمر التنزيل.", ai_open: "اترك التطبيق مفتوحاً. إذا أغلقته، يتابع التنزيل في المرة القادمة.", ai_pause: "إيقاف مؤقت", ai_paused: "التنزيل متوقف مؤقتاً", ai_on_with: "تابع", ai_no: "لا، شكراً",
+  ai_wifi: "بانتظار شبكة واي فاي غير محدودة البيانات وبدون VPN.", ai_offline: "لا يمكن الوصول إلى الملف الآن. يحاول التطبيق مرة أخرى بنفسه.",
   ai_any: "نزّله عبر هذا الاتصال", ai_any_ask: "هل تريد تنزيله عبر هذا الاتصال؟", ai_any_text: (size) => `بقي ${size}. مع بيانات الهاتف قد ينتهي رصيد الباقة أو يكلفك ذلك مالاً.`, ai_any_yes: (size) => `نعم، نزّل ${size}`,
-  ai_checking: "جارٍ التحقق من الملف…", ai_trying: "جارٍ التحقق من سرعة هذا الهاتف…", ai_ready: "جاهز. سيساعد في الإصلاح التلقائي القادم.", ai_off: "هو متوقف. قواعد التطبيق نفسه تختار الخطوات.", ai_failed: "لم يعطِ جواباً صالحاً ثلاث مرات، لذلك أوقفه التطبيق. قواعد التطبيق نفسه تختار الخطوات.",
-  ai_use: "شغّله", ai_rest: "أوقفه", ai_slow: "هو بطيء جداً على هذا الهاتف. يعمل التطبيق جيداً بدونه.", ai_broken: "تعذر تنزيله.", ai_again: "حاول مرة أخرى", ai_remove: "احذفه", ai_remove_ask: "هل تريد حذف المساعد الذكي؟", ai_remove_text: (size) => `هذا يفرغ ${size}. إذا أردته لاحقاً، يجب تنزيله من جديد.`,
-  ai_terms: "شروط الاستخدام", ai_gemma_yes: "بتنزيله توافق على شروط Google الخاصة بـ Gemma. وهي تقول أيضاً ما لا يجوز لأحد استخدامه فيه، وهذا يشملك أنت أيضاً.", ai_gemma: "يُقدَّم Gemma وفق شروط استخدام Gemma الموجودة في ai.google.dev/gemma/terms", ai_changed: "غيّرنا هذا الملف: درّبناه على اختيار الخطوة التالية في إصلاح الشبكة",
+  ai_checking: "جارٍ التحقق من الملف…", ai_loaded: "اكتمل تنزيل الملف", ai_memory: "يجرّبه التطبيق عندما تتوفر ذاكرة كافية في الهاتف. إغلاق التطبيقات الأخرى يساعد.", ai_trying: "جارٍ التجربة: هل يعمل فعلاً على هذا الهاتف؟", ai_trying_why: "تستغرق المرة الأولى بضع دقائق.",
+  ai_ready: "تم التنزيل بنجاح", ai_works: (s) => `إنه يعمل: أجاب عن سؤالي تجربة على هذا الهاتف${typeof s === "number" ? `، والأخير خلال ${s} ثانية` : ""}.`,
+  ai_slow: "لا يعمل على هذا الهاتف", ai_because: { slow: "هو بطيء جداً هنا.", memory: "أغلقه أندرويد لأن الذاكرة الفارغة في الهاتف قليلة جداً. أغلق التطبيقات الأخرى وحاول مرة أخرى.", failed: "تعذر تشغيله، أو لم تكن أجوبته مفهومة." }, ai_rules: "إلى أن يعمل، تختار قواعد التطبيق المجرّبة الخطوات.",
+  ai_broken: "تعذر تنزيله.", ai_again: "حاول مرة أخرى", ai_terms: "شروط الاستخدام", ai_gemma_yes: "باستخدامه توافق على شروط Google الخاصة بـ Gemma. وهي تقول أيضاً ما لا يجوز لأحد استخدامه فيه، وهذا يشملك أنت أيضاً.",
+  ai_gemma: "يُقدَّم Gemma وفق شروط استخدام Gemma الموجودة في ai.google.dev/gemma/terms", ai_changed: "غيّرنا هذا الملف: درّبناه على اختيار الخطوة التالية في إصلاح الشبكة",
   ai_apache: (name) => `${name} من صنع Google، ونستخدم ملفه كما نُشر، وفق رخصة Apache 2.0.`, ai_english: "حرفياً كما نُشرت بالإنكليزية.",
-  ai_privacy: "إذا نزّلت المساعد الذكي، يحمّل التطبيق ملفاً واحداً من الإنترنت. الموقع الذي يحفظه يرى عنوان الإنترنت لهذا الهاتف، ككل موقع، ولا شيء آخر عنك." });
+  ai_privacy: "ينزّل التطبيق ذكاءه الاصطناعي من الإنترنت في ملف واحد. الموقع الذي يحفظه يرى عنوان الإنترنت لهذا الهاتف، ككل موقع، ولا شيء آخر عنك." });
 /** In the page's own digits: "294 MB" or "2.6 GB". */
 const sizeOf = (mb) => (mb < 1000 ? `${Math.ceil(mb)} ${lang === "ar" ? "ميغابايت" : "MB"}` : `${(Math.ceil(mb / 100) / 10).toFixed(1)} ${lang === "ar" ? "غيغابايت" : "GB"}`);
-const model = () => (state && state.ai && WORDS.en[`ai_${{ too_slow: "slow", offer: "get" }[state.ai.state] || state.ai.state}`] ? state.ai : null);
+const model = () => (state && state.ai && WORDS.en[`ai_${{ too_slow: "slow" }[state.ai.state] || state.ai.state}`] ? state.ai : null);
 const askModel = (what, more = {}) => () => { sheet = null; send({ do: "ai", what, ...more }); draw(); };
 /** How far the loading is, for the page and for the row in "More". */
 const loadedPart = (ai) => Math.min(99, Math.floor(100 * ai.have_mb / Math.max(1, ai.size_mb)));
-/** Once, after a check that found nothing wrong. */
-const offerModel = () => (model() && model().ask && !isBusy() && !isOld() ? row(pic("d-other", "pic"), t("ai_offer"), t("ai_offer_why"), () => go("ai"), "ai-offer") : null);
-const modelRow = () => model() && el("li", {}, row(pic("d-other", "pic"), t("ai"), model().state === "getting" ? `${t("ai_getting")}: ${loadedPart(model())}%` : t("ai_why"), () => { go("ai"); send({ do: "show" }); }, "ai"));
+const modelRow = () => model() && el("li", {}, row(pic("d-other", "pic"), t("ai"), model().state === "getting" ? `${t("ai_getting")}: ${loadedPart(model())}%` : model().state === "ready" ? t("ai_ready") : t("ai_why"), () => { go("ai"); send({ do: "show" }); }, "ai"));
 /** The texts of the terms, which the engine has. Only kept while they are read. */
 let terms = null;
 EVENTS.ai = (e) => {
@@ -2517,28 +2521,30 @@ EVENTS.ai = (e) => {
 };
 EVENTS.terms = (e) => { terms = e; };
 function modelPanel(ai) {
-  const size = sizeOf(ai.size_mb), why = ai.why, removes = second(t("ai_remove"), () => showSheet({ name: "ai_remove" }), { k: "ai-remove" });
+  const size = sizeOf(ai.size_mb), why = ai.why, need = () => para(t("ai_need")(sizeOf(ai.needs_mb)));
   const status = (mark, text) => el("p", { class: "blame" }, sign(mark), el("span", {}, text));
   const bar = el("div", { class: "loads", role: "progressbar", "aria-label": t("ai_getting"), "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": loadedPart(ai) }, el("i", { style: `width:${loadedPart(ai)}%` }));
-  const amount = el("p", { class: "soft" }, t("ai_has")(sizeOf(ai.have_mb), size));
+  const amount = el("p", { class: "soft" }, t("ai_has")(sizeOf(ai.have_mb), size)), goesOn = para(t(ai.goes_on ? "ai_goes_on" : "ai_open"));
+  const pause = second(t("ai_pause"), askModel("pause"), { k: "ai-pause" }), again = big(t("ai_again"), askModel("get"), { k: "ai-get" });
   switch (ai.state) {
-    case "offer":
-      return why === "space" ? [para(t("ai_need")(sizeOf(ai.needs_mb)))] : [para(t("ai_size")(size)), ai.licence === "gemma" && para(t("ai_gemma_yes")), big(t("ai_get"), askModel("get"), { k: "ai-get" }), ai.ask && link(t("ai_no"), () => { goBack(); askModel("later")(); })];
+    case "soon":
+      return [why === "space" ? need() : para(t("ai_soon")), para(t("ai_size")(size))];
     case "getting":
-      return [el("h2", {}, t("ai_getting")), bar, amount, para(why === "space" ? t("ai_need")(sizeOf(ai.needs_mb)) : ["wifi", "offline", "memory"].includes(why) ? t(`ai_${why}`) : t("ai_open")),
-        why === "wifi" && second(t("ai_any"), () => showSheet({ name: "ai_any" }), { k: "ai-any" }), second(t("ai_pause"), askModel("pause"), { k: "ai-pause" }), removes];
-    case "checking": case "trying":
-      return [el("h2", {}, t(`ai_${ai.state}`)), para(t("ai_open")), second(t("ai_pause"), askModel("pause"), { k: "ai-pause" })];
+      return [el("h2", {}, t("ai_getting")), bar, amount, why === "space" ? need() : ["wifi", "offline"].includes(why) ? para(t(`ai_${why}`)) : goesOn, why === "wifi" && second(t("ai_any"), () => showSheet({ name: "ai_any" }), { k: "ai-any" }), pause];
+    case "checking":
+      return [el("h2", {}, t("ai_checking")), goesOn, pause];
+    case "loaded": // No bar any more: nothing is loaded now.
+      return [el("h2", {}, t("ai_loaded")), para(t("ai_memory")), pause];
+    case "trying":
+      return [el("h2", {}, t("ai_trying")), para(t("ai_trying_why")), goesOn, pause];
     case "paused":
-      return [el("h2", {}, t("ai_paused")), bar, amount, big(t("ai_on_with"), askModel("get"), { k: "ai-get" }), removes];
-    case "ready":
-      return [status("good", t("ai_ready")), second(t("ai_rest"), askModel("off"), { k: "ai-off" }), removes];
-    case "off":
-      return [status("unknown", t(why === "failed" ? "ai_failed" : "ai_off")), second(t("ai_use"), askModel("on"), { k: "ai-on" }), removes];
+      return [el("h2", {}, t("ai_paused")), bar, amount, big(t("ai_on_with"), askModel("get"), { k: "ai-get" })];
+    case "ready": // Only after its trial on this phone.
+      return [status("good", t("ai_ready")), para(t("ai_works")(ai.took_s))];
     case "too_slow":
-      return [status("unknown", t("ai_slow")), removes];
+      return [status("unknown", t("ai_slow")), para(t("ai_because")[why] || t("ai_because").failed), ai.said && el("p", { class: "soft" }, el("bdi", { dir: "ltr" }, tidy(ai.said, 200))), para(t("ai_rules")), again];
     default:
-      return [status("bad", t("ai_broken")), big(t("ai_again"), askModel("get"), { k: "ai-get" }), removes];
+      return [status("bad", t("ai_broken")), para(t("ai_rules")), again];
   }
 }
 PAGES.ai = () => {
@@ -2546,8 +2552,8 @@ PAGES.ai = () => {
   if (!ai) {
     return gone();
   }
-  const offers = ai.state === "offer"; // Nobody says yes before the page has said to what.
-  return [topbar(), inner(heading(t("ai")), ...notes(), ...(offers ? [] : modelPanel(ai)), para(t("ai_what")), para(t("ai_private")), para(t("ai_extra")), ...(offers ? modelPanel(ai) : []),
+  return [topbar(), inner(heading(t("ai")), ...notes(), ...modelPanel(ai), el("h2", {}, t("about_it")), para(t("ai_what")), para(t("ai_private")), ai.licence === "gemma" && para(t("ai_gemma_yes")),
+    knowsRouters() && row(pic("d-router", "pic"), t("rk"), t("rk_why"), () => go("routers"), "ai-routers"),
     row(pic("p-lock", "pic"), t("ai_terms"), el("bdi", {}, ai.name), () => { terms = null; send({ do: "ai", what: "terms" }); go("ai_terms"); }, "ai-terms"),
     para(ai.licence === "gemma" ? t("ai_gemma") : t("ai_apache")(ai.name), "soft"), ai.licence === "gemma" && para(t("ai_changed"), "soft"))];
 };
@@ -2561,14 +2567,6 @@ SHEETS.ai_any = () => {
   }
   const left = sizeOf(Math.max(1, ai.size_mb - ai.have_mb));
   return [heading(t("ai_any_ask")), para(t("ai_any_text")(left)), el("div", { class: "pair" }, second(t("ai_any_yes")(left), askModel("get", { metered: true }), { k: "ai-any-yes" }), second(t("ai_no"), goBack, { k: "ai-any-no" }))];
-};
-SHEETS.ai_remove = () => {
-  const ai = model();
-  if (!ai || ai.state === "offer") {
-    sheet = null;
-    return null;
-  }
-  return [heading(t("ai_remove_ask")), para(t("ai_remove_text")(sizeOf(ai.have_mb))), el("div", { class: "pair" }, second(t("ai_remove"), askModel("remove"), { k: "ai-remove-yes" }), second(t("ai_no"), goBack, { k: "ai-remove-no" }))];
 };
 
 /* ---- Start ---- */
